@@ -72,7 +72,7 @@ pub struct Automation {
 impl Automation {
     /// The CLIs that take a first prompt on their command line and report their turns back to
     /// Soprano, so a run can start and finish unattended.
-    pub const AGENT_IDS: [&'static str; 4] = ["omp", "claude-code", "codex", "opencode"];
+    pub const AGENT_IDS: [&'static str; 5] = ["omp", "claude-code", "codex", "opencode", "hermes"];
 
     pub const DEFAULT_GRACE_MINUTES: i64 = 720;
     pub const GRACE_MINUTES_RANGE: std::ops::RangeInclusive<i64> = 0..=2_880;

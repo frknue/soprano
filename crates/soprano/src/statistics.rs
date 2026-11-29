@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use gpui::Entity;
 use soprano_agents::usage::{
-    AgyUsageStatistics, CombinedUsageStatistics, OmpUsageStatistics, UsageStatisticsService,
+    AgyUsageStatistics, CombinedUsageStatistics, HermesUsageStatistics, OmpUsageStatistics,
+    UsageStatisticsService,
 };
 use soprano_launch::{CommandRunner, RunOptions};
 use soprano_model::Workspace;
@@ -20,18 +21,21 @@ use crate::views::sidebar::watched_cwds;
 /// How long `omp stats` may take to ingest the session files written since its last run.
 const SYNC_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// The board's host: omp's and Antigravity's records on this computer, with the usage of every
+/// The board's host: omp's, Antigravity's and Hermes' records on this computer, with the usage of every
 /// folder a tab works in listed under the folder's name (as the sidebar shows it).
 pub fn host(workspace: Entity<Workspace>) -> StatisticsHost {
     let home = soprano_platform::paths::home_dir();
     let config_directory = std::env::var("PI_CONFIG_DIR").ok();
     let database = OmpUsageStatistics::default_database_path(config_directory.as_deref(), &home);
     let agy_home = home.clone();
+    let hermes_home = home.clone();
     let omp: Arc<dyn UsageStatisticsService> =
         Arc::new(OmpUsageStatistics::new(database, move || sync(&home)));
     let agy: Arc<dyn UsageStatisticsService> =
         Arc::new(AgyUsageStatistics::new(agy_home, std::env::temp_dir()));
-    let usage = CombinedUsageStatistics::new(vec![omp, agy]);
+    let hermes: Arc<dyn UsageStatisticsService> =
+        Arc::new(HermesUsageStatistics::new(hermes_home, std::env::temp_dir()));
+    let usage = CombinedUsageStatistics::new(vec![omp, agy, hermes]);
     StatisticsHost::service(Arc::new(usage)).folders(move |cx| {
         watched_cwds(workspace.read(cx))
             .into_iter()

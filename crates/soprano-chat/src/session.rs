@@ -31,7 +31,7 @@ pub struct LaunchSpec {
 /// Which wire protocol the chat tab uses to drive its agent's CLI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ChatProtocol {
-    /// Standard Agent Client Protocol over stdio JSON-RPC 2.0 (`omp`, `opencode`, `agy`).
+    /// Standard Agent Client Protocol over stdio JSON-RPC 2.0 (`omp`, `opencode`, `agy`, `hermes`).
     Acp,
     /// OpenAI Codex's native `codex app-server --stdio` JSON-RPC 2.0 protocol.
     CodexAppServer,
@@ -42,7 +42,7 @@ pub enum ChatProtocol {
 impl ChatProtocol {
     pub fn for_profile(profile_id: &str) -> Option<Self> {
         match profile_id {
-            "omp" | "opencode" | "agy" => Some(Self::Acp),
+            "omp" | "opencode" | "agy" | "hermes" => Some(Self::Acp),
             "codex" => Some(Self::CodexAppServer),
             "claude-code" => Some(Self::ClaudeStreamJson),
             _ => None,

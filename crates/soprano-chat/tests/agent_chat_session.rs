@@ -775,7 +775,7 @@ fn only_agents_that_serve_acp_open_as_a_chat() {
     assert_eq!(AgentChatLaunch::new(&DefaultAgents::terminal(), spec), None);
     assert_eq!(
         AgentChatLaunch::chat_profiles().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
-        vec!["codex", "claude-code", "opencode", "omp", "agy"]
+        vec!["codex", "claude-code", "opencode", "omp", "agy", "hermes"]
     );
 }
 

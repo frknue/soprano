@@ -1200,7 +1200,7 @@ impl Render for HistoryPanel {
         let body: AnyElement = if self.is_loading && !self.has_loaded {
             ui::empty_state(
                 &t,
-                "Indexing agent sessions…\nReading Claude Code, omp, Codex, OpenCode, and Antigravity history.",
+                "Indexing agent sessions…\nReading Claude Code, omp, Codex, OpenCode, Antigravity, and Hermes history.",
             )
             .into_any_element()
         } else if self.result.groups.is_empty() {
@@ -1218,7 +1218,7 @@ impl Render for HistoryPanel {
                     self.scope.label().to_lowercase()
                 )
             } else {
-                "No agent sessions found\nSessions from Claude Code, omp, Codex, OpenCode, and Antigravity appear here."
+                "No agent sessions found\nSessions from Claude Code, omp, Codex, OpenCode, Antigravity, and Hermes appear here."
                     .to_owned()
             };
             ui::empty_state(&t, &msg).into_any_element()

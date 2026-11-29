@@ -48,7 +48,7 @@ fn an_agent_without_a_chat_opens_its_terminal_instead() {
 
 #[test]
 fn all_built_in_agents_can_open_in_chat_mode_and_toggle_between_chat_and_cli() {
-    for profile_id in ["omp", "opencode", "agy", "codex", "claude-code"] {
+    for profile_id in ["omp", "opencode", "agy", "hermes", "codex", "claude-code"] {
         let mut workspace = Workspace::new();
         let pane = workspace.spawn_agent(profile_id, Some("/work/repo"), false).expect("pane");
         let tab = active_tab_id(&workspace, &pane);

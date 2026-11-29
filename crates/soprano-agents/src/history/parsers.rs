@@ -1,5 +1,5 @@
 //! Streaming parsers that extract session metadata, recent turns, and searchable text from
-//! Claude Code, omp, Codex, OpenCode, and Antigravity transcripts on disk.
+//! Claude Code, omp, Codex, OpenCode, Antigravity, and Hermes transcripts on disk.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -46,6 +46,7 @@ pub(super) fn discover_sources(home: &Path, env: &HashMap<String, String>) -> Ve
     discover_codex(home, env, &mut sources);
     discover_opencode(home, env, &mut sources);
     discover_agy(home, &mut sources);
+    discover_hermes(home, env, &mut sources);
     sources
 }
 
@@ -199,16 +200,32 @@ fn discover_opencode(home: &Path, env: &HashMap<String, String>, out: &mut Vec<D
             if !seen.insert(path.clone()) {
                 continue;
             }
-            let Some((mut size, mut modified_ms)) = file_stamp(&path) else { continue };
-            // Include SQLite WAL file's size and mtime so live writes invalidate the cache.
-            let mut wal_os = path.as_os_str().to_os_string();
-            wal_os.push("-wal");
-            if let Some((wal_size, wal_modified)) = file_stamp(Path::new(&wal_os)) {
-                size = size.saturating_add(wal_size);
-                modified_ms = modified_ms.max(wal_modified);
-            }
+            let Some((size, modified_ms)) = database_stamp(&path) else { continue };
             out.push(DiscoveredSource { format: AgentTranscriptFormat::OpenCode, path, size, modified_ms });
         }
+    }
+}
+
+/// A SQLite database's size and modification time, including its WAL file's so live writes
+/// invalidate the cache. An empty WAL counts as none: opening the database to index it creates
+/// one, which must not make the next scan read the database again.
+fn database_stamp(path: &Path) -> Option<(u64, i64)> {
+    let (mut size, mut modified_ms) = file_stamp(path)?;
+    let mut wal_os = path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    if let Some((wal_size, wal_modified)) = file_stamp(Path::new(&wal_os)).filter(|(size, _)| *size > 0) {
+        size = size.saturating_add(wal_size);
+        modified_ms = modified_ms.max(wal_modified);
+    }
+    Some((size, modified_ms))
+}
+
+/// `~/.hermes/state.db` and `~/.hermes/profiles/<name>/state.db` (+ `HERMES_HOME`): one source
+/// per database, which holds every session of that Hermes profile.
+fn discover_hermes(home: &Path, env: &HashMap<String, String>, out: &mut Vec<DiscoveredSource>) {
+    for path in crate::hermes::hermes_database_paths(home, env) {
+        let Some((size, modified_ms)) = database_stamp(&path) else { continue };
+        out.push(DiscoveredSource { format: AgentTranscriptFormat::Hermes, path, size, modified_ms });
     }
 }
 
@@ -255,6 +272,7 @@ pub(super) fn parse_source(source: &DiscoveredSource) -> Vec<AgentSessionSummary
         }
         AgentTranscriptFormat::OpenCode => parse_opencode_db(&source.path),
         AgentTranscriptFormat::Agy => parse_agy_file(&source.path, source.modified_ms).into_iter().collect(),
+        AgentTranscriptFormat::Hermes => parse_hermes_db(&source.path),
     }
 }
 
@@ -374,6 +392,7 @@ pub(super) fn profile_id_for_format(format: AgentTranscriptFormat) -> &'static s
         AgentTranscriptFormat::Omp => "omp",
         AgentTranscriptFormat::OpenCode => "opencode",
         AgentTranscriptFormat::Agy => "agy",
+        AgentTranscriptFormat::Hermes => "hermes",
     }
 }
 
@@ -1323,6 +1342,107 @@ fn existing_directory_for(path: &Path) -> Option<&Path> {
     // Never treat the filesystem root itself as a workspace folder.
     current.parent()?;
     Some(current)
+}
+
+// MARK: - Hermes SQLite
+
+/// One summary per Hermes conversation in `path`: every session a person started (not a tool
+/// session, a delegated subagent run or a hidden Bot Mode chat) that ran in a folder, folded
+/// together with the segments Hermes continued it in after compressing its context. The
+/// summary carries the live tip's id, title and folder, as Hermes' own picker does, so
+/// `hermes --resume` and the pane's reported session agree; archived sessions stay listed (Hermes
+/// archives idle ones on its own).
+fn parse_hermes_db(path: &Path) -> Vec<AgentSessionSummary> {
+    use crate::hermes::{
+        SessionGraph, load_sessions, message_columns, placeholders, query_rows, user_prompt_text,
+    };
+
+    let Some(db) = crate::hermes::open_read_only(path) else { return Vec::new() };
+    let Some(rows) = load_sessions(&db) else { return Vec::new() };
+    let graph = SessionGraph::new(rows);
+    let columns = message_columns(&db);
+    let message_filters = {
+        let available = crate::hermes::table_columns(&db, "messages");
+        let mut filters = vec!["role IN ('user', 'assistant')".to_owned()];
+        if available.contains("active") {
+            filters.push("active = 1".to_owned());
+        }
+        if available.contains("display_kind") {
+            filters.push("coalesce(display_kind, '') NOT IN ('hidden', 'failed_turn')".to_owned());
+        }
+        if available.contains("_compressed_summary") {
+            filters.push("_compressed_summary = 0".to_owned());
+        }
+        filters.join(" AND ")
+    };
+
+    let mut sessions = Vec::new();
+    for root in graph.rows.values() {
+        if !root.is_conversation(graph.parent_of(root)) {
+            continue;
+        }
+        let chain: Vec<&crate::hermes::SessionRow> =
+            graph.chain(&root.id).iter().filter_map(|id| graph.rows.get(id)).collect();
+        let Some(tip) = chain.last().copied() else { continue };
+        if !AgentConversation::valid_id(&tip.id) {
+            continue;
+        }
+        let Some(cwd) = chain.iter().rev().find_map(|s| s.cwd.clone()) else { continue };
+
+        let mut acc = SessionAccumulator::new();
+        acc.id = Some(tip.id.clone());
+        acc.cwd = Some(cwd);
+        acc.git_branch = chain.iter().rev().find_map(|s| s.git_branch.clone());
+        acc.model = chain.iter().rev().find_map(|s| s.model.as_deref()).map(short_model_name);
+        if let Some(title) = chain
+            .iter()
+            .rev()
+            .find_map(|s| s.title.as_deref())
+            .map(normalize_whitespace)
+            .filter(|t| !t.is_empty())
+        {
+            acc.explicit_title = Some(truncate_chars(&title, MAX_TITLE_CHARS));
+        }
+        acc.subagent_count = chain
+            .iter()
+            .flat_map(|segment| graph.children_of(&segment.id))
+            .filter(|child| child.is_subagent())
+            .count();
+        let seconds = |s: f64| DateTime::from_timestamp_millis((s * 1000.0) as i64);
+        for segment in &chain {
+            acc.note_timestamp(segment.started_at.and_then(seconds));
+            acc.note_timestamp(segment.last_activity_at.and_then(seconds));
+        }
+
+        if let Some(columns) = &columns {
+            let ids: Vec<String> = chain.iter().map(|s| s.id.clone()).collect();
+            let sql = format!(
+                "SELECT {columns} FROM messages WHERE session_id IN ({}) AND {message_filters} ORDER BY id",
+                placeholders(ids.len())
+            );
+            let arguments = ids.into_iter().map(rusqlite::types::Value::Text).collect();
+            for message in query_rows(&db, &sql, arguments).unwrap_or_default() {
+                acc.note_timestamp(message.date());
+                let Some(content) = message.content.as_deref() else { continue };
+                match message.role.as_str() {
+                    "user" => {
+                        if let Some(prompt) = user_prompt_text(content) {
+                            acc.push_message(HistoryMessageRole::User, &prompt);
+                        }
+                    }
+                    _ => acc.push_message(HistoryMessageRole::Assistant, content),
+                }
+            }
+        }
+
+        let started_ms = root.started_at.map_or(0, |s| (s * 1000.0) as i64);
+        if let Some(summary) =
+            acc.finish(AgentTranscriptFormat::Hermes, Some(tip.id.clone()), started_ms, path.to_path_buf())
+        {
+            sessions.push(summary);
+        }
+    }
+    sessions
 }
 
 fn line_contains(haystack: &[u8], needle: &[u8]) -> bool {

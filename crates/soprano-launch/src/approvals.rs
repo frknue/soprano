@@ -33,6 +33,7 @@ impl ApprovalOptions {
                 valued: &["--mode"],
                 switches: &["--sandbox"],
             },
+            "hermes" => Self { bypass: "--yolo", valued: &[], switches: &[] },
             _ => return None,
         })
     }
@@ -47,7 +48,8 @@ pub fn bypass_approvals(profile_id: &str, arguments: &mut Vec<String>) {
 }
 
 /// [`bypass_approvals`] for a chat server: omp uses `--approval-mode=yolo`; agy and claude-code
-/// use `--dangerously-skip-permissions`; codex's app-server configures approval policy in its
+/// use `--dangerously-skip-permissions`; hermes `--yolo`, a top-level option that has to come
+/// before its `acp` subcommand, which the caller adds after; codex's app-server configures approval policy in its
 /// JSON-RPC `thread/start` request, so CLI-only approval flags are stripped; opencode's ACP
 /// server takes no approval flag.
 pub(crate) fn bypass_chat_approvals(profile_id: &str, arguments: &mut Vec<String>) {
@@ -57,7 +59,7 @@ pub(crate) fn bypass_chat_approvals(profile_id: &str, arguments: &mut Vec<String
                 replace_approval_options(&options, "--approval-mode=yolo", arguments);
             }
         }
-        "agy" | "claude-code" => bypass_approvals(profile_id, arguments),
+        "agy" | "claude-code" | "hermes" => bypass_approvals(profile_id, arguments),
         "codex" => {
             if let Some(options) = ApprovalOptions::of("codex") {
                 strip_approval_options(&options, arguments);
@@ -136,6 +138,7 @@ mod tests {
             bypassed("agy", &["--mode", "plan", "--sandbox", "--model", "gemini"]),
             ["--model", "gemini", "--dangerously-skip-permissions"]
         );
+        assert_eq!(bypassed("hermes", &["--yolo", "--tui"]), ["--tui", "--yolo"]);
         // An option at the very end, missing its value, takes nothing with it.
         assert_eq!(bypassed("claude-code", &["--permission-mode"]), ["--dangerously-skip-permissions"]);
     }

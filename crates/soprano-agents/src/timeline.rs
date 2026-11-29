@@ -10,8 +10,8 @@ use serde_json::Value;
 pub type Date = DateTime<Utc>;
 
 /// The agent CLIs whose own transcript the dashboard can read. Claude Code, Codex and omp keep
-/// their conversations as JSON Lines, each in a different shape; OpenCode keeps them in a
-/// SQLite database.
+/// their conversations as JSON Lines, each in a different shape; OpenCode and Hermes keep them in
+/// a SQLite database.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AgentTranscriptFormat {
     ClaudeCode,
@@ -19,10 +19,12 @@ pub enum AgentTranscriptFormat {
     Omp,
     OpenCode,
     Agy,
+    Hermes,
 }
 
 impl AgentTranscriptFormat {
-    pub const ALL: [Self; 5] = [Self::ClaudeCode, Self::Codex, Self::Omp, Self::OpenCode, Self::Agy];
+    pub const ALL: [Self; 6] =
+        [Self::ClaudeCode, Self::Codex, Self::Omp, Self::OpenCode, Self::Agy, Self::Hermes];
 
     pub fn from_profile_id(profile_id: &str) -> Option<Self> {
         match profile_id {
@@ -31,6 +33,7 @@ impl AgentTranscriptFormat {
             "omp" => Some(Self::Omp),
             "opencode" => Some(Self::OpenCode),
             "agy" => Some(Self::Agy),
+            "hermes" => Some(Self::Hermes),
             _ => None,
         }
     }

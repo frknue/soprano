@@ -23,6 +23,7 @@ use soprano_types::AgentConversation;
 use crate::agy::AgyTranscriptDecoder;
 use crate::claude::ClaudeTranscriptDecoder;
 use crate::codex::CodexRolloutDecoder;
+use crate::hermes::HermesTranscriptReader;
 use crate::omp::OmpSessionDecoder;
 use crate::opencode_reader::OpenCodeTranscriptReader;
 use crate::timeline::{AgentTimeline, AgentTranscriptDecoding, AgentTranscriptEntry, AgentTranscriptFormat};
@@ -33,7 +34,7 @@ pub struct AgentTranscriptSource {
     pub format: AgentTranscriptFormat,
     pub conversation_id: String,
     /// The file the agent's hooks reported: the transcript for JSON Lines CLIs, the SQLite
-    /// database for OpenCode. Located from the id when `None`.
+    /// database for OpenCode and Hermes. Located from the id when `None`.
     pub path: Option<String>,
 }
 
@@ -75,6 +76,7 @@ impl AgentTranscriptSource {
                     || Box::new(AgyTranscriptDecoder::new()),
                 ))
             }
+            AgentTranscriptFormat::Hermes => Box::new(HermesTranscriptReader::new(self.clone(), home)),
         }
     }
 }
@@ -707,6 +709,11 @@ impl AgentTranscriptLocator {
             // A database, not a file per conversation: OpenCodeTranscriptReader searches
             // OpenCode's data directories itself.
             AgentTranscriptFormat::OpenCode => None,
+            // Hermes keeps every session of a profile in its `state.db`: the default profile's,
+            // else the first profile's that holds the conversation.
+            AgentTranscriptFormat::Hermes => {
+                HermesTranscriptReader::locate_database(conversation_id, None, home, &HashMap::new())
+            }
             AgentTranscriptFormat::Agy => {
                 // ~/.gemini/antigravity-cli/brain/<conversation id>/.system_generated/logs/transcript.jsonl
                 [".gemini/antigravity-cli/brain", ".gemini/antigravity/brain"]

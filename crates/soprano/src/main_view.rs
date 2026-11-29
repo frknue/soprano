@@ -1866,6 +1866,11 @@ impl MainView {
                 self.workspace
                     .update(cx, |ws| notifications.borrow_mut().handle_program_status(ws, target, status));
             }
+            ContentEvent::ProgramResume { target, resume } => {
+                let home = soprano_platform::paths::home_dir();
+                self.workspace
+                    .update(cx, |ws| crate::content::record_program_resume(ws, target, resume, &home));
+            }
             ContentEvent::TerminalDestroyed(id) => self.clipboard.cancel_requests(*id),
             ContentEvent::ShowError(message) => self.toast(ToastLevel::Error, message.clone(), cx),
             ContentEvent::AgentEvent(event) => {

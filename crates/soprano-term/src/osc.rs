@@ -1,5 +1,6 @@
 //! Operating system commands the terminal handles itself: the working directory a shell
-//! reports (OSC 7 and friends) and OSC 52 clipboard reads, which wait for the user.
+//! reports (OSC 7 and friends), OSC 52 clipboard reads, which wait for the user, and the
+//! program protocols libghostty-vt doesn't know (OSC 7501 status, OSC 7577 resume).
 
 /// The directory a shell reported, as a local path; `None` for another host's directory or
 /// an empty report (Ghostty ignores both).
@@ -80,14 +81,19 @@ impl Osc52Read {
 pub enum ScannedOsc {
     ClipboardRead(Osc52Read),
     ProgramStatus(crate::program_status::ProgramStatusMessage),
+    /// An OSC 7577 report that verified against the pane's token.
+    ProgramResume(crate::program_resume::ProgramResume),
 }
 
 /// Finds the OSC sequences libghostty-vt leaves to the host in the program's output, also
 /// when one arrives split across reads: OSC 52 read requests (libghostty-vt answers reads only
 /// from inside its callback, which can't wait for the user, so reads are answered later by
-/// writing the reply to the program) and OSC 7501 program status, which it doesn't parse.
+/// writing the reply to the program), OSC 7501 program status, which it doesn't parse, and
+/// OSC 7577 program resume reports, verified against the pane's token (none: ignored).
 #[derive(Debug, Default)]
 pub struct OscScanner {
+    /// The pane's `OSC7577_TOKEN`; without one, resume reports are never collected.
+    resume_token: Option<String>,
     state: ScanState,
     body: Vec<u8>,
     /// The body is longer than any sequence looked for, or starts otherwise.
@@ -107,8 +113,21 @@ enum ScanState {
 const MAX_READ_BODY: usize = 32;
 const OSC52: &[u8] = b"52;";
 const OSC7501: &[u8] = b"7501;";
+const OSC7577: &[u8] = b"7577;";
 
 impl OscScanner {
+    /// A scanner that accepts OSC 7577 reports signed with `token` (one of the protocol's
+    /// form; anything else is no token).
+    pub fn with_resume_token(token: Option<&str>) -> Self {
+        let resume_token = token.filter(|token| crate::program_resume::valid_token(token)).map(str::to_owned);
+        Self { resume_token, ..Self::default() }
+    }
+
+    /// Whether OSC 7577 reports can verify here.
+    pub fn accepts_resume_reports(&self) -> bool {
+        self.resume_token.is_some()
+    }
+
     pub fn scan(&mut self, bytes: &[u8]) -> Vec<ScannedOsc> {
         let mut found = Vec::new();
         for &b in bytes {
@@ -159,6 +178,8 @@ impl OscScanner {
             MAX_READ_BODY
         } else if wanted(OSC7501) {
             crate::program_status::MAX_FRAME
+        } else if wanted(OSC7577) && self.resume_token.is_some() {
+            crate::program_resume::MAX_BODY
         } else {
             0
         };
@@ -176,6 +197,10 @@ impl OscScanner {
         let body = std::str::from_utf8(&body).ok()?;
         if let Some(rest) = body.strip_prefix("7501;") {
             return crate::program_status::parse(rest).map(ScannedOsc::ProgramStatus);
+        }
+        if let Some(rest) = body.strip_prefix("7577;") {
+            let token = self.resume_token.as_deref()?;
+            return crate::program_resume::parse(rest, token).map(ScannedOsc::ProgramResume);
         }
         let rest = body.strip_prefix("52;")?;
         let (selection, data) = rest.split_once(';')?;
@@ -247,6 +272,48 @@ mod tests {
         // A frame over the protocol's limit is dropped whole.
         let long = format!("\x1b]7501;state=done:x={}\x07", "a".repeat(4100));
         assert!(scanner.scan(long.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn signed_resume_reports_are_found_across_reads_and_others_are_dropped() {
+        use crate::program_resume::ProgramResume;
+        use crate::program_resume::tests::{TOKEN, report_body, sequence};
+        let argv = ["hermes", "--cli", "--resume", "s1"];
+        let seq = sequence(&report_body(12, 1_790_000_000, &argv, Some("/work")), TOKEN);
+        let expected = ScannedOsc::ProgramResume(ProgramResume::Report {
+            pid: 12,
+            time: 1_790_000_000,
+            argv: argv.map(str::to_owned).to_vec(),
+            cwd: Some("/work".into()),
+        });
+        let mut scanner = OscScanner::with_resume_token(Some(TOKEN));
+        assert!(scanner.accepts_resume_reports());
+        // Split anywhere, the ST included.
+        for split in [3, 9, seq.len() / 2, seq.len() - 1] {
+            assert!(scanner.scan(&seq.as_bytes()[..split]).is_empty(), "{split}");
+            assert_eq!(scanner.scan(&seq.as_bytes()[split..]), vec![expected.clone()], "{split}");
+        }
+        let clear = sequence("pid=12:time=1790000005:clear=1", TOKEN);
+        assert_eq!(
+            scanner.scan(format!("x{clear}y").as_bytes()),
+            vec![ScannedOsc::ProgramResume(ProgramResume::Clear { pid: 12, time: 1_790_000_005 })]
+        );
+        // Signed with another pane's token.
+        assert!(
+            scanner
+                .scan(sequence(&report_body(12, 1, &argv, None), "another-panes-token-0123456789").as_bytes())
+                .is_empty()
+        );
+        // Longer than the protocol allows: dropped whole, and the scanner recovers.
+        let long = sequence(&report_body(12, 1, &["hermes", &"a".repeat(2100)], None), TOKEN);
+        assert!(scanner.scan(long.as_bytes()).is_empty());
+        assert_eq!(scanner.scan(seq.as_bytes()), vec![expected.clone()]);
+        // A pane without a token (or a malformed one) accepts nothing.
+        for token in [None, Some("short")] {
+            let mut scanner = OscScanner::with_resume_token(token);
+            assert!(!scanner.accepts_resume_reports());
+            assert!(scanner.scan(seq.as_bytes()).is_empty());
+        }
     }
 
     #[test]

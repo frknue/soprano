@@ -69,6 +69,7 @@ pub fn agent_icon_stem(profile_id: &str) -> &'static str {
         "opencode" => "opencode",
         "omp" => "pi",
         "agy" => "antigravity",
+        "hermes" => "hermes",
         _ => "agent",
     }
 }
@@ -972,6 +973,7 @@ mod tests {
             ("opencode", "opencode"),
             ("omp", "pi"),
             ("agy", "antigravity"),
+            ("hermes", "hermes"),
         ] {
             assert_eq!(icon(&format!("agent-{profile}")), HeaderIcon::Program(stem));
         }

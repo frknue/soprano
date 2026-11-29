@@ -90,12 +90,13 @@ const TABLE: &[Row] = &[
     ("close-pane-tab", "Close Pane Tab", "Close the active tab inside the active pane", Layout, "Prefix → Shift+W", Prefix, "w", SHIFT),
     ("close-pane-tab-direct", "Close Pane Tab (Direct)", "Close the active tab inside the active pane without the prefix", Layout, "⌃⌘W", Direct, "w", CTRL_CMD),
 
-    // Agents (direct: Cmd+1/2/3/4/5)
+    // Agents (direct: Cmd+1/2/3/4/5/6)
     ("launch-codex", "Launch Codex", "Launch Codex agent", Agents, "⌘1", Direct, "1", CMD),
     ("launch-claude-code", "Launch Claude", "Launch Claude Code agent", Agents, "⌘2", Direct, "2", CMD),
     ("launch-opencode", "Launch OpenCode", "Launch OpenCode agent", Agents, "⌘3", Direct, "3", CMD),
     ("launch-omp", "Launch omp", "Launch Oh My Pi agent", Agents, "⌘4", Direct, "4", CMD),
     ("launch-agy", "Launch Antigravity", "Launch Antigravity agent", Agents, "⌘5", Direct, "5", CMD),
+    ("launch-hermes", "Launch Hermes", "Launch Hermes Agent", Agents, "⌘6", Direct, "6", CMD),
     ("new-chat", "New Chat", "Open a chat with an agent beside the focused pane", Agents, "⌘I", Direct, "i", CMD),
     ("toggle-chat-ui", "Switch Between Chat UI and Terminal", "Switch the active agent tab between Chat UI and its terminal CLI", Agents, "⇧⌘I", Direct, "i", CMD_SHIFT),
     ("find-in-chat", "Find in Chat", "Search messages in the active chat", Agents, "Prefix → F", Prefix, "f", NONE),

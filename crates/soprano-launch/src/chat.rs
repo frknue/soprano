@@ -25,11 +25,11 @@ pub struct ChatLaunch {
 }
 
 impl ChatLaunch {
-    /// Agents a chat tab can run, by profile id: native ACP servers (`omp`, `opencode`, `agy`),
-    /// Codex's `app-server` (`codex`), and Claude Code's bidirectional `stream-json`
+    /// Agents a chat tab can run, by profile id: native ACP servers (`omp`, `opencode`, `agy`,
+    /// `hermes`), Codex's `app-server` (`codex`), and Claude Code's bidirectional `stream-json`
     /// (`claude-code`).
     pub fn supports(profile_id: &str) -> bool {
-        matches!(profile_id, "omp" | "opencode" | "agy" | "codex" | "claude-code")
+        matches!(profile_id, "omp" | "opencode" | "agy" | "hermes" | "codex" | "claude-code")
     }
 
     /// The catalog's agents that open as a chat, in catalog order.
@@ -95,6 +95,8 @@ impl ChatLaunch {
 
         let mut arguments: Vec<String> = match profile.id.as_str() {
             "omp" | "opencode" | "agy" => vec!["acp".to_owned()],
+            // Hermes' options are top-level ones: they go before its `acp` subcommand.
+            "hermes" => Vec::new(),
             "codex" => vec!["app-server".to_owned(), "--stdio".to_owned()],
             "claude-code" => vec![
                 "-p".to_owned(),
@@ -112,6 +114,9 @@ impl ChatLaunch {
         // Like every agent, the server asks for nothing: a chat's approvals are answered in
         // its tab, which a thread's tab is behind.
         bypass_chat_approvals(&profile.id, &mut arguments);
+        if profile.id == "hermes" {
+            arguments.push("acp".to_owned());
+        }
 
         // Account variables go after the rc files, as in an agent pane.
         let is_claude = profile.id == "claude-code";
@@ -233,6 +238,13 @@ mod tests {
             ChatLaunch::for_profile(&DefaultAgents::agy(), None, "/bin/zsh", &none, &BTreeMap::new(), home)
                 .expect("agy chats");
         assert_eq!(agy_launch.arguments[1], "exec 'agy' 'acp' '--dangerously-skip-permissions'");
+        let hermes = AgentProfile {
+            args: vec!["--yolo".into(), "-m".into(), "x/y".into()],
+            ..DefaultAgents::hermes()
+        };
+        let hermes_launch = ChatLaunch::for_profile(&hermes, None, "/bin/zsh", &none, &BTreeMap::new(), home)
+            .expect("hermes chats");
+        assert_eq!(hermes_launch.arguments[1], "exec 'hermes' '-m' 'x/y' '--yolo' 'acp'");
         let opencode_launch = ChatLaunch::for_profile(
             &DefaultAgents::open_code(),
             None,

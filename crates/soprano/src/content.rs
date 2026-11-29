@@ -33,6 +33,7 @@ use soprano_model::file_url;
 use soprano_model::{PaneTab, PaneType, TerminalLifecycleAction, WorkspaceChange, WorkspaceEvent};
 use soprano_platform::StateStore;
 use soprano_term::ClipboardConfirmationCoordinator;
+use soprano_term::program_resume::ProgramResume;
 use soprano_term::{
     ClipboardRequest, TerminalEvent, TerminalLaunch, TerminalSettings, TerminalTheme, TerminalView,
 };
@@ -197,6 +198,9 @@ pub enum ContentEvent {
     /// A program reported its status (OSC 7501): agents on a remote machine, through
     /// Soprano's helper there, and programs that speak the protocol.
     ProgramStatus { target: TerminalTarget, status: soprano_types::program_status::ProgramStatus },
+    /// A program reported, signed with its pane's token, the command that resumes it
+    /// (OSC 7577): see [`record_program_resume`].
+    ProgramResume { target: TerminalTarget, resume: ProgramResume },
     /// A chat tab's agent reported a status the way a hook does (`AgentEventPayload`).
     AgentEvent(soprano_ipc::AgentEvent),
     /// A terminal took the keyboard (clears its attention and delivered banners).
@@ -1144,6 +1148,9 @@ impl ContentHost {
             TerminalEvent::ProgramStatus(status) => {
                 cx.emit(ContentEvent::ProgramStatus { target: target.clone(), status: status.clone() })
             }
+            TerminalEvent::ProgramResume(resume) => {
+                cx.emit(ContentEvent::ProgramResume { target: target.clone(), resume: resume.clone() })
+            }
             TerminalEvent::ClipboardWrite { .. } | TerminalEvent::ClipboardReadRequested(_) => {}
         }
     }
@@ -1405,6 +1412,37 @@ pub fn remote_launch_spec(
 fn now_stamp() -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     now.as_nanos().to_string()
+}
+
+/// What an OSC 7577 resume report means for its tab: a `hermes … --resume <id>` command makes
+/// the tab a Hermes agent tab (Hermes started by hand in a plain terminal too) and records the
+/// session as its conversation, which the tab resumes on restore. Returns whether it was taken.
+///
+/// Other commands, and clears, change nothing: the agent's stop arrives on its own. Remote
+/// tabs are skipped: their token never leaves this computer, and a session there would not be
+/// in this computer's Hermes database (`home`).
+pub(crate) fn record_program_resume(
+    workspace: &mut soprano_model::Workspace,
+    target: &TerminalTarget,
+    resume: &ProgramResume,
+    home: &Path,
+) -> bool {
+    let ProgramResume::Report { argv, cwd, .. } = resume else { return false };
+    if workspace.remote_of_tab(&target.pane_id, &target.tab_id).is_some() {
+        return false;
+    }
+    let Some(conversation) = AgentConversation::from_hermes_resume_command(argv, cwd.as_deref(), home) else {
+        return false;
+    };
+    const HERMES: &str = "hermes";
+    if workspace
+        .attach_agent_if_needed(&target.pane_id, &target.tab_id, HERMES)
+        .is_none_or(|agent| agent.profile_id != HERMES)
+    {
+        return false;
+    }
+    workspace.record_agent_conversation(conversation, &target.pane_id, &target.tab_id, Some(HERMES));
+    true
 }
 
 pub fn terminal_launch(spec: &LaunchSpec) -> TerminalLaunch {
@@ -1869,6 +1907,66 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert_eq!(terminals.created.borrow().len(), started + 1);
         cx.update(|_, cx| assert!(matches!(host.read(cx).content(&target), Some(PaneContent::Failed(_)))));
+    }
+
+    fn resume_report(argv: &[&str], cwd: Option<&str>) -> ProgramResume {
+        ProgramResume::Report {
+            pid: 42,
+            time: 1_790_000_000,
+            argv: argv.iter().map(|a| a.to_string()).collect(),
+            cwd: cwd.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_hermes_resume_report_turns_a_plain_terminal_into_a_hermes_tab_that_resumes_its_session() {
+        let home = Path::new("/home/me");
+        let mut model = Workspace::new();
+        let pane = model.active_pane_id().to_owned();
+        let tab = model.pane(&pane).and_then(|p| p.active_tab()).map(|t| t.id.clone()).expect("tab");
+        let target = TerminalTarget::new(&pane, &tab);
+        assert!(model.agent(&pane, &tab).is_none());
+
+        // Other programs' commands and clears change nothing.
+        assert!(!record_program_resume(&mut model, &target, &resume_report(&["vim", "x"], None), home));
+        let clear = ProgramResume::Clear { pid: 42, time: 1 };
+        assert!(!record_program_resume(&mut model, &target, &clear, home));
+        assert!(model.agent(&pane, &tab).is_none());
+
+        let argv = ["/home/me/.local/bin/hermes", "-p", "default", "--cli", "--resume", "20261129_abc"];
+        assert!(record_program_resume(&mut model, &target, &resume_report(&argv, Some("/work")), home));
+        let agent = model.agent(&pane, &tab).expect("a Hermes agent");
+        assert_eq!(agent.profile_id, "hermes");
+        let conversation = agent.conversation.clone().expect("its session");
+        assert_eq!(conversation.id, "20261129_abc");
+        assert_eq!(conversation.cwd.as_deref(), Some("/work"));
+        assert_eq!(
+            conversation.transcript_path,
+            Some(home.join(".hermes/state.db").to_string_lossy().into_owned())
+        );
+
+        // A new session in the same tab replaces the old one; a clear keeps it for restore.
+        let next = ["hermes", "--tui", "--resume", "20261129_def"];
+        assert!(record_program_resume(&mut model, &target, &resume_report(&next, None), home));
+        assert!(!record_program_resume(&mut model, &target, &clear, home));
+        let agent = model.agent(&pane, &tab).expect("still Hermes");
+        assert_eq!(agent.conversation.as_ref().map(|c| c.id.as_str()), Some("20261129_def"));
+    }
+
+    #[test]
+    fn a_resume_report_from_a_remote_tab_is_ignored() {
+        let mut model = Workspace::new();
+        let pane = model.active_pane_id().to_owned();
+        let tab = model.pane(&pane).and_then(|p| p.active_tab()).map(|t| t.id.clone()).expect("tab");
+        assert!(model.move_tab_to_machine(&pane, &tab, "box"));
+        let report = resume_report(&["hermes", "--cli", "--resume", "s1"], None);
+        assert!(!record_program_resume(
+            &mut model,
+            &TerminalTarget::new(&pane, &tab),
+            &report,
+            Path::new("/h")
+        ));
+        assert!(model.agent(&pane, &tab).is_none());
     }
 
     fn editor_id(

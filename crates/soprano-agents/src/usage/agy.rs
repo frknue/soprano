@@ -270,7 +270,11 @@ fn collect_transcript<Tz: TimeZone>(
     }
 }
 
-fn bucket_start<Tz: TimeZone>(date: UsageDate, granularity: UsageGranularity, tz: &Tz) -> UsageDate {
+pub(super) fn bucket_start<Tz: TimeZone>(
+    date: UsageDate,
+    granularity: UsageGranularity,
+    tz: &Tz,
+) -> UsageDate {
     match granularity {
         UsageGranularity::Hour => hour_start(date, tz),
         UsageGranularity::Day => {

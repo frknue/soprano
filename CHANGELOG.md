@@ -10,6 +10,14 @@ the single source of truth for the version shown in **Settings ▸ About**.
 ## [Unreleased]
 
 ### Added
+- **Hermes Agent (`hermes`) support**: a built-in `hermes` profile with the `⌘6`
+  (`launch-hermes`) shortcut and Hermes icon, starting with `--yolo`; first messages for
+  Agent Dashboard threads and **Automations** through `hermes chat --query`; live status
+  from Hermes' own OSC 7501 reports and its session from OSC 7577 Program Resume reports
+  (authenticated with a per-pane `OSC7577_TOKEN`), so a `hermes` typed into any terminal
+  becomes a Hermes tab that resumes its exact session, in its Hermes profile, on restore;
+  **Chat UI** over `hermes acp`; and Agent Dashboard timelines, Session History and
+  **Statistics** read from Hermes' session store (`~/.hermes/state.db`).
 - **Automatic Claude Code account selection on launch**: choose **Automatic** under
   **Settings ▸ Accounts ▸ Claude · Claude Code** to check usage across your Claude Code
   subscriptions when launching a Claude Code pane (CLI or Chat UI) and automatically switch

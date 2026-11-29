@@ -19,7 +19,9 @@ use crate::shell_integration::{
 
 /// Pane identity variables. Inherited values (a Soprano started from one of its own panes)
 /// never pass through: every pane sets its own, and a plain shell must not look like an agent.
-const PANE_IDENTITY_KEYS: [&str; 8] = [
+/// `OSC7577_TOKEN` is the pane's OSC 7577 (Program Resume) secret: a parent pane's would let
+/// a child forge resume reports for that pane.
+const PANE_IDENTITY_KEYS: [&str; 9] = [
     "SOPRANO_BIN",
     "SOPRANO_PANE_ID",
     "SOPRANO_TAB_ID",
@@ -28,6 +30,7 @@ const PANE_IDENTITY_KEYS: [&str; 8] = [
     "SOPRANO_AGENT_PROFILE",
     "SOPRANO_AGENT_NAME",
     "SOPRANO_RESUME_SESSION_ID",
+    "OSC7577_TOKEN",
 ];
 
 /// PATH when neither the profile nor the app has one (Unix only; Windows gets no default).
@@ -333,6 +336,16 @@ pub fn launch_arguments(profile_id: &str, launch: &AgentLaunch, including_prompt
                 arguments.push(format!("--prompt-interactive={prompt}"));
             }
         }
+        "hermes" => {
+            if let Some(model) = &launch.model {
+                arguments.extend(["--model".to_owned(), model.clone()]);
+            }
+            // Only `hermes chat` takes a first message; on a terminal it seeds the interactive
+            // session instead of answering once and exiting.
+            if !prompt.is_empty() {
+                arguments.extend(["chat".to_owned(), format!("--query={prompt}")]);
+            }
+        }
         _ => {}
     }
     arguments
@@ -457,6 +470,10 @@ impl RawConfig {
         self.env.insert("SOPRANO_PANE_ID".into(), pane_id.into());
         self.env.insert("SOPRANO_TAB_ID".into(), tab_id.into());
         self.env.insert("TERM_PROGRAM".into(), "Soprano".into());
+        // The secret the pane's terminal checks OSC 7577 resume reports against.
+        if let Some(token) = osc7577_token() {
+            self.env.insert("OSC7577_TOKEN".into(), token);
+        }
         if let Some(socket) = &ctx.socket {
             self.env.insert("SOPRANO_SOCKET".into(), socket.clone());
         }
@@ -511,6 +528,16 @@ impl RawConfig {
         }
         LaunchSpec { argv, cwd: self.cwd, env, initial_input: self.initial_input, wait_after_command: true }
     }
+}
+
+/// A fresh OSC 7577 token: 24 random bytes as 32 URL-safe base64 characters (the protocol
+/// allows `[A-Za-z0-9_-]{22,64}`). `None` when the OS has no randomness to give: the pane then
+/// has no token and its terminal ignores resume reports.
+fn osc7577_token() -> Option<String> {
+    use base64::Engine as _;
+    let mut bytes = [0u8; 24];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes))
 }
 
 /// Soprano's CLI folder for PATH: the packaged `bin/` holding `soprano`, else (a build run

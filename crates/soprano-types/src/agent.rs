@@ -55,7 +55,7 @@ impl AgentProfile {
     /// is typed into a shell as written, and another program's flags are not known.
     pub fn takes_launch_prompt(&self) -> bool {
         self.launch_script.as_deref().is_none_or(str::is_empty)
-            && matches!(self.id.as_str(), "claude-code" | "codex" | "omp" | "opencode" | "agy")
+            && matches!(self.id.as_str(), "claude-code" | "codex" | "omp" | "opencode" | "agy" | "hermes")
     }
 
     fn builtin(id: &str, name: &str, icon: &str, color: &str, description: &str, command: &str) -> Self {
@@ -91,6 +91,7 @@ impl DefaultAgents {
     pub const OPENCODE: &'static str = "opencode";
     pub const OMP: &'static str = "omp";
     pub const AGY: &'static str = "agy";
+    pub const HERMES: &'static str = "hermes";
     pub const TERMINAL: &'static str = "terminal";
 
     pub fn codex() -> AgentProfile {
@@ -146,6 +147,20 @@ impl DefaultAgents {
         }
     }
 
+    pub fn hermes() -> AgentProfile {
+        AgentProfile {
+            patterns: patterns(&["Hermes", "❯"], &["Error", "error:", "FAILED"]),
+            ..AgentProfile::builtin(
+                "hermes",
+                "Hermes",
+                "sparkles",
+                "#ffbf00",
+                "Nous Research Hermes Agent",
+                "hermes",
+            )
+        }
+    }
+
     /// The plain login shell: `$SHELL --login` (`/bin/zsh` when unset) on Unix; PowerShell on
     /// Windows, which has no `--login`.
     pub fn terminal() -> AgentProfile {
@@ -170,6 +185,7 @@ impl DefaultAgents {
             Self::open_code(),
             Self::omp(),
             Self::agy(),
+            Self::hermes(),
             Self::terminal(),
         ]
     }
@@ -301,7 +317,7 @@ impl AgentConversation {
     }
 
     pub fn supports(profile_id: &str) -> bool {
-        matches!(profile_id, "codex" | "claude-code" | "opencode" | "omp" | "agy")
+        matches!(profile_id, "codex" | "claude-code" | "opencode" | "omp" | "agy" | "hermes")
     }
 
     pub fn valid_id(value: &str) -> bool {
@@ -349,6 +365,8 @@ impl AgentConversation {
             "opencode" => (&["--session", "-s"], &["--continue", "-c", "--fork"]),
             "omp" => (&["--resume", "-r"], &["--continue", "-c"]),
             "agy" => (&["--resume", "-r", "--conversation"], &["--continue", "-c"]),
+            // `-c` takes an optional session name; `-p` picks the Hermes profile the session is in.
+            "hermes" => (&["--resume", "-r", "--continue", "-c", "--profile", "-p"], &[]),
             _ => return arguments.to_vec(),
         };
         let valued: HashSet<&str> = valued.iter().copied().collect();
@@ -372,15 +390,72 @@ impl AgentConversation {
                 index += 1;
             }
         }
-        let head: [&str; 2] = match profile_id {
-            "codex" => ["resume", &self.id],
-            "claude-code" => ["--resume", &self.id],
-            "opencode" => ["--session", &self.id],
-            "omp" => ["--resume", &self.id],
-            "agy" => ["--resume", &self.id],
+        let head: Vec<&str> = match profile_id {
+            "codex" => vec!["resume", &self.id],
+            "claude-code" => vec!["--resume", &self.id],
+            "opencode" => vec!["--session", &self.id],
+            "omp" => vec!["--resume", &self.id],
+            "agy" => vec!["--resume", &self.id],
+            "hermes" => match self.hermes_profile() {
+                Some(name) => vec!["-p", name, "--resume", &self.id],
+                None => vec!["--resume", &self.id],
+            },
             _ => return remaining,
         };
         head.iter().map(|s| s.to_string()).chain(remaining).collect()
+    }
+
+    /// The Hermes profile a conversation lives in, read from its session database
+    /// (`~/.hermes/profiles/<name>/state.db`); `None` for the default home.
+    pub fn hermes_profile(&self) -> Option<&str> {
+        let path = self.transcript_path.as_deref()?.strip_suffix("/state.db")?;
+        let (root, name) = path.rsplit_once('/')?;
+        (root.ends_with("/.hermes/profiles") && Self::valid_id(name)).then_some(name)
+    }
+
+    /// The conversation an OSC 7577 Program Resume report names: Hermes reports the command
+    /// that brings its session back (`hermes [-p NAME] --cli --resume ID`). `home` is the user's
+    /// home, where `-p NAME` points into `~/.hermes/profiles/NAME/state.db`. `None` for any
+    /// other program, or a command without a session.
+    pub fn from_hermes_resume_command(
+        argv: &[String],
+        cwd: Option<&str>,
+        home: &std::path::Path,
+    ) -> Option<Self> {
+        let program = argv.first()?;
+        let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+        let name = name.strip_suffix(".exe").unwrap_or(name);
+        if !name.eq_ignore_ascii_case("hermes") {
+            return None;
+        }
+        let value = |flags: &[&str]| -> Option<&str> {
+            let mut rest = argv[1..].iter();
+            let mut found = None;
+            while let Some(argument) = rest.next() {
+                if let Some((flag, inline)) = argument.split_once('=')
+                    && flags.contains(&flag)
+                {
+                    found = Some(inline);
+                } else if flags.contains(&argument.as_str()) {
+                    found = rest.next().map(String::as_str);
+                }
+            }
+            found
+        };
+        let id = value(&["--resume", "-r"]).filter(|id| Self::valid_id(id))?;
+        let hermes_home = home.join(".hermes");
+        let database = match value(&["--profile", "-p"]) {
+            Some(profile) if profile != "default" && Self::valid_id(profile) => {
+                hermes_home.join("profiles").join(profile).join("state.db")
+            }
+            Some(profile) if profile != "default" => return None,
+            _ => hermes_home.join("state.db"),
+        };
+        Some(Self {
+            id: id.to_owned(),
+            cwd: cwd.filter(|c| c.starts_with('/')).map(str::to_owned),
+            transcript_path: Some(database.to_string_lossy().into_owned()),
+        })
     }
 }
 
@@ -424,6 +499,52 @@ mod tests {
             ["--conversation", "old", "-c", "--model", "gemini"].map(String::from).to_vec();
         assert_eq!(c.resume_arguments("agy", &args), ["--resume", "abc", "--model", "gemini"]);
         assert_eq!(c.resume_arguments("aider", &["--x".into()]), ["--x"]);
+    }
+
+    #[test]
+    fn hermes_resumes_its_session_in_the_profile_it_was_in() {
+        let args: Vec<String> = ["-c", "old", "--tui", "-p", "work", "--resume=x"].map(String::from).to_vec();
+        let mut c = AgentConversation::new("local-abc");
+        assert_eq!(c.resume_arguments("hermes", &args), ["--resume", "local-abc", "--tui"]);
+        c.transcript_path = Some("/Users/me/.hermes/profiles/work/state.db".into());
+        assert_eq!(c.resume_arguments("hermes", &args), ["-p", "work", "--resume", "local-abc", "--tui"]);
+        c.transcript_path = Some("/Users/me/.hermes/state.db".into());
+        assert_eq!(c.hermes_profile(), None);
+    }
+
+    #[test]
+    fn a_hermes_resume_command_names_its_session_profile_and_folder() {
+        let home = std::path::Path::new("/Users/me");
+        let argv = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let c = AgentConversation::from_hermes_resume_command(
+            &argv(&["/Users/me/.local/bin/hermes", "-p", "default", "--cli", "--resume", "local-1f"]),
+            Some("/tmp/repo"),
+            home,
+        )
+        .expect("conversation");
+        assert_eq!(c.id, "local-1f");
+        assert_eq!(c.cwd.as_deref(), Some("/tmp/repo"));
+        assert_eq!(c.transcript_path.as_deref(), Some("/Users/me/.hermes/state.db"));
+        let c = AgentConversation::from_hermes_resume_command(
+            &argv(&["hermes", "-p", "work", "--tui", "--resume", "s2"]),
+            None,
+            home,
+        )
+        .expect("conversation");
+        assert_eq!(c.transcript_path.as_deref(), Some("/Users/me/.hermes/profiles/work/state.db"));
+        assert_eq!(c.hermes_profile(), Some("work"));
+        // A bare launch, another program, or a malformed id names no conversation.
+        assert!(
+            AgentConversation::from_hermes_resume_command(&argv(&["hermes", "--cli"]), None, home).is_none()
+        );
+        assert!(
+            AgentConversation::from_hermes_resume_command(&argv(&["claude", "--resume", "a"]), None, home)
+                .is_none()
+        );
+        assert!(
+            AgentConversation::from_hermes_resume_command(&argv(&["hermes", "--resume", "--x"]), None, home)
+                .is_none()
+        );
     }
 
     #[test]

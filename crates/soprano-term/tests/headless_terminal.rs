@@ -157,3 +157,57 @@ fn a_reaped_process_is_never_signalled_again() {
     assert!(!terminal.has_exited());
     terminal.kill();
 }
+
+/// An OSC 7577 sequence the way Hermes' encoder builds it.
+fn resume_sequence(body: &str, token: &str) -> String {
+    use sha2::Digest as _;
+    let mac: String = sha2::Sha256::digest(format!("{body}:{token}").as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("\x1b]7577;{body}:mac={mac}\x1b\\")
+}
+
+#[test]
+fn resume_reports_signed_with_the_panes_token_become_events_and_never_reach_the_screen() {
+    use base64::Engine as _;
+    use soprano_term::program_resume::ProgramResume;
+    let token = "pane-token_abcdefghijklmnopqrstuv";
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+    let argv = ["hermes", "--cli", "--resume", "s1"].map(b64).join(",");
+    let output = [
+        resume_sequence(&format!("pid=7:time=200:argv={argv}"), token),
+        // Older than the last report: replayed output, changes nothing.
+        resume_sequence(&format!("pid=7:time=100:argv={argv}"), token),
+        resume_sequence(&format!("pid=7:time=250:argv={argv}"), "another-panes-token-0123456789"),
+        resume_sequence("pid=7:time=300:clear=1", token),
+    ]
+    .concat();
+    let mut launch = launch("printf '%send' \"$SEQ\"");
+    launch.env.insert("OSC7577_TOKEN".into(), token.into());
+    launch.env.insert("SEQ".into(), output);
+    launch.env.insert("PATH".into(), "/usr/bin:/bin".into());
+    let mut terminal = spawn(launch);
+    assert!(terminal.pump_until(Duration::from_secs(10), |t| t.has_exited()));
+    assert_eq!(terminal.vt().visible_text().trim(), "end");
+    let resumes: Vec<_> = terminal
+        .take_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            TerminalEvent::ProgramResume(resume) => Some(resume),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        resumes,
+        vec![
+            ProgramResume::Report {
+                pid: 7,
+                time: 200,
+                argv: ["hermes", "--cli", "--resume", "s1"].map(str::to_owned).to_vec(),
+                cwd: None
+            },
+            ProgramResume::Clear { pid: 7, time: 300 },
+        ]
+    );
+}

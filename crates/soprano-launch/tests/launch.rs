@@ -80,8 +80,30 @@ fn env_of(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
-/// What every pane carries: with no locale in the app's environment, a UTF-8 `LANG`.
-fn pane_env(extra: &[(&str, &str)]) -> BTreeMap<String, String> {
+/// What every pane carries: with no locale in the app's environment, a UTF-8 `LANG`; and a
+/// fresh `OSC7577_TOKEN`, which compares as any valid token (see [`PaneEnv`]).
+fn pane_env(extra: &[(&str, &str)]) -> PaneEnv {
+    PaneEnv(pane_env_without_token(extra))
+}
+
+/// An expected pane environment. A launched one equals it when it holds the same variables
+/// plus an `OSC7577_TOKEN` of the protocol's form (the token is random per pane).
+#[derive(Debug)]
+struct PaneEnv(BTreeMap<String, String>);
+
+impl PartialEq<PaneEnv> for BTreeMap<String, String> {
+    fn eq(&self, expected: &PaneEnv) -> bool {
+        let mut actual = self.clone();
+        actual.remove("OSC7577_TOKEN").is_some_and(|token| is_osc7577_token(&token)) && actual == expected.0
+    }
+}
+
+fn is_osc7577_token(token: &str) -> bool {
+    (22..=64).contains(&token.len())
+        && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn pane_env_without_token(extra: &[(&str, &str)]) -> BTreeMap<String, String> {
     let lang = if cfg!(target_os = "macos") { "en_US.UTF-8" } else { "C.UTF-8" };
     let mut env = env_of(&[
         ("COLORTERM", "truecolor"),
@@ -267,6 +289,43 @@ fn omp_gets_its_extension_and_the_accounts_preference_overlay() {
             bundle(),
             tail()
         )
+    );
+}
+
+#[test]
+fn hermes_starts_in_yolo_mode_with_its_first_message_seeding_the_chat_and_resumes_its_session() {
+    let profile = DefaultAgents::hermes();
+    let launch = AgentLaunch {
+        prompt: "  - Fix it\n".into(),
+        model: Some("anthropic/claude-sonnet-4".into()),
+        ..Default::default()
+    };
+    let mut request = AgentRequest::new(&profile, "pane-1", "tab-2");
+    request.launch = Some(&launch);
+    let spec = LaunchSpec::for_agent(&context("/bin/zsh"), &request);
+    assert_eq!(
+        spec.argv[2],
+        format!(
+            "trap true INT; 'hermes' '--yolo' '--model' 'anthropic/claude-sonnet-4' 'chat' \
+             '--query=- Fix it'; {}",
+            tail()
+        )
+    );
+    assert_eq!(spec.env, pane_env(&[("SOPRANO_AGENT_PROFILE", "hermes"), ("SOPRANO_AGENT_NAME", "Hermes")]));
+
+    let resumed = agent(&profile, Some(&AgentConversation::new("local-1f2e")));
+    assert_eq!(
+        resumed.argv[2],
+        format!("trap true INT; 'hermes' '--resume' 'local-1f2e' '--yolo'; {}", tail())
+    );
+    // A session of another Hermes profile resumes in that profile.
+    let other = AgentConversation {
+        transcript_path: Some("/Users/me/.hermes/profiles/work/state.db".into()),
+        ..AgentConversation::new("s2")
+    };
+    assert_eq!(
+        agent(&profile, Some(&other)).argv[2],
+        format!("trap true INT; 'hermes' '-p' 'work' '--resume' 's2' '--yolo'; {}", tail())
     );
 }
 
@@ -466,6 +525,7 @@ fn resume_commands_target_the_saved_id_and_keep_model_options_and_hooks() {
         DefaultAgents::open_code(),
         DefaultAgents::omp(),
         DefaultAgents::agy(),
+        DefaultAgents::hermes(),
     ] {
         let mut request = AgentRequest::new(&profile, "pane-1", "tab-2");
         request.cwd = Some("/tmp/other");
@@ -482,7 +542,7 @@ fn resume_commands_target_the_saved_id_and_keep_model_options_and_hooks() {
                 assert!(spec.env["OPENCODE_CONFIG_CONTENT"].contains("SopranoOpenCodePlugin"));
                 assert!(spec.env["OPENCODE_CLI_CONFIG_CONTENT"].contains("SopranoOpenCode"));
             }
-            "agy" => assert!(command(&spec).contains("'--resume' 'saved-chat'")),
+            "agy" | "hermes" => assert!(command(&spec).contains("'--resume' 'saved-chat'")),
             _ => assert!(command(&spec).contains("'--extension'")),
         }
     }
@@ -555,6 +615,7 @@ fn every_agent_starts_with_its_approval_prompts_skipped() {
         (DefaultAgents::omp(), "'--auto-approve'"),
         (DefaultAgents::open_code(), "'--auto'"),
         (DefaultAgents::agy(), "'--dangerously-skip-permissions'"),
+        (DefaultAgents::hermes(), "'--yolo'"),
     ] {
         // A tab opened by hand, a thread, a resumed conversation: every start.
         for conversation in [None, Some(&saved)] {
@@ -659,6 +720,11 @@ fn a_prompt_that_starts_like_an_option_is_passed_after_the_end_of_options() {
         launch_arguments("agy", &launch, true),
         vec!["--model", "opus", "--prompt-interactive=- check the PRs\n- report"]
     );
+    assert_eq!(
+        launch_arguments("hermes", &launch, true),
+        vec!["--model", "opus", "chat", "--query=- check the PRs\n- report"]
+    );
+    assert_eq!(launch_arguments("hermes", &launch, false), vec!["--model", "opus"]);
 }
 
 #[test]
@@ -1011,4 +1077,25 @@ fi"#;
         };
         assert_eq!(run.lines, vec!["--no-auto-commits", "a file.py", "$(echo smuggled)"]);
     }
+}
+
+#[test]
+fn every_pane_gets_its_own_program_resume_token_and_never_an_inherited_one() {
+    let mut ctx = context("/bin/zsh");
+    // Soprano started from one of its own panes, or a profile naming a token of its own.
+    ctx.base_env = env_of(&[("OSC7577_TOKEN", "parent-pane-token-aaaaaaaaaaaa")]);
+    let profile = AgentProfile {
+        env: Some(env_of(&[("OSC7577_TOKEN", "profile-token-bbbbbbbbbbbbbb")])),
+        ..DefaultAgents::omp()
+    };
+    let shell = LaunchSpec::default_shell(&ctx, None, "p1", "t");
+    let other = LaunchSpec::default_shell(&ctx, None, "p2", "t");
+    let agent = LaunchSpec::for_agent(&ctx, &AgentRequest::new(&profile, "p3", "t"));
+    let tokens = [&shell, &other, &agent].map(|spec| spec.env["OSC7577_TOKEN"].clone());
+    for token in &tokens {
+        assert!(is_osc7577_token(token), "{token}");
+        assert!(!token.starts_with("parent-pane") && !token.starts_with("profile-token"), "{token}");
+    }
+    assert_ne!(tokens[0], tokens[1]);
+    assert_ne!(tokens[1], tokens[2]);
 }

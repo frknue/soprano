@@ -1,4 +1,5 @@
-//! Indexed agent session history across Claude Code, omp, Codex, OpenCode, and Antigravity.
+//! Indexed agent session history across Claude Code, omp, Codex, OpenCode, Antigravity, and
+//! Hermes.
 //!
 //! Scans the CLIs' transcript directories and SQLite databases on disk with an mtime+size
 //! incremental cache (optionally persisted to a local SQLite database), then filters by
@@ -59,6 +60,7 @@ enum FormatTag {
     Omp,
     OpenCode,
     Agy,
+    Hermes,
 }
 
 impl From<AgentTranscriptFormat> for FormatTag {
@@ -69,6 +71,7 @@ impl From<AgentTranscriptFormat> for FormatTag {
             AgentTranscriptFormat::Omp => Self::Omp,
             AgentTranscriptFormat::OpenCode => Self::OpenCode,
             AgentTranscriptFormat::Agy => Self::Agy,
+            AgentTranscriptFormat::Hermes => Self::Hermes,
         }
     }
 }
@@ -81,6 +84,7 @@ impl From<FormatTag> for AgentTranscriptFormat {
             FormatTag::Omp => Self::Omp,
             FormatTag::OpenCode => Self::OpenCode,
             FormatTag::Agy => Self::Agy,
+            FormatTag::Hermes => Self::Hermes,
         }
     }
 }
@@ -113,7 +117,9 @@ impl AgentSessionSummary {
         format!("{}:{}", self.profile_id, self.id)
     }
 
-    /// The `AgentConversation` Soprano uses to resume this session in a pane or chat.
+    /// The `AgentConversation` Soprano uses to resume this session in a pane or chat. For a
+    /// Hermes session `transcript_path` is the `state.db` it is in, which tells
+    /// `AgentConversation::resume_arguments` the Hermes profile to pass with `-p`.
     pub fn conversation(&self) -> AgentConversation {
         AgentConversation {
             id: self.id.clone(),
@@ -130,6 +136,11 @@ impl AgentSessionSummary {
             AgentTranscriptFormat::Omp => format!("omp --resume {}", self.id),
             AgentTranscriptFormat::OpenCode => format!("opencode --session {}", self.id),
             AgentTranscriptFormat::Agy => format!("agy --resume {}", self.id),
+            // `-p` picks the Hermes profile whose `state.db` holds the session.
+            AgentTranscriptFormat::Hermes => match self.conversation().hermes_profile() {
+                Some(profile) => format!("hermes -p {profile} --resume {}", self.id),
+                None => format!("hermes --resume {}", self.id),
+            },
         }
     }
 
@@ -141,6 +152,7 @@ impl AgentSessionSummary {
             AgentTranscriptFormat::Omp => "OMP",
             AgentTranscriptFormat::OpenCode => "OpenCode",
             AgentTranscriptFormat::Agy => "AGY",
+            AgentTranscriptFormat::Hermes => "Hermes",
         }
     }
 
@@ -152,6 +164,7 @@ impl AgentSessionSummary {
             AgentTranscriptFormat::Omp => "omp",
             AgentTranscriptFormat::OpenCode => "OpenCode",
             AgentTranscriptFormat::Agy => "Antigravity",
+            AgentTranscriptFormat::Hermes => "Hermes",
         }
     }
 }

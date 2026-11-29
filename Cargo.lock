@@ -8178,6 +8178,7 @@ name = "soprano-launch"
 version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
+ "getrandom 0.4.3",
  "libc",
  "regex",
  "serde_json",
@@ -8305,6 +8306,7 @@ dependencies = [
  "libc",
  "png 0.17.16",
  "portable-pty",
+ "sha2 0.10.9",
  "smallvec",
  "soprano-platform",
  "soprano-types",

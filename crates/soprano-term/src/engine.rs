@@ -24,7 +24,8 @@ pub struct TerminalLaunch {
     pub argv: Vec<String>,
     /// Working directory; `None` is the home folder.
     pub cwd: Option<PathBuf>,
-    /// The complete environment of the process. Empty: this process's environment.
+    /// The complete environment of the process. Empty: this process's environment. Its
+    /// `OSC7577_TOKEN` is also the secret the terminal verifies OSC 7577 resume reports with.
     pub env: BTreeMap<String, String>,
     /// Typed into the program once it starts (a launch script plus its newline).
     pub initial_input: Option<String>,
@@ -72,6 +73,8 @@ pub struct Terminal {
     child_pid: Option<u32>,
     rx: async_channel::Receiver<PtyMessage>,
     osc: OscScanner,
+    /// The newest OSC 7577 report's time: an older one (output replayed) changes nothing.
+    last_resume_time: u64,
     events: Vec<TerminalEvent>,
     activity: CommandActivity,
     at_prompt: bool,
@@ -172,7 +175,10 @@ impl Terminal {
             reaped,
             child_pid,
             rx,
-            osc: OscScanner::default(),
+            osc: OscScanner::with_resume_token(
+                launch.env.get(crate::program_resume::TOKEN_VAR).map(String::as_str),
+            ),
+            last_resume_time: 0,
             events: Vec::new(),
             activity: CommandActivity::default(),
             at_prompt: false,
@@ -262,6 +268,12 @@ impl Terminal {
                     self.events.push(TerminalEvent::ProgramStatus(status))
                 }
                 ScannedOsc::ProgramStatus(ProgramStatusMessage::Query) => self.write(CAPABILITY_REPLY),
+                ScannedOsc::ProgramResume(resume) => {
+                    if resume.time() >= self.last_resume_time {
+                        self.last_resume_time = resume.time();
+                        self.events.push(TerminalEvent::ProgramResume(resume));
+                    }
+                }
             }
         }
         self.vt.write(bytes);

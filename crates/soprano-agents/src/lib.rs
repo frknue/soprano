@@ -1,6 +1,7 @@
-//! soprano-agents: reading agent CLIs' own transcripts (Claude Code, Codex, omp, OpenCode) into
-//! one timeline, following them for the Agent Dashboard, the chat's turn model, the dashboard's
-//! snapshot and grouping, and omp's usage history for the statistics board. No UI; see
+//! soprano-agents: reading agent CLIs' own transcripts (Claude Code, Codex, omp, OpenCode,
+//! Antigravity, Hermes) into one timeline, following them for the Agent Dashboard, the chat's
+//! turn model, the dashboard's snapshot and grouping, session history, and the usage history
+//! (omp, Antigravity, Hermes) for the statistics board. No UI; see
 //! docs/rust-rewrite/PLAN.md.
 
 pub mod activity;
@@ -9,6 +10,7 @@ pub mod chat_turns;
 pub mod claude;
 pub mod codex;
 pub mod dashboard;
+pub mod hermes;
 pub mod history;
 pub mod json;
 pub mod omp;
@@ -33,6 +35,7 @@ pub use codex::CodexRolloutDecoder;
 pub use dashboard::{
     AgentDashboardEntry, AgentDashboardSection, AgentDashboardSnapshot, DashboardEntryStatus,
 };
+pub use hermes::{HermesMessageDecoder, HermesTranscriptReader, hermes_database_paths};
 pub use history::{
     AgentSessionIndex, AgentSessionSummary, HistoryMessageRole, HistoryProjectGroup, HistoryQuery,
     HistoryQueryResult, HistoryRefreshOutcome, HistoryScope, HistorySessionItem, HistorySort,

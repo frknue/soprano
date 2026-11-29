@@ -158,6 +158,7 @@ Launch Soprano, then:
 | `⌘1` | Codex starts in the new pane |
 | `⌘4` | omp (Oh My Pi) starts in a new agent pane |
 | `⌘5` | Antigravity (`agy`) starts in a new agent pane |
+| `⌘6` | Hermes Agent (`hermes`) starts in a new agent pane |
 | `⌘I` | omp opens as a chat beside the pane: the same agent as a conversation with a composer instead of a terminal |
 | `⌃H` `⌃J` `⌃K` `⌃L` | Move between panes — no prefix needed |
 | `⌘B` | A browser pane splits off to the right |
@@ -190,6 +191,13 @@ launchers configure those hooks per launch, without changing your global configu
   question, done, error), starts with `--dangerously-skip-permissions`, supports exact
   session resume (`--resume`), interactive launch prompts (`--prompt-interactive`),
   transcript following in the Agent Dashboard, and indexed Session History.
+- **Hermes Agent (`hermes`)** — reports live status natively over OSC 7501 (working,
+  approval, question, done, error) and its session over OSC 7577 Program Resume, which
+  Soprano authenticates with a per-pane `OSC7577_TOKEN`; no hook or plugin setup. Starts
+  with `--yolo`, takes a first message through `hermes chat --query`, resumes the exact
+  session (`--resume`, in the Hermes profile it belongs to), and reads Hermes' session
+  store (`~/.hermes/state.db`, plus `~/.hermes/profiles/*/state.db`) for the Agent
+  Dashboard timeline, Session History, and **Statistics**.
 
 When a background agent finishes, macOS shows a notification and the pane gets an
 attention outline. The notification is two short lines: what the agent wants — `Claude Code
@@ -236,6 +244,10 @@ integration separately:
   setup. To also report conversation IDs and transcript paths to the Agent Dashboard and
   session restore, merge [`resources/AgentHooks/agy-hooks.json`](resources/AgentHooks/agy-hooks.json)
   into `~/.gemini/config/hooks.json`.
+- **Hermes Agent:** nothing to install. `hermes` typed into any Soprano terminal reports
+  its status (OSC 7501) and session (OSC 7577) by itself, so the tab becomes a Hermes tab
+  that resumes on restore. Turning off `display.program_status` or
+  `display.program_resume` in Hermes' `config.yaml` turns those reports off.
 - **omp:** enable its ambient extension once after installing Soprano:
 
   ```bash
@@ -326,7 +338,7 @@ there; bind one in `settings.json`).
 
 | Shortcut | Action |
 |---|---|
-| `⌘1` / `⌘2` / `⌘3` / `⌘4` / `⌘5` | Launch Codex / Claude Code / OpenCode / omp / Antigravity (in Chat UI or CLI per **Settings ▸ Chat UI**) |
+| `⌘1` / `⌘2` / `⌘3` / `⌘4` / `⌘5` / `⌘6` | Launch Codex / Claude Code / OpenCode / omp / Antigravity / Hermes (in Chat UI or CLI per **Settings ▸ Chat UI**) |
 | `⌘I` | New chat beside the focused pane |
 | `⇧⌘I` | Switch the active agent tab between Chat UI and its terminal CLI (preserving the conversation) |
 | `⌃A` → `F` (or `⌘F` in a chat) | Find in Chat — search messages, tool calls and diffs in the active chat |
@@ -618,7 +630,8 @@ pane.
 ## Agent chat
 
 A chat runs an agent without a terminal, like Orca's Chat UI: Soprano drives **omp**
-(`omp acp`), **OpenCode** (`opencode acp`), and **Antigravity** (`agy acp`) over the
+(`omp acp`), **OpenCode** (`opencode acp`), **Antigravity** (`agy acp`), and **Hermes**
+(`hermes --yolo acp`) over the
 [Agent Client Protocol](https://agentclientprotocol.com), **Codex** over its native
 `codex app-server --stdio` JSON-RPC protocol, and **Claude Code** over its native
 bidirectional `stream-json` protocol — all launched through your login shell like an agent
@@ -677,7 +690,7 @@ last run; **New Automation** (`⌘N`, or a template when there are none yet) ope
 editor. `J` / `K` or the arrow keys move through automations and runs, `Return` opens
 one, and `Esc` steps back to the list and then closes the page. The editor asks for:
 
-- **Prompt** and **Agent**: omp, Claude Code, Codex, or OpenCode — the CLIs that take a
+- **Prompt** and **Agent**: omp, Claude Code, Codex, OpenCode, or Hermes — the CLIs that take a
   first prompt on their command line and report their turns back to Soprano.
 - **Folder**, and whether each run works there or in a **new worktree**: a fresh
   `automation/<id>-<yyyyMMdd-HHmm>` branch from `baseBranch` (origin's default branch
@@ -1151,7 +1164,7 @@ default.
   },
 
   // Add your own agents. Reusing a built-in id ("codex", "claude-code",
-  // "opencode", "omp", "agy") patches that profile field by field instead. Plain
+  // "opencode", "omp", "agy", "hermes") patches that profile field by field instead. Plain
   // terminal panes are not configured here — they run your login shell.
   "agents": [
     {
@@ -1160,7 +1173,7 @@ default.
       "command": "aider",
       "args": ["--no-auto-commits"],
       "color": "#8bd5ca",
-      "launchKey": "cmd+6",
+      "launchKey": "cmd+7",
       "env": { "AIDER_DARK_MODE": "1" },
       "cwd": "~/git"
     }
@@ -1170,7 +1183,7 @@ default.
   "automations": {
     "weekday-audit": {
       "name": "Weekday repo audit",
-      "agent": "omp",                   // omp | claude-code | codex | opencode | agy
+      "agent": "omp",                   // omp | claude-code | codex | opencode | hermes
       "folder": "~/git/shop",
       "prompt": "Review the repository health and summarize what needs attention.",
       "schedule": "0 9 * * 1-5",        // cron: minute hour day month weekday

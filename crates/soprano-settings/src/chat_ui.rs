@@ -78,6 +78,6 @@ mod tests {
     fn chat_capable_agents_excludes_plain_terminal() {
         let all = DefaultAgents::all();
         let ids: Vec<&str> = chat_capable_agents(&all).into_iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(ids, ["codex", "claude-code", "opencode", "omp", "agy"]);
+        assert_eq!(ids, ["codex", "claude-code", "opencode", "omp", "agy", "hermes"]);
     }
 }

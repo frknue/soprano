@@ -16,6 +16,7 @@ tracing.workspace = true
 portable-pty = "0.9"
 async-channel = "2"
 base64 = "0.22"
+sha2 = "0.10"
 png = "0.17"
 image = { version = "0.25", default-features = false }
 smallvec = "1"

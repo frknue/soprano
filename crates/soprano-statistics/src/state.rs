@@ -199,7 +199,7 @@ pub fn readout(
 /// The line under the board: what the numbers are, and when they were read.
 pub fn footnote(updated_at: Option<NaiveDateTime>) -> String {
     let mut text =
-        "Estimated from omp and Antigravity usage records at API prices, not your subscription bill. \
+        "Estimated from omp, Antigravity and Hermes usage records at API prices, not your subscription bill. \
         Counts every session on this computer, not only the ones in Soprano."
             .to_owned();
     if let Some(updated_at) = updated_at {

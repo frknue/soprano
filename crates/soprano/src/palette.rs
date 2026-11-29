@@ -796,7 +796,7 @@ pub fn command_items(
                     "Search and resume past agent sessions in this directory or across all projects",
                     short(&["toggle-session-history"]),
                 ),
-                "agent session history search resume claude omp codex opencode transcripts",
+                "agent session history search resume claude omp codex opencode antigravity hermes transcripts",
             ),
             command(shell, Command::ToggleSessionHistory),
         ),

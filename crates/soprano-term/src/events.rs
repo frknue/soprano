@@ -30,6 +30,9 @@ pub enum TerminalEvent {
     },
     /// An OSC 7501 program status report (the Program Status Protocol).
     ProgramStatus(crate::program_status::ProgramStatus),
+    /// An OSC 7577 program resume report (the Program Resume Protocol) that verified against
+    /// the pane's `OSC7577_TOKEN`: the command that brings the program back, or its clear.
+    ProgramResume(crate::program_resume::ProgramResume),
     Bell,
     /// Shell integration: a command finished (OSC 133;D), with its exit code when reported.
     CommandFinished {

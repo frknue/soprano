@@ -312,6 +312,7 @@ pub fn agent_icon_stem(profile_id: &str) -> Option<&'static str> {
         "opencode" => Some("opencode"),
         "omp" => Some("pi"),
         "agy" => Some("antigravity"),
+        "hermes" => Some("hermes"),
         _ => None,
     }
 }
