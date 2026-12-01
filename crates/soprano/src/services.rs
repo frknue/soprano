@@ -1,5 +1,5 @@
 //! The app-lifetime services the views share: persisted state, settings.json, accounts, git
-//! branches, saved workspaces and the IPC endpoint exported to panes.
+//! branches, saved workspaces, agents' subagents and the IPC endpoint exported to panes.
 
 use std::sync::Arc;
 
@@ -11,6 +11,8 @@ use soprano_mobile::MobileController;
 use soprano_model::SessionManager;
 use soprano_platform::StateStore;
 
+use crate::subagents::SubagentFeed;
+
 #[derive(Clone)]
 pub struct Services {
     pub state: StateStore,
@@ -20,4 +22,6 @@ pub struct Services {
     pub branches: Arc<GitBranchMonitor>,
     /// Saved named workspaces (`SessionManager`).
     pub sessions: Entity<SessionManager>,
+    /// What the agents' subagents are doing (`SubagentMonitor`), by tab id.
+    pub subagents: Entity<SubagentFeed>,
 }

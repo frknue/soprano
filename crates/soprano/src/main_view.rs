@@ -206,7 +206,10 @@ impl MainView {
             async_channel::unbounded::<(WeakEntity<TerminalView>, u64, bool)>();
         let keybindings = shell.read(cx).keybindings.clone();
         let resolver = KeybindingResolver::new(keybindings, Platform::current());
-        content.update(cx, |content, cx| content.set_clipboard_coordinator(clipboard.clone(), cx));
+        content.update(cx, |content, cx| {
+            content.set_clipboard_coordinator(clipboard.clone(), cx);
+            content.set_subagent_feed(services.subagents.clone(), cx);
+        });
 
         let (quit_sender, quit_requests) = async_channel::unbounded::<()>();
         crate::terminate::install(content.read(cx).unsaved(), quit_sender);

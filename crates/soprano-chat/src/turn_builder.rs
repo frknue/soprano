@@ -672,6 +672,13 @@ impl AcpTurnBuilder {
                 input: None,
                 output: optional_output,
             }),
+            Some("subagent") => TurnItemKind::ToolCall(ToolCall {
+                name: tool.name.clone().unwrap_or_else(|| "subagent".into()),
+                category: ToolCategory::Subagent,
+                title: if title.is_empty() { "Subagent".into() } else { title },
+                input: subagent_input(&tool.args),
+                output: optional_output,
+            }),
             other => TurnItemKind::ToolCall(ToolCall {
                 name: other.unwrap_or("tool").to_owned(),
                 category: ToolCategory::Other,
@@ -845,6 +852,20 @@ pub fn content_text(content: Option<&Value>) -> Option<String> {
             (!texts.is_empty()).then(|| texts.join("\n"))
         }
         _ => None,
+    }
+}
+
+/// What a subagent was asked: its agent type (`subagent_type`, `agent_type`) over its prompt.
+fn subagent_input(args: &Value) -> Option<String> {
+    let prompt = args.get("prompt").and_then(Value::non_empty_string);
+    let agent_type = ["subagent_type", "agent_type"]
+        .iter()
+        .find_map(|key| args.get(*key).and_then(Value::non_empty_string));
+    match (agent_type, prompt) {
+        (Some(agent), Some(prompt)) => Some(format!("Agent: {agent}\n\n{prompt}")),
+        (Some(agent), None) => Some(format!("Agent: {agent}")),
+        (None, Some(prompt)) => Some(prompt.to_owned()),
+        (None, None) => None,
     }
 }
 

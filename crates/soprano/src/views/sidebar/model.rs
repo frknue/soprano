@@ -3,15 +3,17 @@
 //! grouped by what they need, the pane-hint caps and the trailing slot each row shows
 //! (`SidebarView.rebuildRows`, `paneHintCaps`, the rows' `hoverStateDidChange`).
 
+use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
 use soprano_agents::dashboard::{AgentDashboardSection, AgentDashboardSnapshot, DashboardEntryStatus};
+use soprano_agents::{AgentTimelineActivity, SubagentMonitor, SubagentSnapshot};
 use soprano_model::{
     AgentDashboardEntry, AgentInstance, PaneState, PaneTab, PaneType, Workspace, terminal_title,
 };
 use soprano_platform::StateStore;
 use soprano_text::context_line::ContextLine;
-use soprano_types::{AgentCatalog, AgentStatus};
+use soprano_types::{AgentCatalog, AgentStatus, SubagentState};
 use soprano_ui::keycaps::{KeyPlatform, chord_cap};
 use soprano_ui::status::{StatusClock, StatusPillSpec, TabBadge};
 
@@ -236,8 +238,33 @@ pub struct PaneRow {
     /// The focused pane of the active window.
     pub focused: bool,
     pub in_active_window: bool,
-    /// The guide runs from the window title to the last pane.
+    /// The guide runs from the window title to the last pane (or that pane's last subagent).
     pub first_in_window: bool,
+    pub last_in_window: bool,
+    /// How many subagents of its agent the list shows (folded or not): the fold chevron's.
+    pub subagent_count: usize,
+    /// Its subagents are folded away.
+    pub subagents_folded: bool,
+}
+
+/// A subagent of the agent in a pane's active tab (or an Agents row), under its parent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SubagentRow {
+    pub pane_id: String,
+    pub tab_id: String,
+    pub id: String,
+    pub name: String,
+    pub agent_type: Option<String>,
+    /// What it was asked to do: the row's tooltip.
+    pub task: Option<String>,
+    pub activity: Option<AgentTimelineActivity>,
+    pub pill: StatusPillSpec,
+    pub finished_at: Option<SystemTime>,
+    /// Done and stopped subagents need nothing from you.
+    pub recedes: bool,
+    /// The last child of its parent: the tree connector ends at it.
+    pub last: bool,
+    /// The window guide ends at it.
     pub last_in_window: bool,
 }
 
@@ -245,6 +272,7 @@ pub struct PaneRow {
 pub enum RowModel {
     Window(WindowRow),
     Pane(PaneRow),
+    Subagent(SubagentRow),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -262,6 +290,53 @@ pub struct ListInput<'a> {
     pub home: &'a str,
     /// The branch monitor's notable branch for a working directory.
     pub branch: &'a dyn Fn(&str) -> Option<String>,
+    /// The subagent monitor's subagents, by parent tab id.
+    pub subagents: &'a HashMap<String, Vec<SubagentSnapshot>>,
+    /// Panes whose subagent rows are folded away.
+    pub folded: &'a HashSet<String>,
+}
+
+/// The subagents a parent's rows show: running ones, and those that finished (or, with no
+/// end recorded, started) within [`SubagentMonitor::RECENT`].
+pub fn visible_subagents(subagents: &[SubagentSnapshot], now: SystemTime) -> Vec<&SubagentSnapshot> {
+    subagents
+        .iter()
+        .filter(|subagent| {
+            subagent.state.is_running()
+                || subagent.finished_at.or(subagent.started_at).is_some_and(|at| {
+                    now.duration_since(SystemTime::from(at)).unwrap_or_default() <= SubagentMonitor::RECENT
+                })
+        })
+        .collect()
+}
+
+/// The rows for a parent's visible subagents, the last one marked.
+pub fn subagent_rows(
+    pane_id: &str,
+    tab_id: &str,
+    subagents: &[SubagentSnapshot],
+    now: SystemTime,
+) -> Vec<SubagentRow> {
+    let visible = visible_subagents(subagents, now);
+    let count = visible.len();
+    visible
+        .into_iter()
+        .enumerate()
+        .map(|(index, subagent)| SubagentRow {
+            pane_id: pane_id.to_owned(),
+            tab_id: tab_id.to_owned(),
+            id: subagent.id.clone(),
+            name: subagent.name.clone(),
+            agent_type: subagent.agent_type.clone(),
+            task: subagent.task.clone(),
+            activity: subagent.activity.clone(),
+            pill: StatusPillSpec::for_subagent(subagent.state, subagent.started_at.map(SystemTime::from)),
+            finished_at: subagent.finished_at.map(SystemTime::from),
+            recedes: matches!(subagent.state, SubagentState::Done | SubagentState::Stopped),
+            last: index + 1 == count,
+            last_in_window: false,
+        })
+        .collect()
 }
 
 /// The active session's windows, each expanded one followed by its panes tab by tab.
@@ -306,13 +381,30 @@ pub fn window_list(ws: &Workspace, input: &ListInput<'_>, clock: &mut StatusCloc
             let ids = layout_tab.layout.as_ref().map(|layout| layout.ordered_leaf_ids()).unwrap_or_default();
             let mut first_in_tab = true;
             for pane in ids.iter().filter_map(|id| ws.pane(id)) {
-                let after_pane = matches!(rows.last().map(|r| &r.row), Some(RowModel::Pane(_)));
+                let after_pane =
+                    matches!(rows.last().map(|r| &r.row), Some(RowModel::Pane(_) | RowModel::Subagent(_)));
                 let gap = if first_in_tab && after_pane { TAB_GAP } else { ROW_GAP };
                 first_in_tab = false;
-                rows.push(ListRow {
-                    gap,
-                    row: RowModel::Pane(pane_row(ws, pane, active, &shortcut_by_pane, input, clock)),
-                });
+                let mut row = pane_row(ws, pane, active, &shortcut_by_pane, input, clock);
+                let children = match (&row.tab_id, &row.kind) {
+                    (Some(tab_id), PaneKind::Agent(_) | PaneKind::Chat(_)) => input
+                        .subagents
+                        .get(tab_id)
+                        .map(|subagents| subagent_rows(&pane.id, tab_id, subagents, input.now))
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                row.subagent_count = children.len();
+                row.subagents_folded = input.folded.contains(&pane.id);
+                let folded = row.subagents_folded;
+                rows.push(ListRow { gap, row: RowModel::Pane(row) });
+                if !folded {
+                    rows.extend(
+                        children
+                            .into_iter()
+                            .map(|child| ListRow { gap: ROW_GAP, row: RowModel::Subagent(child) }),
+                    );
+                }
             }
         }
         let last = rows.len();
@@ -320,8 +412,10 @@ pub fn window_list(ws: &Workspace, input: &ListInput<'_>, clock: &mut StatusCloc
             if let RowModel::Pane(row) = &mut rows[first_pane].row {
                 row.first_in_window = true;
             }
-            if let RowModel::Pane(row) = &mut rows[last - 1].row {
-                row.last_in_window = true;
+            match &mut rows[last - 1].row {
+                RowModel::Pane(row) => row.last_in_window = true,
+                RowModel::Subagent(row) => row.last_in_window = true,
+                RowModel::Window(_) => {}
             }
         }
     }
@@ -368,6 +462,8 @@ fn pane_row(
         in_active_window,
         first_in_window: false,
         last_in_window: false,
+        subagent_count: 0,
+        subagents_folded: false,
     }
 }
 
@@ -434,6 +530,8 @@ pub struct AgentRow {
     pub focused: bool,
     /// `session ▸ window ▸ title`.
     pub location: String,
+    /// Its subagents the list shows under it.
+    pub subagents: Vec<SubagentRow>,
 }
 
 #[derive(Clone)]
@@ -456,6 +554,7 @@ pub fn agent_groups(
     clock: &mut StatusClock,
     now: SystemTime,
     home: &str,
+    subagents: &HashMap<String, Vec<SubagentSnapshot>>,
 ) -> Vec<(AgentDashboardSection, Vec<AgentRow>)> {
     let session = ws.active_session_id();
     let entries: Vec<Entry> = ws
@@ -495,6 +594,10 @@ pub fn agent_groups(
                         idle: matches!(entry.status, AgentStatus::Idle | AgentStatus::Stopped),
                         focused,
                         location: entry.location(),
+                        subagents: subagents
+                            .get(&entry.tab_id)
+                            .map(|list| subagent_rows(&entry.pane_id, &entry.tab_id, list, now))
+                            .unwrap_or_default(),
                         pane_id: entry.pane_id,
                         tab_id: entry.tab_id,
                     }
@@ -558,12 +661,24 @@ mod tests {
     }
 
     fn rows_with(ws: &Workspace, hints: &Hints) -> Vec<ListRow> {
+        list(ws, hints, &HashMap::new(), &HashSet::new(), SystemTime::now())
+    }
+
+    fn list(
+        ws: &Workspace,
+        hints: &Hints,
+        subagents: &HashMap<String, Vec<SubagentSnapshot>>,
+        folded: &HashSet<String>,
+        now: SystemTime,
+    ) -> Vec<ListRow> {
         let input = ListInput {
             hints,
             platform: KeyPlatform::Mac,
-            now: SystemTime::now(),
+            now,
             home: HOME,
             branch: &no_branch,
+            subagents,
+            folded,
         };
         window_list(ws, &input, &mut StatusClock::default())
     }
@@ -576,7 +691,7 @@ mod tests {
         rows.iter()
             .filter_map(|row| match &row.row {
                 RowModel::Pane(pane) => Some(pane),
-                RowModel::Window(_) => None,
+                RowModel::Window(_) | RowModel::Subagent(_) => None,
             })
             .collect()
     }
@@ -838,13 +953,15 @@ mod tests {
             now: SystemTime::now(),
             home: HOME,
             branch: &feature,
+            subagents: &HashMap::new(),
+            folded: &HashSet::new(),
         };
         let rows = window_list(&ws, &input, &mut StatusClock::default());
         let row = pane_rows(&rows).into_iter().find(|r| r.pane_id == pane).expect("row").clone();
         assert_eq!(row.meta.branch.as_deref(), Some("feat/x"));
         assert!(rows_with(&ws, &hints).iter().all(|r| match &r.row {
             RowModel::Pane(p) => p.pane_id != pane || p.meta.is_empty(),
-            RowModel::Window(_) => true,
+            RowModel::Window(_) | RowModel::Subagent(_) => true,
         }));
     }
 
@@ -900,7 +1017,7 @@ mod tests {
         let waiting = ws.spawn_agent("claude-code", Some("/tmp/shop"), false).expect("claude");
         let waiting_tab = ws.pane(&waiting).and_then(|p| p.active_tab()).expect("tab").id.clone();
         ws.update_agent_status(&waiting, &waiting_tab, AgentStatus::Waiting, Some(true), None);
-        let groups = agent_groups(&ws, &mut StatusClock::default(), SystemTime::now(), HOME);
+        let groups = agent_groups(&ws, &mut StatusClock::default(), SystemTime::now(), HOME, &HashMap::new());
         let titles: Vec<&str> = groups.iter().map(|(section, _)| section.title()).collect();
         assert_eq!(titles, ["Needs you", "Working"]);
         assert_eq!(groups[0].1[0].pane_id, waiting);
@@ -909,7 +1026,160 @@ mod tests {
         assert_eq!(groups[1].1[0].pill.map(|p| p.label), Some("Working"));
 
         ws.create_session("Other", None).expect("session");
-        assert!(agent_groups(&ws, &mut StatusClock::default(), SystemTime::now(), HOME).is_empty());
+        assert!(
+            agent_groups(&ws, &mut StatusClock::default(), SystemTime::now(), HOME, &HashMap::new())
+                .is_empty()
+        );
+    }
+
+    // Subagents
+
+    const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// A subagent that started five minutes before `now` and, unless running, finished
+    /// `finished_ago` before it.
+    fn subagent(
+        id: &str,
+        state: SubagentState,
+        finished_ago: Option<std::time::Duration>,
+        now: SystemTime,
+    ) -> SubagentSnapshot {
+        SubagentSnapshot {
+            id: id.into(),
+            name: format!("{id} name"),
+            agent_type: Some("scout".into()),
+            task: None,
+            state,
+            started_at: Some((now - 5 * MINUTE).into()),
+            finished_at: finished_ago.map(|ago| (now - ago).into()),
+            activity: None,
+            steps: Vec::new(),
+            steps_recorded: true,
+        }
+    }
+
+    /// A workspace whose last pane runs an agent: its pane and tab ids.
+    fn agent_workspace() -> (Workspace, String, String) {
+        let mut ws = Workspace::new();
+        let pane = ws.spawn_agent("claude-code", Some("/tmp/shop"), false).expect("agent");
+        let tab = ws.pane(&pane).and_then(|p| p.active_tab()).expect("tab").id.clone();
+        (ws, pane, tab)
+    }
+
+    fn subagent_ids(rows: &[ListRow]) -> Vec<&str> {
+        rows.iter()
+            .filter_map(|row| match &row.row {
+                RowModel::Subagent(subagent) => Some(subagent.id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn subagent_rows_follow_their_agents_pane_row_and_its_agents_row() {
+        let now = SystemTime::now();
+        let (mut ws, pane, tab) = agent_workspace();
+        let shell = ws.spawn_terminal(Some("/tmp/other")).expect("terminal");
+        let subagents = HashMap::from([(
+            tab.clone(),
+            vec![
+                subagent("a", SubagentState::Running, None, now),
+                subagent("b", SubagentState::Failed, Some(MINUTE), now),
+            ],
+        )]);
+        let rows = list(&ws, &Hints::default(), &subagents, &HashSet::new(), now);
+        let parent = rows
+            .iter()
+            .position(|row| matches!(&row.row, RowModel::Pane(p) if p.pane_id == pane))
+            .expect("agent row");
+        let RowModel::Pane(parent_row) = &rows[parent].row else { unreachable!() };
+        assert_eq!(parent_row.subagent_count, 2);
+        assert!(!parent_row.subagents_folded);
+        let children: Vec<&SubagentRow> = rows[parent + 1..]
+            .iter()
+            .map_while(|row| match &row.row {
+                RowModel::Subagent(child) => Some(child),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(children.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        assert!(children.iter().all(|c| c.pane_id == pane && c.tab_id == tab));
+        assert_eq!(children[0].pill.label, "Working");
+        assert!(children[0].pill.since.is_some());
+        assert_eq!(children[1].pill.label, "Failed");
+        assert!(!children[0].last && children[1].last);
+        // The terminal has no agent, so nothing follows its row.
+        assert!(
+            rows.iter().any(
+                |row| matches!(&row.row, RowModel::Pane(p) if p.pane_id == shell && p.subagent_count == 0)
+            )
+        );
+
+        let groups = agent_groups(&ws, &mut StatusClock::default(), now, HOME, &subagents);
+        let agent = groups.iter().flat_map(|(_, rows)| rows).find(|row| row.tab_id == tab).expect("agent");
+        assert_eq!(agent.subagents, children.into_iter().cloned().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn subagents_that_finished_long_ago_are_left_out() {
+        let now = SystemTime::now();
+        let (ws, _, tab) = agent_workspace();
+        let mut undated = subagent("undated", SubagentState::Stopped, None, now);
+        undated.started_at = None;
+        let subagents = HashMap::from([(
+            tab,
+            vec![
+                subagent("running", SubagentState::Running, None, now),
+                subagent("recent", SubagentState::Done, Some(2 * MINUTE), now),
+                subagent("old", SubagentState::Done, Some(11 * MINUTE), now),
+                undated,
+            ],
+        )]);
+        let rows = list(&ws, &Hints::default(), &subagents, &HashSet::new(), now);
+        assert_eq!(subagent_ids(&rows), ["running", "recent"]);
+        let recent = rows.iter().find_map(|row| match &row.row {
+            RowModel::Subagent(child) if child.id == "recent" => Some(child),
+            _ => None,
+        });
+        assert!(recent.is_some_and(|child| child.recedes && child.last && child.pill.label == "Done"));
+    }
+
+    #[test]
+    fn a_folded_pane_hides_its_subagents_but_keeps_their_count() {
+        let now = SystemTime::now();
+        let (ws, pane, tab) = agent_workspace();
+        let subagents = HashMap::from([(tab, vec![subagent("a", SubagentState::Running, None, now)])]);
+        let folded = HashSet::from([pane.clone()]);
+        let rows = list(&ws, &Hints::default(), &subagents, &folded, now);
+        assert!(subagent_ids(&rows).is_empty());
+        let row = pane_rows(&rows).into_iter().find(|r| r.pane_id == pane).expect("row");
+        assert_eq!((row.subagent_count, row.subagents_folded), (1, true));
+        assert!(row.last_in_window);
+    }
+
+    #[test]
+    fn the_window_guide_ends_at_the_last_panes_last_subagent() {
+        let now = SystemTime::now();
+        let (ws, pane, tab) = agent_workspace();
+        let subagents = HashMap::from([(
+            tab,
+            vec![
+                subagent("a", SubagentState::Running, None, now),
+                subagent("b", SubagentState::Running, None, now),
+            ],
+        )]);
+        let rows = list(&ws, &Hints::default(), &subagents, &HashSet::new(), now);
+        let RowModel::Subagent(last) = &rows.last().expect("row").row else {
+            panic!("a subagent ends the list")
+        };
+        assert!(last.id == "b" && last.last && last.last_in_window);
+        assert!(pane_rows(&rows).iter().all(|row| !row.last_in_window));
+        assert!(pane_rows(&rows).iter().any(|row| row.pane_id == pane));
+        let first = rows.iter().find_map(|row| match &row.row {
+            RowModel::Subagent(child) if child.id == "a" => Some(child),
+            _ => None,
+        });
+        assert!(first.is_some_and(|child| !child.last && !child.last_in_window));
     }
 
     // Agents split

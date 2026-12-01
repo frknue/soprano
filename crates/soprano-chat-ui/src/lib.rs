@@ -5,6 +5,7 @@
 //!   agent's transcript through [`TranscriptSource`]).
 //! - [`ChatView`]: a chat tab — timeline plus [`ComposerView`] over an `AgentChatSession`.
 //! - [`ActivityLine`]: what an agent is doing right now, in one line.
+//! - [`SubagentsPanel`]: the chat's Subagents section above the composer.
 //!
 //! Windows showing these need gpui-component's `Root` (text selection, inputs) and
 //! `soprano_ui::init`.
@@ -24,6 +25,7 @@ mod popovers;
 mod row_views;
 pub mod rows;
 pub mod source;
+pub mod subagents;
 pub mod timeline_view;
 #[cfg(test)]
 mod view_tests;
@@ -40,4 +42,5 @@ pub use rows::{
     TimelineExpansion, TimelineRow, TimelineRowContent, find_matching_rows, fold_label, timeline_rows,
 };
 pub use source::{SessionSource, SharedSession, TimelineSource, TranscriptSource};
+pub use subagents::SubagentsPanel;
 pub use timeline_view::{TimelineEvent, TimelineView};

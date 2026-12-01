@@ -1274,3 +1274,96 @@ fn sent_attachments_render_as_timeline_thumbnails_and_chips_instead_of_raw_paths
         "sent attachments should render in the timeline attachment strip"
     );
 }
+
+fn subagent(
+    id: &str,
+    state: soprano_types::SubagentState,
+    steps: &[&str],
+) -> soprano_agents::SubagentSnapshot {
+    use soprano_agents::{ActivityTone, AgentTimelineActivity};
+    soprano_agents::SubagentSnapshot {
+        id: id.into(),
+        name: format!("Agent {id}"),
+        agent_type: Some("scout".into()),
+        task: None,
+        state,
+        started_at: Some(chrono::Utc::now() - chrono::Duration::seconds(12)),
+        finished_at: None,
+        activity: Some(AgentTimelineActivity::new("Reading", ActivityTone::Working)),
+        steps: steps.iter().map(|s| AgentTimelineActivity::new(*s, ActivityTone::Idle)).collect(),
+        steps_recorded: true,
+    }
+}
+
+impl Chat {
+    fn set_subagents(&self, subagents: Vec<soprano_agents::SubagentSnapshot>, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| self.view.update(cx, |chat, cx| chat.set_subagents(subagents, cx)));
+        settle(cx);
+    }
+
+    fn subagent_counts(&self, cx: &mut VisualTestContext) -> (usize, usize) {
+        cx.update(|_, cx| self.view.read(cx).subagents().read(cx).counts())
+    }
+}
+
+#[gpui::test]
+fn subagents_show_above_the_composer_with_their_count(cx: &mut TestAppContext) {
+    use soprano_types::SubagentState;
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    assert!(cx.debug_bounds("chat-subagents").is_none(), "no section without subagents");
+
+    chat.set_subagents(
+        vec![
+            subagent("a", SubagentState::Running, &["Read a.rs"]),
+            subagent("b", SubagentState::Done, &[]),
+            subagent("c", SubagentState::Running, &[]),
+        ],
+        cx,
+    );
+    assert_eq!(chat.subagent_counts(cx), (3, 2));
+    let section = cx.debug_bounds("chat-subagents").expect("the section shows");
+    let composer = cx.debug_bounds("chat-composer-card").expect("composer card");
+    assert!(section.bottom() <= composer.top(), "the section sits above the composer");
+    for selector in ["subagent-row-a", "subagent-row-b", "subagent-row-c"] {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector} shows while some run");
+    }
+}
+
+#[gpui::test]
+fn clicking_a_subagent_row_opens_its_steps_and_keeps_them_open_across_updates(cx: &mut TestAppContext) {
+    use soprano_types::SubagentState;
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    chat.set_subagents(vec![subagent("a", SubagentState::Running, &["Read a.rs", "Ran tests"])], cx);
+    assert!(cx.debug_bounds("subagent-steps-a").is_none(), "steps start closed");
+
+    let row = cx.debug_bounds("subagent-row-a").expect("row");
+    cx.simulate_click(row.center(), Modifiers::none());
+    settle(cx);
+    assert!(cx.debug_bounds("subagent-steps-a").is_some(), "the click opens its steps");
+
+    chat.set_subagents(
+        vec![subagent("a", SubagentState::Running, &["Read a.rs", "Ran tests", "Replied"])],
+        cx,
+    );
+    assert!(cx.debug_bounds("subagent-steps-a").is_some(), "the row stays open as its steps change");
+
+    let row = cx.debug_bounds("subagent-row-a").expect("row");
+    cx.simulate_click(row.center(), Modifiers::none());
+    settle(cx);
+    assert!(cx.debug_bounds("subagent-steps-a").is_none(), "a second click closes them");
+}
+
+#[gpui::test]
+fn an_empty_subagent_list_hides_the_section(cx: &mut TestAppContext) {
+    use soprano_types::SubagentState;
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    chat.set_subagents(vec![subagent("a", SubagentState::Running, &[])], cx);
+    assert!(cx.debug_bounds("chat-subagents").is_some());
+
+    chat.set_subagents(Vec::new(), cx);
+    assert!(cx.debug_bounds("chat-subagents").is_none());
+    assert_eq!(chat.subagent_counts(cx), (0, 0));
+}

@@ -10,6 +10,12 @@ the single source of truth for the version shown in **Settings ▸ About**.
 ## [Unreleased]
 
 ### Added
+- **Subagent activity in the sidebar and Chat UI**: when Claude Code, Codex, omp, OpenCode,
+  Hermes or Antigravity start subagents, each one appears under its agent's row in the
+  sidebar (and in the Agents section) with its status pill and what it is doing now; a
+  pane's chevron folds them away. Chat UI tabs get a **Subagents N** section above the
+  composer listing every subagent of the conversation; click one to see its latest steps
+  (Antigravity records only the delegation and its result, not a subagent's own steps).
 - **Hermes Agent (`hermes`) support**: a built-in `hermes` profile with the `⌘6`
   (`launch-hermes`) shortcut and Hermes icon, starting with `--yolo`; first messages for
   Agent Dashboard threads and **Automations** through `hermes chat --query`; live status

@@ -56,29 +56,47 @@ impl AgentTranscriptSource {
 
     /// A reader for this transcript; `home` is where the CLIs keep their data.
     pub fn make_reader(&self, home: &Path) -> Box<dyn AgentTranscriptReader> {
+        self.make_reader_with_minimum_prompts(home, TranscriptFollower::MINIMUM_PROMPTS)
+    }
+
+    /// A reader whose first read of a JSON Lines transcript widens its tail only until it holds
+    /// `minimum_prompts` prompts (see [`TranscriptFollower::with_minimum_prompts`]).
+    pub fn make_reader_with_minimum_prompts(
+        &self,
+        home: &Path,
+        minimum_prompts: usize,
+    ) -> Box<dyn AgentTranscriptReader> {
+        let follower =
+            |make_decoder: fn() -> Box<dyn AgentTranscriptDecoding>| -> Box<dyn AgentTranscriptReader> {
+                Box::new(
+                    TranscriptFollower::new(self.clone(), home, make_decoder)
+                        .with_minimum_prompts(minimum_prompts),
+                )
+            };
         match self.format {
             AgentTranscriptFormat::ClaudeCode => {
-                Box::new(TranscriptFollower::new(self.clone(), home, || {
-                    Box::new(ClaudeTranscriptDecoder::new())
-                }))
+                if self.path.as_deref().is_some_and(|path| is_claude_subagent_transcript(Path::new(path))) {
+                    follower(|| Box::new(ClaudeTranscriptDecoder::subagent()))
+                } else {
+                    follower(|| Box::new(ClaudeTranscriptDecoder::new()))
+                }
             }
-            AgentTranscriptFormat::Codex => {
-                Box::new(TranscriptFollower::new(self.clone(), home, || Box::new(CodexRolloutDecoder::new())))
-            }
-            AgentTranscriptFormat::Omp => Box::new(TranscriptFollower::new(self.clone(), home, || {
-                Box::new(OmpSessionDecoder::new(None))
-            })),
+            AgentTranscriptFormat::Codex => follower(|| Box::new(CodexRolloutDecoder::new())),
+            AgentTranscriptFormat::Omp => follower(|| Box::new(OmpSessionDecoder::new(None))),
             AgentTranscriptFormat::OpenCode => Box::new(OpenCodeTranscriptReader::new(self.clone(), home)),
-            AgentTranscriptFormat::Agy => {
-                Box::new(TranscriptFollower::new(
-                    self.clone(),
-                    home,
-                    || Box::new(AgyTranscriptDecoder::new()),
-                ))
-            }
+            AgentTranscriptFormat::Agy => follower(|| Box::new(AgyTranscriptDecoder::new())),
             AgentTranscriptFormat::Hermes => Box::new(HermesTranscriptReader::new(self.clone(), home)),
         }
     }
+}
+
+/// `…/subagents/agent-<id>.jsonl`: a Claude Code subagent's own transcript, all sidechain records.
+fn is_claude_subagent_transcript(path: &Path) -> bool {
+    let is_agent_file = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("agent-") && name.ends_with(".jsonl"));
+    is_agent_file && path.parent().and_then(Path::file_name).is_some_and(|folder| folder == "subagents")
 }
 
 /// Reads one agent's conversation for the dashboard, whatever its CLI keeps it in. Only the
@@ -134,6 +152,13 @@ impl AgentTranscriptStore {
     /// A store reading the CLIs' data under `home`, with no polling until
     /// [`start_polling`](Self::start_polling).
     pub fn with_home(home: PathBuf) -> Self {
+        Self::with_minimum_prompts(home, TranscriptFollower::MINIMUM_PROMPTS)
+    }
+
+    /// A store whose readers widen a transcript's first tail only until it holds
+    /// `minimum_prompts` prompts: subagents' transcripts hold one prompt, often a long one, so
+    /// their followers take the first tail as it is (0).
+    pub fn with_minimum_prompts(home: PathBuf, minimum_prompts: usize) -> Self {
         let shared = Arc::new(Mutex::new(Shared::default()));
         let on_change: Arc<Mutex<Option<ChangeCallback>>> = Arc::new(Mutex::new(None));
         let (commands, receiver) = mpsc::channel();
@@ -145,7 +170,9 @@ impl AgentTranscriptStore {
             let stopped = Arc::clone(&stopped);
             std::thread::Builder::new()
                 .name("soprano-agent-transcripts".into())
-                .spawn(move || Worker::new(home, shared, on_change, sender, stopped).run(receiver))
+                .spawn(move || {
+                    Worker::new(home, minimum_prompts, shared, on_change, sender, stopped).run(receiver)
+                })
                 .ok()
         };
         Self { shared, on_change, commands, worker, poller: None, stopped }
@@ -189,6 +216,11 @@ impl AgentTranscriptStore {
 
     pub fn timeline(&self, entry_id: &str) -> Option<AgentTimeline> {
         lock(&self.shared).timelines.get(entry_id).cloned()
+    }
+
+    /// Reads `entry_id`'s timeline in place, without copying it.
+    pub fn with_timeline<R>(&self, entry_id: &str, read: impl FnOnce(&AgentTimeline) -> R) -> Option<R> {
+        lock(&self.shared).timelines.get(entry_id).map(read)
     }
 
     /// Follows `sources`, keyed by dashboard entry id, and drops every other transcript. A
@@ -240,6 +272,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 struct Worker {
     home: PathBuf,
+    minimum_prompts: usize,
     shared: Arc<Mutex<Shared>>,
     on_change: Arc<Mutex<Option<ChangeCallback>>>,
     readers: HashMap<String, Box<dyn AgentTranscriptReader>>,
@@ -254,6 +287,7 @@ struct Worker {
 impl Worker {
     fn new(
         home: PathBuf,
+        minimum_prompts: usize,
         shared: Arc<Mutex<Shared>>,
         on_change: Arc<Mutex<Option<ChangeCallback>>>,
         sender: Sender<Command>,
@@ -261,6 +295,7 @@ impl Worker {
     ) -> Self {
         Self {
             home,
+            minimum_prompts,
             shared,
             on_change,
             readers: HashMap::new(),
@@ -315,7 +350,10 @@ impl Worker {
             if self.readers.get(&id).is_some_and(|r| r.source() == &source) {
                 continue;
             }
-            self.readers.insert(id.clone(), source.make_reader(&self.home));
+            self.readers.insert(
+                id.clone(),
+                source.make_reader_with_minimum_prompts(&self.home, self.minimum_prompts),
+            );
             started.push(id);
         }
         for id in started {
@@ -479,6 +517,7 @@ pub struct TranscriptFollower {
     make_decoder: fn() -> Box<dyn AgentTranscriptDecoding>,
     decoder: Box<dyn AgentTranscriptDecoding>,
     entries: Vec<AgentTranscriptEntry>,
+    minimum_prompts: usize,
 }
 
 impl TranscriptFollower {
@@ -510,7 +549,16 @@ impl TranscriptFollower {
             make_decoder,
             decoder: make_decoder(),
             entries: Vec::new(),
+            minimum_prompts: Self::MINIMUM_PROMPTS,
         }
+    }
+
+    /// Widens the first read's window only until it holds `minimum` prompts instead of
+    /// [`MINIMUM_PROMPTS`](Self::MINIMUM_PROMPTS); 0 takes the [`INITIAL_WINDOW`](Self::INITIAL_WINDOW)
+    /// tail as it is.
+    pub fn with_minimum_prompts(mut self, minimum: usize) -> Self {
+        self.minimum_prompts = minimum;
+        self
     }
 
     fn resolved_path(&mut self) -> Option<PathBuf> {
@@ -545,7 +593,7 @@ impl TranscriptFollower {
             self.offset = size;
             let prompts: usize =
                 self.entries.iter().map(|e| e.items.iter().filter(|i| i.is_prompt()).count()).sum();
-            if start == 0 || prompts >= Self::MINIMUM_PROMPTS || window >= Self::MAXIMUM_WINDOW {
+            if start == 0 || prompts >= self.minimum_prompts || window >= Self::MAXIMUM_WINDOW {
                 return;
             }
             window *= 4;

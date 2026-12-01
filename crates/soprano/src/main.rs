@@ -25,6 +25,8 @@
 //!   the one way the main view calls the automation controller.
 //! - [`statistics`]: the statistics board's host: omp's usage history and the workspace's
 //!   folders.
+//! - [`subagents`]: the app-wide subagent monitor, following every agent tab's conversation
+//!   for the sidebar's child rows and the chat panes' Subagents section.
 //! - [`views`]: the sidebar, the window and layout tab rows, the split tree, pane headers and
 //!   the status bar.
 //! - [`palette`], [`menus`], [`ipc`], [`keyboard`], [`sizing`], [`window_chrome`]: the command
@@ -51,6 +53,7 @@ mod sizing;
 #[cfg(feature = "visual-snapshot")]
 mod snapshot;
 mod statistics;
+mod subagents;
 mod terminate;
 mod views;
 mod window_chrome;

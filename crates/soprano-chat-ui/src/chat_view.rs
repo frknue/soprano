@@ -25,6 +25,7 @@ use gpui::{
     Window, canvas, div, prelude::*,
 };
 use gpui_component::input::{self as component_input, Input, InputEvent, InputState};
+use soprano_agents::SubagentSnapshot;
 use soprano_chat::{AgentChatEvent, AgentChatSession, ChatPhase};
 use soprano_ui::button::{IconButton, IconButtonSize};
 use soprano_ui::fonts::UI_FONT_FAMILY;
@@ -33,6 +34,7 @@ use soprano_ui::{ActiveSopranoTheme, IconName, SopranoTheme, icon};
 use crate::composer::{ComposerEvent, ComposerView};
 use crate::keys;
 use crate::source::{SessionSource, SharedSession};
+use crate::subagents::SubagentsPanel;
 use crate::timeline_view::{CHAT_MAX_WIDTH, TimelineView, gutter};
 use crate::widgets::text_size;
 
@@ -62,6 +64,7 @@ pub struct ChatView {
     reported: Rc<RefCell<Vec<AgentChatEvent>>>,
     render_scheduled: Option<Task<()>>,
     bounds: Rc<Cell<Bounds<Pixels>>>,
+    subagents: Entity<SubagentsPanel>,
     _pump: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -158,6 +161,7 @@ impl ChatView {
             reported,
             render_scheduled: None,
             bounds: Rc::new(Cell::new(Bounds::default())),
+            subagents: cx.new(|_| SubagentsPanel::new()),
             _pump: pump,
             _subscriptions: subscriptions,
         }
@@ -174,6 +178,21 @@ impl ChatView {
 
     pub fn composer(&self) -> &Entity<ComposerView> {
         &self.composer
+    }
+
+    /// The Subagents section above the composer.
+    pub fn subagents(&self) -> &Entity<SubagentsPanel> {
+        &self.subagents
+    }
+
+    /// The tab agent's subagents, shown above the composer (hidden while there are none). The
+    /// panel redraws itself; the chat only lays out again when the section appears or goes.
+    pub fn set_subagents(&mut self, subagents: Vec<SubagentSnapshot>, cx: &mut Context<Self>) {
+        let was_empty = self.subagents.read(cx).is_empty();
+        self.subagents.update(cx, |panel, cx| panel.set_subagents(subagents, cx));
+        if self.subagents.read(cx).is_empty() != was_empty {
+            cx.notify();
+        }
     }
 
     /// Starts the agent on `resuming` (the tab's conversation), else a new conversation.
@@ -227,6 +246,7 @@ impl ChatView {
     /// Ends the agent when the tab goes away.
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.timeline.update(cx, |timeline, _| timeline.close());
+        self.subagents.update(cx, |panel, _| panel.close());
         self.composer.update(cx, |composer, cx| composer.close(cx));
         {
             let mut session = self.session.borrow_mut();
@@ -523,7 +543,18 @@ impl Render for ChatView {
                     .px(t.cz(gutter))
                     .bg(t.background)
                     .flex()
-                    .justify_center()
+                    .flex_col()
+                    .items_center()
+                    .gap(t.cz(8.0))
+                    .when(!self.subagents.read(cx).is_empty(), |area| {
+                        area.child(
+                            div()
+                                .id("agent-chat-subagents")
+                                .w(t.cz(composer_width))
+                                .block_mouse_except_scroll()
+                                .child(self.subagents.clone()),
+                        )
+                    })
                     .child(
                         div()
                             .id("agent-chat-composer")

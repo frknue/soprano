@@ -325,7 +325,11 @@ pub(crate) fn load_lineage(database: &Connection, id: &str) -> Option<SessionGra
     Some(SessionGraph::new(rows.into_values().collect()))
 }
 
-fn load_sessions_where(database: &Connection, filter: &str, arguments: &[String]) -> Option<Vec<SessionRow>> {
+pub(crate) fn load_sessions_where(
+    database: &Connection,
+    filter: &str,
+    arguments: &[String],
+) -> Option<Vec<SessionRow>> {
     let columns = table_columns(database, "sessions");
     if !columns.contains("id") {
         return None;

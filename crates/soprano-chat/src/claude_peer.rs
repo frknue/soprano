@@ -258,6 +258,11 @@ impl ClaudeStreamTranslator {
     pub fn handle_message(&mut self, msg: &Value) -> Vec<PeerEvent> {
         let mut out = Vec::new();
         let Some(kind) = msg.get("type").and_then(Value::as_str) else { return out };
+        // A subagent's own stream (its replies, thinking, tools and their results) belongs to
+        // the subagent, not the parent's turn: the parent shows the Agent call and its result.
+        if matches!(kind, "stream_event" | "assistant" | "user") && is_subagent_message(msg) {
+            return out;
+        }
         match kind {
             "system" => {
                 if let Some(sid) = msg.get("session_id").and_then(Value::non_empty_string) {
@@ -304,9 +309,7 @@ impl ClaudeStreamTranslator {
                         self.active_message_id += 1;
                         self.streamed_text_this_message = false;
                         self.streamed_thinking_this_message = false;
-                        if !is_subagent_message(msg)
-                            && let Some(usage) = event.get("message").and_then(|m| m.get("usage"))
-                        {
+                        if let Some(usage) = event.get("message").and_then(|m| m.get("usage")) {
                             let input = claude_usage_input_tokens(usage);
                             let output = usage.get("output_tokens").and_then(JsonValueExt::int).unwrap_or(0);
                             if input > 0 {
@@ -316,9 +319,7 @@ impl ClaudeStreamTranslator {
                         }
                     }
                     Some("message_delta") => {
-                        if !is_subagent_message(msg)
-                            && let Some(usage) = event.get("usage")
-                        {
+                        if let Some(usage) = event.get("usage") {
                             let input = claude_usage_input_tokens(usage);
                             if input > 0 {
                                 self.last_message_input_tokens = Some(input);
@@ -416,9 +417,8 @@ impl ClaudeStreamTranslator {
                         }
                     }
                 }
-                if !is_subagent_message(msg)
-                    && let Some(used) =
-                        msg.get("message").and_then(|m| m.get("usage")).and_then(claude_usage_total)
+                if let Some(used) =
+                    msg.get("message").and_then(|m| m.get("usage")).and_then(claude_usage_total)
                 {
                     self.last_message_usage = Some(used);
                     if let Some(size) = self.context_window {
@@ -1079,6 +1079,7 @@ fn replay_claude_transcript(sink: &PeerSink, session_id: &str, home: &Path) {
                     "Read" => "read",
                     "Search" | "Grep" | "Glob" => "search",
                     "Edit" | "Write" => "edit",
+                    "Task" | "Agent" => "subagent",
                     _ => "other",
                 };
                 let status = match call.state {
@@ -1087,10 +1088,11 @@ fn replay_claude_transcript(sink: &PeerSink, session_id: &str, home: &Path) {
                     ToolCallState::Running => "in_progress",
                     ToolCallState::Succeeded => "completed",
                 };
-                let title = if call.summary.is_empty() {
-                    call.name.clone()
-                } else {
-                    format!("{} {}", call.name, call.summary)
+                let title = match (kind, call.summary.is_empty()) {
+                    ("subagent", true) => "Subagent".to_owned(),
+                    ("subagent", false) => format!("Subagent: {}", call.summary),
+                    (_, true) => call.name.clone(),
+                    (_, false) => format!("{} {}", call.name, call.summary),
                 };
                 let mut content = Vec::new();
                 if let Some(output) = &call.output
@@ -1198,6 +1200,13 @@ fn claude_tool_summary(name: &str, input: &Value) -> (&'static str, String) {
         "WebSearch" => {
             let query = input.get("query").and_then(Value::non_empty_string).unwrap_or("Web search");
             ("web_search", query.to_owned())
+        }
+        "Agent" | "Task" => {
+            let label = input
+                .get("description")
+                .and_then(Value::non_empty_string)
+                .or_else(|| input.get("subagent_type").and_then(Value::non_empty_string));
+            ("subagent", label.map_or_else(|| "Subagent".to_owned(), |l| format!("Subagent: {l}")))
         }
         other => ("other", other.to_owned()),
     }
@@ -1528,6 +1537,56 @@ mod tests {
                 .any(|i| matches!(&i.kind, TurnItemKind::AssistantMessage { text, .. } if text == "Done!"))
         );
         assert!(items.iter().any(|i| matches!(&i.kind, TurnItemKind::FileChange(changes) if changes.len() == 1 && changes[0].path == "a.rs")));
+    }
+
+    #[test]
+    fn a_subagents_own_messages_stay_out_of_the_parent_turn_while_its_agent_call_completes() {
+        let mut tr = ClaudeStreamTranslator::new("sess-sub");
+        tr.pending_prompt_acp_id = Some(7);
+        let mut builder = AcpTurnBuilder::new(Some("/work".into()), AcpToolStyle::Generic);
+        builder.add_prompt("Look around", Utc::now());
+        let agent_input = json!({
+            "description": "Map the repo",
+            "subagent_type": "Explore",
+            "prompt": "List the crates and what they do.",
+        });
+        let messages = [
+            json!({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "agent-1", "name": "Agent", "input": agent_input}
+            ]}}),
+            json!({"type": "stream_event", "parent_tool_use_id": "agent-1", "event": {"type": "message_start"}}),
+            json!({"type": "stream_event", "parent_tool_use_id": "agent-1", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Scanning"}}}),
+            json!({"type": "assistant", "parent_tool_use_id": "agent-1", "message": {"content": [
+                {"type": "thinking", "thinking": "Where to start"},
+                {"type": "text", "text": "Scanning"},
+                {"type": "tool_use", "id": "sub-tool", "name": "Bash", "input": {"command": "ls"}}
+            ]}}),
+            json!({"type": "user", "parent_tool_use_id": "agent-1", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "sub-tool", "content": "crates"}
+            ]}}),
+            json!({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "agent-1", "content": [{"type": "text", "text": "Five crates."}]}
+            ]}}),
+            json!({"type": "result", "subtype": "success", "is_error": false}),
+        ];
+        for msg in &messages {
+            for event in tr.handle_message(msg) {
+                if let PeerEvent::Notification { method, params } = event
+                    && method == "session/update"
+                {
+                    builder.apply(&params["update"], Utc::now());
+                }
+            }
+        }
+
+        let items = &builder.thread().turns[0].items;
+        assert_eq!(items.len(), 1, "only the Agent call joins the parent turn: {items:?}");
+        let TurnItemKind::ToolCall(call) = &items[0].kind else { panic!("expected a tool call: {items:?}") };
+        assert_eq!(call.category, soprano_agents::ToolCategory::Subagent);
+        assert_eq!(call.title, "Subagent: Map the repo");
+        assert_eq!(call.input.as_deref(), Some("Agent: Explore\n\nList the crates and what they do."));
+        assert_eq!(call.output.as_deref(), Some("Five crates."));
+        assert_eq!(items[0].status, soprano_agents::TurnItemStatus::Completed);
     }
 
     #[test]

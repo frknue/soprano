@@ -11,7 +11,7 @@ use gpui::{
     Animation, AnimationExt as _, App, FontWeight, Global, Hsla, IntoElement, ParentElement, RenderOnce,
     SharedString, Styled, Transformation, Window, div, prelude::*, radians, svg,
 };
-use soprano_types::{AgentStatus, AgentWaitingReason};
+use soprano_types::{AgentStatus, AgentWaitingReason, SubagentState};
 
 use crate::fonts::{self, size};
 use crate::icons::{IconName, icon};
@@ -107,6 +107,19 @@ impl StatusPillSpec {
             AgentStatus::Error => pill("Failed", IconName::STATUS_FAILED, StatusTone::Failed, None),
             AgentStatus::Stopped => pill("Stopped", IconName::STATUS_STOPPED, StatusTone::Muted, None),
             AgentStatus::Idle => None,
+        }
+    }
+
+    /// The pill for a subagent: Working (counting from `started_at`), Done, Failed, Stopped.
+    pub fn for_subagent(state: SubagentState, started_at: Option<SystemTime>) -> Self {
+        let pill = |label, icon, tone, since| Self { label, icon, tone, since };
+        match state {
+            SubagentState::Running => {
+                pill("Working", IconName::STATUS_WORKING, StatusTone::Working, started_at)
+            }
+            SubagentState::Done => pill("Done", IconName::STATUS_DONE, StatusTone::Done, None),
+            SubagentState::Failed => pill("Failed", IconName::STATUS_FAILED, StatusTone::Failed, None),
+            SubagentState::Stopped => pill("Stopped", IconName::STATUS_STOPPED, StatusTone::Muted, None),
         }
     }
 

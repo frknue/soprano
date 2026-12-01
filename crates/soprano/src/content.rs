@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gpui::{
     AnyView, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, SharedString,
@@ -42,6 +42,7 @@ use soprano_types::TerminalTarget;
 use soprano_types::{AgentCatalog, AgentConversation, AgentStatus, KeybindingState, Machine};
 
 use crate::shell::{CloseTarget, Command, Shell, dispatch};
+use crate::subagents::SubagentFeed;
 use crate::workspace::{WorkspaceHandle, WorkspaceUpdate};
 
 /// Seconds between samples of which terminals are running a command (Swift
@@ -270,6 +271,8 @@ pub struct ContentHost {
     restarting: HashSet<TerminalTarget>,
     last_restore_generation: u64,
     copy_mode_target: Option<TerminalTarget>,
+    /// The subagent monitor chat views show their tab agent's subagents from.
+    subagents: Option<(Entity<SubagentFeed>, Subscription)>,
     _bus: Subscription,
     _documents: Subscription,
     _sampler: Option<Task<()>>,
@@ -320,6 +323,7 @@ impl ContentHost {
             restarting: HashSet::new(),
             last_restore_generation,
             copy_mode_target: None,
+            subagents: None,
             _bus: bus,
             _documents: documents_subscription,
             _sampler: None,
@@ -352,6 +356,25 @@ impl ContentHost {
             }
         }
         self.clipboard = Some(coordinator);
+    }
+
+    /// Where chat views read their agent's subagents: each gets its tab's now and on every
+    /// change, new chat views when they open.
+    pub fn set_subagent_feed(&mut self, feed: Entity<SubagentFeed>, cx: &mut Context<Self>) {
+        let subscription = cx.observe(&feed, |host, _, cx| host.push_subagents(cx));
+        self.subagents = Some((feed, subscription));
+        self.push_subagents(cx);
+    }
+
+    fn push_subagents(&self, cx: &mut Context<Self>) {
+        let Some((feed, _)) = &self.subagents else { return };
+        let now = SystemTime::now();
+        for (target, content) in &self.contents {
+            if let PaneContent::Chat(view) = content {
+                let subagents = feed.read(cx).subagents(&target.tab_id, now);
+                view.update(cx, |view, cx| view.set_subagents(subagents, cx));
+            }
+        }
     }
 
     /// Mirrors which tab shows which editor document and which are dirty for the predicate.
@@ -864,9 +887,15 @@ impl ContentHost {
             .join(crate::agents_window::ATTACHMENTS_FOLDER);
         let view = cx.new(|cx| ChatView::new(session, agent_name.clone(), window, cx));
         let machine = tab.remote.as_ref().map(|r| r.machine.clone());
+        let subagents = self
+            .subagents
+            .as_ref()
+            .map(|(feed, _)| feed.read(cx).subagents(&target.tab_id, SystemTime::now()))
+            .unwrap_or_default();
         view.update(cx, |view, cx| {
             view.set_attachments_dir(attachments, cx);
             view.set_machine_name(machine, cx);
+            view.set_subagents(subagents, cx);
         });
         let target_for_events = target.clone();
         let subscription = cx.subscribe(&view, move |host, _, event: &ChatViewEvent, cx| {

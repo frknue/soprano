@@ -123,6 +123,9 @@ pub fn run() {
         mobile.apply_config(settings.mobile.enabled, settings.mobile.effective_port(identity.is_dev()));
 
         let branches = Arc::new(GitBranchMonitor::new());
+        let subagents = cx.new(|cx| {
+            crate::subagents::SubagentFeed::new(&workspace, soprano_agents::SubagentMonitor::new(), cx)
+        });
         let services = Services {
             state: state.clone(),
             config: config.clone(),
@@ -130,6 +133,7 @@ pub fn run() {
             mobile,
             branches,
             sessions: cx.new(|_| SessionManager::new(state.clone())),
+            subagents,
         };
         let machines = config.resolved().machines;
         let shell = cx.new(|_| {

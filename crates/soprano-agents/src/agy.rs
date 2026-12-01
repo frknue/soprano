@@ -269,8 +269,12 @@ fn tool_call(name: &str, args: &Object, cwd: Option<&str>) -> AgentToolCall {
             AgentToolCall::new("WebSearch", first_line(&arg_string(args, "query").unwrap_or_default()))
         }
         "invoke_subagent" => {
-            let role = arg_string(args, "Role").or_else(|| arg_string(args, "TypeName")).unwrap_or_default();
-            AgentToolCall::new("Subagent", first_line(&role))
+            let role = arg_string(args, "Role");
+            let type_name = arg_string(args, "TypeName");
+            let summary = first_line(role.as_deref().or(type_name.as_deref()).unwrap_or_default());
+            // The type, when the role already names the call.
+            let detail = role.and(type_name).filter(|type_name| *type_name != summary);
+            AgentToolCall { detail, ..AgentToolCall::new("Subagent", summary) }
         }
         _ => AgentToolCall::new(name, first_short_arg(args)),
     }

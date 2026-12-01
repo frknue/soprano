@@ -18,6 +18,7 @@ pub mod omp_edit_preview;
 pub mod opencode;
 pub mod opencode_reader;
 pub mod store;
+pub mod subagents;
 pub mod timeline;
 pub mod transcript_thread;
 pub mod usage;
@@ -50,6 +51,7 @@ pub use store::{
     AgentTranscriptLocator, AgentTranscriptReader, AgentTranscriptSource, AgentTranscriptStore,
     TranscriptFollower,
 };
+pub use subagents::{SubagentMonitor, SubagentSnapshot};
 pub use timeline::{
     AgentTimeline, AgentTimelineItem, AgentToolCall, AgentToolResult, AgentTranscriptDecoding,
     AgentTranscriptEntry, AgentTranscriptFormat, Date, TimelineItemKind, ToolCallState, date_from_millis,

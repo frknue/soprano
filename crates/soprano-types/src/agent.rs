@@ -261,6 +261,35 @@ impl AgentStatus {
     }
 }
 
+/// Where a subagent (a helper agent another agent started: Claude Code's Agent/Task tool,
+/// Codex's spawn_agent, omp's task, OpenCode's subagent, Hermes' delegation) stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubagentState {
+    Running,
+    /// Finished its work and reported back.
+    Done,
+    Failed,
+    /// Ended without reporting: cancelled, or its process went away.
+    Stopped,
+}
+
+impl SubagentState {
+    pub fn is_running(self) -> bool {
+        self == Self::Running
+    }
+
+    /// The agent status a subagent in this state reads as, for activity lines.
+    pub fn agent_status(self) -> AgentStatus {
+        match self {
+            Self::Running => AgentStatus::Running,
+            Self::Done => AgentStatus::Idle,
+            Self::Failed => AgentStatus::Error,
+            Self::Stopped => AgentStatus::Stopped,
+        }
+    }
+}
+
 /// What an agent waiting on a person waits for. All three show as needing input; an
 /// automation run tells a finished turn, which completes the run, from a prompt that blocks
 /// the agent until someone answers.

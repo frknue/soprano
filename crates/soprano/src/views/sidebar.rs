@@ -9,6 +9,7 @@ mod model;
 pub use model::watched_cwds;
 
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
@@ -18,14 +19,16 @@ use gpui::{
     SharedString, Styled, Subscription, Task, WeakEntity, Window, canvas, div, img, prelude::*, px,
 };
 use gpui_component::scroll::ScrollbarMode;
+use soprano_agents::SubagentSnapshot;
 use soprano_agents::dashboard::AgentDashboardSection;
+use soprano_chat_ui::ActivityLine;
 use soprano_launch::ChatLaunch;
 use soprano_model::WorkspaceSession;
 use soprano_text::context_line::{ContextLine, ContextPart};
 use soprano_types::AgentCatalog;
 use soprano_ui::button::IconButtonSize;
 use soprano_ui::keycaps::KeyPlatform;
-use soprano_ui::status::StatusClock;
+use soprano_ui::status::{StatusClock, relative_time};
 use soprano_ui::tooltip::tooltip;
 use soprano_ui::{
     ActiveSopranoTheme, Avatar, ContextMenu, Icon, IconButton, IconName, Keycaps, MenuItem, ScrollList,
@@ -34,7 +37,7 @@ use soprano_ui::{
 
 use self::model::{
     AgentRow, AgentsSplit, Hints, ListInput, ListRow, PaneKind, PaneRow, RevealTracker, RowModel,
-    TrailingSlot, WindowRow,
+    SubagentRow, TrailingSlot, WindowRow,
 };
 use crate::services::Services;
 use crate::shell::{self, CloseTarget, Command, MarkdownTarget, Page, Shell};
@@ -54,6 +57,10 @@ const PANE_INDENT: f32 = 50.0;
 const GUIDE_INSET: f32 = 6.0;
 const ONE_LINE_ROW: f32 = 30.0;
 const TWO_LINE_ROW: f32 = 44.0;
+/// Subagent rows sit one level deeper than their parent's row: the tree connector runs under
+/// the parent's icon and each child's icon starts right of it.
+const SUBAGENT_ROW: f32 = 26.0;
+const SUBAGENT_INDENT: f32 = 16.0;
 /// Neither the window list nor the Agents section gets shorter than this.
 const SECTION_MIN_HEIGHT: f32 = 90.0;
 /// The grab area over the line between them.
@@ -74,6 +81,8 @@ pub struct Sidebar {
     agents_drag: Option<(Pixels, AgentsSplit)>,
     agents_divider_hovered: bool,
     reveal: RevealTracker,
+    /// Panes whose subagent rows are folded away (until the app quits).
+    folded_subagents: HashSet<String>,
     /// The working directories the branch monitor watches.
     watched: Vec<String>,
     home: String,
@@ -95,6 +104,7 @@ impl Sidebar {
             cx.observe(&workspace.model, |_, _, cx| cx.notify()),
             cx.observe(&shell, |_, _, cx| cx.notify()),
             cx.observe(&services.sessions, |_, _, cx| cx.notify()),
+            cx.observe(&services.subagents, |_, _, cx| cx.notify()),
             cx.observe_global::<SopranoTheme>(|_, cx| cx.notify()),
         ];
         // A HEAD changing on disk re-reads the rows' branches.
@@ -122,6 +132,7 @@ impl Sidebar {
             agents_drag: None,
             agents_divider_hovered: false,
             reveal: RevealTracker::default(),
+            folded_subagents: HashSet::new(),
             watched: Vec::new(),
             home: soprano_platform::paths::home_dir().to_string_lossy().into_owned(),
             clock_task: None,
@@ -618,6 +629,7 @@ impl Sidebar {
                 });
             }
         };
+        let fold = (row.subagent_count > 0).then(|| self.subagent_fold(row, cx));
         let guide_top = gap + if row.first_in_window { GUIDE_INSET } else { 0.0 };
         let guide_bottom = if row.last_in_window { GUIDE_INSET } else { 0.0 };
         div()
@@ -639,7 +651,141 @@ impl Sidebar {
                         .selected(row.focused)
                         .child(kind_icon(&row.kind, lit, theme.foreground, theme.muted).size(16.))
                         .child(text)
+                        .children(fold)
                         .child(trailing)
+                        .on_click(focus),
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// A pane row's fold chevron for its subagent rows, with their count.
+    fn subagent_fold(&self, row: &PaneRow, cx: &App) -> AnyElement {
+        let theme = cx.soprano_theme();
+        let this = self.this.clone();
+        let pane_id = row.pane_id.clone();
+        let count = row.subagent_count;
+        let s = if count == 1 { "" } else { "s" };
+        let label = if row.subagents_folded {
+            format!("Show {count} Subagent{s}")
+        } else {
+            format!("Hide Subagent{s}")
+        };
+        div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .text_size(theme.z(11.5))
+            .text_color(theme.dim)
+            .child(count.to_string())
+            .child(
+                IconButton::new(
+                    ElementId::Name(format!("sidebar-pane-subagents-{}", row.pane_id).into()),
+                    if row.subagents_folded { IconName::ChevronRight } else { IconName::ChevronDown },
+                )
+                .size(IconButtonSize::Tab)
+                .icon_size(11.)
+                .color(theme.dim)
+                .tooltip(label)
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    this.update(cx, |sidebar, cx| {
+                        if !sidebar.folded_subagents.remove(&pane_id) {
+                            sidebar.folded_subagents.insert(pane_id.clone());
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// A subagent under its parent's row: a 26 px row one level deeper, joined to the parent by
+    /// a tree connector; its name, agent type and what it is doing on one line, then its pill.
+    /// Done and stopped subagents recede. A click focuses the parent's tab.
+    fn subagent_row(
+        &self,
+        row: &SubagentRow,
+        gap: f32,
+        parent: SubagentParent,
+        now: SystemTime,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.soprano_theme();
+        let z = |v: f32| theme.z(v);
+        let (base, prefix, in_window) = match parent {
+            SubagentParent::Pane => (PANE_INDENT, "sidebar-subagent", true),
+            SubagentParent::Agent => (0.0, "sidebar-agent-subagent", false),
+        };
+        let (name_color, detail_color) =
+            if row.recedes { (theme.muted, theme.dim) } else { (theme.foreground, theme.muted) };
+        let connector = base + SUBAGENT_INDENT;
+        let mut tip = row.task.clone().unwrap_or_else(|| row.name.clone());
+        if let Some(finished) = row.finished_at {
+            match relative_time(finished, now).as_str() {
+                "now" => tip.push_str("\nFinished just now"),
+                ago => tip.push_str(&format!("\nFinished {ago} ago")),
+            }
+        }
+        let focus = {
+            let workspace = self.workspace.clone();
+            let shell = self.shell.clone();
+            let (pane_id, tab_id) = (row.pane_id.clone(), row.tab_id.clone());
+            let reveal = matches!(parent, SubagentParent::Agent);
+            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                shell::dispatch(&shell, Command::LeavePage, cx);
+                workspace.update(cx, |ws| ws.focus_tab(&pane_id, &tab_id, reveal));
+            }
+        };
+        let line = |div: Div| div.absolute().bg(theme.border);
+        div()
+            .relative()
+            .mt(z(gap))
+            .when(in_window, |container| {
+                let bottom = if row.last_in_window { GUIDE_INSET } else { 0.0 };
+                container.child(line(div()).left(z(GUIDE_X)).w(px(1.)).top(z(-gap)).bottom(z(bottom)))
+            })
+            // The connector comes down from the parent (or the sibling above), and turns into
+            // the last child.
+            .child(
+                line(div())
+                    .left(z(connector))
+                    .w(px(1.))
+                    .top(z(-gap))
+                    .when(row.last, |l| l.h(z(gap + SUBAGENT_ROW / 2.)))
+                    .when(!row.last, |l| l.bottom_0()),
+            )
+            .child(line(div()).left(z(connector)).w(z(6.)).h(px(1.)).top(z(SUBAGENT_ROW / 2.)))
+            .child(
+                div().ml(z(connector)).child(
+                    SidebarRow::new(ElementId::Name(format!("{prefix}-{}-{}", row.tab_id, row.id).into()))
+                        .height(SUBAGENT_ROW)
+                        .gap(z(6.))
+                        .tooltip(tip)
+                        .child(icon(IconName::SUBAGENT).size(13.).color(detail_color))
+                        .child(
+                            div()
+                                .flex_none()
+                                .max_w(z(120.))
+                                .truncate()
+                                .text_size(z(12.5))
+                                .text_color(name_color)
+                                .child(row.name.clone()),
+                        )
+                        .children(row.agent_type.clone().filter(|kind| *kind != row.name).map(|kind| {
+                            div().flex_none().text_size(z(11.5)).text_color(theme.dim).child(kind)
+                        }))
+                        .child(div().flex_1().min_w_0().overflow_hidden().children(row.activity.clone().map(
+                            |activity| {
+                                ActivityLine::new(activity)
+                                    .compact(true)
+                                    .fonts(11.5, FontWeight::NORMAL)
+                                    .color(detail_color)
+                            },
+                        )))
+                        .child(StatusPill::new(Some(row.pill)).now(now))
                         .on_click(focus),
                 ),
             )
@@ -737,7 +883,12 @@ impl Sidebar {
                         .child(div().text_color(theme.dim).child(rows.len().to_string()))
                         .into_any_element(),
                 );
-                children.extend(rows.iter().map(|row| self.agent_row(row, now, cx)));
+                for row in rows {
+                    children.push(self.agent_row(row, now, cx));
+                    children.extend(row.subagents.iter().map(|child| {
+                        self.subagent_row(child, model::ROW_GAP, SubagentParent::Agent, now, cx)
+                    }));
+                }
             }
             ScrollList::new("sidebar-agents", &self.agents_scroll)
                 .mode(ScrollbarMode::Always)
@@ -952,9 +1103,18 @@ impl Render for Sidebar {
         }
         let branches = self.services.branches.clone();
         let branch = move |cwd: &str| branches.notable_branch(cwd);
-        let input = ListInput { hints: &hints, platform, now, home: &self.home, branch: &branch };
+        let subagents: HashMap<String, Vec<SubagentSnapshot>> = self.services.subagents.read(cx).by_tab(now);
+        let input = ListInput {
+            hints: &hints,
+            platform,
+            now,
+            home: &self.home,
+            branch: &branch,
+            subagents: &subagents,
+            folded: &self.folded_subagents,
+        };
         let rows = model::window_list(ws, &input, &mut clock);
-        let groups = model::agent_groups(ws, &mut clock, now, &self.home);
+        let groups = model::agent_groups(ws, &mut clock, now, &self.home, &subagents);
         let session_name: SharedString =
             ws.active_session().map_or("Session".into(), |s| s.name.clone().into());
         let can_collapse = model::can_collapse_all(ws);
@@ -971,8 +1131,11 @@ impl Render for Sidebar {
             RowModel::Pane(pane) => {
                 pane.pill.is_some_and(|p| p.since.is_some()) || (pane.pill.is_none() && pane.since.is_some())
             }
+            RowModel::Subagent(subagent) => subagent.pill.since.is_some(),
             RowModel::Window(_) => false,
-        }) || groups.iter().flat_map(|(_, rows)| rows).any(|row| row.since.is_some());
+        }) || groups.iter().flat_map(|(_, rows)| rows).any(|row| {
+            row.since.is_some() || row.subagents.iter().any(|subagent| subagent.pill.since.is_some())
+        });
         self.update_clock(live, cx);
         let divider = self.agents_divider(cx);
         let split = self.agents_split.0;
@@ -986,6 +1149,9 @@ impl Render for Sidebar {
             .map(|ListRow { gap, row }| match row {
                 RowModel::Window(window_row) => self.window_row(window_row, *gap, platform, cx),
                 RowModel::Pane(pane_row) => self.pane_row(pane_row, *gap, now, cx),
+                RowModel::Subagent(subagent_row) => {
+                    self.subagent_row(subagent_row, *gap, SubagentParent::Pane, now, cx)
+                }
             })
             .collect();
         div()
@@ -1053,6 +1219,13 @@ fn saved_workspace_label(session: &WorkspaceSession) -> String {
     format!("{} — {date}", session.name)
 }
 
+/// What a subagent row hangs under: a pane row in the window list or an Agents row.
+#[derive(Clone, Copy)]
+enum SubagentParent {
+    Pane,
+    Agent,
+}
+
 /// A row's icon: the agent's program icon, else its kind's glyph.
 fn kind_icon(kind: &PaneKind, lit: bool, foreground: Hsla, muted: Hsla) -> Icon {
     let tint = if lit { foreground } else { muted };
@@ -1090,6 +1263,7 @@ mod tests {
 
     use gpui::{Bounds, Modifiers, TestAppContext, VisualTestContext, point, size};
     use soprano_accounts::AccountsController;
+    use soprano_agents::SubagentMonitor;
     use soprano_config::{AppSettings, ConfigStore, DefaultKeybindings};
     use soprano_git::branch::GitBranchMonitor;
     use soprano_model::{SessionManager, Workspace};
@@ -1097,6 +1271,7 @@ mod tests {
     use soprano_types::SplitDirection;
 
     use super::*;
+    use crate::subagents::SubagentFeed;
 
     struct Harness<'a> {
         view: Entity<Sidebar>,
@@ -1115,6 +1290,8 @@ mod tests {
                 now: SystemTime::now(),
                 home: "/",
                 branch: &no_branch,
+                subagents: &HashMap::new(),
+                folded: &HashSet::new(),
             };
             self.read(|ws| model::window_list(ws, &input, &mut StatusClock::default()))
         }
@@ -1131,6 +1308,7 @@ mod tests {
             let index = self.rows().iter().position(|row| match &row.row {
                 RowModel::Window(w) => window == Some(w.id.as_str()),
                 RowModel::Pane(p) => pane == Some(p.pane_id.as_str()),
+                RowModel::Subagent(_) => false,
             })?;
             let list = self.list();
             let mut bounds = list.bounds_for_item(index)?;
@@ -1209,6 +1387,11 @@ mod tests {
                 mobile,
                 branches: Arc::new(GitBranchMonitor::new()),
                 sessions: cx.new(|_| SessionManager::new(state.clone())),
+                subagents: cx.new(|cx| {
+                    let home = std::env::temp_dir().join("soprano-sidebar-tests-home");
+                    let monitor = SubagentMonitor::with_home(home, SubagentMonitor::DEFAULT_POLL_INTERVAL);
+                    SubagentFeed::new(&handle, monitor, cx)
+                }),
             };
             (handle, shell, services)
         });

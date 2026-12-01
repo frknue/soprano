@@ -70,6 +70,15 @@ struct BridgeState {
     command_outputs: HashMap<String, String>,
     /// Item ids that emitted a `tool_call` on `item/started`.
     started_tools: HashSet<String>,
+    /// Subagents' threads by id, as their `thread/started` named them.
+    agents: HashMap<String, CodexAgent>,
+}
+
+/// A subagent thread's nickname ("Ampere") and role ("explorer"), when Codex gave them.
+#[derive(Clone, Debug, Default)]
+struct CodexAgent {
+    nickname: Option<String>,
+    role: Option<String>,
 }
 
 impl BridgeState {
@@ -632,9 +641,20 @@ fn record_thread_open(state: &Arc<Mutex<BridgeState>>, value: &Value) -> (Option
 }
 
 fn handle_codex_notification(method: &str, params: &Value, state: &Arc<Mutex<BridgeState>>, sink: &PeerSink) {
+    if method == "thread/started" {
+        record_agent_thread(state, params.get("thread").unwrap_or(&Value::Null));
+        return;
+    }
     let session_id = {
         let s = lock(state);
-        params.get("threadId").and_then(Value::as_str).map(str::to_owned).or_else(|| s.thread_id.clone())
+        let thread = params.get("threadId").and_then(Value::as_str);
+        if let (Some(thread), Some(main)) = (thread, s.thread_id.as_deref())
+            && thread != main
+        {
+            // A subagent's thread: its turns, items and usage are its own, not the chat's.
+            return;
+        }
+        thread.map(str::to_owned).or_else(|| s.thread_id.clone())
     };
     let Some(session_id) = session_id else { return };
 
@@ -730,7 +750,8 @@ fn handle_codex_notification(method: &str, params: &Value, state: &Arc<Mutex<Bri
         }
         "item/started" => {
             let Some(item) = params.get("item") else { return };
-            if let Some(update) = codex_item_to_acp_start(item) {
+            let start = codex_item_to_acp_start(item, &lock(state).agents);
+            if let Some(update) = start {
                 if let Some(id) = item.get("id").and_then(Value::as_str) {
                     lock(state).started_tools.insert(id.to_owned());
                 }
@@ -782,11 +803,18 @@ fn handle_codex_notification(method: &str, params: &Value, state: &Arc<Mutex<Bri
                     });
                 }
                 _ => {
-                    let was_started = lock(state).started_tools.contains(item_id);
-                    if !was_started && let Some(start) = codex_item_to_acp_start(item) {
+                    let (was_started, start, complete) = {
+                        let s = lock(state);
+                        (
+                            s.started_tools.contains(item_id),
+                            codex_item_to_acp_start(item, &s.agents),
+                            codex_item_to_acp_complete(item, &s.agents),
+                        )
+                    };
+                    if !was_started && let Some(start) = start {
                         emit_session_update(sink, &session_id, start);
                     }
-                    if let Some(update) = codex_item_to_acp_complete(item) {
+                    if let Some(update) = complete {
                         emit_session_update(sink, &session_id, update);
                     }
                 }
@@ -1024,10 +1052,11 @@ fn replay_codex_turns(sink: &PeerSink, session_id: &str, turns: &[Value]) {
                     }
                 }
                 _ => {
-                    if let Some(start) = codex_item_to_acp_start(item) {
+                    let agents = HashMap::new();
+                    if let Some(start) = codex_item_to_acp_start(item, &agents) {
                         emit_session_update(sink, session_id, start);
                     }
-                    if let Some(complete) = codex_item_to_acp_complete(item) {
+                    if let Some(complete) = codex_item_to_acp_complete(item, &agents) {
                         emit_session_update(sink, session_id, complete);
                     }
                 }
@@ -1036,7 +1065,7 @@ fn replay_codex_turns(sink: &PeerSink, session_id: &str, turns: &[Value]) {
     }
 }
 
-fn codex_item_to_acp_start(item: &Value) -> Option<Value> {
+fn codex_item_to_acp_start(item: &Value, agents: &HashMap<String, CodexAgent>) -> Option<Value> {
     let id = item.get("id").and_then(Value::as_str)?;
     let kind = item.get("type").and_then(Value::as_str)?;
     match kind {
@@ -1110,20 +1139,21 @@ fn codex_item_to_acp_start(item: &Value) -> Option<Value> {
             }))
         }
         "collabAgentToolCall" => {
-            let tool = item.get("tool").and_then(Value::as_str).unwrap_or("subagent");
+            let (title, raw_input) = codex_collab_call(item, agents);
             Some(json!({
                 "sessionUpdate": "tool_call",
                 "toolCallId": id,
-                "kind": "other",
-                "title": format!("Agent: {tool}"),
+                "kind": "subagent",
+                "title": title,
                 "status": "in_progress",
+                "rawInput": raw_input,
             }))
         }
         _ => None,
     }
 }
 
-fn codex_item_to_acp_complete(item: &Value) -> Option<Value> {
+fn codex_item_to_acp_complete(item: &Value, agents: &HashMap<String, CodexAgent>) -> Option<Value> {
     let id = item.get("id").and_then(Value::as_str)?;
     let kind = item.get("type").and_then(Value::as_str)?;
     match kind {
@@ -1200,7 +1230,29 @@ fn codex_item_to_acp_complete(item: &Value) -> Option<Value> {
                 "content": content,
             }))
         }
-        "dynamicToolCall" | "webSearch" | "imageView" | "collabAgentToolCall" => {
+        "collabAgentToolCall" => {
+            let status = match item.get("status").and_then(Value::as_str) {
+                Some("failed") => "failed",
+                Some("interrupted") => "cancelled",
+                _ => "completed",
+            };
+            let (title, raw_input) = codex_collab_call(item, agents);
+            let report = codex_collab_report(item, agents);
+            let content = if report.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({"type": "content", "content": {"type": "text", "text": report}})]
+            };
+            Some(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": id,
+                "title": title,
+                "status": status,
+                "rawInput": raw_input,
+                "content": content,
+            }))
+        }
+        "dynamicToolCall" | "webSearch" | "imageView" => {
             let status = match item.get("status").and_then(Value::as_str) {
                 Some("failed") => "failed",
                 _ => "completed",
@@ -1213,6 +1265,97 @@ fn codex_item_to_acp_complete(item: &Value) -> Option<Value> {
         }
         _ => None,
     }
+}
+
+/// Names a subagent thread from its `thread/started` (`agentNickname`, `agentRole`).
+fn record_agent_thread(state: &Arc<Mutex<BridgeState>>, thread: &Value) {
+    let Some(id) = thread.get("id").and_then(Value::non_empty_string) else { return };
+    let nickname = thread.get("agentNickname").and_then(Value::non_empty_string).map(str::to_owned);
+    let role = thread.get("agentRole").and_then(Value::non_empty_string).map(str::to_owned);
+    if nickname.is_some() || role.is_some() {
+        lock(state).agents.insert(id.to_owned(), CodexAgent { nickname, role });
+    }
+}
+
+/// A subagent thread's display name: its nickname, else its id.
+fn codex_agent_name<'a>(thread_id: &'a str, agents: &'a HashMap<String, CodexAgent>) -> &'a str {
+    agents.get(thread_id).and_then(|a| a.nickname.as_deref()).unwrap_or(thread_id)
+}
+
+/// A `collabAgentToolCall`'s work-log title ("Subagent: Spawn Ampere") and the input it shows:
+/// the collab tool, its prompt, the agents it addressed and their roles, the requested model.
+fn codex_collab_call(item: &Value, agents: &HashMap<String, CodexAgent>) -> (String, Value) {
+    let tool = item.get("tool").and_then(Value::as_str).unwrap_or("");
+    let receivers: Vec<&str> = item
+        .get("receiverThreadIds")
+        .and_then(Value::as_array)
+        .map(|ids| ids.iter().filter_map(Value::non_empty_string).collect())
+        .unwrap_or_default();
+    let names: Vec<&str> = receivers.iter().map(|id| codex_agent_name(id, agents)).collect();
+    let (verb, placeholder) = match tool {
+        "spawnAgent" => ("Spawn", "agent"),
+        "sendInput" => ("Send input to", "agent"),
+        "resumeAgent" => ("Resume", "agent"),
+        "wait" => ("Wait for", "agents"),
+        "closeAgent" => ("Close", "agent"),
+        "sendMessage" => ("Message", "agent"),
+        "followupTask" => ("Follow up with", "agent"),
+        "interruptAgent" => ("Interrupt", "agent"),
+        "listAgents" => ("List agents", ""),
+        "" => ("Agent", ""),
+        other => (other, ""),
+    };
+    let object = if names.is_empty() { placeholder.to_owned() } else { names.join(", ") };
+    let title =
+        if object.is_empty() { format!("Subagent: {verb}") } else { format!("Subagent: {verb} {object}") };
+    let roles: Vec<&str> =
+        receivers.iter().filter_map(|id| agents.get(*id).and_then(|a| a.role.as_deref())).collect();
+    let mut input = Map::new();
+    input.insert("tool".into(), json!(tool));
+    if let Some(prompt) = item.get("prompt").and_then(Value::non_empty_string) {
+        input.insert("prompt".into(), json!(prompt));
+    }
+    if !roles.is_empty() {
+        input.insert("agent_type".into(), json!(roles.join(", ")));
+    }
+    if !names.is_empty() {
+        input.insert("agents".into(), json!(names));
+    }
+    if let Some(model) = item.get("model").and_then(Value::non_empty_string) {
+        input.insert("model".into(), json!(model));
+    }
+    (title, Value::Object(input))
+}
+
+/// What a finished `collabAgentToolCall` reports of its agents (`agentsStates`): each agent's
+/// status and last message, in `receiverThreadIds` order.
+fn codex_collab_report(item: &Value, agents: &HashMap<String, CodexAgent>) -> String {
+    let Some(states) = item.get("agentsStates").and_then(Value::as_object) else { return String::new() };
+    let order: Vec<&str> = item
+        .get("receiverThreadIds")
+        .and_then(Value::as_array)
+        .map(|ids| ids.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut ids: Vec<&String> = states.keys().collect();
+    ids.sort_by_key(|id| order.iter().position(|o| o == id).unwrap_or(usize::MAX));
+    ids.iter()
+        .map(|id| {
+            let state = &states[id.as_str()];
+            let status = match state.get("status").and_then(Value::as_str).unwrap_or("") {
+                "pendingInit" => "starting",
+                "errored" => "failed",
+                "shutdown" => "closed",
+                "notFound" => "not found",
+                other => other,
+            };
+            let header = format!("{} ({status})", codex_agent_name(id, agents));
+            match state.get("message").and_then(Value::non_empty_string) {
+                Some(message) => format!("{header}\n{message}"),
+                None => header,
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn codex_file_change_blocks(item: &Value) -> Vec<Value> {
@@ -1382,11 +1525,13 @@ mod tests {
         next_id: u64,
         received: Arc<Mutex<Vec<(String, Value)>>>,
         resumed_turns: Vec<Value>,
+        /// Notifications `turn/start` sends instead of the default turn.
+        turn_script: Option<Vec<(&'static str, Value)>>,
     }
 
     impl FakeCodexServer {
         fn new(received: Arc<Mutex<Vec<(String, Value)>>>, resumed_turns: Vec<Value>) -> Self {
-            Self { sink: None, next_id: 0, received, resumed_turns }
+            Self { sink: None, next_id: 0, received, resumed_turns, turn_script: None }
         }
     }
 
@@ -1453,6 +1598,15 @@ mod tests {
                 "turn/start" => {
                     let tid = params.get("threadId").and_then(Value::as_str).unwrap_or("thr-1");
                     sink.send(PeerEvent::Response { id, result: Ok(json!({"turn": {"id": "turn-1"}})) });
+                    if let Some(script) = &self.turn_script {
+                        for (method, params) in script {
+                            sink.send(PeerEvent::Notification {
+                                method: (*method).into(),
+                                params: params.clone(),
+                            });
+                        }
+                        return Ok(id);
+                    }
                     sink.send(PeerEvent::Notification {
                         method: "turn/started".into(),
                         params: json!({"threadId": tid, "turn": {"id": "turn-1"}}),
@@ -1520,6 +1674,104 @@ mod tests {
                 break;
             }
         }
+    }
+
+    /// A Codex chat on a fake server whose turns send `script`, with the prompt sent.
+    fn codex_session_with_turn(script: Vec<(&'static str, Value)>) -> AgentChatSession {
+        let launch = AgentChatLaunch::new(
+            &DefaultAgents::codex(),
+            LaunchSpec { argv: vec!["codex".into()], cwd: PathBuf::from("/work"), env: Vec::new() },
+        )
+        .expect("codex supports chat");
+        let mut session = AgentChatSession::with_peer_factory(
+            launch,
+            Box::new(move |_| {
+                let mut server = FakeCodexServer::new(Arc::new(Mutex::new(Vec::new())), Vec::new());
+                server.turn_script = Some(script.clone());
+                Box::new(CodexAppServerPeer::with_inner(Box::new(server)))
+            }),
+        );
+        session.start(None);
+        drain(&mut session);
+        assert!(session.send("Explore with helpers"));
+        drain(&mut session);
+        session
+    }
+
+    fn spawn_call(status: &str, receivers: Value, states: Value) -> Value {
+        json!({
+            "type": "collabAgentToolCall",
+            "id": "collab-1",
+            "tool": "spawnAgent",
+            "status": status,
+            "senderThreadId": "thr-1",
+            "receiverThreadIds": receivers,
+            "prompt": "Map the crates.",
+            "agentsStates": states,
+        })
+    }
+
+    #[test]
+    fn a_collab_agent_tool_call_reads_as_a_subagent_item_named_after_its_agent() {
+        let session = codex_session_with_turn(vec![
+            ("turn/started", json!({"threadId": "thr-1", "turn": {"id": "turn-1"}})),
+            (
+                "item/started",
+                json!({"threadId": "thr-1", "turnId": "turn-1", "item": spawn_call("inProgress", json!([]), json!({}))}),
+            ),
+            (
+                "thread/started",
+                json!({"thread": {"id": "thr-child", "agentNickname": "Ampere", "agentRole": "explorer"}}),
+            ),
+            (
+                "item/completed",
+                json!({"threadId": "thr-1", "turnId": "turn-1", "item": spawn_call(
+                    "completed",
+                    json!(["thr-child"]),
+                    json!({"thr-child": {"status": "running", "message": null}}),
+                )}),
+            ),
+            ("turn/completed", json!({"threadId": "thr-1", "turn": {"id": "turn-1", "status": "completed"}})),
+        ]);
+
+        assert_eq!(*session.phase(), ChatPhase::Ready);
+        let thread = session.thread();
+        let item = thread.turns[0]
+            .items
+            .iter()
+            .find(|i| i.id == "collab-1")
+            .expect("the collab call is in the turn");
+        let TurnItemKind::ToolCall(call) = &item.kind else { panic!("expected a tool call: {item:?}") };
+        assert_eq!(call.category, soprano_agents::ToolCategory::Subagent);
+        assert_eq!(call.title, "Subagent: Spawn Ampere");
+        assert_eq!(call.input.as_deref(), Some("Agent: explorer\n\nMap the crates."));
+        assert_eq!(call.output.as_deref(), Some("Ampere (running)"));
+        assert_eq!(item.status, soprano_agents::TurnItemStatus::Completed);
+    }
+
+    #[test]
+    fn a_subagent_threads_turn_leaves_the_main_prompt_pending_and_its_items_out() {
+        let session = codex_session_with_turn(vec![
+            ("turn/started", json!({"threadId": "thr-1", "turn": {"id": "turn-1"}})),
+            ("turn/started", json!({"threadId": "thr-child", "turn": {"id": "child-turn"}})),
+            (
+                "item/completed",
+                json!({"threadId": "thr-child", "turnId": "child-turn", "item": {"type": "agentMessage", "id": "child-msg", "text": "Found it."}}),
+            ),
+            ("thread/compacted", json!({"threadId": "thr-child", "turnId": "child-turn"})),
+            (
+                "turn/completed",
+                json!({"threadId": "thr-child", "turn": {"id": "child-turn", "status": "completed"}}),
+            ),
+        ]);
+
+        assert_eq!(*session.phase(), ChatPhase::Working, "the main prompt is still pending");
+        let thread = session.thread();
+        assert!(
+            thread.turns[0].items.is_empty(),
+            "the subagent's items stay out: {:?}",
+            thread.turns[0].items
+        );
     }
 
     #[test]

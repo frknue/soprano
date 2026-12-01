@@ -199,25 +199,8 @@ impl OpenCodeTranscriptReader {
         false
     }
 
-    /// The path the plugin reported, then every `opencode*.db` in OpenCode's data directories,
-    /// the default database first.
     fn candidate_paths(&self) -> Vec<PathBuf> {
-        let mut paths: Vec<PathBuf> = self.source.path.iter().map(PathBuf::from).collect();
-        let mut directories = vec![self.home.join(".local/share/opencode")];
-        if let Some(data_home) = self.environment.get("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
-            directories.push(Path::new(data_home).join("opencode"));
-        }
-        for directory in directories {
-            let Ok(entries) = std::fs::read_dir(&directory) else { continue };
-            let mut names: Vec<String> = entries
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n.starts_with("opencode") && n.ends_with(".db"))
-                .collect();
-            names.sort_by_key(|n| (n != "opencode.db", n.clone()));
-            paths.extend(names.into_iter().map(|n| directory.join(n)));
-        }
-        paths
+        opencode_database_candidates(self.source.path.as_deref(), &self.home, &self.environment)
     }
 
     /// The database at `path` opened read-only, when it holds the session.
@@ -500,6 +483,31 @@ impl AgentTranscriptReader for OpenCodeTranscriptReader {
             Outcome::Changed(timeline) => Some(timeline),
         }
     }
+}
+
+/// The path the plugin reported, then every `opencode*.db` in OpenCode's data directories
+/// (`~/.local/share/opencode`, then `$XDG_DATA_HOME/opencode`), the default database first.
+pub(crate) fn opencode_database_candidates(
+    reported: Option<&str>,
+    home: &Path,
+    environment: &HashMap<String, String>,
+) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = reported.into_iter().map(PathBuf::from).collect();
+    let mut directories = vec![home.join(".local/share/opencode")];
+    if let Some(data_home) = environment.get("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
+        directories.push(Path::new(data_home).join("opencode"));
+    }
+    for directory in directories {
+        let Ok(entries) = std::fs::read_dir(&directory) else { continue };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("opencode") && n.ends_with(".db"))
+            .collect();
+        names.sort_by_key(|n| (n != "opencode.db", n.clone()));
+        paths.extend(names.into_iter().map(|n| directory.join(n)));
+    }
+    paths
 }
 
 fn row(r: &SqlRow<'_>) -> Row {

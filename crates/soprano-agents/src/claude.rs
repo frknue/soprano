@@ -9,7 +9,9 @@ use crate::timeline::{
     trim_newlines,
 };
 
-/// Reads Claude Code's session transcript (`~/.claude/projects/<slug>/<session>.jsonl`).
+/// Reads Claude Code's session transcript (`~/.claude/projects/<slug>/<session>.jsonl`), or with
+/// [`subagent`](Self::subagent) one subagent's transcript
+/// (`~/.claude/projects/<slug>/<session>/subagents/agent-<id>.jsonl`).
 ///
 /// Every record carrying a `uuid` is a node of the conversation tree, even when it shows
 /// nothing, because a rewind starts a new branch from any of them and the timeline must follow
@@ -19,11 +21,18 @@ use crate::timeline::{
 pub struct ClaudeTranscriptDecoder {
     /// The session's working directory, so file tools show repo-relative paths.
     cwd: Option<String>,
+    /// Whether sidechain records (a subagent's) make the timeline.
+    sidechain: bool,
 }
 
 impl ClaudeTranscriptDecoder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A decoder for a subagent's own transcript, where every record is a sidechain record.
+    pub fn subagent() -> Self {
+        Self { cwd: None, sidechain: true }
     }
 
     pub fn cwd(&self) -> Option<&str> {
@@ -39,7 +48,7 @@ impl AgentTranscriptDecoding for ClaudeTranscriptDecoder {
         }
         // Subagent chains interleave with the main one; letting them in would make a subagent's
         // last message the leaf and hide the conversation.
-        if bool_true(&record, "isSidechain") {
+        if !self.sidechain && bool_true(&record, "isSidechain") {
             return None;
         }
         let uuid = str_at(&record, "uuid")?.to_owned();

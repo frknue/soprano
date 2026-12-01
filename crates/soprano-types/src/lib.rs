@@ -10,7 +10,7 @@ pub mod program_status;
 
 pub use agent::{
     AgentCatalog, AgentConversation, AgentLaunch, AgentProfile, AgentStatus, AgentWaitingReason,
-    DefaultAgents, OutputPatterns,
+    DefaultAgents, OutputPatterns, SubagentState,
 };
 pub use color::Color;
 pub use keybinding::{KeyBinding, KeyBindingCategory, KeyBindingConfig, KeyBindingMode, KeybindingState};
