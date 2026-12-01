@@ -202,8 +202,8 @@ pub struct HeaderModel {
     /// `Some(maximized)` when the maximize button applies: the layout tab has several panes,
     /// or this pane is the maximized one.
     pub maximize: Option<bool>,
-    /// `Some(is_chat)` when the active tab is a local chat-capable agent tab that can toggle
-    /// between Chat UI and its terminal CLI.
+    /// `Some(is_chat)` when the active tab is a local chat-capable agent, in its own tab or
+    /// typed into a terminal, that can toggle between Chat UI and its terminal CLI.
     pub chat_toggle: Option<bool>,
 }
 
@@ -228,11 +228,7 @@ impl HeaderModel {
             .and_then(PaneTab::effective_working_directory)
             .map(|cwd| abbreviate_home(&cwd, home))
             .filter(|cwd| *cwd != title);
-        let chat_toggle = tab.and_then(|tab| {
-            let agent = tab.agent.as_ref()?;
-            (tab.pane_type == PaneType::Agent && tab.remote.is_none() && chat_supports(&agent.profile_id))
-                .then_some(tab.is_chat())
-        });
+        let chat_toggle = tab.filter(|tab| tab.can_toggle_chat()).map(PaneTab::is_chat);
         Self {
             pane_id: pane_id.to_owned(),
             icon: header_icon(tab),

@@ -126,20 +126,23 @@ impl Workspace {
     }
 
     /// Switches a local chat-capable agent tab between Chat UI and its terminal CLI, keeping
-    /// the agent's conversation record so the new view resumes the same conversation.
+    /// the agent's conversation record so the new view resumes the same conversation. A
+    /// terminal running an agent typed into it becomes that agent's chat: its shell ends with
+    /// the CLI, and switching back opens the agent's own CLI.
     pub fn toggle_tab_chat_mode(&mut self, pane_id: &str, tab_id: &str) -> bool {
         let Some(tab) = self.tab_mut(pane_id, tab_id) else { return false };
-        if tab.pane_type != PaneType::Agent || tab.remote.is_some() {
+        if !tab.can_toggle_chat() {
             return false;
         }
         let was_chat = tab.is_chat();
+        tab.pane_type = PaneType::Agent;
         let Some(agent) = tab.agent.as_mut() else { return false };
-        if !crate::pane::chat_supports(&agent.profile_id) {
-            return false;
-        }
         agent.status = soprano_types::AgentStatus::Starting;
         agent.needs_attention = false;
         agent.waiting_reason = None;
+        // The ending CLI's own shutdown report names this process; it must not stop the view
+        // that replaces it (a stop from the tab's process turns an agent tab into a terminal).
+        agent.process_id = None;
         tab.content_kind = (!was_chat).then(|| PaneContentKind::CHAT.to_owned());
         self.events.push(WorkspaceEvent::Terminal(TerminalLifecycleAction::Restart(TerminalTarget::new(
             pane_id, tab_id,

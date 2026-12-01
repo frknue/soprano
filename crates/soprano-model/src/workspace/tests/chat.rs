@@ -69,6 +69,34 @@ fn all_built_in_agents_can_open_in_chat_mode_and_toggle_between_chat_and_cli() {
 }
 
 #[test]
+fn an_agent_typed_into_a_terminal_switches_to_its_chat_on_its_conversation() {
+    let mut workspace = Workspace::new();
+    let pane = workspace.active_pane_id().to_owned();
+    let tab = active_tab_id(&workspace, &pane);
+    assert!(!workspace.toggle_tab_chat_mode(&pane, &tab), "a plain shell has no chat");
+
+    workspace.attach_agent_if_needed(&pane, &tab, "omp").expect("agent");
+    assert!(
+        !workspace.toggle_tab_chat_mode(&pane, &tab),
+        "without its conversation the chat could not resume it, and the CLI would be lost"
+    );
+    assert_eq!(workspace.tab(&pane, &tab).map(|t| t.pane_type), Some(PaneType::Terminal));
+    let conversation = AgentConversation::new("conv-omp");
+    workspace.record_agent_conversation(conversation.clone(), &pane, &tab, None);
+
+    assert!(workspace.toggle_tab_chat_mode(&pane, &tab));
+    let chat = workspace.tab(&pane, &tab).expect("tab");
+    assert!(chat.is_chat());
+    assert_eq!(chat.agent.as_ref().and_then(|a| a.conversation.as_ref()), Some(&conversation));
+
+    assert!(workspace.toggle_tab_chat_mode(&pane, &tab));
+    let cli = workspace.tab(&pane, &tab).expect("tab");
+    assert_eq!(cli.pane_type, PaneType::Agent, "back to the agent's own CLI, not the old shell");
+    assert!(!cli.is_chat());
+    assert_eq!(cli.agent.as_ref().and_then(|a| a.conversation.as_ref()), Some(&conversation));
+}
+
+#[test]
 fn a_restored_chat_reopens_as_a_chat_on_its_conversation() {
     let mut source = Workspace::new();
     let pane = source.spawn_agent("omp", Some("/work/repo"), true).expect("pane");

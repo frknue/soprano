@@ -295,6 +295,38 @@ fn manually_launched_omp_attaches_to_the_shell_and_reports_through_the_dashboard
     assert!(workspace.agent(&target.pane_id, &target.tab_id).is_none());
 }
 
+#[test]
+fn switching_a_typed_omp_to_chat_survives_the_cli_shutdown_report() {
+    let mut workspace = Workspace::new();
+    let target = first_target(&workspace);
+    let mut notifications = manager(&Fake::new(SystemAuthorization::Authorized));
+    let own_pid = std::process::id().to_string();
+    let ready = [
+        "ready",
+        "--profile",
+        "omp",
+        "--pid",
+        &own_pid,
+        "--message-json",
+        r#"{"session_id":"0199-aaaa","cwd":"/tmp/project"}"#,
+    ];
+    notifications.handle_agent_event(&mut workspace, event(&ready, &target));
+    assert!(workspace.toggle_tab_chat_mode(&target.pane_id, &target.tab_id));
+
+    // The CLI the switch ended reports its own shutdown, naming its process.
+    notifications.handle_agent_event(
+        &mut workspace,
+        event(&["stopped", "--profile", "omp", "--pid", &own_pid], &target),
+    );
+
+    let tab = workspace.tab(&target.pane_id, &target.tab_id).expect("tab");
+    assert!(tab.is_chat());
+    assert_eq!(
+        tab.agent.as_ref().and_then(|a| a.conversation.as_ref()).map(|c| c.id.as_str()),
+        Some("0199-aaaa")
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn manual_omp_clears_its_badge_when_its_process_exits_without_shutdown_hook() {

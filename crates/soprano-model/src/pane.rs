@@ -156,6 +156,23 @@ impl PaneTab {
         self.pane_type == PaneType::Agent && self.content_kind_is(PaneContentKind::CHAT)
     }
 
+    /// A local chat-capable agent that can switch between Chat UI and its terminal CLI: an
+    /// agent tab, or a terminal running an agent typed into it (a terminal holds an agent only
+    /// while it runs), which the switch turns into that agent's own tab. The switch ends the
+    /// terminal's shell, so a typed agent switches only once it reported its conversation for
+    /// the chat to resume.
+    pub fn can_toggle_chat(&self) -> bool {
+        self.remote.is_none()
+            && self.agent.as_ref().is_some_and(|agent| {
+                chat_supports(&agent.profile_id)
+                    && match self.pane_type {
+                        PaneType::Agent => true,
+                        PaneType::Terminal => agent.conversation.is_some(),
+                        PaneType::Browser => false,
+                    }
+            })
+    }
+
     /// The directory the tab's process actually started in: explicit tab cwd, else the
     /// profile's cwd, else the app process's cwd (the terminal inherits it when no working
     /// directory is set). Browser-backed tabs have none.
