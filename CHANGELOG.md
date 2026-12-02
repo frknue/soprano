@@ -250,8 +250,9 @@ the single source of truth for the version shown in **Settings ▸ About**.
 ### Changed
 - **Switch Between Chat UI and Terminal** (`⇧⌘I`, `toggle-chat-ui`) and the pane header's
   mode toggle now also work on an agent you typed into a terminal (`omp`, `codex`,
-  `claude`, …): its conversation continues in Chat UI, and switching back opens the agent's
-  own CLI.
+  `claude`, `agy`, …) once it has reported its conversation through its Soprano
+  integration: the conversation continues in Chat UI, and switching back opens the agent's
+  own CLI. When a tab can't switch yet, `⇧⌘I` shows why instead of doing nothing.
 - **Find Window** (`find-window`) moved from `⌘F` to `⇧⌘F`, so `⌘F` always reaches the
   focused terminal, browser, editor or chat; **Find in Chat** (`find-in-chat`) moved from
   `⇧⌘F` to `⌃A` → `F`. Rebind either under **Settings ▸ Keyboard Shortcuts**.

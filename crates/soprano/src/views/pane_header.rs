@@ -267,6 +267,32 @@ impl HeaderModel {
     }
 }
 
+/// Why `tab` cannot switch between Chat UI and its terminal CLI, for a switch asked for anyway
+/// (`⇧⌘I`, the palette); `None` when it can, or for a page or document.
+pub fn chat_toggle_hint(tab: &PaneTab) -> Option<String> {
+    if tab.can_toggle_chat() || tab.pane_type == PaneType::Browser {
+        return None;
+    }
+    if tab.remote.is_some() {
+        return Some("Chat UI runs agents on this computer only.".to_owned());
+    }
+    let Some(agent) = &tab.agent else {
+        return Some(
+            "No agent detected in this terminal. An agent you start yourself needs its Soprano \
+             integration (README: Agents you start yourself)."
+                .to_owned(),
+        );
+    };
+    let name = AgentCatalog::shared().profile(&agent.profile_id).map_or(agent.profile_id.clone(), |p| p.name);
+    if !chat_supports(&agent.profile_id) {
+        return Some(format!("{name} has no Chat UI."));
+    }
+    Some(format!(
+        "{name} hasn't told Soprano its conversation yet, so a chat could not continue it. Set up its \
+         Soprano hooks (README: Agents you start yourself), then restart it."
+    ))
+}
+
 fn header_status(
     ws: &Workspace,
     pane_id: &str,
@@ -1154,5 +1180,25 @@ mod tests {
         assert_eq!(abbreviate_home("/Users/tester/git", HOME), "~/git");
         assert_eq!(abbreviate_home("/Users/testerx/git", HOME), "/Users/testerx/git");
         assert_eq!(abbreviate_home("/tmp", HOME), "/tmp");
+    }
+
+    #[test]
+    fn a_typed_agent_that_cannot_switch_to_chat_yet_says_why_instead_of_doing_nothing() {
+        let mut ws = Workspace::new();
+        let pane = ws.active_pane_id().to_owned();
+        let tab = active_tab_id(&ws, &pane);
+        let hint = |ws: &Workspace| ws.tab(&pane, &tab).and_then(chat_toggle_hint);
+        assert!(hint(&ws).is_some_and(|h| h.starts_with("No agent detected")));
+
+        ws.attach_agent_if_needed(&pane, &tab, "agy").expect("agent");
+        let name = AgentCatalog::shared().profile("agy").expect("agy").name;
+        assert!(
+            hint(&ws).is_some_and(|h| h.starts_with(&format!("{name} hasn't told Soprano its conversation")))
+        );
+        assert_eq!(model(&ws, &pane).chat_toggle, None);
+
+        ws.record_agent_conversation(soprano_types::AgentConversation::new("agy-conv"), &pane, &tab, None);
+        assert_eq!(hint(&ws), None);
+        assert_eq!(model(&ws, &pane).chat_toggle, Some(false));
     }
 }

@@ -47,6 +47,7 @@ use crate::content::{ContentEvent, ContentHost, PaneContent, terminal_theme};
 use crate::palette::{self, PaletteAction, PaletteEntry};
 use crate::services::Services;
 use crate::shell::{CloseTarget, Command, MarkdownTarget, Page, Shell, dispatch};
+use crate::views::pane_header::chat_toggle_hint;
 use crate::views::sidebar::Sidebar;
 use crate::views::split_tree::SplitTree;
 use crate::views::status_bar::StatusBar;
@@ -661,9 +662,13 @@ impl MainView {
                     tab.map(|tab| (pane, tab))
                 };
                 if let Some((pane, tab)) = target {
-                    self.workspace.update(cx, |ws| {
-                        ws.toggle_tab_chat_mode(&pane, &tab);
-                    });
+                    let toggled = self.workspace.update(cx, |ws| ws.toggle_tab_chat_mode(&pane, &tab));
+                    let hint = (!toggled)
+                        .then(|| self.workspace.read(cx).tab(&pane, &tab).and_then(chat_toggle_hint))
+                        .flatten();
+                    if let Some(hint) = hint {
+                        self.toast(ToastLevel::Warning, hint, cx);
+                    }
                 }
             }
             Command::FindInChat => {
