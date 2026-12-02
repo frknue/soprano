@@ -704,7 +704,8 @@ impl Sidebar {
 
     /// A subagent under its parent's row: a 26 px row one level deeper, joined to the parent by
     /// a tree connector; its name, agent type and what it is doing on one line, then its pill.
-    /// Done and stopped subagents recede. A click focuses the parent's tab.
+    /// Done and stopped subagents recede. A click focuses the parent's tab; a double-click enters
+    /// the subagent when the parent tab runs in Chat UI.
     fn subagent_row(
         &self,
         row: &SubagentRow,
@@ -732,11 +733,24 @@ impl Sidebar {
         let focus = {
             let workspace = self.workspace.clone();
             let shell = self.shell.clone();
-            let (pane_id, tab_id) = (row.pane_id.clone(), row.tab_id.clone());
+            let (pane_id, tab_id, subagent_id) = (row.pane_id.clone(), row.tab_id.clone(), row.id.clone());
             let reveal = matches!(parent, SubagentParent::Agent);
-            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
-                shell::dispatch(&shell, Command::LeavePage, cx);
-                workspace.update(cx, |ws| ws.focus_tab(&pane_id, &tab_id, reveal));
+            move |event: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                if event.click_count() >= 2 {
+                    shell::dispatch(
+                        &shell,
+                        Command::OpenSubagent {
+                            pane_id: pane_id.clone(),
+                            tab_id: tab_id.clone(),
+                            subagent_id: subagent_id.clone(),
+                            reveal,
+                        },
+                        cx,
+                    );
+                } else {
+                    shell::dispatch(&shell, Command::LeavePage, cx);
+                    workspace.update(cx, |ws| ws.focus_tab(&pane_id, &tab_id, reveal));
+                }
             }
         };
         let line = |div: Div| div.absolute().bg(theme.border);

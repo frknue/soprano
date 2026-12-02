@@ -116,6 +116,13 @@ pub enum Command {
     },
     /// Open Find in Chat for the active chat tab.
     FindInChat,
+    /// Focus a parent tab and enter one of its subagents when the tab runs in Chat UI.
+    OpenSubagent {
+        pane_id: String,
+        tab_id: String,
+        subagent_id: String,
+        reveal: bool,
+    },
     /// A one-button notice over the window.
     ShowNotice {
         title: String,

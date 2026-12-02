@@ -10,6 +10,10 @@ the single source of truth for the version shown in **Settings ▸ About**.
 ## [Unreleased]
 
 ### Added
+- **Enter subagents in Chat UI**: double-click any subagent row in the **Subagents** section
+  above the composer (or under a Chat UI tab in the sidebar) to open its full transcript
+  inline with live updates while it runs, `⌘F` find support, and a **Back** header (`Esc`
+  returns to the parent conversation).
 - **Subagent activity in the sidebar and Chat UI**: when Claude Code, Codex, omp, OpenCode,
   Hermes or Antigravity start subagents, each one appears under its agent's row in the
   sidebar (and in the Agents section) with its status pill and what it is doing now; a

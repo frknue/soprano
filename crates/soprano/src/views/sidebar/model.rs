@@ -1055,6 +1055,7 @@ mod tests {
             activity: None,
             steps: Vec::new(),
             steps_recorded: true,
+            has_transcript: true,
         }
     }
 

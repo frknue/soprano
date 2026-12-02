@@ -4,8 +4,8 @@
 //! ```text
 //! ┌ card r12 (composer width) ───────────────────────────────────┐
 //! │ Subagents 3 ⌄                                  ◌ 2 running   │  header h31 (folds)
-//! │ ◌ Working 12s  ThemeScout  scout   Read src/theme.rs         │  row h28, click: steps
-//! │                  ✓ Read · src/theme.rs                       │  steps, oldest first
+//! │ ◌ Working 12s  ThemeScout  scout   Read src/theme.rs         │  row h28, click: steps,
+//! │                  ✓ Read · src/theme.rs                       │  double-click: open
 //! │ ✓ Done  Ampere  explorer   Replied · Five crates             │
 //! └──────────────────────── scrolls past ~5 rows ────────────────┘
 //! ```
@@ -13,7 +13,10 @@
 use std::collections::HashSet;
 use std::time::{Duration, SystemTime};
 
-use gpui::{Context, FontWeight, IntoElement, ParentElement, Render, Styled, Task, Window, div, prelude::*};
+use gpui::{
+    ClickEvent, Context, EventEmitter, FontWeight, IntoElement, ParentElement, Render, Styled, Task, Window,
+    div, prelude::*,
+};
 use soprano_agents::SubagentSnapshot;
 use soprano_ui::fonts::{UI_FONT_FAMILY, size};
 use soprano_ui::{
@@ -27,6 +30,16 @@ use crate::widgets::text_size;
 const ROW_HEIGHT: f32 = 28.0;
 /// Rows the list shows before it scrolls, so the composer keeps its place.
 const VISIBLE_ROWS: f32 = 5.5;
+/// Delay before a single click on a row body toggles its inline steps, so the row does not shift
+/// upward (the card grows up from the composer) before the second click of a double-click lands.
+const SINGLE_CLICK_DELAY: Duration = Duration::from_millis(220);
+
+/// What the Subagents section tells the chat that hosts it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubagentsPanelEvent {
+    /// The person double-clicked a subagent row to enter its conversation.
+    Open(String),
+}
 
 pub struct SubagentsPanel {
     subagents: Vec<SubagentSnapshot>,
@@ -34,13 +47,23 @@ pub struct SubagentsPanel {
     folded: Option<bool>,
     /// Rows showing their steps, by subagent id.
     expanded: HashSet<String>,
+    /// A pending single-click row toggle waiting out the double-click window.
+    pending_toggle: Option<(String, Task<()>)>,
     /// Redraws once a second while a Working pill counts.
     clock: Option<Task<()>>,
 }
 
+impl EventEmitter<SubagentsPanelEvent> for SubagentsPanel {}
+
 impl SubagentsPanel {
     pub fn new() -> Self {
-        Self { subagents: Vec::new(), folded: None, expanded: HashSet::new(), clock: None }
+        Self {
+            subagents: Vec::new(),
+            folded: None,
+            expanded: HashSet::new(),
+            pending_toggle: None,
+            clock: None,
+        }
     }
 
     /// Shows `subagents`, keeping the fold and the open rows of the ones still listed. A new
@@ -57,6 +80,9 @@ impl SubagentsPanel {
         }
         let listed: HashSet<&str> = self.subagents.iter().map(|s| s.id.as_str()).collect();
         self.expanded.retain(|id| listed.contains(id.as_str()));
+        if self.pending_toggle.as_ref().is_some_and(|(id, _)| !listed.contains(id.as_str())) {
+            self.pending_toggle = None;
+        }
         self.update_clock(running, cx);
         cx.notify();
     }
@@ -78,8 +104,13 @@ impl SubagentsPanel {
         self.expanded.contains(id)
     }
 
+    pub fn subagent(&self, id: &str) -> Option<&SubagentSnapshot> {
+        self.subagents.iter().find(|s| s.id == id)
+    }
+
     /// Stops the clock (the tab is closing).
     pub fn close(&mut self) {
+        self.pending_toggle = None;
         self.clock = None;
     }
 
@@ -88,15 +119,45 @@ impl SubagentsPanel {
     }
 
     fn toggle_fold(&mut self, cx: &mut Context<Self>) {
+        self.pending_toggle = None;
         self.folded = Some(!self.is_folded());
         cx.notify();
     }
 
     fn toggle_row(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.pending_toggle.as_ref().is_some_and(|(pending, _)| pending == id) {
+            self.pending_toggle = None;
+        }
         if !self.expanded.remove(id) {
             self.expanded.insert(id.to_owned());
         }
         cx.notify();
+    }
+
+    fn schedule_toggle_row(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some((prev_id, _)) = self.pending_toggle.take()
+            && prev_id != id
+        {
+            self.toggle_row(&prev_id, cx);
+        }
+        let target = id.to_owned();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SINGLE_CLICK_DELAY).await;
+            let _ = this.update(cx, |panel, cx| {
+                if panel.pending_toggle.as_ref().is_some_and(|(pending, _)| pending == &target) {
+                    panel.pending_toggle = None;
+                    panel.toggle_row(&target, cx);
+                }
+            });
+        });
+        self.pending_toggle = Some((id.to_owned(), task));
+    }
+
+    fn open_row(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.pending_toggle.as_ref().is_some_and(|(pending, _)| pending == id) {
+            self.pending_toggle = None;
+        }
+        cx.emit(SubagentsPanelEvent::Open(id.to_owned()));
     }
 
     fn update_clock(&mut self, running: bool, cx: &mut Context<Self>) {
@@ -126,6 +187,8 @@ impl SubagentsPanel {
         let zoom = t.chat_zoom_factor();
         let expanded = self.is_expanded(&subagent.id);
         let id = subagent.id.clone();
+        let chevron_id = id.clone();
+        let steps_open_id = id.clone();
         let selector = format!("subagent-row-{id}");
         let steps_selector = format!("subagent-steps-{id}");
         let has_more = !subagent.steps.is_empty() || subagent.task.is_some() || !subagent.steps_recorded;
@@ -145,7 +208,14 @@ impl SubagentsPanel {
             .overflow_hidden()
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_row(&id, cx)))
+            .tooltip(soprano_ui::tooltip("Double-click to open"))
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                if event.click_count() >= 2 {
+                    this.open_row(&id, cx);
+                } else {
+                    this.schedule_toggle_row(&id, cx);
+                }
+            }))
             .child(StatusPill::new(Some(StatusPillSpec::for_subagent(subagent.state, started_at))))
             .child(
                 div()
@@ -180,13 +250,29 @@ impl SubagentsPanel {
             }))
             .when(has_more, |row| {
                 row.child(
-                    icon(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
-                        .size(11.0 * zoom)
-                        .color(t.dim),
+                    div()
+                        .id(gpui::ElementId::Name(format!("chat-subagent-toggle-{chevron_id}").into()))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(t.cz(18.0))
+                        .h(t.cz(18.0))
+                        .rounded(t.cz(4.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_row(&chevron_id, cx);
+                        }))
+                        .child(
+                            icon(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
+                                .size(11.0 * zoom)
+                                .color(t.dim),
+                        ),
                 )
             });
         let steps = (expanded && has_more).then(|| {
             div()
+                .id(gpui::ElementId::Name(format!("chat-subagent-steps-{steps_open_id}").into()))
                 .debug_selector(move || steps_selector.clone())
                 .flex()
                 .flex_col()
@@ -194,6 +280,11 @@ impl SubagentsPanel {
                 .pl(t.cz(24.0))
                 .pr(t.cz(8.0))
                 .pb(t.cz(6.0))
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    if event.click_count() >= 2 {
+                        this.open_row(&steps_open_id, cx);
+                    }
+                }))
                 .when_some(subagent.task.clone(), |steps, task| {
                     steps.child(
                         div()

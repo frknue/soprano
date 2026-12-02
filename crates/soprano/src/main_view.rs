@@ -676,6 +676,16 @@ impl MainView {
                     chat.update(cx, |chat, cx| chat.open_find(window, cx));
                 }
             }
+            Command::OpenSubagent { pane_id, tab_id, subagent_id, reveal } => {
+                self.run(Command::LeavePage, window, cx);
+                self.workspace.update(cx, |ws| ws.focus_tab(&pane_id, &tab_id, reveal));
+                let target = TerminalTarget::new(&pane_id, &tab_id);
+                if let Some(chat) = self.content.read(cx).chat_for(&target) {
+                    chat.update(cx, |chat, cx| {
+                        chat.open_subagent(&subagent_id, window, cx);
+                    });
+                }
+            }
             Command::ShowNotice { title, message } => {
                 self.present_dialog(DialogContent::alert(title, message), |_, _, _| {}, window, cx)
             }

@@ -42,5 +42,5 @@ pub use rows::{
     TimelineExpansion, TimelineRow, TimelineRowContent, find_matching_rows, fold_label, timeline_rows,
 };
 pub use source::{SessionSource, SharedSession, TimelineSource, TranscriptSource};
-pub use subagents::SubagentsPanel;
+pub use subagents::{SubagentsPanel, SubagentsPanelEvent};
 pub use timeline_view::{TimelineEvent, TimelineView};

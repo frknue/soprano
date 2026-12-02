@@ -582,6 +582,7 @@ fn an_antigravity_delegation_shows_from_its_parents_call_with_its_recorded_resul
     assert_eq!(researcher.state, SubagentState::Done);
     assert_eq!(researcher.activity.as_ref().and_then(|a| a.detail.as_deref()), Some("Found three sources."));
     assert!(!researcher.steps_recorded);
+    assert!(!researcher.has_transcript);
     assert!(researcher.steps.is_empty());
 
     let reviewer = by_id(&subagents, "call-2");
@@ -604,4 +605,63 @@ fn subagents_of_clis_that_keep_their_transcripts_report_their_steps_as_recorded(
 
     let subagents = wait_for(&monitor, |s| !s.is_empty());
     assert!(by_id(&subagents, "a1").steps_recorded);
+    assert!(by_id(&subagents, "a1").has_transcript);
+}
+
+#[test]
+fn pinning_a_finished_subagent_loads_its_full_timeline_even_after_recent_window() {
+    let home = tempfile::tempdir().expect("temp dir");
+    let claude = Claude::new(home.path(), "session-old");
+    let path = claude.subagent(
+        "old",
+        r#"{"agentType":"Explore","description":"Audit layout","finished":true}"#,
+        &[
+            &claude_prompt("old", "Audit the layout crate.", "2026-12-01T08:00:00.000Z"),
+            r#"{"parentUuid":"old-u1","isSidechain":true,"agentId":"old","type":"assistant","uuid":"old-a1","timestamp":"2026-12-01T08:00:05.000Z","message":{"role":"assistant","content":[{"type":"text","text":"Layout looks clean."}]}}"#,
+        ],
+    );
+    let old_mtime = SystemTime::now() - Duration::from_secs(3600);
+    set_modified(&path, old_mtime);
+
+    let monitor = monitor(home.path());
+    track(&monitor, AgentTranscriptFormat::ClaudeCode, "session-old", None);
+
+    let subagents = wait_for(&monitor, |s| !s.is_empty());
+    let old = by_id(&subagents, "old");
+    assert_eq!(old.state, SubagentState::Done);
+    assert!(old.has_transcript);
+    assert!(monitor.timeline(PARENT, "old").is_none(), "old finished subagent is not followed by default");
+
+    monitor.pin(PARENT, Some("old"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let timeline = loop {
+        if let Some(timeline) = monitor.timeline(PARENT, "old") {
+            break timeline;
+        }
+        assert!(Instant::now() <= deadline, "pinned subagent timeline never loaded");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        timeline.items.iter().any(
+            |item| matches!(&item.kind, TimelineItemKind::Prompt(text) if text == "Audit the layout crate.")
+        ),
+        "expected prompt in timeline: {timeline:#?}"
+    );
+    assert!(
+        timeline
+            .items
+            .iter()
+            .any(|item| matches!(&item.kind, TimelineItemKind::Reply(text) if text == "Layout looks clean.")),
+        "expected reply in timeline: {timeline:#?}"
+    );
+
+    monitor.pin(PARENT, None);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if monitor.timeline(PARENT, "old").is_none() {
+            break;
+        }
+        assert!(Instant::now() <= deadline, "unpinned old subagent stayed followed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

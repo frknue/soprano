@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::time::SystemTime;
 
 use gpui::{Context, Subscription, Task};
-use soprano_agents::{AgentTranscriptSource, SubagentMonitor, SubagentSnapshot};
+use soprano_agents::{AgentTimeline, AgentTranscriptSource, SubagentMonitor, SubagentSnapshot};
 use soprano_model::Workspace;
 
 use crate::workspace::WorkspaceHandle;
@@ -75,5 +75,19 @@ impl SubagentFeed {
                 (!subagents.is_empty()).then(|| (tab_id.clone(), subagents))
             })
             .collect()
+    }
+
+    /// Keeps one subagent of `tab_id` followed while a chat view inspects its full transcript,
+    /// even if it finished longer than [`SubagentMonitor::RECENT`] ago. Pass `None` to unpin.
+    pub fn pin(&self, tab_id: &str, id: Option<&str>) {
+        self.monitor.pin(tab_id, id);
+    }
+
+    /// The followed full transcript of `tab_id`'s subagent `id`, when loaded.
+    pub fn timeline(&self, tab_id: &str, id: &str) -> Option<AgentTimeline> {
+        if !self.sources.contains_key(tab_id) {
+            return None;
+        }
+        self.monitor.timeline(tab_id, id)
     }
 }

@@ -372,8 +372,23 @@ impl ContentHost {
         for (target, content) in &self.contents {
             if let PaneContent::Chat(view) = content {
                 let subagents = feed.read(cx).subagents(&target.tab_id, now);
-                view.update(cx, |view, cx| view.set_subagents(subagents, cx));
+                let open_id = view.read(cx).open_subagent_id().map(str::to_owned);
+                let timeline = open_id.as_deref().and_then(|id| feed.read(cx).timeline(&target.tab_id, id));
+                view.update(cx, |view, cx| {
+                    view.set_subagents(subagents, cx);
+                    if let Some(id) = open_id.as_deref() {
+                        view.set_subagent_timeline(id, timeline, cx);
+                    }
+                });
             }
+        }
+    }
+
+    /// The Chat UI view hosted for `target`, when the tab runs in Chat UI.
+    pub fn chat_for(&self, target: &TerminalTarget) -> Option<Entity<ChatView>> {
+        match self.contents.get(target)? {
+            PaneContent::Chat(view) => Some(view.clone()),
+            _ => None,
         }
     }
 
@@ -706,7 +721,12 @@ impl ContentHost {
         self.subscriptions.remove(target);
         match self.contents.remove(target) {
             Some(PaneContent::Terminal(view)) => view.update(cx, |view, cx| view.destroy(cx)),
-            Some(PaneContent::Chat(view)) => view.update(cx, |view, cx| view.close(cx)),
+            Some(PaneContent::Chat(view)) => {
+                if let Some((feed, _)) = &self.subagents {
+                    feed.read(cx).pin(&target.tab_id, None);
+                }
+                view.update(cx, |view, cx| view.close(cx));
+            }
             _ => {}
         }
         if self.copy_mode_target.as_ref() == Some(target) {
@@ -1024,6 +1044,17 @@ impl ContentHost {
             }
             ChatViewEvent::FocusRequested => self.workspace.update(cx, |ws| ws.focus_tab(pane, tab, false)),
             ChatViewEvent::RestartRequested => self.workspace.update(cx, |ws| ws.restart_agent(target)),
+            ChatViewEvent::SubagentOpened(id) => {
+                if let Some((feed, _)) = &self.subagents {
+                    feed.read(cx).pin(tab, id.as_deref());
+                    if let Some(id) = id.as_deref()
+                        && let Some(timeline) = feed.read(cx).timeline(tab, id)
+                        && let Some(PaneContent::Chat(view)) = self.contents.get(target).cloned()
+                    {
+                        view.update(cx, |view, cx| view.set_subagent_timeline(id, Some(timeline), cx));
+                    }
+                }
+            }
         }
     }
 

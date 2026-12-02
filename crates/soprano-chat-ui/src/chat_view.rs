@@ -15,26 +15,26 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     App, Bounds, ClickEvent, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Render, Styled, Subscription, Task,
-    Window, canvas, div, prelude::*,
+    FontWeight, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Render, Styled, Subscription,
+    Task, Window, canvas, div, prelude::*,
 };
 use gpui_component::input::{self as component_input, Input, InputEvent, InputState};
-use soprano_agents::SubagentSnapshot;
+use soprano_agents::{AgentTimeline, ChatThread, SubagentSnapshot};
 use soprano_chat::{AgentChatEvent, AgentChatSession, ChatPhase};
 use soprano_ui::button::{IconButton, IconButtonSize};
 use soprano_ui::fonts::UI_FONT_FAMILY;
-use soprano_ui::{ActiveSopranoTheme, IconName, SopranoTheme, icon};
+use soprano_ui::{ActiveSopranoTheme, IconName, SopranoTheme, StatusPill, StatusPillSpec, icon};
 
 use crate::composer::{ComposerEvent, ComposerView};
 use crate::keys;
-use crate::source::{SessionSource, SharedSession};
-use crate::subagents::SubagentsPanel;
+use crate::source::{SessionSource, SharedSession, TranscriptSource};
+use crate::subagents::{SubagentsPanel, SubagentsPanelEvent};
 use crate::timeline_view::{CHAT_MAX_WIDTH, TimelineView, gutter};
 use crate::widgets::text_size;
 
@@ -51,6 +51,19 @@ pub enum ChatViewEvent {
     FocusRequested,
     /// Restart the agent through the tab, so its status starts over too.
     RestartRequested,
+    /// The person entered (`Some(id)`) or left (`None`) a subagent's conversation.
+    SubagentOpened(Option<String>),
+}
+
+/// State while the chat shows one of its subagents' transcripts instead of the parent conversation.
+struct OpenSubagent {
+    snapshot: SubagentSnapshot,
+    source: Rc<TranscriptSource>,
+    timeline: Entity<TimelineView>,
+    /// The last transcript applied to `source`, so unrelated refreshes skip re-layout.
+    last_timeline: Option<AgentTimeline>,
+    /// Redraws the header's Working pill every second while the subagent runs.
+    clock: Option<Task<()>>,
 }
 
 pub struct ChatView {
@@ -65,6 +78,7 @@ pub struct ChatView {
     render_scheduled: Option<Task<()>>,
     bounds: Rc<Cell<Bounds<Pixels>>>,
     subagents: Entity<SubagentsPanel>,
+    open_subagent: Option<OpenSubagent>,
     _pump: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -73,7 +87,11 @@ impl EventEmitter<ChatViewEvent> for ChatView {}
 
 impl Focusable for ChatView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.composer.focus_handle(cx)
+        if let Some(open) = &self.open_subagent {
+            open.timeline.focus_handle(cx)
+        } else {
+            self.composer.focus_handle(cx)
+        }
     }
 }
 
@@ -111,6 +129,7 @@ impl ChatView {
         let source = Rc::new(SessionSource(session.clone()));
         let timeline = cx.new(|cx| TimelineView::new(source, agent_name.clone(), window, cx));
         let composer = cx.new(|cx| ComposerView::new(session.clone(), agent_name, window, cx));
+        let subagents = cx.new(|_| SubagentsPanel::new());
         let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in chat…"));
         let pump = cx.spawn_in(window, async move |this, cx| {
             while woken.next().await.is_some() {
@@ -133,16 +152,25 @@ impl ChatView {
                 ComposerEvent::FocusChanged(false) => {}
             }),
             cx.subscribe_in(
+                &subagents,
+                window,
+                |this, _, event: &SubagentsPanelEvent, window, cx| match event {
+                    SubagentsPanelEvent::Open(id) => {
+                        this.open_subagent(id, window, cx);
+                    }
+                },
+            ),
+            cx.subscribe_in(
                 &find_input,
                 window,
                 |this, input, event: &InputEvent, _window, cx| match event {
                     InputEvent::Change => {
                         let query = input.read(cx).value().to_string();
-                        this.timeline.update(cx, |timeline, cx| timeline.set_find_query(&query, cx));
+                        this.active_timeline().update(cx, |timeline, cx| timeline.set_find_query(&query, cx));
                         cx.notify();
                     }
                     InputEvent::PressEnter { secondary, shift } => {
-                        this.timeline
+                        this.active_timeline()
                             .update(cx, |timeline, cx| timeline.find_step(!*shift && !*secondary, cx));
                         cx.notify();
                     }
@@ -161,7 +189,8 @@ impl ChatView {
             reported,
             render_scheduled: None,
             bounds: Rc::new(Cell::new(Bounds::default())),
-            subagents: cx.new(|_| SubagentsPanel::new()),
+            subagents,
+            open_subagent: None,
             _pump: pump,
             _subscriptions: subscriptions,
         }
@@ -185,14 +214,137 @@ impl ChatView {
         &self.subagents
     }
 
+    /// The id of the subagent currently entered, if any.
+    pub fn open_subagent_id(&self) -> Option<&str> {
+        self.open_subagent.as_ref().map(|open| open.snapshot.id.as_str())
+    }
+
+    /// The timeline shown while viewing an entered subagent.
+    pub fn open_subagent_timeline(&self) -> Option<&Entity<TimelineView>> {
+        self.open_subagent.as_ref().map(|open| &open.timeline)
+    }
+
+    fn active_timeline(&self) -> &Entity<TimelineView> {
+        self.open_subagent.as_ref().map_or(&self.timeline, |open| &open.timeline)
+    }
+
     /// The tab agent's subagents, shown above the composer (hidden while there are none). The
-    /// panel redraws itself; the chat only lays out again when the section appears or goes.
+    /// panel redraws itself; the chat only lays out again when the section appears or goes or
+    /// when the currently entered subagent's snapshot changes.
     pub fn set_subagents(&mut self, subagents: Vec<SubagentSnapshot>, cx: &mut Context<Self>) {
         let was_empty = self.subagents.read(cx).is_empty();
         self.subagents.update(cx, |panel, cx| panel.set_subagents(subagents, cx));
-        if self.subagents.read(cx).is_empty() != was_empty {
+        let mut notify = self.subagents.read(cx).is_empty() != was_empty;
+        if let Some(open_id) = self.open_subagent.as_ref().map(|open| open.snapshot.id.clone())
+            && let Some(updated) = self.subagents.read(cx).subagent(&open_id).cloned()
+        {
+            let changed = self.open_subagent.as_ref().is_some_and(|open| open.snapshot != updated);
+            if changed {
+                let running = updated.state.is_running();
+                let name = updated.name.clone();
+                if let Some(open) = &mut self.open_subagent {
+                    let was_running = open.snapshot.state.is_running();
+                    open.snapshot = updated;
+                    if open.timeline.read(cx).agent_name() != name {
+                        open.timeline.update(cx, |timeline, cx| timeline.set_agent_name(name, cx));
+                    }
+                    if running && !was_running {
+                        open.clock = Some(spawn_subagent_clock(cx));
+                    } else if !running {
+                        open.clock = None;
+                    }
+                }
+                self.sync_open_subagent_timeline(cx);
+                notify = true;
+            }
+        }
+        if notify {
             cx.notify();
         }
+    }
+
+    /// Enters subagent `id`, showing its own transcript timeline with a header bar to return to
+    /// the parent conversation. Returns `false` if `id` is not among the tab's subagents.
+    pub fn open_subagent(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(snapshot) = self.subagents.read(cx).subagent(id).cloned() else {
+            return false;
+        };
+        if self.open_subagent.as_ref().is_some_and(|open| open.snapshot.id == id) {
+            let handle = self.active_timeline().focus_handle(cx);
+            window.focus(&handle, cx);
+            cx.emit(ChatViewEvent::FocusRequested);
+            return true;
+        }
+        self.clear_find_state(cx);
+        if let Some(prev) = self.open_subagent.take() {
+            prev.timeline.update(cx, |timeline, _| timeline.close());
+        }
+        let source = TranscriptSource::new();
+        source.set(ChatThread::default(), subagent_empty_text(&snapshot, false));
+        let timeline = cx.new(|cx| TimelineView::new(source.clone(), snapshot.name.clone(), window, cx));
+        let clock = snapshot.state.is_running().then(|| spawn_subagent_clock(cx));
+        let handle = timeline.focus_handle(cx);
+        self.open_subagent = Some(OpenSubagent { snapshot, source, timeline, last_timeline: None, clock });
+        window.focus(&handle, cx);
+        cx.emit(ChatViewEvent::FocusRequested);
+        cx.emit(ChatViewEvent::SubagentOpened(Some(id.to_owned())));
+        cx.notify();
+        true
+    }
+
+    /// Leaves the entered subagent view and returns to the parent conversation.
+    pub fn close_subagent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.open_subagent.take() else {
+            return;
+        };
+        if self.find_open {
+            self.find_open = false;
+            open.timeline.update(cx, |timeline, cx| timeline.clear_find(cx));
+        }
+        open.timeline.update(cx, |timeline, _| timeline.close());
+        self.focus_composer(window, cx);
+        cx.emit(ChatViewEvent::SubagentOpened(None));
+        cx.notify();
+    }
+
+    /// Supplies the full followed transcript for an entered subagent.
+    pub fn set_subagent_timeline(
+        &mut self,
+        id: &str,
+        timeline: Option<AgentTimeline>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = &mut self.open_subagent else {
+            return;
+        };
+        if open.snapshot.id != id || open.last_timeline == timeline {
+            return;
+        }
+        open.last_timeline = timeline;
+        self.sync_open_subagent_timeline(cx);
+    }
+
+    fn sync_open_subagent_timeline(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = &self.open_subagent else {
+            return;
+        };
+        let running = open.snapshot.state.is_running();
+        let empty = subagent_empty_text(&open.snapshot, open.last_timeline.is_some());
+        let thread = open
+            .last_timeline
+            .as_ref()
+            .map(|timeline| ChatThread::from_transcript(timeline, running))
+            .unwrap_or_default();
+        open.source.set(thread, empty);
+        open.timeline.update(cx, |timeline, cx| timeline.reload(false, cx));
+    }
+
+    fn clear_find_state(&mut self, cx: &mut Context<Self>) {
+        if !self.find_open {
+            return;
+        }
+        self.find_open = false;
+        self.active_timeline().update(cx, |timeline, cx| timeline.clear_find(cx));
     }
 
     /// Starts the agent on `resuming` (the tab's conversation), else a new conversation.
@@ -245,6 +397,9 @@ impl ChatView {
 
     /// Ends the agent when the tab goes away.
     pub fn close(&mut self, cx: &mut Context<Self>) {
+        if let Some(open) = self.open_subagent.take() {
+            open.timeline.update(cx, |timeline, _| timeline.close());
+        }
         self.timeline.update(cx, |timeline, _| timeline.close());
         self.subagents.update(cx, |panel, _| panel.close());
         self.composer.update(cx, |composer, cx| composer.close(cx));
@@ -290,6 +445,9 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.open_subagent.is_some() {
+            return;
+        }
         self.composer.update(cx, |composer, cx| {
             composer.attach_files(paths, cx);
             composer.focus_editor(window, cx);
@@ -302,20 +460,26 @@ impl ChatView {
         self.find_open = true;
         let query = self.find_input.read(cx).value().to_string();
         if !query.is_empty() {
-            self.timeline.update(cx, |timeline, cx| timeline.set_find_query(&query, cx));
+            self.active_timeline().update(cx, |timeline, cx| timeline.set_find_query(&query, cx));
         }
         self.find_input.update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
     }
 
-    /// Closes the Find-in-Chat bar, clears match highlights, and returns focus to the composer.
+    /// Closes the Find-in-Chat bar, clears match highlights, and returns focus to the active
+    /// view (the subagent timeline or the composer).
     pub fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.find_open {
             return;
         }
         self.find_open = false;
-        self.timeline.update(cx, |timeline, cx| timeline.clear_find(cx));
-        self.focus_composer(window, cx);
+        self.active_timeline().update(cx, |timeline, cx| timeline.clear_find(cx));
+        if let Some(open) = &self.open_subagent {
+            let handle = open.timeline.focus_handle(cx);
+            window.focus(&handle, cx);
+        } else {
+            self.focus_composer(window, cx);
+        }
         cx.notify();
     }
 
@@ -324,12 +488,12 @@ impl ChatView {
     }
 
     pub fn find_next(&mut self, cx: &mut Context<Self>) {
-        self.timeline.update(cx, |timeline, cx| timeline.find_step(true, cx));
+        self.active_timeline().update(cx, |timeline, cx| timeline.find_step(true, cx));
         cx.notify();
     }
 
     pub fn find_prev(&mut self, cx: &mut Context<Self>) {
-        self.timeline.update(cx, |timeline, cx| timeline.find_step(false, cx));
+        self.active_timeline().update(cx, |timeline, cx| timeline.find_step(false, cx));
         cx.notify();
     }
 
@@ -392,6 +556,13 @@ impl ChatView {
             cx.stop_propagation();
             return;
         }
+        if self.open_subagent.is_some() {
+            if keystroke.key == "escape" && !keystroke.modifiers.modified() {
+                self.close_subagent(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
         if !self.timeline.focus_handle(cx).contains_focused(window, cx) {
             return;
         }
@@ -418,7 +589,7 @@ impl ChatView {
     }
 
     fn render_find_bar(&self, t: &SopranoTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let (current, total) = self.timeline.read(cx).find_summary();
+        let (current, total) = self.active_timeline().read(cx).find_summary();
         let has_query = !self.find_input.read(cx).value().trim().is_empty();
         let count_text = if !has_query {
             String::new()
@@ -493,6 +664,136 @@ impl ChatView {
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_find(window, cx))),
             )
     }
+
+    fn render_subagent_header(
+        &self,
+        snapshot: &SubagentSnapshot,
+        t: &SopranoTheme,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let zoom = t.chat_zoom_factor();
+        let hover = t.hover;
+        let started_at = snapshot.started_at.map(SystemTime::from);
+        let tip = snapshot.task.clone().unwrap_or_else(|| snapshot.name.clone());
+        div()
+            .id("chat-subagent-header")
+            .debug_selector(|| "chat-subagent-header".into())
+            .flex_none()
+            .w_full()
+            .h(t.cz(40.0))
+            .px(t.cz(12.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(t.cz(8.0))
+            .border_b_1()
+            .border_color(t.border)
+            .bg(t.background)
+            .child(
+                div()
+                    .id("chat-subagent-back")
+                    .debug_selector(|| "chat-subagent-back".into())
+                    .flex_none()
+                    .h(t.cz(26.0))
+                    .px(t.cz(8.0))
+                    .rounded(t.cz(6.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.cz(5.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .tooltip(soprano_ui::tooltip("Back to conversation (Esc)"))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.close_subagent(window, cx);
+                    }))
+                    .child(icon(IconName::ArrowLeft).size(13.0 * zoom).color(t.muted))
+                    .child(
+                        div()
+                            .font_family(UI_FONT_FAMILY)
+                            .text_size(t.cz(text_size::ROW))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.foreground)
+                            .child("Back"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(UI_FONT_FAMILY)
+                    .text_size(t.cz(text_size::ROW))
+                    .text_color(t.dim)
+                    .child("/"),
+            )
+            .child(
+                div()
+                    .id("chat-subagent-title")
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(t.cz(6.0))
+                    .tooltip(soprano_ui::tooltip(tip))
+                    .child(icon(IconName::SUBAGENT).size(13.0 * zoom).color(t.muted))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(UI_FONT_FAMILY)
+                            .text_size(t.cz(text_size::ROW))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.foreground)
+                            .child(snapshot.name.clone()),
+                    )
+                    .when_some(snapshot.agent_type.clone(), |title, agent_type| {
+                        title.child(
+                            div()
+                                .flex_none()
+                                .max_w(t.cz(140.0))
+                                .truncate()
+                                .font_family(UI_FONT_FAMILY)
+                                .text_size(t.cz(text_size::SMALL))
+                                .text_color(t.muted)
+                                .child(agent_type),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .child(StatusPill::new(Some(StatusPillSpec::for_subagent(snapshot.state, started_at)))),
+            )
+    }
+}
+
+fn spawn_subagent_clock(cx: &mut Context<ChatView>) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        loop {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            if this.update(cx, |_, cx| cx.notify()).is_err() {
+                break;
+            }
+        }
+    })
+}
+
+fn subagent_empty_text(snapshot: &SubagentSnapshot, loaded: bool) -> String {
+    if !snapshot.steps_recorded {
+        "Its own transcript isn't recorded; only its call and result in the parent conversation.".into()
+    } else if !snapshot.has_transcript {
+        "This subagent's transcript isn't available on disk.".into()
+    } else if loaded {
+        if snapshot.state.is_running() {
+            "Waiting for activity…".into()
+        } else {
+            "No messages in this subagent's transcript.".into()
+        }
+    } else if snapshot.state.is_running() {
+        "Waiting for activity…".into()
+    } else {
+        "Loading transcript…".into()
+    }
 }
 
 impl Render for ChatView {
@@ -503,8 +804,12 @@ impl Render for ChatView {
         let gutter = gutter(width);
         let composer_width = (width - gutter * 2.0).clamp(0.0, CHAT_MAX_WIDTH);
         self.composer.update(cx, |composer, _| composer.set_width(composer_width));
-        self.timeline.update(cx, |timeline, cx| timeline.set_bottom_inset(t.cz(16.0), cx));
+        self.active_timeline().update(cx, |timeline, cx| timeline.set_bottom_inset(t.cz(16.0), cx));
         let bounds = self.bounds.clone();
+        let open_header =
+            self.open_subagent.as_ref().map(|open| self.render_subagent_header(&open.snapshot, &t, cx));
+        let active_timeline = self.active_timeline().clone();
+        let viewing_subagent = self.open_subagent.is_some();
         div()
             .id("agent-chat")
             .key_context("AgentChat")
@@ -524,6 +829,7 @@ impl Render for ChatView {
             .overflow_hidden()
             .bg(t.background)
             .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full())
+            .children(open_header)
             .child(
                 div()
                     .relative()
@@ -531,41 +837,43 @@ impl Render for ChatView {
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .child(self.timeline.clone())
+                    .child(active_timeline)
                     .when(self.find_open, |view| view.child(self.render_find_bar(&t, cx))),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .w_full()
-                    .pt(t.cz(8.0))
-                    .pb(t.cz(gutter))
-                    .px(t.cz(gutter))
-                    .bg(t.background)
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(t.cz(8.0))
-                    .when(!self.subagents.read(cx).is_empty(), |area| {
-                        area.child(
+            .when(!viewing_subagent, |view| {
+                view.child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .pt(t.cz(8.0))
+                        .pb(t.cz(gutter))
+                        .px(t.cz(gutter))
+                        .bg(t.background)
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(t.cz(8.0))
+                        .when(!self.subagents.read(cx).is_empty(), |area| {
+                            area.child(
+                                div()
+                                    .id("agent-chat-subagents")
+                                    .w(t.cz(composer_width))
+                                    .block_mouse_except_scroll()
+                                    .child(self.subagents.clone()),
+                            )
+                        })
+                        .child(
                             div()
-                                .id("agent-chat-subagents")
+                                .id("agent-chat-composer")
                                 .w(t.cz(composer_width))
                                 .block_mouse_except_scroll()
-                                .child(self.subagents.clone()),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("agent-chat-composer")
-                            .w(t.cz(composer_width))
-                            .block_mouse_except_scroll()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|_, _, _, cx| cx.emit(ChatViewEvent::FocusRequested)),
-                            )
-                            .child(self.composer.clone()),
-                    ),
-            )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|_, _, _, cx| cx.emit(ChatViewEvent::FocusRequested)),
+                                )
+                                .child(self.composer.clone()),
+                        ),
+                )
+            })
     }
 }

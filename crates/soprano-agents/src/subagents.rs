@@ -52,6 +52,8 @@ pub struct SubagentSnapshot {
     /// Whether its CLI keeps the subagent's own steps at all. Antigravity records only the
     /// delegation and its result in the parent, so its subagents never have steps.
     pub steps_recorded: bool,
+    /// Whether this subagent's own transcript is available to open and read.
+    pub has_transcript: bool,
 }
 
 type ChangeCallback = Arc<dyn Fn() + Send + Sync>;
@@ -82,6 +84,9 @@ struct State {
     found: HashMap<String, Vec<Discovered>>,
     /// How subagents whose transcripts are no longer followed ended, by [`follow_key`].
     settled: HashMap<String, Summary>,
+    /// Subagents currently open for inspection (parent id → subagent id): their transcripts stay
+    /// followed even after [`SubagentMonitor::RECENT`].
+    pinned: HashMap<String, String>,
 }
 
 /// What a subagent's transcript says, for its snapshot.
@@ -93,6 +98,7 @@ struct Summary {
 
 enum Command {
     Discover,
+    SyncFollow,
     Stop,
 }
 
@@ -152,11 +158,37 @@ impl SubagentMonitor {
             if state.parents == parents {
                 return;
             }
-            let State { parents: current, found, .. } = &mut *state;
+            let State { parents: current, found, pinned, .. } = &mut *state;
             found.retain(|key, _| parents.get(key).is_some_and(|source| current.get(key) == Some(source)));
+            pinned.retain(|key, _| parents.get(key).is_some_and(|source| current.get(key) == Some(source)));
             *current = parents;
         }
         let _ = self.commands.send(Command::Discover);
+    }
+
+    /// Keeps one subagent of `parent` followed while the UI inspects its full transcript, even
+    /// if it finished longer than [`RECENT`](Self::RECENT) ago. Pass `None` to stop pinning.
+    pub fn pin(&self, parent: &str, id: Option<&str>) {
+        {
+            let mut state = lock(&self.shared.state);
+            if state.pinned.get(parent).map(String::as_str) == id {
+                return;
+            }
+            match id {
+                Some(id) => {
+                    state.pinned.insert(parent.to_owned(), id.to_owned());
+                }
+                None => {
+                    state.pinned.remove(parent);
+                }
+            }
+        }
+        let _ = self.commands.send(Command::SyncFollow);
+    }
+
+    /// The followed transcript timeline of `parent`'s subagent `id`, when available.
+    pub fn timeline(&self, parent: &str, id: &str) -> Option<AgentTimeline> {
+        self.shared.store.timeline(&follow_key(parent, id))
     }
 
     /// The subagents of `parent` as of the last discovery: running ones first, then the rest,
@@ -186,6 +218,7 @@ impl SubagentMonitor {
                     activity: summary.activity.or_else(|| outcome_activity(subagent)),
                     steps: summary.steps,
                     steps_recorded,
+                    has_transcript: subagent.source.is_some(),
                 }
             })
             .collect();
@@ -324,26 +357,29 @@ struct Worker {
 impl Worker {
     fn run(mut self, receiver: Receiver<Command>) {
         loop {
-            match receiver.recv_timeout(self.poll) {
-                Ok(Command::Discover) | Err(RecvTimeoutError::Timeout) => {}
+            let mut needs_discover = match receiver.recv_timeout(self.poll) {
+                Ok(Command::Discover) | Err(RecvTimeoutError::Timeout) => true,
+                Ok(Command::SyncFollow) => false,
                 Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return,
-            }
-            // Requests queued meanwhile are covered by this discovery.
+            };
+            // Requests queued meanwhile are covered by this pass.
             loop {
                 match receiver.try_recv() {
-                    Ok(Command::Discover) => {}
+                    Ok(Command::Discover) => needs_discover = true,
+                    Ok(Command::SyncFollow) => {}
                     Ok(Command::Stop) | Err(TryRecvError::Disconnected) => return,
                     Err(TryRecvError::Empty) => break,
                 }
             }
-            if !self.discover() {
+            let keep_going = if needs_discover { self.discover() } else { self.sync_follow() };
+            if !keep_going {
                 return;
             }
         }
     }
 
-    /// Rediscovers every tracked parent's subagents, follows the running and recently finished
-    /// ones, and reports a visible change. False once the monitor is dropped.
+    /// Rediscovers every tracked parent's subagents, follows the running, recently finished, and
+    /// pinned ones, and reports a visible change. False once the monitor is dropped.
     fn discover(&mut self) -> bool {
         let parents = lock(&self.shared.state).parents.clone();
         self.discovery.retain(|key| parents.contains_key(key));
@@ -374,37 +410,57 @@ impl Worker {
                     changed = true;
                 }
             }
-            let follow: HashMap<String, AgentTranscriptSource> = state
-                .found
-                .iter()
-                .flat_map(|(parent, subagents)| {
-                    subagents.iter().filter(|subagent| follows(subagent, now)).filter_map(|subagent| {
-                        Some((follow_key(parent, &subagent.id), subagent.source.clone()?))
-                    })
-                })
-                .collect();
-            let states: HashMap<String, SubagentState> = state
-                .found
-                .iter()
-                .flat_map(|(parent, subagents)| {
-                    subagents.iter().map(move |subagent| (follow_key(parent, &subagent.id), subagent.state))
-                })
-                .collect();
-            // Keep how the subagents leaving the store ended, while their timelines are there.
-            for key in self.followed.keys().filter(|key| !follow.contains_key(*key)) {
-                let Some(&subagent_state) = states.get(key) else { continue };
-                if let Some(summary) = self
-                    .shared
-                    .store
-                    .with_timeline(key, |timeline| Summary::of(timeline, subagent_state, now))
-                {
-                    state.settled.insert(key.clone(), summary);
-                }
-            }
-            state.settled.retain(|key, _| states.contains_key(key) && !follow.contains_key(key));
+            let follow = self.reconcile_follow(&mut state, now);
             (changed, follow)
         };
 
+        self.apply_follow(follow, changed)
+    }
+
+    /// Updates which subagent transcripts the store follows after a pin change, without
+    /// re-running filesystem or SQLite discovery.
+    fn sync_follow(&mut self) -> bool {
+        let now = Utc::now();
+        let follow = {
+            let mut state = lock(&self.shared.state);
+            self.reconcile_follow(&mut state, now)
+        };
+        self.apply_follow(follow, false)
+    }
+
+    fn reconcile_follow(&self, state: &mut State, now: Date) -> HashMap<String, AgentTranscriptSource> {
+        let follow: HashMap<String, AgentTranscriptSource> = state
+            .found
+            .iter()
+            .flat_map(|(parent, subagents)| {
+                let pinned = state.pinned.get(parent).map(String::as_str);
+                subagents
+                    .iter()
+                    .filter(move |subagent| follows(subagent, now) || pinned == Some(subagent.id.as_str()))
+                    .filter_map(|subagent| Some((follow_key(parent, &subagent.id), subagent.source.clone()?)))
+            })
+            .collect();
+        let states: HashMap<String, SubagentState> = state
+            .found
+            .iter()
+            .flat_map(|(parent, subagents)| {
+                subagents.iter().map(move |subagent| (follow_key(parent, &subagent.id), subagent.state))
+            })
+            .collect();
+        // Keep how the subagents leaving the store ended, while their timelines are there.
+        for key in self.followed.keys().filter(|key| !follow.contains_key(*key)) {
+            let Some(&subagent_state) = states.get(key) else { continue };
+            if let Some(summary) =
+                self.shared.store.with_timeline(key, |timeline| Summary::of(timeline, subagent_state, now))
+            {
+                state.settled.insert(key.clone(), summary);
+            }
+        }
+        state.settled.retain(|key, _| states.contains_key(key) && !follow.contains_key(key));
+        follow
+    }
+
+    fn apply_follow(&mut self, follow: HashMap<String, AgentTranscriptSource>, changed: bool) -> bool {
         if follow != self.followed {
             self.shared.store.track(follow.clone());
             self.followed = follow;

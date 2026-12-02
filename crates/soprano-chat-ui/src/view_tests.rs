@@ -1292,7 +1292,28 @@ fn subagent(
         activity: Some(AgentTimelineActivity::new("Reading", ActivityTone::Working)),
         steps: steps.iter().map(|s| AgentTimelineActivity::new(*s, ActivityTone::Idle)).collect(),
         steps_recorded: true,
+        has_transcript: true,
     }
+}
+
+fn simulate_double_click(position: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext) {
+    use gpui::{MouseButton, MouseDownEvent, MouseUpEvent};
+    for click_count in 1..=2 {
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::none(),
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::none(),
+            click_count,
+        });
+    }
+    settle(cx);
 }
 
 impl Chat {
@@ -1340,6 +1361,7 @@ fn clicking_a_subagent_row_opens_its_steps_and_keeps_them_open_across_updates(cx
 
     let row = cx.debug_bounds("subagent-row-a").expect("row");
     cx.simulate_click(row.center(), Modifiers::none());
+    cx.executor().advance_clock(Duration::from_millis(250));
     settle(cx);
     assert!(cx.debug_bounds("subagent-steps-a").is_some(), "the click opens its steps");
 
@@ -1351,6 +1373,7 @@ fn clicking_a_subagent_row_opens_its_steps_and_keeps_them_open_across_updates(cx
 
     let row = cx.debug_bounds("subagent-row-a").expect("row");
     cx.simulate_click(row.center(), Modifiers::none());
+    cx.executor().advance_clock(Duration::from_millis(250));
     settle(cx);
     assert!(cx.debug_bounds("subagent-steps-a").is_none(), "a second click closes them");
 }
@@ -1366,4 +1389,99 @@ fn an_empty_subagent_list_hides_the_section(cx: &mut TestAppContext) {
     chat.set_subagents(Vec::new(), cx);
     assert!(cx.debug_bounds("chat-subagents").is_none());
     assert_eq!(chat.subagent_counts(cx), (0, 0));
+}
+
+#[gpui::test]
+fn double_clicking_a_subagent_row_enters_its_transcript_and_back_returns_to_parent(cx: &mut TestAppContext) {
+    use soprano_types::SubagentState;
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    chat.set_subagents(vec![subagent("a", SubagentState::Done, &["Read a.rs"])], cx);
+    // Finished subagents start folded; open the section first so the row is on screen.
+    let header = cx.debug_bounds("chat-subagents").expect("subagents section");
+    cx.simulate_click(point(header.left() + px(30.0), header.top() + px(15.0)), Modifiers::none());
+    settle(cx);
+
+    let row = cx.debug_bounds("subagent-row-a").expect("subagent row");
+    simulate_double_click(row.center(), cx);
+
+    assert_eq!(cx.update(|_, cx| chat.view.read(cx).open_subagent_id().map(str::to_owned)), Some("a".into()));
+    assert!(
+        chat.events.borrow().contains(&ChatViewEvent::SubagentOpened(Some("a".into()))),
+        "entering emits SubagentOpened(Some)"
+    );
+    assert!(cx.debug_bounds("chat-subagent-header").is_some(), "subagent header shows");
+    assert!(cx.debug_bounds("chat-subagents").is_none(), "parent subagents card hides while inside subagent");
+    assert!(cx.debug_bounds("chat-composer-card").is_none(), "parent composer hides while inside subagent");
+
+    let timeline = AgentTimeline::new(vec![
+        AgentTimelineItem::new("p1", None, TimelineItemKind::Prompt("Check the landing page".into())),
+        AgentTimelineItem::new("r1", None, TimelineItemKind::Reply("Fixed the spacing bug.".into())),
+    ]);
+    cx.update(|_, cx| chat.view.update(cx, |view, cx| view.set_subagent_timeline("a", Some(timeline), cx)));
+    settle(cx);
+
+    let has_reply = cx.update(|_, cx| {
+        let sub_timeline = chat.view.read(cx).open_subagent_timeline().expect("subagent timeline");
+        sub_timeline.read(cx).rows().iter().any(|row| {
+            matches!(&row.content, TimelineRowContent::Assistant(model) if model.text == "Fixed the spacing bug.")
+        })
+    });
+    assert!(has_reply, "subagent timeline renders the supplied transcript");
+
+    let back = cx.debug_bounds("chat-subagent-back").expect("back button");
+    cx.simulate_click(back.center(), Modifiers::none());
+    settle(cx);
+
+    assert_eq!(cx.update(|_, cx| chat.view.read(cx).open_subagent_id().map(str::to_owned)), None);
+    assert!(
+        chat.events.borrow().contains(&ChatViewEvent::SubagentOpened(None)),
+        "leaving emits SubagentOpened(None)"
+    );
+    assert!(cx.debug_bounds("chat-subagent-header").is_none(), "subagent header hides on return");
+    assert!(cx.debug_bounds("chat-subagents").is_some(), "parent subagents card returns");
+    assert!(
+        !cx.update(|_, cx| chat.view.read(cx).subagents().read(cx).is_expanded("a")),
+        "double-clicking did not leave the inline steps expanded"
+    );
+}
+
+#[gpui::test]
+fn escape_closes_find_before_leaving_an_entered_subagent(cx: &mut TestAppContext) {
+    use soprano_types::SubagentState;
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    chat.set_subagents(vec![subagent("a", SubagentState::Running, &["Read a.rs"])], cx);
+
+    let row = cx.debug_bounds("subagent-row-a").expect("subagent row");
+    simulate_double_click(row.center(), cx);
+    assert_eq!(cx.update(|_, cx| chat.view.read(cx).open_subagent_id().map(str::to_owned)), Some("a".into()));
+
+    let timeline = AgentTimeline::new(vec![
+        AgentTimelineItem::new("p1", None, TimelineItemKind::Prompt("Inspect needle".into())),
+        AgentTimelineItem::new("r1", None, TimelineItemKind::Reply("Found the needle here.".into())),
+    ]);
+    cx.update(|_, cx| chat.view.update(cx, |view, cx| view.set_subagent_timeline("a", Some(timeline), cx)));
+    settle(cx);
+
+    cx.update(|window, cx| chat.view.update(cx, |view, cx| view.open_find(window, cx)));
+    settle(cx);
+    assert!(cx.update(|_, cx| chat.view.read(cx).is_find_open()));
+
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert!(!cx.update(|_, cx| chat.view.read(cx).is_find_open()), "first Escape closes find");
+    assert_eq!(
+        cx.update(|_, cx| chat.view.read(cx).open_subagent_id().map(str::to_owned)),
+        Some("a".into()),
+        "subagent stays open after closing find"
+    );
+
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| chat.view.read(cx).open_subagent_id().map(str::to_owned)),
+        None,
+        "second Escape returns to the parent conversation"
+    );
 }
