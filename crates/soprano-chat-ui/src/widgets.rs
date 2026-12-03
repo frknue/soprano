@@ -1,15 +1,16 @@
 //! Pieces the timeline's rows share: the work-log line (`WorkLogLineView`, `ShimmerLabel`) and
 //! the chat's type scale.
 
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, FontWeight, Hsla, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window,
-    div, prelude::*, px,
+    AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, IntoElement, MouseButton, ParentElement,
+    RenderOnce, SharedString, Styled, Window, div, prelude::*, px,
 };
 use gpui_component::shimmer::ShimmerText;
-use soprano_ui::fonts::{MONO_FONT_FAMILY, UI_FONT_FAMILY};
-use soprano_ui::{ActiveSopranoTheme, IconName, icon};
+use soprano_ui::fonts::{MONO_FONT_FAMILY, TERMINAL_FONT_FAMILY, UI_FONT_FAMILY};
+use soprano_ui::{ActiveSopranoTheme, IconName, SopranoTheme, icon};
 
 use crate::work_log::timeline_icon;
 
@@ -25,6 +26,21 @@ pub mod text_size {
     pub const TINY: f32 = 11.0;
     /// Command output.
     pub const CODE: f32 = 13.0;
+}
+
+/// The code font of every command, output, path and diff in the chat (Swift used one mono
+/// family for all of them); Geist Mono stays for tabular numbers.
+pub const CODE_FONT_FAMILY: &str = TERMINAL_FONT_FAMILY;
+
+/// Where a work-log line's label starts, and with it every body hung under the line (output,
+/// diff, thought, an approval's command, reason and status): the 16 px icon slot 6 px in,
+/// then 10 px (Swift `WorkLogRows`: icon frame at 6, label at 32).
+pub const BODY_INSET: f32 = 32.0;
+
+/// The 16 px slot a work-log icon is centered in, so labels start at [`BODY_INSET`] whatever
+/// the glyph's size.
+pub fn icon_slot(icon: impl IntoElement, t: &SopranoTheme) -> gpui::Div {
+    div().flex_none().ml(t.cz(6.0)).w(t.cz(16.0)).mr(t.cz(10.0)).flex().justify_center().child(icon)
 }
 
 /// A single line of UI text.
@@ -196,7 +212,8 @@ impl WorkLogLine {
         self
     }
 
-    /// Shown while the row is hovered; empty for a replayed item.
+    /// The time at the end of the line; pass it only while the row is hovered (it takes its
+    /// room from the label). Empty for a replayed item.
     pub fn time(mut self, time: String) -> Self {
         self.time = (!time.is_empty()).then(|| time.into());
         self
@@ -245,14 +262,8 @@ impl RenderOnce for WorkLogLine {
             .flex_row()
             .items_center()
             .overflow_hidden()
-            .child(
-                div()
-                    .flex_none()
-                    .pl(t.cz(6.0))
-                    .pr(t.cz(10.0))
-                    .child(icon(self.icon).size(13.0 * icon_scale).color(icon_color)),
-            )
-            .child(div().min_w_0().child(label))
+            .child(icon_slot(icon(self.icon).size(13.0 * icon_scale).color(icon_color), &t))
+            .child(div().debug_selector(|| format!("work-log-label:{}", self.id)).min_w_0().child(label))
             .when_some(
                 match self.chevron {
                     Chevron::AfterLabel(open) => Some(open),
@@ -269,7 +280,7 @@ impl RenderOnce for WorkLogLine {
             .child(div().flex_1().min_w_0().pl(t.cz(6.0)).when_some(
                 self.detail,
                 |cell, (detail, is_code)| {
-                    let family = if is_code { MONO_FONT_FAMILY } else { UI_FONT_FAMILY };
+                    let family = if is_code { CODE_FONT_FAMILY } else { UI_FONT_FAMILY };
                     let size = if is_code { text_size::SMALL } else { text_size::BODY };
                     cell.font_family(family)
                         .text_size(t.cz(size))
@@ -287,15 +298,14 @@ impl RenderOnce for WorkLogLine {
                 ))
             })
             .when_some(self.time, |line, time| {
-                // Hidden by visibility, never by `display`: a group's hover is only known while
-                // painting, and an element that turns from `display: none` to shown there paints
-                // children that were never laid out, which panics.
+                // The owner passes the time only while the row is hovered, so it takes room
+                // from the label then and never otherwise (Swift `layoutLine`). A group-hover
+                // style cannot do that: it is only known while painting, too late to lay out.
                 line.child(
                     div()
+                        .debug_selector(|| format!("work-log-time:{}", self.id))
                         .flex_none()
                         .ml(t.cz(6.0))
-                        .invisible()
-                        .group_hover(self.group.clone(), |s| s.visible())
                         .font_family(UI_FONT_FAMILY)
                         .text_size(t.cz(text_size::SMALL))
                         .text_color(muted)
@@ -325,5 +335,151 @@ impl RenderOnce for WorkLogLine {
             )
             .font_weight(FontWeight::NORMAL)
             .line_height(px(t.cz(24.0).into()))
+    }
+}
+
+/// How a [`TimelineButton`] looks (Swift `TimelineButton.Style`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimelineButtonStyle {
+    /// Muted text without a fill; hovered, foreground on the hover fill ("Send now", "Remove",
+    /// "Show full message").
+    GhostMuted,
+    /// A 20 px inline action without a fill, muted or in the foreground; hovered, foreground
+    /// and underlined (an approval's "Decline", "Approve", "More").
+    Inline { muted: bool },
+}
+
+impl TimelineButtonStyle {
+    /// The text color at rest and while hovered, and the fill while hovered.
+    pub fn colors(self, t: &SopranoTheme) -> (Hsla, Hsla, Option<Hsla>) {
+        match self {
+            Self::GhostMuted => (t.muted, t.foreground, Some(t.hover)),
+            Self::Inline { muted } => (if muted { t.muted } else { t.foreground }, t.foreground, None),
+        }
+    }
+
+    /// Height and side padding (designed px).
+    fn metrics(self) -> (f32, f32) {
+        match self {
+            Self::GhostMuted => (24.0, 8.0),
+            Self::Inline { .. } => (20.0, 2.0),
+        }
+    }
+}
+
+type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// A quiet text button of the timeline's rows, with an optional leading icon that brightens with
+/// its label.
+#[derive(IntoElement)]
+pub struct TimelineButton {
+    id: SharedString,
+    label: SharedString,
+    icon: Option<IconName>,
+    style: TimelineButtonStyle,
+    tooltip: Option<SharedString>,
+    on_click: Option<ClickHandler>,
+}
+
+impl TimelineButton {
+    pub fn new(
+        id: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        style: TimelineButtonStyle,
+    ) -> Self {
+        Self { id: id.into(), label: label.into(), icon: None, style, tooltip: None, on_click: None }
+    }
+
+    pub fn icon(mut self, icon: IconName) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    pub fn tooltip(mut self, text: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(text.into());
+        self
+    }
+
+    pub fn on_click(mut self, handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for TimelineButton {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.soprano_theme().clone();
+        let (rest, hovered, fill) = self.style.colors(&t);
+        let (height, padding) = self.style.metrics();
+        let underline = matches!(self.style, TimelineButtonStyle::Inline { .. });
+        let group = SharedString::from(format!("{}-group", self.id));
+        div()
+            .id(ElementId::Name(self.id.clone()))
+            .group(group.clone())
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap(t.cz(6.0))
+            .h(t.cz(height))
+            .px(t.cz(padding))
+            .rounded(t.cz(6.0))
+            .font_family(UI_FONT_FAMILY)
+            .text_size(t.cz(text_size::SMALL))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rest)
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .hover(move |style| {
+                let style = style.text_color(hovered);
+                let style = if underline { style.underline() } else { style };
+                match fill {
+                    Some(fill) => style.bg(fill),
+                    None => style,
+                }
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when_some(self.icon, |button, name| {
+                button.child(
+                    icon(name)
+                        .size(12.0 * t.chat_zoom_factor())
+                        .color(rest)
+                        .group_hover_color(group.clone(), hovered),
+                )
+            })
+            .child(self.label)
+            .when_some(self.tooltip, |button, text| button.tooltip(soprano_ui::tooltip(text)))
+            .when_some(self.on_click, |button, handler| {
+                button.on_click(move |event, window, cx| handler(event, window, cx))
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn queued_message_buttons_are_muted_until_hovered(cx: &mut gpui::TestAppContext) {
+        cx.update(soprano_ui::init_for_tests);
+        let t = cx.update(|cx| cx.soprano_theme().clone());
+        let (rest, hovered, fill) = TimelineButtonStyle::GhostMuted.colors(&t);
+        assert_eq!((rest, hovered, fill), (t.muted, t.foreground, Some(t.hover)));
+        // The approval bar's actions never fill: the bar is 20 px, as they are.
+        assert_eq!(TimelineButtonStyle::Inline { muted: true }.colors(&t), (t.muted, t.foreground, None));
+        assert_eq!(TimelineButtonStyle::Inline { muted: false }.colors(&t).0, t.foreground);
+        assert_eq!(TimelineButtonStyle::Inline { muted: false }.metrics().0, 20.0);
+    }
+
+    #[test]
+    fn command_output_and_diffs_in_a_chat_use_the_same_code_font() {
+        // Diffs, code blocks and inline code are set in the terminal font by soprano-editor.
+        assert_eq!(CODE_FONT_FAMILY, soprano_ui::fonts::TERMINAL_FONT_FAMILY);
+    }
+
+    #[test]
+    fn a_work_log_label_starts_where_the_bodies_under_it_do() {
+        // The icon slot: 6 px in, 16 px wide, 10 px before the label.
+        assert_eq!(6.0 + 16.0 + 10.0, BODY_INSET);
     }
 }

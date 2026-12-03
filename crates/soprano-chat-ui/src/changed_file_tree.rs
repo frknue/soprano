@@ -68,10 +68,16 @@ struct Directory {
     files: Vec<ChangedFileNode>,
 }
 
+/// A changed file's path as the tree names it: `/` separators, no empty segments. A file
+/// row's [`ChangedFileNode::path`] is this, so compare other paths with it through here.
+pub fn normalized_path(path: &str) -> String {
+    path.split(['/', '\\']).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("/")
+}
+
 pub fn build(files: &[ChangedFileStat]) -> Vec<ChangedFileNode> {
     let mut root = Directory::default();
     for file in files {
-        let normalized = file.path.replace('\\', "/");
+        let normalized = normalized_path(&file.path);
         let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
         let Some((file_name, folders)) = segments.split_last() else { continue };
         root.additions += file.additions;
@@ -208,6 +214,25 @@ mod tests {
         let names: Vec<&str> = children.iter().map(ChangedFileNode::name).collect();
         assert_eq!(names, ["file2.swift", "file10.swift", "Login.swift"]);
         assert_eq!(tree[1].path(), "README.md");
+    }
+
+    #[test]
+    fn a_files_tree_path_is_its_normalized_path() {
+        let tree = build(&[stat("/tmp/notes.md", 1, 0), stat("C:\\proj\\src\\a.rs", 2, 0)]);
+        let mut paths = Vec::new();
+        fn collect(nodes: &[ChangedFileNode], paths: &mut Vec<String>) {
+            for node in nodes {
+                match node {
+                    ChangedFileNode::Directory { children, .. } => collect(children, paths),
+                    ChangedFileNode::File { path, .. } => paths.push(path.clone()),
+                }
+            }
+        }
+        collect(&tree, &mut paths);
+        paths.sort();
+        assert_eq!(paths, [normalized_path("C:\\proj\\src\\a.rs"), normalized_path("/tmp/notes.md")]);
+        assert_eq!(normalized_path("/tmp//notes.md"), "tmp/notes.md");
+        assert_eq!(normalized_path("C:\\proj\\src\\a.rs"), "C:/proj/src/a.rs");
     }
 
     #[test]

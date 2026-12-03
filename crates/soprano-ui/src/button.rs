@@ -37,6 +37,7 @@ pub struct IconButton {
     glyph: Icon,
     size: IconButtonSize,
     icon_size: Option<f32>,
+    scale: f32,
     color: Option<Hsla>,
     selected: bool,
     disabled: bool,
@@ -56,6 +57,7 @@ impl IconButton {
             glyph,
             size: IconButtonSize::Chrome,
             icon_size: None,
+            scale: 1.0,
             color: None,
             selected: false,
             disabled: false,
@@ -72,6 +74,13 @@ impl IconButton {
     /// Glyph side in designed px (defaults: chrome 15, pane 14, tab 12).
     pub fn icon_size(mut self, side: f32) -> Self {
         self.icon_size = Some(side);
+        self
+    }
+
+    /// Multiplies every designed length, the glyph included, on top of the window zoom (a chat
+    /// view passes its chat zoom factor). Default 1.0.
+    pub fn scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
         self
     }
 
@@ -121,18 +130,22 @@ impl RenderOnce for IconButton {
         };
         let (hover_fill, hover_fg) = (theme.hover, theme.foreground);
         let enabled = !self.disabled;
-        let glyph = self.glyph.size(self.icon_size.unwrap_or(default_icon)).color(tint);
+        let scale = self.scale;
+        let z = |designed: f32| theme.z(designed * scale);
+        let glyph = self.glyph.size(self.icon_size.unwrap_or(default_icon) * scale).color(tint);
+        let selector = self.id.clone();
         div()
             .id(self.id)
+            .debug_selector(move || selector.to_string())
             .flex()
             .flex_none()
             .items_center()
             .justify_center()
-            .rounded(theme.z(radius))
+            .rounded(z(radius))
             .map(|button| match self.size {
-                IconButtonSize::Chrome => button.size(theme.z(26.)),
-                IconButtonSize::Pane => button.p(theme.z(3.)),
-                IconButtonSize::Tab => button.p(theme.z(2.)),
+                IconButtonSize::Chrome => button.size(z(26.)),
+                IconButtonSize::Pane => button.p(z(3.)),
+                IconButtonSize::Tab => button.p(z(2.)),
             })
             .when(self.selected, |button| button.bg(theme.selected))
             .when(enabled, |button| {
@@ -186,6 +199,7 @@ pub struct Button {
     size: ButtonSize,
     icon: Option<IconName>,
     keycap: Option<SharedString>,
+    scale: f32,
     disabled: bool,
     full_width: bool,
     tooltip: Option<SharedString>,
@@ -201,6 +215,7 @@ impl Button {
             size: ButtonSize::Regular,
             icon: None,
             keycap: None,
+            scale: 1.0,
             disabled: false,
             full_width: false,
             tooltip: None,
@@ -237,6 +252,13 @@ impl Button {
         self
     }
 
+    /// Multiplies every designed length, text and icon included, on top of the window zoom (a
+    /// chat view passes its chat zoom factor). Default 1.0.
+    pub fn scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
+        self
+    }
+
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
@@ -261,6 +283,8 @@ impl Button {
 impl RenderOnce for Button {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.soprano_theme();
+        let scale = self.scale;
+        let z = |designed: f32| theme.z(designed * scale);
         let (height, padding, radius) = match self.size {
             ButtonSize::Xs => (24.0, 8.0, 6.0),
             ButtonSize::Sm => (28.0, 10.0, 8.0),
@@ -289,7 +313,7 @@ impl RenderOnce for Button {
         let content: Vec<AnyElement> = [
             self.icon.map(|name| {
                 icon(name)
-                    .size(if self.size == ButtonSize::Xs { 12. } else { 14. })
+                    .size((if self.size == ButtonSize::Xs { 12. } else { 14. }) * scale)
                     .color(text)
                     .into_any_element()
             }),
@@ -299,13 +323,13 @@ impl RenderOnce for Button {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .h(theme.z(18.))
-                    .min_w(theme.z(18.))
-                    .px(theme.z(4.))
-                    .rounded(theme.z(4.))
+                    .h(z(18.))
+                    .min_w(z(18.))
+                    .px(z(4.))
+                    .rounded(z(4.))
                     .bg(chip_fill)
                     .text_color(chip_text)
-                    .text_size(theme.z(size::SMALL))
+                    .text_size(z(size::SMALL))
                     .child(keycap)
                     .into_any_element()
             }),
@@ -313,21 +337,23 @@ impl RenderOnce for Button {
         .into_iter()
         .flatten()
         .collect();
+        let selector = self.id.clone();
         div()
             .id(self.id)
+            .debug_selector(move || selector.to_string())
             .flex()
             .flex_row()
             .flex_none()
             .items_center()
             .justify_center()
-            .gap(theme.z(6.))
-            .when(variant != ButtonVariant::Text, |b| b.h(theme.z(height)).px(theme.z(padding)))
-            .rounded(theme.z(radius))
+            .gap(z(6.))
+            .when(variant != ButtonVariant::Text, |b| b.h(z(height)).px(z(padding)))
+            .rounded(z(radius))
             .when(self.full_width, |b| b.w_full())
             .when_some(fill, |b, fill| b.bg(fill))
             .when_some(border, |b, border| b.border_1().border_color(border))
             .text_color(text)
-            .text_size(theme.z(size::META))
+            .text_size(z(size::META))
             .font_weight(FontWeight::MEDIUM)
             .whitespace_nowrap()
             .when(!enabled, |b| b.opacity(0.5))

@@ -150,6 +150,7 @@ pub struct SectionHeader {
     count: Option<usize>,
     collapsed: Option<bool>,
     medium: bool,
+    scale: f32,
     color: Option<Hsla>,
     end: Option<AnyElement>,
     on_toggle: Option<ClickHandler>,
@@ -167,6 +168,7 @@ impl SectionHeader {
             count: None,
             collapsed: None,
             medium: false,
+            scale: 1.0,
             color: None,
             end: None,
             on_toggle: None,
@@ -192,6 +194,13 @@ impl SectionHeader {
         self
     }
 
+    /// Multiplies its designed lengths, chevron included, on top of the window zoom (a chat view
+    /// passes its chat zoom factor). Default 1.0.
+    pub fn scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
+        self
+    }
+
     /// Title color (default `dim`; group headers use a status color).
     pub fn color(mut self, color: Hsla) -> Self {
         self.color = Some(color);
@@ -213,11 +222,13 @@ impl SectionHeader {
 impl RenderOnce for SectionHeader {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.soprano_theme();
+        let scale = self.scale;
+        let z = |designed: f32| theme.z(designed * scale);
         let color = self.color.unwrap_or(theme.dim);
         let foreground = theme.foreground;
         let chevron = self.collapsed.map(|collapsed| {
             icon(if collapsed { IconName::ChevronRight } else { IconName::ChevronDown })
-                .size(11.)
+                .size(11. * scale)
                 .color(theme.dim)
         });
         let title = div()
@@ -225,7 +236,7 @@ impl RenderOnce for SectionHeader {
             .flex()
             .flex_row()
             .items_center()
-            .gap(theme.z(5.))
+            .gap(z(5.))
             .min_w_0()
             .text_color(color)
             .when(self.on_toggle.is_some(), |t| t.cursor_pointer().hover(move |s| s.text_color(foreground)))
@@ -241,10 +252,10 @@ impl RenderOnce for SectionHeader {
             .flex_none()
             .items_center()
             .justify_between()
-            .h(theme.z(31.))
-            .pl(theme.z(16.))
-            .pr(theme.z(10.))
-            .text_size(theme.z(size::SECTION))
+            .h(z(31.))
+            .pl(z(16.))
+            .pr(z(10.))
+            .text_size(z(size::SECTION))
             .font_weight(if self.medium { FontWeight::MEDIUM } else { FontWeight::NORMAL })
             .child(title)
             .children(self.children)

@@ -23,35 +23,35 @@ use crate::source::TranscriptSource;
 use crate::timeline_view::TimelineView;
 
 #[derive(Default)]
-struct FakeState {
-    sink: Option<PeerSink>,
-    requests: Vec<(String, Value)>,
-    notifications: Vec<(String, Value)>,
-    replies: Vec<(Value, Result<Value, JsonRpcError>)>,
-    prompts: Vec<u64>,
-    next_id: u64,
-    exited: bool,
+pub(crate) struct FakeState {
+    pub(crate) sink: Option<PeerSink>,
+    pub(crate) requests: Vec<(String, Value)>,
+    pub(crate) notifications: Vec<(String, Value)>,
+    pub(crate) replies: Vec<(Value, Result<Value, JsonRpcError>)>,
+    pub(crate) prompts: Vec<u64>,
+    pub(crate) next_id: u64,
+    pub(crate) exited: bool,
 }
 
 /// Answers `initialize` and the session methods at once and holds every `session/prompt` until
 /// the test ends it.
 #[derive(Clone, Default)]
-struct FakeAgent(Arc<Mutex<FakeState>>);
+pub(crate) struct FakeAgent(pub(crate) Arc<Mutex<FakeState>>);
 
 impl FakeAgent {
-    fn state(&self) -> MutexGuard<'_, FakeState> {
+    pub(crate) fn state(&self) -> MutexGuard<'_, FakeState> {
         self.0.lock().expect("fake state")
     }
 
-    fn sink(&self) -> PeerSink {
+    pub(crate) fn sink(&self) -> PeerSink {
         self.state().sink.clone().expect("started")
     }
 
-    fn methods(&self) -> Vec<String> {
+    pub(crate) fn methods(&self) -> Vec<String> {
         self.state().requests.iter().map(|r| r.0.clone()).collect()
     }
 
-    fn sent_prompts(&self) -> Vec<String> {
+    pub(crate) fn sent_prompts(&self) -> Vec<String> {
         self.state()
             .requests
             .iter()
@@ -60,29 +60,29 @@ impl FakeAgent {
             .collect()
     }
 
-    fn waiting_prompts(&self) -> usize {
+    pub(crate) fn waiting_prompts(&self) -> usize {
         self.state().prompts.len()
     }
 
-    fn end_turn(&self) {
+    pub(crate) fn end_turn(&self) {
         let id = self.state().prompts.remove(0);
         self.sink().send(PeerEvent::Response { id, result: Ok(json!({"stopReason": "end_turn"})) });
     }
 
-    fn send(&self, update: Value) {
+    pub(crate) fn send(&self, update: Value) {
         self.sink().send(PeerEvent::Notification {
             method: "session/update".into(),
             params: json!({"sessionId": "new-session", "update": update}),
         });
     }
 
-    fn ask(&self, method: &str, params: Value) -> Value {
+    pub(crate) fn ask(&self, method: &str, params: Value) -> Value {
         let id = json!("agent-1");
         self.sink().send(PeerEvent::Request { id: id.clone(), method: method.into(), params });
         id
     }
 
-    fn answer(&self, id: &Value) -> Option<Result<Value, JsonRpcError>> {
+    pub(crate) fn answer(&self, id: &Value) -> Option<Result<Value, JsonRpcError>> {
         self.state().replies.iter().find(|r| &r.0 == id).map(|r| r.1.clone())
     }
 }
@@ -148,7 +148,7 @@ impl JsonRpcPeer for FakeAgent {
     }
 }
 
-fn session(agent: &FakeAgent) -> AgentChatSession {
+pub(crate) fn session(agent: &FakeAgent) -> AgentChatSession {
     let launch = AgentChatLaunch {
         profile_id: "omp".into(),
         agent_name: "omp".into(),
@@ -166,13 +166,13 @@ fn session(agent: &FakeAgent) -> AgentChatSession {
     )
 }
 
-struct Chat {
-    view: Entity<ChatView>,
-    agent: FakeAgent,
-    events: Rc<RefCell<Vec<ChatViewEvent>>>,
+pub(crate) struct Chat {
+    pub(crate) view: Entity<ChatView>,
+    pub(crate) agent: FakeAgent,
+    pub(crate) events: Rc<RefCell<Vec<ChatViewEvent>>>,
 }
 
-fn open_chat(cx: &mut TestAppContext) -> (Chat, &mut VisualTestContext) {
+pub(crate) fn open_chat(cx: &mut TestAppContext) -> (Chat, &mut VisualTestContext) {
     cx.update(soprano_ui::init_for_tests);
     let agent = FakeAgent::default();
     let chat: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::default();
@@ -194,7 +194,7 @@ fn open_chat(cx: &mut TestAppContext) -> (Chat, &mut VisualTestContext) {
 }
 
 /// Lets the agent's messages arrive and the batched redraw run.
-fn settle(cx: &mut VisualTestContext) {
+pub(crate) fn settle(cx: &mut VisualTestContext) {
     for _ in 0..3 {
         cx.run_until_parked();
         cx.executor().advance_clock(Duration::from_millis(60));
@@ -203,41 +203,41 @@ fn settle(cx: &mut VisualTestContext) {
 }
 
 impl Chat {
-    fn start(&self, cx: &mut VisualTestContext) {
+    pub(crate) fn start(&self, cx: &mut VisualTestContext) {
         cx.update(|window, cx| self.view.update(cx, |chat, cx| chat.start(None, window, cx)));
         settle(cx);
     }
 
-    fn phase(&self, cx: &mut VisualTestContext) -> ChatPhase {
+    pub(crate) fn phase(&self, cx: &mut VisualTestContext) -> ChatPhase {
         cx.update(|_, cx| self.view.read(cx).session().borrow().phase().clone())
     }
 
-    fn focus_composer(&self, cx: &mut VisualTestContext) {
+    pub(crate) fn focus_composer(&self, cx: &mut VisualTestContext) {
         cx.update(|window, cx| self.view.update(cx, |chat, cx| chat.focus_composer(window, cx)));
         cx.run_until_parked();
     }
 
-    fn type_text(&self, text: &str, cx: &mut VisualTestContext) {
+    pub(crate) fn type_text(&self, text: &str, cx: &mut VisualTestContext) {
         self.focus_composer(cx);
         cx.simulate_input(text);
         cx.run_until_parked();
     }
 
-    fn composer_text(&self, cx: &mut VisualTestContext) -> String {
+    pub(crate) fn composer_text(&self, cx: &mut VisualTestContext) -> String {
         cx.update(|_, cx| {
             let composer = self.view.read(cx).composer().clone();
             composer.read(cx).text(cx)
         })
     }
 
-    fn rows(&self, cx: &mut VisualTestContext) -> Vec<TimelineRowContent> {
+    pub(crate) fn rows(&self, cx: &mut VisualTestContext) -> Vec<TimelineRowContent> {
         cx.update(|_, cx| {
             let timeline = self.view.read(cx).timeline().clone();
             timeline.read(cx).rows().iter().map(|r| r.content.clone()).collect()
         })
     }
 
-    fn queued(&self, cx: &mut VisualTestContext) -> Vec<String> {
+    pub(crate) fn queued(&self, cx: &mut VisualTestContext) -> Vec<String> {
         cx.update(|_, cx| self.view.read(cx).session().borrow().queued_prompts())
     }
 }
@@ -1275,7 +1275,7 @@ fn sent_attachments_render_as_timeline_thumbnails_and_chips_instead_of_raw_paths
     );
 }
 
-fn subagent(
+pub(crate) fn subagent(
     id: &str,
     state: soprano_types::SubagentState,
     steps: &[&str],
@@ -1296,7 +1296,7 @@ fn subagent(
     }
 }
 
-fn simulate_double_click(position: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext) {
+pub(crate) fn simulate_double_click(position: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext) {
     use gpui::{MouseButton, MouseDownEvent, MouseUpEvent};
     for click_count in 1..=2 {
         cx.simulate_event(MouseDownEvent {
@@ -1317,12 +1317,16 @@ fn simulate_double_click(position: gpui::Point<gpui::Pixels>, cx: &mut VisualTes
 }
 
 impl Chat {
-    fn set_subagents(&self, subagents: Vec<soprano_agents::SubagentSnapshot>, cx: &mut VisualTestContext) {
+    pub(crate) fn set_subagents(
+        &self,
+        subagents: Vec<soprano_agents::SubagentSnapshot>,
+        cx: &mut VisualTestContext,
+    ) {
         cx.update(|_, cx| self.view.update(cx, |chat, cx| chat.set_subagents(subagents, cx)));
         settle(cx);
     }
 
-    fn subagent_counts(&self, cx: &mut VisualTestContext) -> (usize, usize) {
+    pub(crate) fn subagent_counts(&self, cx: &mut VisualTestContext) -> (usize, usize) {
         cx.update(|_, cx| self.view.read(cx).subagents().read(cx).counts())
     }
 }

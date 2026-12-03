@@ -66,13 +66,22 @@ struct BridgeState {
     streamed_messages: HashSet<String>,
     /// Reasoning item ids that already emitted delta chunks.
     streamed_reasoning: HashSet<String>,
-    /// Accumulated command output per item id while `item/commandExecution/outputDelta` streams.
+    /// The tail of each running command's output while `item/commandExecution/outputDelta`
+    /// streams, at most [`COMMAND_OUTPUT_TAIL_BYTES`], so a long log costs each delta a bounded
+    /// copy instead of the whole output so far.
     command_outputs: HashMap<String, String>,
     /// Item ids that emitted a `tool_call` on `item/started`.
     started_tools: HashSet<String>,
     /// Subagents' threads by id, as their `thread/started` named them.
     agents: HashMap<String, CodexAgent>,
+    /// Stop was pressed before Codex named the turn: it is interrupted as soon as its id
+    /// arrives (`turn/start`'s response or `turn/started`).
+    cancel_requested: bool,
 }
+
+/// How much of a running command's streamed output the row keeps: the latest part, which is
+/// what a user watches while it runs. The full output arrives with `item/completed`.
+const COMMAND_OUTPUT_TAIL_BYTES: usize = 64 * 1024;
 
 /// A subagent thread's nickname ("Ampere") and role ("explorer"), when Codex gave them.
 #[derive(Clone, Debug, Default)]
@@ -294,6 +303,7 @@ impl JsonRpcPeer for CodexAppServerPeer {
                 let mut state_guard = lock(&self.state);
                 let codex_id = inner_guard.request("turn/start", Value::Object(codex_params))?;
                 state_guard.pending_prompt_acp_id = Some(acp_id);
+                state_guard.cancel_requested = false;
                 state_guard.pending_requests.insert(codex_id, PendingCodexRequest::TurnStart { acp_id });
             }
             "_session/steering" => {
@@ -372,12 +382,16 @@ impl JsonRpcPeer for CodexAppServerPeer {
     fn notify(&mut self, method: &str, _params: Value) {
         if method == "session/cancel" {
             let (thread_id, turn_id) = {
-                let s = lock(&self.state);
+                let mut s = lock(&self.state);
+                if s.active_turn_id.is_none() && s.pending_prompt_acp_id.is_some() {
+                    // The prompt is out but Codex has not named its turn yet: interrupt it once
+                    // it does, instead of dropping the Stop while the row says "Stopping…".
+                    s.cancel_requested = true;
+                }
                 (s.thread_id.clone(), s.active_turn_id.clone())
             };
             if let (Some(thread_id), Some(turn_id)) = (thread_id, turn_id) {
-                let _ = lock(&self.inner)
-                    .request("turn/interrupt", json!({"threadId": thread_id, "turnId": turn_id}));
+                interrupt_turn(&self.inner, &thread_id, &turn_id);
             }
         }
     }
@@ -566,13 +580,14 @@ fn handle_inner_event(
                         if let Some(turn_id) =
                             value.get("turn").and_then(|t| t.get("id")).and_then(Value::as_str)
                         {
-                            lock(state).active_turn_id = Some(turn_id.to_owned());
+                            record_active_turn(inner, state, turn_id);
                         }
                     }
                     Err(error) => {
                         let mut s = lock(state);
                         if s.pending_prompt_acp_id == Some(acp_id) {
                             s.pending_prompt_acp_id = None;
+                            s.cancel_requested = false;
                         }
                         drop(s);
                         sink.send(PeerEvent::Response { id: acp_id, result: Err(error) });
@@ -588,7 +603,7 @@ fn handle_inner_event(
             }
         }
         PeerEvent::Notification { method, params } => {
-            handle_codex_notification(&method, &params, state, sink);
+            handle_codex_notification(&method, &params, inner, state, sink);
         }
         PeerEvent::Request { id, method, params } => {
             handle_codex_request(id, &method, &params, inner, state, sink);
@@ -624,6 +639,47 @@ fn handle_inner_event(
     }
 }
 
+/// Records the running turn's id and sends the Stop that was pressed before it was known.
+fn record_active_turn(
+    inner: &Arc<Mutex<Box<dyn JsonRpcPeer>>>,
+    state: &Arc<Mutex<BridgeState>>,
+    turn_id: &str,
+) {
+    let interrupt = {
+        let mut s = lock(state);
+        s.active_turn_id = Some(turn_id.to_owned());
+        // Taken, so the `turn/start` response and `turn/started` interrupt the turn only once.
+        let requested = std::mem::take(&mut s.cancel_requested);
+        s.thread_id.clone().filter(|_| requested)
+    };
+    // `state` is released first: the lock order is `inner` -> `state`.
+    if let Some(thread_id) = interrupt {
+        interrupt_turn(inner, &thread_id, turn_id);
+    }
+}
+
+fn interrupt_turn(inner: &Arc<Mutex<Box<dyn JsonRpcPeer>>>, thread_id: &str, turn_id: &str) {
+    let _ = lock(inner).request("turn/interrupt", json!({"threadId": thread_id, "turnId": turn_id}));
+}
+
+/// Drops all but the last `max` bytes of `output`, from the start of a line when the kept part
+/// has one, so a long-running command's buffer stays bounded.
+fn keep_output_tail(output: &mut String, max: usize) {
+    if output.len() <= max {
+        return;
+    }
+    let mut cut = output.len() - max;
+    while !output.is_char_boundary(cut) {
+        cut += 1;
+    }
+    if let Some(newline) = output[cut..].find('\n')
+        && newline + 1 < output.len() - cut
+    {
+        cut += newline + 1;
+    }
+    output.drain(..cut);
+}
+
 fn record_thread_open(state: &Arc<Mutex<BridgeState>>, value: &Value) -> (Option<String>, Value) {
     let mut s = lock(state);
     let session_id = value.get("thread").and_then(|t| t.get("id")).and_then(Value::as_str).map(str::to_owned);
@@ -640,7 +696,13 @@ fn record_thread_open(state: &Arc<Mutex<BridgeState>>, value: &Value) -> (Option
     (session_id, options)
 }
 
-fn handle_codex_notification(method: &str, params: &Value, state: &Arc<Mutex<BridgeState>>, sink: &PeerSink) {
+fn handle_codex_notification(
+    method: &str,
+    params: &Value,
+    inner: &Arc<Mutex<Box<dyn JsonRpcPeer>>>,
+    state: &Arc<Mutex<BridgeState>>,
+    sink: &PeerSink,
+) {
     if method == "thread/started" {
         record_agent_thread(state, params.get("thread").unwrap_or(&Value::Null));
         return;
@@ -661,13 +723,14 @@ fn handle_codex_notification(method: &str, params: &Value, state: &Arc<Mutex<Bri
     match method {
         "turn/started" => {
             if let Some(turn_id) = params.get("turn").and_then(|t| t.get("id")).and_then(Value::as_str) {
-                lock(state).active_turn_id = Some(turn_id.to_owned());
+                record_active_turn(inner, state, turn_id);
             }
         }
         "turn/completed" => {
             let prompt_acp_id = {
                 let mut s = lock(state);
                 s.active_turn_id = None;
+                s.cancel_requested = false;
                 s.streamed_messages.clear();
                 s.streamed_reasoning.clear();
                 s.command_outputs.clear();
@@ -725,6 +788,45 @@ fn handle_codex_notification(method: &str, params: &Value, state: &Arc<Mutex<Bri
                 }),
             );
         }
+        "item/reasoning/summaryPartAdded" => {
+            // Each summary part opens with its own "**Heading**"; without a break it runs into
+            // the previous part's last sentence.
+            let Some(item_id) = params.get("itemId").and_then(Value::as_str) else { return };
+            let index = params.get("summaryIndex").and_then(JsonValueExt::int).unwrap_or(0);
+            if index == 0 || !lock(state).streamed_reasoning.contains(item_id) {
+                return;
+            }
+            emit_session_update(
+                sink,
+                &session_id,
+                json!({
+                    "sessionUpdate": "agent_thought_chunk",
+                    "messageId": item_id,
+                    "content": {"type": "text", "text": "\n\n"},
+                }),
+            );
+        }
+        "turn/plan/updated" => {
+            let entries: Vec<Value> = params
+                .get("plan")
+                .and_then(Value::as_array)
+                .map(|steps| {
+                    steps
+                        .iter()
+                        .filter_map(|step| {
+                            let content = step.get("step").and_then(Value::non_empty_string)?;
+                            let status = match step.get("status").and_then(Value::as_str) {
+                                Some("inProgress") => "in_progress",
+                                Some("completed") => "completed",
+                                _ => "pending",
+                            };
+                            Some(json!({"content": content, "status": status, "priority": "medium"}))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            emit_session_update(sink, &session_id, json!({"sessionUpdate": "plan", "entries": entries}));
+        }
         "item/commandExecution/outputDelta" => {
             let Some(item_id) = params.get("itemId").and_then(Value::as_str) else { return };
             let delta = params.get("delta").and_then(Value::as_str).unwrap_or("");
@@ -735,6 +837,7 @@ fn handle_codex_notification(method: &str, params: &Value, state: &Arc<Mutex<Bri
                 let mut s = lock(state);
                 let buf = s.command_outputs.entry(item_id.to_owned()).or_default();
                 buf.push_str(delta);
+                keep_output_tail(buf, COMMAND_OUTPUT_TAIL_BYTES);
                 buf.clone()
             };
             emit_session_update(
@@ -803,16 +906,26 @@ fn handle_codex_notification(method: &str, params: &Value, state: &Arc<Mutex<Bri
                     });
                 }
                 _ => {
-                    let (was_started, start, complete) = {
-                        let s = lock(state);
+                    let (was_started, start, mut complete, streamed_output) = {
+                        let mut s = lock(state);
                         (
                             s.started_tools.contains(item_id),
                             codex_item_to_acp_start(item, &s.agents),
                             codex_item_to_acp_complete(item, &s.agents),
+                            s.command_outputs.remove(item_id),
                         )
                     };
                     if !was_started && let Some(start) = start {
                         emit_session_update(sink, &session_id, start);
+                    }
+                    // A command finished without `aggregatedOutput` keeps what it streamed,
+                    // rather than its empty content wiping the row's output.
+                    if let (Some(update), Some(output)) = (complete.as_mut(), streamed_output)
+                        && !output.is_empty()
+                        && update.get("content").and_then(Value::as_array).is_some_and(Vec::is_empty)
+                    {
+                        update["content"] =
+                            json!([{"type": "content", "content": {"type": "text", "text": output}}]);
                     }
                     if let Some(update) = complete {
                         emit_session_update(sink, &session_id, update);
@@ -870,7 +983,10 @@ fn handle_codex_request(
 ) {
     match method {
         "item/commandExecution/requestApproval" => {
-            let command = params.get("command").and_then(Value::non_empty_string).unwrap_or("Run command");
+            let command = params
+                .get("command")
+                .and_then(Value::non_empty_string)
+                .map_or_else(|| "Run command".to_owned(), display_command);
             let title = params
                 .get("reason")
                 .and_then(Value::non_empty_string)
@@ -1070,7 +1186,7 @@ fn codex_item_to_acp_start(item: &Value, agents: &HashMap<String, CodexAgent>) -
     let kind = item.get("type").and_then(Value::as_str)?;
     match kind {
         "commandExecution" => {
-            let command = item.get("command").and_then(Value::as_str).unwrap_or("");
+            let command = display_command(item.get("command").and_then(Value::as_str).unwrap_or(""));
             Some(json!({
                 "sessionUpdate": "tool_call",
                 "toolCallId": id,
@@ -1118,12 +1234,12 @@ fn codex_item_to_acp_start(item: &Value, agents: &HashMap<String, CodexAgent>) -
             }))
         }
         "webSearch" => {
-            let query = item.get("query").and_then(Value::as_str).unwrap_or("Web search");
+            let query = codex_web_search_query(item);
             Some(json!({
                 "sessionUpdate": "tool_call",
                 "toolCallId": id,
                 "kind": "web_search",
-                "title": query,
+                "title": if query.is_empty() { "Web search" } else { query },
                 "status": "in_progress",
                 "rawInput": {"query": query},
             }))
@@ -1161,7 +1277,7 @@ fn codex_item_to_acp_complete(item: &Value, agents: &HashMap<String, CodexAgent>
             let exit_code = item.get("exitCode").and_then(JsonValueExt::int);
             let status = match item.get("status").and_then(Value::as_str) {
                 Some("failed") => "failed",
-                Some("declined") => "cancelled",
+                Some("declined") => "declined",
                 _ if exit_code.is_some_and(|c| c != 0) => "failed",
                 _ => "completed",
             };
@@ -1186,7 +1302,7 @@ fn codex_item_to_acp_complete(item: &Value, agents: &HashMap<String, CodexAgent>
         "fileChange" => {
             let status = match item.get("status").and_then(Value::as_str) {
                 Some("failed") => "failed",
-                Some("declined") => "cancelled",
+                Some("declined") => "declined",
                 _ => "completed",
             };
             let changes = codex_file_change_blocks(item);
@@ -1252,7 +1368,54 @@ fn codex_item_to_acp_complete(item: &Value, agents: &HashMap<String, CodexAgent>
                 "content": content,
             }))
         }
-        "dynamicToolCall" | "webSearch" | "imageView" => {
+        "dynamicToolCall" => {
+            // `success: false` is a tool that ran and failed, even when the item completed.
+            let failed = item.get("status").and_then(Value::as_str) == Some("failed")
+                || item.get("success").and_then(Value::as_bool) == Some(false);
+            let output = item
+                .get("contentItems")
+                .and_then(Value::as_array)
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|p| p.get("text").and_then(Value::as_str))
+                        .filter(|t| !t.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            let content = if output.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({"type": "content", "content": {"type": "text", "text": output}})]
+            };
+            Some(json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": id,
+                "status": if failed { "failed" } else { "completed" },
+                "content": content,
+            }))
+        }
+        "webSearch" => {
+            let status = match item.get("status").and_then(Value::as_str) {
+                Some("failed") => "failed",
+                _ => "completed",
+            };
+            let mut update = json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": id,
+                "status": status,
+            });
+            // The query is often only known once the search ran; an empty one would replace
+            // the row's title as its query.
+            let query = codex_web_search_query(item);
+            if !query.is_empty() {
+                update["title"] = json!(query);
+                update["rawInput"] = json!({"query": query});
+            }
+            Some(update)
+        }
+        "imageView" => {
             let status = match item.get("status").and_then(Value::as_str) {
                 Some("failed") => "failed",
                 _ => "completed",
@@ -1365,7 +1528,12 @@ fn codex_file_change_blocks(item: &Value) -> Vec<Value> {
         .filter_map(|change| {
             let path = change.get("path").and_then(Value::non_empty_string)?;
             let kind_obj = change.get("kind");
-            let kind = kind_obj.and_then(|k| k.get("type")).and_then(Value::as_str).unwrap_or("update");
+            let kind = match kind_obj.and_then(|k| k.get("type")).and_then(Value::as_str) {
+                // Codex calls a new file `add`; the turn builder reads ACP's `create`.
+                Some("add") => "create",
+                Some(other) => other,
+                None => "update",
+            };
             let move_path = kind_obj.and_then(|k| k.get("move_path")).and_then(Value::non_empty_string);
             let diff = change.get("diff").and_then(Value::as_str).unwrap_or("");
             let mut block = json!({
@@ -1380,6 +1548,72 @@ fn codex_file_change_blocks(item: &Value) -> Vec<Value> {
             Some(block)
         })
         .collect()
+}
+
+/// What a `webSearch` looked for: its `query`, which stays empty while Codex still searches,
+/// else the `action`'s query, its first query, or the page it opened or searched in.
+fn codex_web_search_query(item: &Value) -> &str {
+    let action = item.get("action");
+    item.get("query")
+        .and_then(Value::non_empty_string)
+        .or_else(|| action.and_then(|a| a.get("query")).and_then(Value::non_empty_string))
+        .or_else(|| {
+            action
+                .and_then(|a| a.get("queries"))
+                .and_then(Value::as_array)
+                .and_then(|q| q.iter().find_map(Value::non_empty_string))
+        })
+        .or_else(|| action.and_then(|a| a.get("url")).and_then(Value::non_empty_string))
+        .unwrap_or("")
+}
+
+/// The command a `commandExecution` ran, without the shell wrapper Codex reports it in
+/// (`/bin/zsh -lc 'cargo test'` → `cargo test`).
+fn display_command(command: &str) -> String {
+    let trimmed = command.trim();
+    for shell in ["zsh", "bash", "sh"] {
+        for flag in ["-lc", "-c"] {
+            for dir in ["/bin/", "/usr/bin/", ""] {
+                if let Some(rest) = trimmed.strip_prefix(&format!("{dir}{shell} {flag} ")) {
+                    return unquote_shell_word(rest);
+                }
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
+/// Undoes one level of POSIX single/double quoting (`'it'\''s'` → `it's`); more than one word
+/// comes back unchanged.
+fn unquote_shell_word(word: &str) -> String {
+    if !word.starts_with(['\'', '"']) {
+        return word.to_owned();
+    }
+    let mut result = String::with_capacity(word.len());
+    let mut quote: Option<char> = None;
+    let mut chars = word.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (None, '\'' | '"') => quote = Some(c),
+            (Some('\''), '\'') | (Some('"'), '"') => quote = None,
+            (Some('"'), '\\') => {
+                if let Some(next) = chars.next() {
+                    if !"\"\\$`".contains(next) {
+                        result.push('\\');
+                    }
+                    result.push(next);
+                }
+            }
+            (None, '\\') => {
+                if let Some(next) = chars.next() {
+                    result.push(next);
+                }
+            }
+            (None, ' ') => return word.to_owned(),
+            _ => result.push(c),
+        }
+    }
+    result
 }
 
 fn codex_user_message_text(item: &Value) -> String {
@@ -1516,8 +1750,8 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    use crate::session::{AgentChatLaunch, AgentChatSession, ChatPhase, LaunchSpec};
-    use soprano_agents::TurnItemKind;
+    use crate::session::{AgentChatLaunch, AgentChatSession, ChatPhase, LaunchSpec, PlanEntryStatus};
+    use soprano_agents::{FileChangeKind, TurnItemKind};
     use soprano_types::DefaultAgents;
 
     struct FakeCodexServer {
@@ -1527,16 +1761,29 @@ mod tests {
         resumed_turns: Vec<Value>,
         /// Notifications `turn/start` sends instead of the default turn.
         turn_script: Option<Vec<(&'static str, Value)>>,
+        /// `turn/start` answers nothing, as when Codex has not named the turn yet.
+        hold_turn_start: bool,
+        /// The sink, for a test to send what Codex sends later.
+        shared_sink: Arc<Mutex<Option<PeerSink>>>,
     }
 
     impl FakeCodexServer {
         fn new(received: Arc<Mutex<Vec<(String, Value)>>>, resumed_turns: Vec<Value>) -> Self {
-            Self { sink: None, next_id: 0, received, resumed_turns, turn_script: None }
+            Self {
+                sink: None,
+                next_id: 0,
+                received,
+                resumed_turns,
+                turn_script: None,
+                hold_turn_start: false,
+                shared_sink: Arc::new(Mutex::new(None)),
+            }
         }
     }
 
     impl JsonRpcPeer for FakeCodexServer {
         fn start(&mut self, sink: PeerSink) -> std::io::Result<()> {
+            *lock(&self.shared_sink) = Some(sink.clone());
             self.sink = Some(sink);
             Ok(())
         }
@@ -1595,6 +1842,7 @@ mod tests {
                         })),
                     });
                 }
+                "turn/start" if self.hold_turn_start => {}
                 "turn/start" => {
                     let tid = params.get("threadId").and_then(Value::as_str).unwrap_or("thr-1");
                     sink.send(PeerEvent::Response { id, result: Ok(json!({"turn": {"id": "turn-1"}})) });
@@ -1709,6 +1957,307 @@ mod tests {
             "prompt": "Map the crates.",
             "agentsStates": states,
         })
+    }
+
+    /// The turn's only item, which must be a tool call.
+    fn only_item(session: &AgentChatSession) -> soprano_agents::TurnItem {
+        let thread = session.thread();
+        assert_eq!(thread.turns[0].items.len(), 1, "{:?}", thread.turns[0].items);
+        thread.turns[0].items[0].clone()
+    }
+
+    #[test]
+    fn codex_plan_updates_fill_the_plan_strip() {
+        let session = codex_session_with_turn(vec![
+            ("turn/started", json!({"threadId": "thr-1", "turn": {"id": "turn-1"}})),
+            (
+                "turn/plan/updated",
+                json!({"threadId": "thr-1", "turnId": "turn-1", "explanation": null, "plan": [
+                    {"step": "Read the code", "status": "completed"},
+                    {"step": "Fix the bug", "status": "inProgress"},
+                    {"step": "Add a test", "status": "pending"},
+                ]}),
+            ),
+        ]);
+
+        let plan: Vec<(&str, PlanEntryStatus)> =
+            session.plan().iter().map(|e| (e.content.as_str(), e.status)).collect();
+        assert_eq!(
+            plan,
+            vec![
+                ("Read the code", PlanEntryStatus::Completed),
+                ("Fix the bug", PlanEntryStatus::InProgress),
+                ("Add a test", PlanEntryStatus::Pending),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_codex_file_addition_reads_as_added() {
+        let change = json!({"type": "fileChange", "id": "fc-1", "status": "completed", "changes": [
+            {"path": "/work/notes.md", "kind": {"type": "add"}, "diff": "# Notes\n"},
+            {"path": "/work/old.md", "kind": {"type": "delete"}, "diff": ""},
+            {"path": "/work/lib.rs", "kind": {"type": "update", "move_path": null}, "diff": ""},
+        ]});
+        let session = codex_session_with_turn(vec![
+            ("turn/started", json!({"threadId": "thr-1", "turn": {"id": "turn-1"}})),
+            ("item/completed", json!({"threadId": "thr-1", "turnId": "turn-1", "item": change})),
+        ]);
+
+        let TurnItemKind::FileChange(changes) = only_item(&session).kind else {
+            panic!("expected a file change")
+        };
+        let kinds: Vec<(&str, FileChangeKind)> = changes.iter().map(|c| (c.path.as_str(), c.kind)).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("notes.md", FileChangeKind::Add),
+                ("old.md", FileChangeKind::Delete),
+                ("lib.rs", FileChangeKind::Update),
+            ]
+        );
+    }
+
+    #[test]
+    fn streamed_codex_command_output_is_capped() {
+        let mut script = vec![
+            ("turn/started", json!({"threadId": "thr-1", "turn": {"id": "turn-1"}})),
+            (
+                "item/started",
+                json!({"threadId": "thr-1", "turnId": "turn-1", "item": {"type": "commandExecution", "id": "cmd-1", "command": "cargo build -vv", "status": "inProgress"}}),
+            ),
+        ];
+        // ~200 KB of multi-byte lines, so the cut lands inside characters and lines.
+        for i in 0..2_000 {
+            let delta = format!("{i:05} ünïcödé ✓ {}\n", "é".repeat(40));
+            script.push((
+                "item/commandExecution/outputDelta",
+                json!({"threadId": "thr-1", "turnId": "turn-1", "itemId": "cmd-1", "delta": delta}),
+            ));
+        }
+        let mut session = codex_session_with_turn(script);
+        let last_line = format!("01999 ünïcödé ✓ {}\n", "é".repeat(40));
+        // 2,000 deltas can outlast `drain`'s quiet window: wait for the last one.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline
+            && !matches!(&only_item(&session).kind, TurnItemKind::Command(c) if c.output.ends_with(&last_line))
+        {
+            session.wait_and_process_events(Duration::from_millis(20));
+        }
+
+        let TurnItemKind::Command(command) = only_item(&session).kind else { panic!("expected a command") };
+        assert!(command.output.len() <= COMMAND_OUTPUT_TAIL_BYTES, "{} bytes", command.output.len());
+        assert!(command.output.len() > COMMAND_OUTPUT_TAIL_BYTES / 2, "{} bytes", command.output.len());
+        assert!(command.output.ends_with(&last_line));
+        assert!(command.output.as_bytes()[..5].iter().all(u8::is_ascii_digit), "starts at a whole line");
+    }
+
+    #[test]
+    fn a_codex_command_without_aggregated_output_keeps_what_it_streamed() {
+        let session = codex_session_with_turn(vec![
+            ("turn/started", json!({"threadId": "thr-1", "turn": {"id": "turn-1"}})),
+            (
+                "item/started",
+                json!({"threadId": "thr-1", "turnId": "turn-1", "item": {"type": "commandExecution", "id": "cmd-1", "command": "make", "status": "inProgress"}}),
+            ),
+            (
+                "item/commandExecution/outputDelta",
+                json!({"threadId": "thr-1", "turnId": "turn-1", "itemId": "cmd-1", "delta": "built\n"}),
+            ),
+            (
+                "item/completed",
+                json!({"threadId": "thr-1", "turnId": "turn-1", "item": {"type": "commandExecution", "id": "cmd-1", "command": "make", "status": "completed", "aggregatedOutput": null, "exitCode": 0}}),
+            ),
+        ]);
+
+        let TurnItemKind::Command(command) = only_item(&session).kind else { panic!("expected a command") };
+        assert_eq!(command.output, "built\n");
+        assert_eq!(command.exit_code, Some(0));
+    }
+
+    #[test]
+    fn the_output_tail_never_splits_a_character() {
+        // "aé" is three bytes: the last four start inside an "é".
+        let mut output = "aé".repeat(10);
+        keep_output_tail(&mut output, 4);
+        assert_eq!(output, "aé");
+        let mut lines = "one\ntwo\nthree".to_owned();
+        keep_output_tail(&mut lines, 8);
+        assert_eq!(lines, "three", "the kept part starts at a whole line");
+        let mut short = "short".to_owned();
+        keep_output_tail(&mut short, 10);
+        assert_eq!(short, "short");
+    }
+
+    #[test]
+    fn codex_reasoning_summary_parts_start_new_paragraphs() {
+        let delta = |text: &str| json!({"threadId": "thr-1", "turnId": "turn-1", "itemId": "r1", "delta": text, "summaryIndex": 0});
+        let session = codex_session_with_turn(vec![
+            ("turn/started", json!({"threadId": "thr-1", "turn": {"id": "turn-1"}})),
+            (
+                "item/reasoning/summaryPartAdded",
+                json!({"threadId": "thr-1", "turnId": "turn-1", "itemId": "r1", "summaryIndex": 0}),
+            ),
+            ("item/reasoning/summaryTextDelta", delta("**Reading**\n\nChecked the file.")),
+            (
+                "item/reasoning/summaryPartAdded",
+                json!({"threadId": "thr-1", "turnId": "turn-1", "itemId": "r1", "summaryIndex": 1}),
+            ),
+            ("item/reasoning/summaryTextDelta", delta("**Planning the fix**")),
+        ]);
+
+        let TurnItemKind::Reasoning { text } = only_item(&session).kind else { panic!("expected reasoning") };
+        assert_eq!(text, "**Reading**\n\nChecked the file.\n\n**Planning the fix**");
+    }
+
+    #[test]
+    fn a_codex_stop_before_the_turn_id_arrives_interrupts_the_turn() {
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let shared_sink = Arc::new(Mutex::new(None));
+        let (recorded, server_sink) = (Arc::clone(&received), Arc::clone(&shared_sink));
+        let launch = AgentChatLaunch::new(
+            &DefaultAgents::codex(),
+            LaunchSpec { argv: vec!["codex".into()], cwd: PathBuf::from("/work"), env: Vec::new() },
+        )
+        .expect("codex supports chat");
+        let mut session = AgentChatSession::with_peer_factory(
+            launch,
+            Box::new(move |_| {
+                let mut server = FakeCodexServer::new(Arc::clone(&recorded), Vec::new());
+                server.hold_turn_start = true;
+                server.shared_sink = Arc::clone(&server_sink);
+                Box::new(CodexAppServerPeer::with_inner(Box::new(server)))
+            }),
+        );
+        session.start(None);
+        drain(&mut session);
+        assert!(session.send("Refactor everything"));
+        drain(&mut session);
+        let interrupts = |received: &Arc<Mutex<Vec<(String, Value)>>>| -> Vec<Value> {
+            lock(received).iter().filter(|(m, _)| m == "turn/interrupt").map(|(_, p)| p.clone()).collect()
+        };
+
+        session.cancel();
+        assert!(interrupts(&received).is_empty(), "no turn id to interrupt yet");
+
+        let sink = lock(&shared_sink).clone().expect("started");
+        sink.send(PeerEvent::Notification {
+            method: "turn/started".into(),
+            params: json!({"threadId": "thr-1", "turn": {"id": "turn-9"}}),
+        });
+        sink.send(PeerEvent::Notification {
+            method: "turn/started".into(),
+            params: json!({"threadId": "thr-1", "turn": {"id": "turn-9"}}),
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while interrupts(&received).is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Let a second, wrong interrupt arrive if the bridge would send one.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(interrupts(&received), vec![json!({"threadId": "thr-1", "turnId": "turn-9"})]);
+    }
+
+    #[test]
+    fn a_codex_web_search_row_names_its_query() {
+        let search = |status: &str, query: &str, action: Value| {
+            json!({"threadId": "thr-1", "turnId": "turn-1", "item": {
+                "type": "webSearch", "id": "ws-1", "status": status, "query": query, "action": action,
+            }})
+        };
+        let session = codex_session_with_turn(vec![
+            ("turn/started", json!({"threadId": "thr-1", "turn": {"id": "turn-1"}})),
+            ("item/started", search("inProgress", "", json!({"type": "other"}))),
+            (
+                "item/completed",
+                search(
+                    "completed",
+                    "",
+                    json!({"type": "search", "query": null, "queries": ["gpui text input"]}),
+                ),
+            ),
+        ]);
+
+        let TurnItemKind::WebSearch { query } = only_item(&session).kind else { panic!("expected a search") };
+        assert_eq!(query, "gpui text input");
+
+        let item = |query: &str, action: Value| json!({"query": query, "action": action});
+        assert_eq!(codex_web_search_query(&item("rust", json!({"query": "other"}))), "rust");
+        assert_eq!(codex_web_search_query(&item("", json!({"query": "zig 0.16"}))), "zig 0.16");
+        assert_eq!(
+            codex_web_search_query(&item("", json!({"type": "openPage", "url": "https://ghostty.org"}))),
+            "https://ghostty.org"
+        );
+        assert_eq!(codex_web_search_query(&item("", Value::Null)), "");
+    }
+
+    #[test]
+    fn codex_commands_show_without_their_shell_wrapper() {
+        assert_eq!(display_command("/bin/zsh -lc 'echo probe > p.txt'"), "echo probe > p.txt");
+        assert_eq!(display_command("/bin/bash -lc 'echo it'\\''s'"), "echo it's");
+        assert_eq!(display_command("bash -c \"grep \\\"x\\\" a\""), "grep \"x\" a");
+        assert_eq!(display_command("/usr/bin/sh -c ls"), "ls");
+        assert_eq!(display_command("git status"), "git status");
+        assert_eq!(display_command("/bin/zsh -lc 'a' 'b'"), "'a' 'b'");
+
+        let session = codex_session_with_turn(vec![
+            ("turn/started", json!({"threadId": "thr-1", "turn": {"id": "turn-1"}})),
+            (
+                "item/started",
+                json!({"threadId": "thr-1", "turnId": "turn-1", "item": {"type": "commandExecution", "id": "cmd-1", "command": "/bin/zsh -lc 'cargo test'", "status": "inProgress"}}),
+            ),
+        ]);
+        let TurnItemKind::Command(command) = only_item(&session).kind else { panic!("expected a command") };
+        assert_eq!(command.command, "cargo test");
+    }
+
+    #[test]
+    fn a_codex_dynamic_tool_row_shows_its_arguments_and_output() {
+        let call = |status: &str, extra: Value| {
+            let mut item = json!({
+                "type": "dynamicToolCall", "id": "dyn-1", "tool": "lookup_ticket", "status": status,
+                "arguments": {"ticket": "SOP-12"},
+            });
+            item.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            json!({"threadId": "thr-1", "turnId": "turn-1", "item": item})
+        };
+        let session = codex_session_with_turn(vec![
+            ("turn/started", json!({"threadId": "thr-1", "turn": {"id": "turn-1"}})),
+            ("item/started", call("inProgress", json!({}))),
+            (
+                "item/completed",
+                call(
+                    "completed",
+                    json!({"success": false, "contentItems": [
+                        {"type": "inputText", "text": "Ticket not found."},
+                        {"type": "inputImage", "imageUrl": "data:,"},
+                    ]}),
+                ),
+            ),
+        ]);
+
+        let item = only_item(&session);
+        assert_eq!(item.status, soprano_agents::TurnItemStatus::Failed);
+        let TurnItemKind::ToolCall(tool) = item.kind else { panic!("expected a tool call") };
+        assert_eq!(tool.title, "lookup_ticket");
+        assert!(tool.input.as_deref().is_some_and(|input| input.contains("SOP-12")), "{:?}", tool.input);
+        assert_eq!(tool.output.as_deref(), Some("Ticket not found."));
+    }
+
+    #[test]
+    fn a_codex_command_the_person_declined_reads_as_declined() {
+        let command = |status: &str| {
+            json!({"threadId": "thr-1", "turnId": "turn-1", "item": {
+                "type": "commandExecution", "id": "cmd-1", "command": "rm -rf target", "status": status,
+            }})
+        };
+        let session = codex_session_with_turn(vec![
+            ("turn/started", json!({"threadId": "thr-1", "turn": {"id": "turn-1"}})),
+            ("item/started", command("inProgress")),
+            ("item/completed", command("declined")),
+        ]);
+
+        assert_eq!(only_item(&session).status, soprano_agents::TurnItemStatus::Declined);
     }
 
     #[test]

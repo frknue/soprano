@@ -133,3 +133,61 @@ fn stopping_a_chat_leaves_it_a_chat_stopped_rather_than_a_terminal() {
     assert!(workspace.tab(&root, &tab).is_some_and(|t| t.is_chat()));
     assert_eq!(workspace.agent(&root, &tab).map(|a| a.status), Some(AgentStatus::Stopped));
 }
+
+/// Regression: a remote tab's agent runs in a terminal on the machine (the content host never
+/// starts a chat there), yet the tab kept the chat kind: chat glyph, raw CLI title, no toggle.
+#[test]
+fn a_chat_opened_from_a_remote_pane_becomes_a_terminal_agent_tab() {
+    let mut workspace = Workspace::new();
+    let remote_pane = workspace.spawn_terminal_on("vps").expect("remote pane");
+
+    let pane = workspace.spawn_agent("omp", None, true).expect("pane");
+    let tab = active_tab_id(&workspace, &pane);
+    let spawned = workspace.tab(&pane, &tab).expect("tab");
+    assert_eq!(workspace.machine_of_pane(&pane), Some("vps"));
+    assert_eq!(spawned.pane_type, PaneType::Agent);
+    assert!(!spawned.is_chat());
+
+    let added = workspace
+        .add_tab_to_pane(&remote_pane, PaneType::Agent, Some("omp"), Some(PaneContentKind::CHAT))
+        .expect("tab");
+    assert!(workspace.tab(&remote_pane, &added).is_some_and(|t| !t.is_chat() && t.remote.is_some()));
+
+    workspace.focus_pane(&remote_pane);
+    workspace.create_layout_tab_with(PaneType::Agent, Some("omp"), Some(PaneContentKind::CHAT)).expect("tab");
+    assert!(!active_tab(&workspace).is_chat());
+}
+
+/// Regression: the chat kept the CLI's raw OSC title (`✳ Fix the bug`, `user@host: ~/dir`),
+/// which only the terminal's header cleans.
+#[test]
+fn switching_a_terminal_agent_to_chat_ui_drops_its_spinner_glyphs_from_the_title() {
+    let mut workspace = Workspace::new();
+    let pane = workspace.spawn_agent("claude-code", Some("/work/repo"), false).expect("pane");
+    let tab = active_tab_id(&workspace, &pane);
+    workspace.rename_tab(&pane, &tab, "✳ Fix the bug");
+    assert!(workspace.toggle_tab_chat_mode(&pane, &tab));
+    assert_eq!(workspace.tab(&pane, &tab).map(|t| t.title.as_str()), Some("Fix the bug"));
+
+    assert!(workspace.toggle_tab_chat_mode(&pane, &tab));
+    workspace.rename_tab(&pane, &tab, "user@host: ~/work/repo");
+    assert!(workspace.toggle_tab_chat_mode(&pane, &tab));
+    assert_eq!(workspace.tab(&pane, &tab).map(|t| t.title.as_str()), Some("Claude Code: repo"));
+}
+
+/// Regression: a Codex CLI's readiness fallback outlived the switch to Chat UI and marked the
+/// chat idle while its session was still starting.
+#[test]
+fn switching_a_starting_codex_tab_to_chat_ui_cancels_the_cli_readiness_fallback() {
+    let mut workspace = Workspace::new();
+    let pane = workspace.spawn_agent("codex", Some("/work/repo"), false).expect("pane");
+    let tab = active_tab_id(&workspace, &pane);
+    let target = TerminalTarget::new(&pane, &tab);
+    let generation = workspace.begin_agent_readiness_generation(&target).expect("codex starts");
+
+    assert!(workspace.toggle_tab_chat_mode(&pane, &tab));
+    workspace.mark_agent_ready_if_starting(&generation);
+
+    assert!(workspace.tab(&pane, &tab).is_some_and(|t| t.is_chat()));
+    assert_eq!(workspace.agent(&pane, &tab).map(|a| a.status), Some(AgentStatus::Starting));
+}

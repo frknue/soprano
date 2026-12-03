@@ -569,6 +569,14 @@ impl Workspace {
         AgentCatalog::shared().profile(profile_id).map_or_else(|| "Agent".to_owned(), |profile| profile.name)
     }
 
+    /// A new agent tab's title before the agent titles it: `omp: repo`, or the agent's name.
+    fn agent_title(agent_name: &str, cwd: Option<&str>) -> String {
+        match cwd.and_then(file_url::last_segment) {
+            Some(dir) => format!("{agent_name}: {dir}"),
+            None => agent_name.to_owned(),
+        }
+    }
+
     // MARK: - Tab construction
 
     fn create_pane_tab(id: String, spec: TabSpec) -> PaneTab {
@@ -577,13 +585,13 @@ impl Workspace {
             && let Some(profile) =
                 spec.profile_id.as_deref().and_then(|id| AgentCatalog::shared().profile(id))
         {
-            let title = spec
-                .title
-                .or_else(|| dir_name.map(|dir| format!("{}: {dir}", profile.name)))
-                .unwrap_or_else(|| profile.name.clone());
-            // A chat for an agent that cannot serve one opens its terminal.
-            let is_chat =
-                spec.content_kind.as_deref() == Some(PaneContentKind::CHAT) && chat_supports(&profile.id);
+            let title = spec.title.unwrap_or_else(|| Self::agent_title(&profile.name, spec.cwd.as_deref()));
+            // A chat for an agent that cannot serve one opens its terminal, and so does a chat
+            // on a machine: a chat speaks to an agent on this computer, and the content host
+            // runs a remote agent in a terminal there, which must look like one.
+            let is_chat = spec.content_kind.as_deref() == Some(PaneContentKind::CHAT)
+                && chat_supports(&profile.id)
+                && spec.remote.is_none();
             let mut tab = PaneTab::new(id.clone(), PaneType::Agent, title);
             tab.agent = Some(AgentInstance::new(id, profile.id));
             tab.cwd = spec.cwd;

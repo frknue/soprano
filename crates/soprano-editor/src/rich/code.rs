@@ -104,8 +104,11 @@ impl RenderOnce for CodeBlock {
             .highlights(highlights)
             .document_order(self.document_order)
             .selection_color(colors.selection);
-        let zoom = self.scale.unwrap_or_else(|| cx.global::<SopranoTheme>().zoom());
+        let window_zoom = cx.global::<SopranoTheme>().zoom();
+        let zoom = self.scale.unwrap_or(window_zoom);
         let z = |value: f32| px(value * zoom);
+        // The Copy button sizes itself on the window zoom: give it the rest of this block's.
+        let button_scale = if window_zoom > 0.0 { zoom / window_zoom } else { 1.0 };
 
         div()
             .id(self.id.clone())
@@ -142,6 +145,7 @@ impl RenderOnce for CodeBlock {
                             if is_copied { IconName::Check } else { IconName::Copy },
                         )
                         .icon_size(12.0)
+                        .scale(button_scale)
                         .when(is_copied, |button| button.color(colors.merged))
                         .tooltip("Copy code")
                         .on_click(move |_, _, cx| {

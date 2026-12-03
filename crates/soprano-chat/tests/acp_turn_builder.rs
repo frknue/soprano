@@ -369,3 +369,56 @@ fn tool_input_reads_as_foundation_pretty_prints_it() {
     assert_eq!(input_text(&serde_json::json!({})), None);
     assert_eq!(argument_path(&serde_json::json!({"input": "[#1A2B]\nPUT 1:"})).as_deref(), Some("1A2B"));
 }
+
+#[test]
+fn a_tool_reported_cancelled_stops_running_and_shows_interrupted() {
+    // Codex reports a subagent call cut short while the turn goes on.
+    let mut builder = AcpTurnBuilder::new(None, AcpToolStyle::Generic);
+    builder.add_prompt("Delegate", now());
+    builder.apply(
+        &update(r#"{"sessionUpdate":"tool_call","toolCallId":"t1","kind":"subagent","title":"Explorer","status":"in_progress"}"#),
+        now(),
+    );
+    builder.apply(
+        &update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"cancelled"}"#),
+        now(),
+    );
+    let item = &builder.thread().turns[0].items[0];
+    assert_eq!(item.status, TurnItemStatus::Interrupted);
+    assert_eq!(item.completed_at, Some(now()));
+
+    // A replayed Claude tool the person interrupted does not read as succeeded once the
+    // replay ends.
+    let mut replay = AcpTurnBuilder::new(None, AcpToolStyle::Generic);
+    replay.set_replaying(true);
+    for json in [
+        r#"{"sessionUpdate":"user_message_chunk","messageId":"u1","content":{"type":"text","text":"Run it"}}"#,
+        r#"{"sessionUpdate":"tool_call","toolCallId":"t1","kind":"execute","title":"sleep 60","status":"cancelled","rawInput":{"command":"sleep 60"}}"#,
+    ] {
+        replay.apply(&update(json), now());
+    }
+    replay.set_replaying(false);
+    assert_eq!(replay.thread().turns[0].items[0].status, TurnItemStatus::Interrupted);
+}
+
+#[test]
+fn a_notice_can_be_rewritten_in_place_or_taken_back() {
+    let mut builder = AcpTurnBuilder::new(None, AcpToolStyle::Omp);
+    let early = builder.add_notice("Starting…", false, None);
+    builder.add_prompt("Hi", now());
+    let progress = builder.add_notice("Compacting context…", false, Some(now()));
+    builder.add_notice("After", false, Some(now()));
+
+    builder.replace_notice(&progress, "Context compaction failed: busy", true, Some(now()));
+    assert_eq!(
+        kinds(&builder.thread().turns[0]),
+        vec![
+            TurnItemKind::Error { message: "Context compaction failed: busy".into() },
+            TurnItemKind::Notice { text: "After".into() },
+        ]
+    );
+    builder.remove_item(&progress);
+    builder.remove_item(&early);
+    assert!(builder.thread().preamble.is_empty());
+    assert_eq!(kinds(&builder.thread().turns[0]), vec![TurnItemKind::Notice { text: "After".into() }]);
+}

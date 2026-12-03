@@ -881,7 +881,9 @@ impl AgentDashboard {
         self.attach_error = None;
         self.mention = None;
         self.mention_dismissed = false;
-        self.branch_switcher = None;
+        if !self.branch_switching(cx) {
+            self.branch_switcher = None;
+        }
     }
 
     /// Opens the OS file dialog to attach one or more files/images (`+` button).
@@ -935,7 +937,16 @@ impl AgentDashboard {
             && self.active_composer_cwd().is_some_and(|(_, machine)| machine.is_none())
     }
 
+    /// Whether the branch switcher is open with a checkout running: it stays until git answers,
+    /// or the checkout's result (the new branch, or why git refused) would be lost.
+    fn branch_switching(&self, cx: &App) -> bool {
+        self.branch_switcher.as_ref().is_some_and(|(switcher, _)| switcher.read(cx).is_switching())
+    }
+
     pub(super) fn toggle_branch_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.branch_switching(cx) {
+            return;
+        }
         if self.branch_switcher.take().is_some() {
             self.focus_composer(window, cx);
             cx.notify();
@@ -951,6 +962,8 @@ impl AgentDashboard {
         self.mention = None;
         let anchor = self.branch_bounds.get();
         let switcher = cx.new(|cx| BranchSwitcher::new(cwd, anchor, false, window, cx));
+        // The card follows the chip through a resize or a zoom change.
+        switcher.update(cx, |switcher, _| switcher.set_anchor_cell(self.branch_bounds.clone()));
         let subscription =
             cx.subscribe_in(&switcher, window, |this, _, event: &BranchSwitcherEvent, window, cx| {
                 this.branch_switcher = None;
@@ -1398,7 +1411,12 @@ impl AgentDashboard {
             })
             .collect();
         let picker = Picker::new(items, window, cx);
-        picker.update(cx, |picker, cx| picker.set_placeholder("Search models…", window, cx));
+        let current = format!("{MODEL_ID_PREFIX}{}", option.current_value);
+        picker.update(cx, |picker, cx| {
+            picker.set_placeholder("Search models…", window, cx);
+            // Opens on the checked model, as the chat tab's model popover does: Return keeps it.
+            picker.select_id(&current, cx);
+        });
         self._overlay =
             Some(cx.subscribe_in(&picker, window, move |this, _, event: &PickerEvent, window, cx| {
                 this.picker = None;
@@ -1634,9 +1652,11 @@ impl Render for AgentDashboard {
 }
 
 impl AgentDashboard {
-    /// The chat column's page gutter and lane width, from its last drawn width.
+    /// The chat column's page gutter and lane width in chat-zoom units (draw them with
+    /// [`SopranoTheme::cz`]), from its last drawn width: the timeline sizes its rows the same
+    /// way, so the composer stays on the conversation's lane at every chat zoom.
     fn lane(&self, theme: &SopranoTheme) -> (f32, f32) {
-        let width = f32::from(self.column_bounds.get().size.width) / theme.zoom();
+        let width = f32::from(self.column_bounds.get().size.width) / theme.chat_zoom();
         // Before the first layout the column has no width; the lane cap stands in.
         if width <= 0.0 {
             return (soprano_chat_ui::timeline_view::GUTTER, soprano_chat_ui::timeline_view::CHAT_MAX_WIDTH);

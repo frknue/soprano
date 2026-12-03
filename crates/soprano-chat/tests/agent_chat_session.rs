@@ -24,6 +24,12 @@ struct FakeState {
     /// What `_session/steering` answers instead of an empty result: omp's `promptRequired` or
     /// `failed` when it does not take the message into the running turn.
     steering_outcome: Option<&'static str>,
+    /// What `_session/steering` answers with instead of a result.
+    steering_error: Option<JsonRpcError>,
+    /// What `session/new` answers with instead of a conversation.
+    new_error: Option<JsonRpcError>,
+    /// Leaves `session/load` unanswered, like an agent still replaying a long conversation.
+    holds_load: bool,
     prompts: Vec<u64>,
     next_id: u64,
     next_request_id: u64,
@@ -79,6 +85,10 @@ impl FakeAgent {
         });
     }
 
+    fn notify(&self, method: &str, params: Value) {
+        self.sink().send(PeerEvent::Notification { method: method.into(), params });
+    }
+
     /// Sends the agent's request; `answer` returns what the session replied.
     fn ask(&self, method: &str, params: Value) -> Value {
         let id = {
@@ -125,7 +135,13 @@ impl JsonRpcPeer for FakeAgent {
             "initialize" => Some(Ok(json!({
                 "protocolVersion": 1, "agentCapabilities": {"loadSession": true}, "_meta": {"steering": {"supported": true}}
             }))),
-            "session/new" => Some(Ok(json!({"sessionId": "new-session", "configOptions": settings()}))),
+            "session/new" => {
+                Some(state.new_error.clone().map_or_else(
+                    || Ok(json!({"sessionId": "new-session", "configOptions": settings()})),
+                    Err,
+                ))
+            }
+            "session/load" if state.holds_load => None,
             "session/load" => Some(state.load_error.clone().map_or_else(
                 || {
                     Ok(if state.load_reports_settings {
@@ -137,6 +153,7 @@ impl JsonRpcPeer for FakeAgent {
                 Err,
             )),
             "session/set_config_option" if state.holds_settings => None,
+            "_session/steering" if state.steering_error.is_some() => state.steering_error.clone().map(Err),
             "_session/steering" if state.steering_outcome.is_some() => {
                 Some(Ok(json!({"outcome": state.steering_outcome, "queue": []})))
             }
@@ -283,12 +300,7 @@ fn prompts_sent_during_a_turn_wait_and_go_out_when_it_ends() {
         vec![TurnItemKind::AssistantMessage { text: "Done.".into(), is_final: true }]
     );
     assert_eq!(thread.turns[0].status, TurnStatus::Completed);
-    assert!(events.borrow().contains(&AgentChatEvent::Status {
-        status: AgentStatus::Waiting,
-        waiting_reason: Some(AgentWaitingReason::TurnEnded),
-        notify: true,
-        message: Some("Done.".into()),
-    }));
+    assert_eq!(events.borrow().last(), Some(&AgentChatEvent::status(AgentStatus::Running)));
     assert_eq!(agent.sent_prompts(), vec![json!("First"), json!("Second")]);
 }
 
@@ -660,7 +672,7 @@ fn titled_enums_and_enum_names_display_human_labels_while_returning_wire_values(
 }
 
 #[test]
-fn an_agent_that_exits_mid_turn_ends_the_turn_and_reports_why() {
+fn an_agent_that_exits_mid_turn_fails_the_turn_with_its_exit_reason() {
     let (mut session, agent, events) = started();
     session.send("Go");
     settle(&mut session);
@@ -677,10 +689,11 @@ fn an_agent_that_exits_mid_turn_ends_the_turn_and_reports_why() {
     );
     let reason = "The agent exited with status 1:\nboot\nerror: Config overlay not found";
     assert_eq!(session.phase(), &ChatPhase::Stopped(Some(reason.into())));
-    assert_eq!(
-        thread.turns.last().and_then(|t| t.items.last()).map(|i| i.kind.clone()),
-        Some(TurnItemKind::Error { message: reason.into() })
-    );
+    // The turn failed with the exit, never "You stopped", and says why once.
+    let turn = thread.turns.last().expect("turn");
+    assert_eq!(turn.status, TurnStatus::Failed);
+    assert_eq!(turn.failure_message.as_deref(), Some(reason));
+    assert_eq!(turn.items.len(), 1);
     assert_eq!(
         events.borrow().last(),
         Some(&AgentChatEvent::Status {
@@ -868,6 +881,37 @@ fn model_mode_plan_and_context_updates_change_what_the_chat_shows() {
 }
 
 #[test]
+fn a_fully_completed_plan_is_cleared_when_the_next_prompt_starts() {
+    let (mut session, agent, _) = started();
+    let contents =
+        |session: &AgentChatSession| session.plan().iter().map(|e| e.content.clone()).collect::<Vec<_>>();
+
+    session.send("Fix it");
+    settle(&mut session);
+    agent.send(json!({"sessionUpdate": "plan", "entries": [
+        {"content": "Read", "status": "completed"},
+        {"content": "Fix", "status": "completed"},
+    ]}));
+    agent.end_turn("end_turn");
+    settle(&mut session);
+    assert_eq!(contents(&session), vec!["Read", "Fix"], "the finished plan shows until the next turn");
+
+    session.send("Now the tests");
+    settle(&mut session);
+    assert!(session.plan().is_empty(), "a finished plan does not come back for the next turn");
+
+    agent.send(json!({"sessionUpdate": "plan", "entries": [
+        {"content": "Write", "status": "completed"},
+        {"content": "Run", "status": "in_progress"},
+    ]}));
+    agent.end_turn("end_turn");
+    settle(&mut session);
+    session.send("Keep going");
+    settle(&mut session);
+    assert_eq!(contents(&session), vec!["Write", "Run"], "an unfinished plan stays");
+}
+
+#[test]
 fn a_conversation_started_with_a_model_gets_it_before_its_first_prompt() {
     let (mut session, agent, _) = make_session();
     // The agent offers neither a thinking level nor a model a/nine: both are skipped.
@@ -1037,4 +1081,335 @@ fn starting_while_an_agent_runs_retires_it_and_waits_for_it_to_exit() {
     settle(&mut session);
     assert_eq!(session.phase(), &ChatPhase::Ready);
     assert_eq!(second.methods(), vec!["initialize", "session/new"]);
+}
+
+fn permission_params(tool: &str) -> Value {
+    json!({
+        "sessionId": "new-session",
+        "toolCall": {"toolCallId": tool, "title": format!("$ {tool}"), "kind": "execute"},
+        "options": [
+            {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+            {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"},
+        ],
+    })
+}
+
+fn question_params() -> Value {
+    json!({
+        "mode": "form", "sessionId": "new-session", "message": "Pick one",
+        "requestedSchema": {"type": "object", "properties": {
+            "q0": {"type": "string", "title": "Pick one", "oneOf": [{"const": "A", "title": "A"}]},
+        }},
+    })
+}
+
+fn permission_title(session: &AgentChatSession) -> Option<String> {
+    match session.interaction() {
+        Some(ChatInteraction::Permission(permission)) => Some(permission.title.clone()),
+        _ => None,
+    }
+}
+
+#[test]
+fn a_second_permission_request_waits_until_the_first_is_answered() {
+    let (mut session, agent, events) = started();
+    session.send("Build both");
+    settle(&mut session);
+    let first = agent.ask("session/request_permission", permission_params("make"));
+    let second = agent.ask("session/request_permission", permission_params("test"));
+    settle(&mut session);
+
+    // The first stays on screen and unanswered; the second waits behind it.
+    assert_eq!(permission_title(&session).as_deref(), Some("$ make"));
+    assert_eq!(agent.answer(&first), None);
+    assert_eq!(agent.answer(&second), None);
+    assert_eq!(session.thread().active_turn().map(|t| t.items.len()), Some(1));
+
+    session.choose_permission_option("allow_once");
+    assert_eq!(
+        agent.answer(&first),
+        Some(Ok(json!({"outcome": {"outcome": "selected", "optionId": "allow_once"}})))
+    );
+    assert_eq!(permission_title(&session).as_deref(), Some("$ test"));
+    assert_eq!(
+        events.borrow().last(),
+        Some(&AgentChatEvent::Status {
+            status: AgentStatus::Waiting,
+            waiting_reason: Some(AgentWaitingReason::Approval),
+            notify: true,
+            message: Some("$ test".into()),
+        })
+    );
+    let pending = session.thread().active_turn().and_then(|t| t.pending_approval().cloned());
+    assert_eq!(pending.map(|p| p.detail), Some("test".to_owned()));
+
+    session.choose_permission_option("reject_once");
+    assert_eq!(
+        agent.answer(&second),
+        Some(Ok(json!({"outcome": {"outcome": "selected", "optionId": "reject_once"}})))
+    );
+    assert_eq!(session.interaction(), None);
+    assert_eq!(events.borrow().last(), Some(&AgentChatEvent::status(AgentStatus::Running)));
+}
+
+#[test]
+fn a_reply_while_an_approval_waits_declines_it_and_steers_the_turn() {
+    let (mut session, agent, _) = started();
+    session.send("Clean up");
+    settle(&mut session);
+    let id = agent.ask("session/request_permission", permission_params("rm"));
+    settle(&mut session);
+    assert_eq!(permission_title(&session).as_deref(), Some("$ rm"));
+
+    assert!(session.reply("no, use the other file"));
+    settle(&mut session);
+    assert_eq!(
+        agent.answer(&id),
+        Some(Ok(json!({"outcome": {"outcome": "selected", "optionId": "reject_once"}})))
+    );
+    assert_eq!(session.interaction(), None);
+    assert!(agent.methods().contains(&"_session/steering".to_owned()));
+    assert!(session.queued_prompts().is_empty(), "the reply does not wait in the queue");
+    assert_eq!(
+        session.thread().turns.last().map(|t| t.steers.iter().map(|s| s.text.clone()).collect::<Vec<_>>()),
+        Some(vec!["no, use the other file".to_owned()])
+    );
+}
+
+#[test]
+fn a_reply_without_a_pending_approval_is_sent_like_any_message() {
+    let (mut session, agent, _) = started();
+    assert!(!session.reply("   "));
+    assert!(session.reply("Hello"));
+    settle(&mut session);
+    assert_eq!(agent.sent_prompts(), vec![json!("Hello")]);
+
+    // While the turn runs, it waits in the queue as before.
+    assert!(session.reply("Then this"));
+    assert_eq!(session.queued_prompts(), vec!["Then this".to_owned()]);
+    assert!(!agent.methods().contains(&"_session/steering".to_owned()));
+}
+
+#[test]
+fn a_turn_that_ends_withdraws_every_request_still_waiting() {
+    let (mut session, agent, _) = started();
+    session.send("Build both");
+    settle(&mut session);
+    let first = agent.ask("session/request_permission", permission_params("make"));
+    let second = agent.ask("elicitation/create", question_params());
+    settle(&mut session);
+
+    agent.end_turn("end_turn");
+    settle(&mut session);
+    assert_eq!(agent.answer(&first), Some(Ok(json!({"outcome": {"outcome": "cancelled"}}))));
+    assert_eq!(agent.answer(&second), Some(Ok(json!({"action": "cancel"}))));
+    assert_eq!(session.interaction(), None);
+}
+
+#[test]
+fn a_withdrawn_question_returns_the_tab_to_working() {
+    let (mut session, agent, events) = started();
+    session.send("Plan it");
+    settle(&mut session);
+    let question = agent.ask("elicitation/create", question_params());
+    settle(&mut session);
+    assert!(matches!(session.interaction(), Some(ChatInteraction::Question(_))));
+
+    // A cancel for some other request leaves the question alone.
+    agent.notify("$/cancel_request", json!({"requestId": "agent-99"}));
+    settle(&mut session);
+    assert!(matches!(session.interaction(), Some(ChatInteraction::Question(_))));
+
+    agent.notify("$/cancel_request", json!({"requestId": question}));
+    settle(&mut session);
+    assert_eq!(session.interaction(), None);
+    assert_eq!(events.borrow().last(), Some(&AgentChatEvent::status(AgentStatus::Running)));
+    assert_eq!(
+        agent.answer(&question),
+        Some(Err(JsonRpcError::new(JsonRpcError::REQUEST_CANCELLED, "Request cancelled")))
+    );
+    let thread = session.thread();
+    let item = thread.active_turn().and_then(|t| t.items.last()).expect("question item");
+    assert_eq!(item.status, TurnItemStatus::Declined);
+}
+
+#[test]
+fn a_withdrawn_request_that_still_waits_is_never_shown() {
+    let (mut session, agent, _) = started();
+    session.send("Build both");
+    settle(&mut session);
+    let first = agent.ask("session/request_permission", permission_params("make"));
+    let second = agent.ask("session/request_permission", permission_params("test"));
+    settle(&mut session);
+
+    agent.notify("$/cancel_request", json!({"requestId": second}));
+    settle(&mut session);
+    assert_eq!(permission_title(&session).as_deref(), Some("$ make"));
+    session.choose_permission_option("allow_once");
+    assert!(agent.answer(&first).is_some_and(|a| a.is_ok()));
+    assert_eq!(session.interaction(), None);
+}
+
+#[test]
+fn stopping_a_chat_while_it_reopens_its_conversation_leaves_no_turn_running() {
+    let (mut session, agent, _) = make_session();
+    agent.state().holds_load = true;
+    session.start(Some("old-session"));
+    settle(&mut session);
+    assert_eq!(session.phase(), &ChatPhase::Starting);
+    agent.send(json!({"sessionUpdate": "user_message_chunk", "messageId": "u1", "content": {"type": "text", "text": "Old question"}}));
+    agent.send(json!({"sessionUpdate": "agent_message_chunk", "messageId": "a1", "content": {"type": "text", "text": "Thinking about"}}));
+    settle(&mut session);
+    assert!(session.thread().is_running());
+
+    session.stop();
+    assert!(!session.thread().is_running());
+    assert!(!session.builder().is_replaying());
+    assert_eq!(session.thread().turns.last().map(|t| t.status), Some(TurnStatus::Completed));
+}
+
+#[test]
+fn a_model_chosen_while_the_chat_restarts_is_applied_once_the_conversation_opens() {
+    let first = FakeAgent::default();
+    let second = FakeAgent::default();
+    second.state().load_reports_settings = true;
+    let peers = Rc::new(RefCell::new(vec![first.clone(), second.clone()]));
+    let mut session = AgentChatSession::with_peer_factory(
+        launch(),
+        Box::new(move |_| Box::new(peers.borrow_mut().remove(0))),
+    );
+    session.start(None);
+    settle(&mut session);
+
+    // The old process is still ending: the choice is kept, and the chip shows it.
+    session.restart(None);
+    session.set_config_option("model", "a/two");
+    assert_eq!(session.config_options().iter().map(|o| o.current_name()).collect::<Vec<_>>(), vec!["Two"]);
+    assert!(session.send("Fix the totals"));
+
+    first.exit(0, "");
+    settle(&mut session);
+    assert_eq!(
+        second.methods(),
+        vec!["initialize", "session/load", "session/set_config_option", "session/prompt"]
+    );
+    assert_eq!(second.requests()[2].1["value"], json!("a/two"));
+}
+
+#[test]
+fn a_steer_the_agent_rejects_is_queued_for_after_the_turn() {
+    let (mut session, agent, _) = started();
+    agent.state().steering_error = Some(JsonRpcError::new(JsonRpcError::INTERNAL_ERROR, "busy"));
+    session.send("Refactor");
+    settle(&mut session);
+
+    assert!(session.steer("Also update the docs"));
+    settle(&mut session);
+    let thread = session.thread();
+    let turn = thread.turns.last().expect("turn");
+    assert!(turn.steers.is_empty());
+    assert_eq!(
+        turn.items.last().map(|i| i.kind.clone()),
+        Some(TurnItemKind::Error { message: "Could not steer the agent: busy".into() })
+    );
+    assert_eq!(session.queued_prompts(), vec!["Also update the docs".to_owned()]);
+
+    agent.end_turn("end_turn");
+    settle(&mut session);
+    assert_eq!(agent.sent_prompts(), vec![json!("Refactor"), json!("Also update the docs")]);
+}
+
+#[test]
+fn a_conversation_that_cannot_open_reports_one_error_with_its_cause() {
+    let (mut session, agent, events) = make_session();
+    agent.state().new_error = Some(JsonRpcError::new(-32_000, "Folder not allowed"));
+    session.start(None);
+    settle(&mut session);
+    assert!(agent.is_terminated());
+
+    // The process ends from the signal the session sent it.
+    agent.exit(15, "");
+    settle(&mut session);
+    let reason = "The agent could not start a conversation: Folder not allowed";
+    assert_eq!(session.phase(), &ChatPhase::Stopped(Some(reason.into())));
+    assert_eq!(
+        session.thread().preamble.iter().map(|i| i.kind.clone()).collect::<Vec<_>>(),
+        vec![TurnItemKind::Error { message: reason.into() }]
+    );
+    assert_eq!(
+        events.borrow().last(),
+        Some(&AgentChatEvent::Status {
+            status: AgentStatus::Error,
+            waiting_reason: None,
+            notify: true,
+            message: Some(reason.into()),
+        })
+    );
+}
+
+#[test]
+fn an_aborted_compaction_removes_its_progress_notice() {
+    let (mut session, agent, _) = started();
+    session.send("Hello");
+    settle(&mut session);
+    let notices = |session: &AgentChatSession| -> Vec<TurnItemKind> {
+        session
+            .thread()
+            .turns
+            .last()
+            .map(|t| t.items.iter().map(|i| i.kind.clone()).collect())
+            .unwrap_or_default()
+    };
+
+    agent.notify("_omp/compaction/start", json!({}));
+    settle(&mut session);
+    assert_eq!(notices(&session), vec![TurnItemKind::Notice { text: "Compacting context…".into() }]);
+    agent.notify("_omp/compaction/end", json!({"aborted": true}));
+    settle(&mut session);
+    assert_eq!(notices(&session), Vec::new());
+
+    // A compaction that went through is one row.
+    agent.notify("_omp/compaction/start", json!({}));
+    agent.notify("_omp/compaction/end", json!({}));
+    settle(&mut session);
+    assert_eq!(notices(&session), vec![TurnItemKind::Notice { text: "Context compacted".into() }]);
+
+    // An agent that only reports the end still gets its row.
+    agent.notify("_omp/compaction/end", json!({"errorMessage": "too large"}));
+    settle(&mut session);
+    assert_eq!(
+        notices(&session).last(),
+        Some(&TurnItemKind::Error { message: "Context compaction failed: too large".into() })
+    );
+}
+
+#[test]
+fn a_turn_followed_by_a_queued_message_does_not_notify() {
+    let (mut session, agent, events) = started();
+    session.send("First");
+    settle(&mut session);
+    session.send("Second");
+    let turn_ended = |events: &Events| {
+        events.borrow().iter().any(|e| {
+            matches!(e, AgentChatEvent::Status { waiting_reason: Some(AgentWaitingReason::TurnEnded), .. })
+        })
+    };
+
+    agent.end_turn("end_turn");
+    settle(&mut session);
+    assert_eq!(agent.sent_prompts(), vec![json!("First"), json!("Second")]);
+    assert!(!turn_ended(&events));
+
+    agent.send(json!({"sessionUpdate": "agent_message_chunk", "messageId": "m2", "content": {"type": "text", "text": "Both done."}}));
+    agent.end_turn("end_turn");
+    settle(&mut session);
+    assert_eq!(
+        events.borrow().last(),
+        Some(&AgentChatEvent::Status {
+            status: AgentStatus::Waiting,
+            waiting_reason: Some(AgentWaitingReason::TurnEnded),
+            notify: true,
+            message: Some("Both done.".into()),
+        })
+    );
 }

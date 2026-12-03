@@ -262,11 +262,12 @@ pub struct StatusPill {
     pill: Option<StatusPillSpec>,
     relative_to: Option<SystemTime>,
     now: SystemTime,
+    scale: f32,
 }
 
 impl StatusPill {
     pub fn new(pill: Option<StatusPillSpec>) -> Self {
-        Self { pill, relative_to: None, now: SystemTime::now() }
+        Self { pill, relative_to: None, now: SystemTime::now(), scale: 1.0 }
     }
 
     /// With no pill, show the time since `date` instead.
@@ -279,6 +280,13 @@ impl StatusPill {
     /// live duration ([`StatusPill::has_live_time`]).
     pub fn now(mut self, now: SystemTime) -> Self {
         self.now = now;
+        self
+    }
+
+    /// Multiplies its height, text and glyph on top of the window zoom (a chat view passes its
+    /// chat zoom factor). Default 1.0.
+    pub fn scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
         self
     }
 
@@ -300,18 +308,19 @@ impl RenderOnce for StatusPill {
                 None,
             ),
         };
+        let scale = self.scale;
         div()
             .flex()
             .flex_row()
             .flex_none()
             .items_center()
-            .gap(theme.z(4.))
-            .h(theme.z(20.))
-            .text_size(theme.z(size::META))
+            .gap(theme.z(4. * scale))
+            .h(theme.z(20. * scale))
+            .text_size(theme.z(size::META * scale))
             .font_weight(weight)
             .text_color(color)
             .whitespace_nowrap()
-            .when_some(glyph, |row, glyph| row.child(icon(glyph).size(12.5).color(color)))
+            .when_some(glyph, |row, glyph| row.child(icon(glyph).size(12.5 * scale).color(color)))
             .child(SharedString::from(text))
     }
 }

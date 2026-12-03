@@ -135,6 +135,20 @@ impl PaneContent {
     }
 }
 
+/// What has the keyboard among `contents`. A chat counts as a whole, not only its composer
+/// (its focus handle): its find field, conversation and popovers keep the chat's chords too,
+/// so ⇧⌘G in the find field steps back through the matches.
+fn focused_content_of<'a>(
+    contents: impl IntoIterator<Item = &'a PaneContent>,
+    window: &Window,
+    cx: &App,
+) -> soprano_keys::FocusedContent {
+    contents
+        .into_iter()
+        .find(|content| content.contains_focused(window, cx))
+        .map_or(soprano_keys::FocusedContent::Other, PaneContent::focused_content)
+}
+
 /// Starts terminals; tests swap in one that never spawns a shell.
 pub trait TerminalFactory {
     fn create(
@@ -203,8 +217,8 @@ pub enum ContentEvent {
     /// (OSC 7577): see [`record_program_resume`].
     ProgramResume { target: TerminalTarget, resume: ProgramResume },
     /// A chat tab's agent reported a status the way a hook does (`AgentEventPayload`).
-    AgentEvent(soprano_ipc::AgentEvent),
-    /// A terminal took the keyboard (clears its attention and delivered banners).
+    ChatStatus(soprano_ipc::AgentEvent),
+    /// A terminal or a chat took the keyboard (clears its attention and delivered banners).
     SurfaceFocused(TerminalTarget),
     /// A terminal was destroyed or restarted: its pending clipboard prompts are denied.
     TerminalDestroyed(u64),
@@ -427,10 +441,6 @@ impl ContentHost {
         self.contents.get(target)
     }
 
-    pub fn contents(&self) -> impl Iterator<Item = (&TerminalTarget, &PaneContent)> {
-        self.contents.iter()
-    }
-
     /// The content of `pane_id`'s active tab.
     pub fn active_content(&self, pane_id: &str, cx: &App) -> Option<&PaneContent> {
         let tab = self.workspace.read(cx).pane(pane_id)?.active_tab()?;
@@ -452,6 +462,11 @@ impl ContentHost {
     /// Whether `handle` belongs to any pane content (a dead pane's focus is reclaimed).
     pub fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.contents.values().any(|content| content.contains_focused(window, cx))
+    }
+
+    /// What has the keyboard among the panes' contents, for the chords content keeps.
+    pub fn focused_content(&self, window: &Window, cx: &App) -> soprano_keys::FocusedContent {
+        focused_content_of(self.contents.values(), window, cx)
     }
 
     /// New colors for every terminal (the app's theme changed).
@@ -1020,7 +1035,7 @@ impl ContentHost {
                         return;
                     }
                 };
-                cx.emit(ContentEvent::AgentEvent(soprano_ipc::AgentEvent {
+                cx.emit(ContentEvent::ChatStatus(soprano_ipc::AgentEvent {
                     pane_id: pane.to_owned(),
                     tab_id: tab.to_owned(),
                     state,
@@ -1042,7 +1057,12 @@ impl ContentHost {
             ChatViewEvent::Agent(AgentChatEvent::Title(title)) => {
                 self.workspace.update(cx, |ws| ws.rename_tab(pane, tab, title))
             }
-            ChatViewEvent::FocusRequested => self.workspace.update(cx, |ws| ws.focus_tab(pane, tab, false)),
+            ChatViewEvent::FocusRequested => {
+                self.workspace.update(cx, |ws| ws.focus_tab(pane, tab, false));
+                // The chat is now the surface you are reading, as a focused terminal is: its
+                // own turn ends post no banner, and the terminal you left gets them again.
+                cx.emit(ContentEvent::SurfaceFocused(target.clone()));
+            }
             ChatViewEvent::RestartRequested => self.workspace.update(cx, |ws| ws.restart_agent(target)),
             ChatViewEvent::SubagentOpened(id) => {
                 if let Some((feed, _)) = &self.subagents {
@@ -1707,6 +1727,50 @@ pub(crate) mod tests {
     /// left the chat's model picker and its conversation mid-key.
     #[gpui::test]
     fn a_chat_has_the_keyboard_while_its_conversation_does(cx: &mut TestAppContext) {
+        let (view, cx) = chat_in_window(cx);
+        let content = PaneContent::Chat(view.clone());
+
+        cx.update(|window, cx| {
+            let composer = content.focus_handle(cx).expect("composer");
+            window.focus(&composer, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| content.contains_focused(window, cx)));
+
+        cx.update(|window, cx| {
+            let conversation = view.read(cx).timeline().focus_handle(cx);
+            window.focus(&conversation, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let composer = content.focus_handle(cx).expect("composer");
+            assert!(!composer.contains_focused(window, cx));
+            assert!(content.contains_focused(window, cx));
+        });
+    }
+
+    /// Regression: the keyboard's owner was looked up through each content's focus handle,
+    /// which for a chat is only its composer. With the Find-in-Chat field focused the chat
+    /// did not count, so ⇧⌘G toggled the Source Control sidebar instead of stepping back.
+    #[gpui::test]
+    fn shift_cmd_g_in_the_find_in_chat_field_is_left_to_the_chat(cx: &mut TestAppContext) {
+        let (view, cx) = chat_in_window(cx);
+        let content = PaneContent::Chat(view.clone());
+        cx.update(|window, cx| view.update(cx, |view, cx| view.open_find(window, cx)));
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            let composer = content.focus_handle(cx).expect("composer");
+            assert!(!composer.contains_focused(window, cx), "the find field has the keyboard");
+            let focused = focused_content_of([&content], window, cx);
+            assert_eq!(focused, soprano_keys::FocusedContent::Chat);
+            let command_shift = soprano_keys::Modifiers { cmd: true, shift: true, ..Default::default() };
+            assert!(focused.owns_chord("g", command_shift));
+        });
+    }
+
+    /// A chat view on an agent that never answers, as a window's root.
+    fn chat_in_window(cx: &mut TestAppContext) -> (Entity<ChatView>, &mut gpui::VisualTestContext) {
         cx.update(soprano_ui::init_for_tests);
         let chat: Rc<RefCell<Option<Entity<ChatView>>>> = Rc::default();
         let stash = chat.clone();
@@ -1731,25 +1795,62 @@ pub(crate) mod tests {
         });
         cx.run_until_parked();
         let view = chat.borrow().clone().expect("chat");
-        let content = PaneContent::Chat(view.clone());
+        (view, cx)
+    }
 
-        cx.update(|window, cx| {
-            let composer = content.focus_handle(cx).expect("composer");
-            window.focus(&composer, cx);
+    /// Regression: only a terminal taking the keyboard made it the focused surface. Typing in
+    /// a chat left the last terminal focused, so the chat's own finished turn marked its tab
+    /// and posted a banner, and the terminal you had left got none.
+    #[gpui::test]
+    fn a_chat_that_took_the_keyboard_posts_no_banner_when_its_turn_ends(cx: &mut TestAppContext) {
+        let mut workspace = Workspace::new();
+        let pane = workspace.active_pane_id().to_owned();
+        let terminal = TerminalTarget::new(&pane, workspace.pane(&pane).expect("pane").tabs[0].id.clone());
+        // An agent tab stands in for the chat: a real one would start its agent.
+        let tab = workspace.add_tab_to_pane(&pane, PaneType::Agent, Some("omp"), None).expect("tab");
+        let chat = TerminalTarget::new(&pane, &tab);
+        let (workspace, host, _, cx) = host(workspace, cx);
+        let manager =
+            soprano_notify::NotificationManager::with_backend(None, StateStore::in_memory(), || false);
+        let notifications = Rc::new(RefCell::new(manager));
+        cx.update(|_, cx| {
+            let (workspace, notifications) = (workspace.clone(), notifications.clone());
+            cx.subscribe(&host, move |_, event: &ContentEvent, cx| {
+                workspace.update(cx, |ws| match event {
+                    ContentEvent::SurfaceFocused(target) => {
+                        notifications.borrow_mut().surface_did_focus(ws, target.clone())
+                    }
+                    ContentEvent::ChatStatus(event) => {
+                        notifications.borrow_mut().handle_chat_event(ws, event.clone())
+                    }
+                    _ => {}
+                })
+            })
+            .detach();
         });
-        cx.run_until_parked();
-        assert!(cx.update(|window, cx| content.contains_focused(window, cx)));
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws| notifications.borrow_mut().surface_did_focus(ws, terminal.clone()))
+        });
 
-        cx.update(|window, cx| {
-            let conversation = view.read(cx).timeline().focus_handle(cx);
-            window.focus(&conversation, cx);
+        let report = |event: ChatViewEvent, cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| host.update(cx, |host, cx| host.handle_chat_event(&chat, "omp", &event, cx)));
+            cx.run_until_parked();
+        };
+        report(ChatViewEvent::FocusRequested, cx);
+        assert_eq!(notifications.borrow().focused_target(), Some(chat.clone()));
+        report(
+            ChatViewEvent::Agent(AgentChatEvent::Status {
+                status: AgentStatus::Waiting,
+                waiting_reason: Some(soprano_types::AgentWaitingReason::TurnEnded),
+                notify: true,
+                message: None,
+            }),
+            cx,
+        );
+        let marked = cx.update(|_, cx| {
+            workspace.read(cx).agent(&chat.pane_id, &chat.tab_id).map(|agent| agent.needs_attention)
         });
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            let composer = content.focus_handle(cx).expect("composer");
-            assert!(!composer.contains_focused(window, cx));
-            assert!(content.contains_focused(window, cx));
-        });
+        assert_eq!(marked, Some(false));
     }
 
     #[gpui::test]
@@ -1804,8 +1905,8 @@ pub(crate) mod tests {
             workspace.update(cx, |ws| ws.add_tab_to_pane(&first.pane_id, PaneType::Terminal, None, None));
         });
         cx.run_until_parked();
-        let views: Vec<Entity<TerminalView>> =
-            cx.update(|_, cx| host.read(cx).contents().filter_map(|(_, c)| c.terminal().cloned()).collect());
+        let views: Vec<Entity<TerminalView>> = cx
+            .update(|_, cx| host.read(cx).contents.values().filter_map(|c| c.terminal().cloned()).collect());
         assert_eq!(views.len(), 3, "the hidden first tab, its sibling, and the split");
         let sizes = |cx: &mut gpui::VisualTestContext| -> Vec<f32> {
             cx.update(|_, cx| views.iter().map(|view| view.read(cx).settings().font_size).collect())

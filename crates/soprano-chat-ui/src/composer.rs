@@ -22,8 +22,9 @@ use std::time::{Duration, Instant, SystemTime};
 use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
     Focusable, IntoElement, KeyDownEvent, ModifiersChangedEvent, ParentElement, PathPromptOptions, Pixels,
-    Render, Styled, Subscription, Task, Window, canvas, div, prelude::*,
+    Render, Styled, Subscription, Task, Window, canvas, div, prelude::*, px,
 };
+use gpui_component::Sizable as _;
 use gpui_component::input::{
     Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState,
 };
@@ -31,6 +32,7 @@ use soprano_agents::{ApprovalOptions, UserInputRequest};
 use soprano_chat::{AgentChatPermission, AgentChatQuestion, ChatInteraction, ChatPhase};
 use soprano_ui::ActiveSopranoTheme;
 use soprano_ui::fonts::UI_FONT_FAMILY;
+use soprano_ui::keycaps::KeyPlatform;
 
 use crate::attachments::{self, Attachment};
 use crate::branch_switcher::{BranchSwitcher, BranchSwitcherEvent};
@@ -53,6 +55,12 @@ use crate::widgets::text_size;
 pub const EDITOR_LINE_HEIGHT: f32 = 23.0;
 /// The editor grows to this many lines, then scrolls (208 px).
 pub const EDITOR_MAX_LINES: usize = 9;
+/// The editor's own inset (gpui-component's extra-small input padding), which the composer's
+/// 16 px body inset already accounts for.
+const EDITOR_INSET_X: f32 = 4.0;
+/// How long the context bar's checkout and branch are trusted before a refresh reads them
+/// again (a branch switched in a terminal shows up within this).
+const CONTEXT_INFO_TTL: Duration = Duration::from_secs(5);
 
 /// What the composer tells the chat.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +87,8 @@ pub struct ComposerView {
     pub(crate) agent_name: String,
     pub(crate) editor: Entity<TextareaState>,
     history: ComposerHistory,
+    /// How many messages `history` was built from: it is rebuilt only when one is added.
+    history_len: usize,
     /// Answers drafted per question set.
     answers: HashMap<String, AnswerDraft>,
     /// The question set the editor is answering, if any.
@@ -92,6 +102,8 @@ pub struct ComposerView {
     pub(crate) plan_expanded: bool,
     alternate_held: bool,
     pub(crate) popover: Option<Popover>,
+    /// What had the keyboard right after the popover opened (its list or search).
+    popover_focus: Option<FocusHandle>,
     /// The git branch switcher popover anchored above the context bar's branch chip.
     pub(crate) branch_switcher: Option<(Entity<BranchSwitcher>, Subscription)>,
     /// Bounds of the context bar's `[GitBranch] <name>` trigger in the last frame.
@@ -118,6 +130,10 @@ pub struct ComposerView {
     remote_machine: Option<String>,
     /// Cached host, folder, checkout kind, and git branch shown beneath the composer card.
     pub(crate) context_info: ComposerContextInfo,
+    /// The folder `context_info` describes and when it was read.
+    context_read: Option<(PathBuf, Instant)>,
+    /// The placeholder the editor shows now.
+    shown_placeholder: String,
     /// The editor's text was set by the composer, not typed.
     setting_text: bool,
     /// Where the chips and the meter sit, for the popovers they open.
@@ -176,17 +192,27 @@ impl ComposerView {
                 InputEvent::Blur => {
                     this.slash = None;
                     this.mention = None;
+                    // ⌘ released while another view has the keyboard never reaches the composer.
+                    this.alternate_held = false;
                     cx.emit(ComposerEvent::FocusChanged(false));
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {}
             });
-        let context_info = ComposerContextInfo::from_cwd(&session.borrow().launch.spec.cwd, None);
+        // ⌘ released in another app (⌘-Tab away) never reaches the window either.
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.set_alternate_held(false, cx);
+            }
+        });
+        let cwd = session.borrow().launch.spec.cwd.clone();
+        let context_info = ComposerContextInfo::from_cwd(&cwd, None);
         let mut view = Self {
             session,
             agent_name,
             editor,
             history: ComposerHistory::default(),
+            history_len: 0,
             answers: HashMap::new(),
             question_request_id: None,
             stashed_text: None,
@@ -196,6 +222,7 @@ impl ComposerView {
             plan_expanded: false,
             alternate_held: false,
             popover: None,
+            popover_focus: None,
             branch_switcher: None,
             branch_bounds: Rc::new(Cell::new(Bounds::default())),
             more_menu: None,
@@ -211,13 +238,15 @@ impl ComposerView {
             file_index_task: None,
             remote_machine: None,
             context_info,
+            context_read: Some((cwd, Instant::now())),
+            shown_placeholder: String::new(),
             setting_text: false,
             anchors: Rc::new(Anchors::default()),
             attachments_dir: std::env::temp_dir().join("soprano-attachments"),
             attachments: Vec::new(),
             attach_error: None,
             width: CHAT_MAX_WIDTH,
-            _subscriptions: vec![subscription],
+            _subscriptions: vec![subscription, activation],
         };
         view.refresh(window, cx);
         view
@@ -255,6 +284,19 @@ impl ComposerView {
     fn refresh_context_info(&mut self) {
         let cwd = self.session.borrow().launch.spec.cwd.clone();
         self.context_info = ComposerContextInfo::from_cwd(&cwd, self.remote_machine.as_deref());
+        self.context_read = Some((cwd, Instant::now()));
+    }
+
+    /// Reads the checkout and branch again once they may have changed: another folder, or
+    /// [`CONTEXT_INFO_TTL`] after the last read. A refresh runs on every streamed update, too
+    /// often to walk the folder and read `HEAD` each time.
+    fn refresh_stale_context_info(&mut self) {
+        let fresh = self.context_read.as_ref().is_some_and(|(cwd, at)| {
+            *cwd == self.session.borrow().launch.spec.cwd && at.elapsed() < CONTEXT_INFO_TTL
+        });
+        if !fresh {
+            self.refresh_context_info();
+        }
     }
 
     /// Opens the OS file dialog to attach one or more files/images (`+` button).
@@ -433,7 +475,9 @@ impl ComposerView {
 
     /// Stop was pressed and the agent has not ended the turn yet.
     pub(crate) fn is_stopping(&self) -> bool {
-        self.session.borrow().thread().active_turn().is_some_and(|t| t.stop_requested_at.is_some())
+        // The builder's thread, borrowed: `thread()` copies the whole conversation.
+        let session = self.session.borrow();
+        session.builder().thread().active_turn().is_some_and(|t| t.stop_requested_at.is_some())
     }
 
     /// What the round button does now.
@@ -453,8 +497,38 @@ impl ComposerView {
         ContextMeterReading::new(self.session.borrow().context_usage())
     }
 
+    /// How far the footer's chips give way: in question mode the answer pill (and Previous)
+    /// take part of the footer, so the chips get only what is left.
     pub(crate) fn chip_compaction(&self) -> u8 {
-        chip_compaction(self.width)
+        let reserve = match self.draft() {
+            Some((_, draft)) if draft.index > 0 => 230.0,
+            Some(_) => 140.0,
+            None => 0.0,
+        };
+        chip_compaction((self.width - reserve).max(0.0))
+    }
+
+    /// Shows the placeholder that says what Return does, short enough for the composer.
+    fn sync_placeholder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let question = self.draft().and_then(|(request, draft)| draft.current_question(&request).cloned());
+        let text = placeholder(
+            question.as_ref(),
+            self.is_stopped(),
+            self.permission().is_some(),
+            &self.agent_name,
+            self.width,
+            KeyPlatform::current(),
+        );
+        if text != self.shown_placeholder {
+            self.shown_placeholder = text.clone();
+            self.editor.update(cx, |editor, cx| editor.set_placeholder(text, window, cx));
+        }
+    }
+
+    /// The `@` menu's file list for this folder has not arrived yet.
+    pub(crate) fn indexing_files(&self) -> bool {
+        self.file_index_task.is_some()
+            && self.project_files_root.as_ref() != Some(&self.session.borrow().launch.spec.cwd)
     }
 
     // MARK: Refresh
@@ -462,18 +536,33 @@ impl ComposerView {
     /// Re-reads the session.
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.history.position().is_none() {
-            self.history = ComposerHistory::new(ComposerHistory::entries_of(&self.session.borrow().thread()));
+            // Runs on every streamed update: count first, copy the messages only when one was
+            // added, and read the builder's thread rather than a copy of it.
+            let session = self.session.borrow();
+            let thread = session.builder().thread();
+            let count = thread.turns.iter().map(|turn| 1 + turn.steers.len()).sum();
+            if count != self.history_len {
+                self.history = ComposerHistory::new(ComposerHistory::entries_of(thread));
+                self.history_len = count;
+            }
         }
         self.update_question(window, cx);
-        let question = self.draft().and_then(|(request, draft)| draft.current_question(&request).cloned());
-        let text =
-            placeholder(question.as_ref(), self.is_stopped(), self.permission().is_some(), &self.agent_name);
-        self.editor.update(cx, |editor, cx| editor.set_placeholder(text, window, cx));
+        self.sync_placeholder(window, cx);
         if self.permission().is_some() || self.question_request_id.is_some() {
             self.slash = None;
             self.mention = None;
         }
-        self.refresh_context_info();
+        // The settings can't change once the agent stopped: their menus close with it.
+        if !self.session.borrow().is_running()
+            && self.popover.as_ref().is_some_and(|p| p.kind != PopoverKind::Context)
+        {
+            self.popover = None;
+            // The picker had the keyboard: the editor takes it back, where Return restarts.
+            if self.popover_focus.take().is_some_and(|focus| focus.is_focused(window)) {
+                self.focus_editor(window, cx);
+            }
+        }
+        self.refresh_stale_context_info();
         cx.notify();
     }
 
@@ -611,16 +700,8 @@ impl ComposerView {
         let Some(menu) = self.mention.take() else { return };
         let text = self.text(cx);
         let (range, insert) = menu.token.replacement(path, &text);
-        let mut edited = String::with_capacity(text.len() + insert.len());
-        edited.push_str(&text[..range.start]);
-        edited.push_str(&insert);
-        edited.push_str(&text[range.end.min(text.len())..]);
-        let caret = range.start + insert.len();
-        self.editor.update(cx, |editor, cx| {
-            editor.set_value(edited, window, cx);
-            editor.set_selected_range(caret..caret, cx);
-        });
         self.mention_dismissed = true;
+        self.replace_range(range, &insert, window, cx);
         self.focus_editor(window, cx);
         cx.notify();
     }
@@ -720,18 +801,26 @@ impl ComposerView {
         let Some(menu) = self.slash.take() else { return };
         let text = self.text(cx);
         let (range, insert) = menu.token.replacement(insert_text, &text);
-        let mut edited = String::with_capacity(text.len() + insert.len());
-        edited.push_str(&text[..range.start]);
-        edited.push_str(&insert);
-        edited.push_str(&text[range.end.min(text.len())..]);
-        let caret = range.start + insert.len();
-        self.editor.update(cx, |editor, cx| {
-            editor.set_value(edited, window, cx);
-            editor.set_selected_range(caret..caret, cx);
-        });
         self.slash_dismissed = true;
+        self.replace_range(range, &insert, window, cx);
         self.focus_editor(window, cx);
         cx.notify();
+    }
+
+    /// Replaces `range` of the editor's text with `insert`, the caret after it, as one edit ⌘Z
+    /// takes back (`set_value` would drop the editor's undo history).
+    fn replace_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        insert: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let end = range.end.min(self.text(cx).len());
+        self.editor.update(cx, |editor, cx| {
+            editor.set_selected_range(range.start..end, cx);
+            editor.replace(insert.to_owned(), window, cx);
+        });
     }
 
     /// Escape, or Return/Tab with nothing to pick: hide the menu until the caret leaves the token.
@@ -802,16 +891,13 @@ impl ComposerView {
             return;
         };
         let sent = {
-            let permission = self.permission();
+            let declinable = self.permission().is_some_and(|p| p.options.decline_option().is_some());
             let mut session = self.session.borrow_mut();
-            if let Some(decline) = permission.as_ref().and_then(|p| p.options.decline_option().cloned()) {
-                // Decline, then deliver the message: it redirects the turn the agent continues.
-                session.choose_permission_option(&decline.id);
-                session.steer(&text)
-            } else if alternate && *session.phase() == ChatPhase::Working {
+            if !declinable && alternate && *session.phase() == ChatPhase::Working {
                 session.steer(&text)
             } else {
-                session.send(&text)
+                // A pending approval is declined and the message redirects the turn.
+                session.reply(&text)
             }
         };
         if !sent {
@@ -840,8 +926,12 @@ impl ComposerView {
             self.close_popover(cx);
             return true;
         }
-        if self.branch_switcher.take().is_some() {
-            cx.notify();
+        if self.branch_switcher.is_some() {
+            // A running checkout keeps the switcher until git answers.
+            if !self.branch_switching(cx) {
+                self.branch_switcher = None;
+                cx.notify();
+            }
             return true;
         }
         if !self.is_working() {
@@ -927,7 +1017,7 @@ impl ComposerView {
 
     // MARK: Settings
 
-    pub(crate) fn toggle_popover(&mut self, kind: PopoverKind, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_popover(&mut self, kind: PopoverKind, window: &mut Window, cx: &mut Context<Self>) {
         if self.popover.as_ref().is_some_and(|p| p.kind == kind) {
             self.close_popover(cx);
             self.focus_editor(window, cx);
@@ -948,14 +1038,37 @@ impl ComposerView {
         {
             return;
         }
+        // The branch switcher stays up until its checkout answers.
+        if self.branch_switching(cx) {
+            return;
+        }
         self.slash = None;
         self.mention = None;
         self.branch_switcher = None;
         self.popover = Some(Popover::new(kind, self, window, cx));
+        self.popover_focus = window.focused(cx);
         cx.notify();
     }
 
+    /// Whether something floating over the composer takes the keys: a settings popover (the
+    /// model picker's ⌘1–⌘9), the `/` or `@` menu, or the branch switcher.
+    pub(crate) fn captures_keys(&self) -> bool {
+        self.popover.is_some()
+            || self.slash.is_some()
+            || self.mention.is_some()
+            || self.branch_switcher.is_some()
+    }
+
+    /// Whether the branch switcher is open with a checkout running: it is not dismissed then,
+    /// or the checkout's result (the new branch, or why git refused) would be lost.
+    pub(crate) fn branch_switching(&self, cx: &App) -> bool {
+        self.branch_switcher.as_ref().is_some_and(|(switcher, _)| switcher.read(cx).is_switching())
+    }
+
     pub(crate) fn toggle_branch_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.branch_switching(cx) {
+            return;
+        }
         if self.branch_switcher.take().is_some() {
             self.focus_editor(window, cx);
             cx.notify();
@@ -970,6 +1083,8 @@ impl ComposerView {
         let cwd = self.session.borrow().launch.spec.cwd.clone();
         let anchor = self.branch_bounds.get();
         let switcher = cx.new(|cx| BranchSwitcher::new(cwd, anchor, true, window, cx));
+        // The card follows the chip through a resize or a zoom change.
+        switcher.update(cx, |switcher, _| switcher.set_anchor_cell(self.branch_bounds.clone()));
         let subscription =
             cx.subscribe_in(&switcher, window, |this, _, event: &BranchSwitcherEvent, window, cx| {
                 this.branch_switcher = None;
@@ -1066,7 +1181,7 @@ impl ComposerView {
         }
     }
 
-    /// ⌘Return off the Mac (Ctrl+Shift+Enter) and digits picking a question's options.
+    /// ⌘Return off the Mac (Ctrl+Shift+Enter), ⌥Return and digits picking a question's options.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         if keystroke.key == "enter" && keys::is_command(&keystroke.modifiers) {
@@ -1074,22 +1189,53 @@ impl ComposerView {
             self.submit(true, window, cx);
             return;
         }
-        if self.question_request_id.is_none()
-            || !self.text(cx).is_empty()
-            || !keys::is_plain(&keystroke.modifiers)
-        {
+        let m = &keystroke.modifiers;
+        if keystroke.key == "enter" && m.alt && !m.platform && !m.control {
+            // ⌥Return adds a line like ⇧Return; the editor binds no action to it.
+            cx.stop_propagation();
+            self.editor.update(cx, |editor, cx| editor.insert("\n", window, cx));
             return;
         }
-        if let Ok(digit) = keystroke.key.parse::<usize>()
-            && (1..=9).contains(&digit)
-        {
+        if !keys::is_plain(&keystroke.modifiers) {
+            return;
+        }
+        if let Some(digit) = self.option_digit(&keystroke.key, cx) {
             cx.stop_propagation();
             self.toggle_option(digit - 1, window, cx);
         }
     }
 
+    /// The question option a typed `key` picks: 1–9 while a question waits and nothing is typed.
+    fn option_digit(&self, key: &str, cx: &App) -> Option<usize> {
+        if self.question_request_id.is_none() || !self.text(cx).is_empty() {
+            return None;
+        }
+        key.parse::<usize>().ok().filter(|digit| (1..=9).contains(digit))
+    }
+
+    /// Text typed while the conversation had the keyboard: the editor takes the keyboard and the
+    /// text, except a digit that picks a question's option, as it would in the editor.
+    pub(crate) fn type_forwarded(&mut self, typed: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_editor(window, cx);
+        if let Some(digit) = self.option_digit(typed, cx) {
+            self.toggle_option(digit - 1, window, cx);
+            return;
+        }
+        self.editor.update(cx, |editor, cx| editor.insert(typed.to_owned(), window, cx));
+    }
+
     fn modifiers_changed(&mut self, event: &ModifiersChangedEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let held = keys::holds_command(&event.modifiers);
+        self.set_alternate_held(keys::holds_command(&event.modifiers), cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn alternate_held(&self) -> bool {
+        self.alternate_held
+    }
+
+    /// Whether ⌘ is held, which turns the round button's queue into steer. The composer hears
+    /// modifier changes only while it has the keyboard; the chat around it reports the rest.
+    pub(crate) fn set_alternate_held(&mut self, held: bool, cx: &mut Context<Self>) {
         if held != self.alternate_held {
             self.alternate_held = held;
             cx.notify();
@@ -1141,6 +1287,8 @@ impl Render for ComposerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_slash_menu(window, cx);
         self.sync_mention_menu(window, cx);
+        // The width arrives without a window (`set_width`): the placeholder follows it here.
+        self.sync_placeholder(window, cx);
         let t = cx.soprano_theme().clone();
         let can_attach = self.can_attach();
         let has_attachments = self.question_request_id.is_none() && !self.attachments.is_empty();
@@ -1148,7 +1296,10 @@ impl Render for ComposerView {
         let anchors = self.anchors.clone();
         let composer = cx.entity().downgrade();
         let accent = t.accent;
+        // Extra-small: the editor's own inset is 4 px across and none down, so typed text lines up
+        // with the panels above it at the body's 16 px.
         let editor = Textarea::new(&self.editor)
+            .xsmall()
             .appearance(false)
             .bordered(false)
             .font_family(UI_FONT_FAMILY)
@@ -1197,7 +1348,7 @@ impl Render for ComposerView {
                     .children(self.render_attachments(cx))
                     .child(
                         div()
-                            .px(t.cz(16.0))
+                            .px(t.cz(16.0) - px(EDITOR_INSET_X))
                             .pt(t.cz(if has_panel { 10.0 } else { 16.0 }))
                             .pb(t.cz(8.0))
                             .font_family(UI_FONT_FAMILY)

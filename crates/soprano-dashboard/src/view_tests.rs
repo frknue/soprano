@@ -1260,3 +1260,50 @@ fn dashboard_composer_supports_at_file_mentions_and_renders_orca_attach_and_cont
     // Tab picked the mention rather than leaving the composer.
     assert!(composer_focused(cx, &harness));
 }
+
+/// Regression: the timeline sizes its lane at chat zoom (⌘= in the Agents window) while the
+/// composer used the window zoom, so at 130 % the conversation ran about 220 px wider than the
+/// composer under it.
+#[gpui::test]
+fn the_dashboard_composer_shares_the_timeline_lane_at_every_chat_zoom(cx: &mut TestAppContext) {
+    use soprano_chat_ui::timeline_view::lane_width;
+    use soprano_ui::SopranoTheme;
+
+    let mut workspace = Workspace::new();
+    let target = spawn(&mut workspace, "codex", "/tmp/projects/storefront");
+    set_status(&mut workspace, &target, AgentStatus::Running);
+    let (_harness, cx) = open(cx, workspace, replying(), 1600., 900.);
+    for zoom in [1.0, 1.3, 0.8] {
+        cx.update(|_, cx| SopranoTheme::set_chat_zoom(zoom, cx));
+        cx.run_until_parked();
+        // The lane comes from the column's last drawn width: one more frame settles it.
+        cx.update(|window, _| window.refresh());
+        let column = f32::from(bounds(cx, "agent-dashboard-detail").size.width);
+        let composer = f32::from(bounds(cx, "agent-dashboard-composer").size.width);
+        let lane = lane_width(column / zoom) * zoom;
+        assert!((composer - lane).abs() < 1.0, "at {zoom}: composer {composer}, timeline lane {lane}");
+    }
+}
+
+/// Regression: the model picker checked the current model but highlighted the first row, so
+/// Return switched a thread on its second model back to the first.
+#[gpui::test]
+fn the_dashboard_model_picker_opens_with_the_current_model_selected(cx: &mut TestAppContext) {
+    let mut workspace = Workspace::new();
+    let chat = workspace.open_thread("omp", "/tmp/projects/b", None).expect("thread");
+    set_status(&mut workspace, &chat, AgentStatus::Idle);
+    let host = replying()
+        .thread_options(|_, _| vec![option("model", "model", "a/haiku", &["a/opus", "a/haiku", "b/sonnet"])]);
+    let (harness, cx) = open(cx, workspace, host, 1000., 700.);
+    click_row(cx, &chat);
+
+    cx.update(|window, cx| {
+        harness.dashboard.update(cx, |dashboard, cx| dashboard.open_model_picker(window, cx))
+    });
+    cx.run_until_parked();
+    let selected = harness.dashboard.read_with(cx, |dashboard, cx| {
+        let picker = dashboard.picker.as_ref().expect("the model picker is open");
+        picker.read(cx).state().selected_item().map(|item| item.id.to_string())
+    });
+    assert_eq!(selected.as_deref(), Some(format!("{}a/haiku", super::MODEL_ID_PREFIX).as_str()));
+}

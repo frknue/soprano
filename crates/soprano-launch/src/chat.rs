@@ -106,6 +106,10 @@ impl ChatLaunch {
                 "stream-json".to_owned(),
                 "--verbose".to_owned(),
                 "--include-partial-messages".to_owned(),
+                // Beside the bypass, only the tools that need the person (AskUserQuestion) still
+                // ask; without a prompt tool headless Claude Code refuses them on its own.
+                "--permission-prompt-tool".to_owned(),
+                "stdio".to_owned(),
             ],
             _ => return None,
         };
@@ -275,6 +279,25 @@ mod tests {
                 home
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn the_claude_chat_command_routes_tool_prompts_over_stdio() {
+        let launch = ChatLaunch::for_profile(
+            &DefaultAgents::claude_code(),
+            None,
+            "/bin/zsh",
+            &AccountAdjustments::default(),
+            &BTreeMap::new(),
+            Path::new("/home/me"),
+        )
+        .expect("claude chats");
+        assert!(
+            launch.arguments[1]
+                .contains("'--permission-prompt-tool' 'stdio' '--dangerously-skip-permissions'; "),
+            "{}",
+            launch.arguments[1]
         );
     }
 

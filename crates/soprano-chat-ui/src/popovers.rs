@@ -46,7 +46,7 @@ pub struct Popover {
     pub(crate) highlighted: Option<usize>,
     pub(crate) search: Option<Entity<InputState>>,
     focus: FocusHandle,
-    /// The model list's scroll position (the highlight stays in view).
+    /// The model or option list's scroll position (the highlight stays in view).
     pub(crate) scroll: gpui::ScrollHandle,
     _subscription: Option<Subscription>,
 }
@@ -236,6 +236,16 @@ impl ComposerView {
         }
     }
 
+    /// The pointer entered list row `index`: it takes the keyboard highlight, without scrolling.
+    fn highlight_popover_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(popover) = self.popover.as_mut()
+            && popover.highlighted != Some(index)
+        {
+            popover.highlighted = Some(index);
+            cx.notify();
+        }
+    }
+
     fn pick(&mut self, kind: PopoverKind, value: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(option) = composer_option(self, category(kind)) {
             self.set_option(&option.id, value, window, cx);
@@ -329,39 +339,45 @@ impl ComposerView {
         let query = search.read(cx).value().to_string();
         let (shown, hidden) = shown_models(&option, &query);
         let profile_id = self.session.borrow().launch.profile_id.clone();
-        let rows: Vec<AnyElement> =
-            shown
-                .iter()
-                .enumerate()
-                .map(|(index, value)| {
-                    let current = value.value == option.current_value;
-                    let kbd = (index < 9).then(|| keys::command_digit(index + 1));
-                    let picked = value.value.clone();
-                    list_row(
-                        SharedString::from(format!("composer-model-{index}")),
-                        value.name.clone(),
-                        None,
-                        highlighted == Some(index),
-                        current,
-                        &t,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
+        let rows: Vec<AnyElement> = shown
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let current = value.value == option.current_value;
+                let kbd = (index < 9).then(|| keys::command_digit(index + 1));
+                let picked = value.value.clone();
+                list_row(
+                    SharedString::from(format!("composer-model-{index}")),
+                    value.name.clone(),
+                    None,
+                    highlighted == Some(index),
+                    current,
+                    &t,
+                )
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.highlight_popover_row(index, cx);
+                    }
+                }))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| {
                         this.pick(PopoverKind::Model, &picked, window, cx)
-                    }))
-                    .when_some(model_provider(value).map(str::to_owned), |row, provider| {
-                        row.child(
-                            div()
-                                .font_family(UI_FONT_FAMILY)
-                                .text_size(t.cz(10.0))
-                                .text_color(t.muted)
-                                .child(provider),
-                        )
-                    })
-                    .when_some(kbd, |row, kbd| row.child(Keycaps::new([kbd]).small()))
-                    .child(check(current, &t))
-                    .into_any_element()
+                    }),
+                )
+                .when_some(model_provider(value).map(str::to_owned), |row, provider| {
+                    row.child(
+                        div()
+                            .font_family(UI_FONT_FAMILY)
+                            .text_size(t.cz(10.0))
+                            .text_color(t.muted)
+                            .child(provider),
+                    )
                 })
-                .collect();
+                .when_some(kbd, |row, kbd| row.child(Keycaps::new([kbd]).small().scale(t.chat_zoom_factor())))
+                .child(check(current, &t))
+                .into_any_element()
+            })
+            .collect();
         let empty = shown.is_empty();
         div()
             .w(t.cz(MODEL_PICKER_WIDTH))
@@ -414,9 +430,12 @@ impl ComposerView {
                             .border_color(t.border.opacity(0.7))
                             .child(icon(IconName::Search).size(13.0 * t.chat_zoom_factor()).color(t.muted))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .child(text_input(&search).small().text_size(t.cz(text_size::SMALL))),
+                                div().debug_selector(|| "composer-model-search".into()).flex_1().child(
+                                    text_input(&search)
+                                        .small()
+                                        .scale(t.chat_zoom_factor())
+                                        .text_size(t.cz(text_size::SMALL)),
+                                ),
                             ),
                     )
                     .when(empty, |column| {
@@ -466,7 +485,34 @@ impl ComposerView {
     fn render_option_menu(&mut self, kind: PopoverKind, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.soprano_theme().clone();
         let Some(option) = composer_option(self, category(kind)) else { return div().into_any_element() };
-        let highlighted = self.popover.as_ref().and_then(|p| p.highlighted);
+        let Some(popover) = self.popover.as_ref() else { return div().into_any_element() };
+        let highlighted = popover.highlighted;
+        let scroll = popover.scroll.clone();
+        let rows: Vec<AnyElement> = option
+            .values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let current = value.value == option.current_value;
+                let picked = value.value.clone();
+                list_row(
+                    SharedString::from(format!("composer-option-value-{index}")),
+                    option_title(&value.name),
+                    value.detail.clone(),
+                    highlighted == Some(index),
+                    current,
+                    &t,
+                )
+                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.highlight_popover_row(index, cx);
+                    }
+                }))
+                .on_click(cx.listener(move |this, _, window, cx| this.pick(kind, &picked, window, cx)))
+                .child(check(current, &t))
+                .into_any_element()
+            })
+            .collect();
         div()
             .w(t.cz(OPTION_MENU_WIDTH))
             .p(t.cz(4.0))
@@ -484,20 +530,20 @@ impl ComposerView {
                     .text_color(t.muted)
                     .child(option.name.clone()),
             )
-            .children(option.values.iter().enumerate().map(|(index, value)| {
-                let current = value.value == option.current_value;
-                let picked = value.value.clone();
-                list_row(
-                    SharedString::from(format!("composer-option-value-{index}")),
-                    option_title(&value.name),
-                    value.detail.clone(),
-                    highlighted == Some(index),
-                    current,
-                    &t,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| this.pick(kind, &picked, window, cx)))
-                .child(check(current, &t))
-            }))
+            // Only the rows scroll (Swift capped the list at 400), so the label stays put and
+            // the scroll handle's items are the rows ↑/↓ bring into view.
+            .child(
+                div()
+                    .id("composer-option-list")
+                    .debug_selector(|| "composer-option-list".into())
+                    .max_h(t.cz(400.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .flex()
+                    .flex_col()
+                    .gap(t.cz(2.0))
+                    .children(rows),
+            )
             .into_any_element()
     }
 
@@ -561,6 +607,7 @@ impl ComposerView {
                     Button::new("composer-compact", "Compact conversation")
                         .icon(timeline_icon::MINIMIZE)
                         .size(ButtonSize::Sm)
+                        .scale(t.chat_zoom_factor())
                         .disabled(!can_compact)
                         .on_click(cx.listener(|this, _, window, cx| this.compact(window, cx))),
                 ),
@@ -570,7 +617,8 @@ impl ComposerView {
 }
 
 /// A row of a composer list (min h28, r4, px8): the current value has a 6 % fill, the
-/// highlighted row 9 %.
+/// highlighted row 9 %. The pointer moves that one highlight (`highlight_popover_row`) rather
+/// than painting a second one, so Return picks the row under it (Swift's `ComposerListRow`).
 fn list_row(
     id: SharedString,
     title: String,
@@ -586,8 +634,10 @@ fn list_row(
     } else {
         None
     };
+    let selector = id.to_string();
     div()
         .id(id)
+        .debug_selector(move || selector.clone())
         .min_h(t.cz(28.0))
         .px(t.cz(8.0))
         .py(t.cz(4.0))
@@ -597,7 +647,6 @@ fn list_row(
         .gap(t.cz(8.0))
         .cursor_pointer()
         .when_some(fill, |row, fill| row.bg(fill))
-        .hover(|s| s.bg(t.foreground.opacity(0.09)))
         .child(
             div()
                 .flex_1()

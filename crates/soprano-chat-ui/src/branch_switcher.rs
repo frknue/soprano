@@ -1,7 +1,9 @@
 //! Git branch switcher popover anchored above the composer context bar's `[GitBranch] <name>`
 //! trigger, shared by both the Chat UI composer and the Agent Dashboard composer.
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{
@@ -35,7 +37,9 @@ pub enum BranchSwitcherEvent {
 /// commit times.
 pub struct BranchSwitcher {
     cwd: PathBuf,
-    anchor: Bounds<Pixels>,
+    /// The trigger's bounds, read every frame so the card follows it through a resize or zoom
+    /// when the host shares its live cell ([`set_anchor_cell`](Self::set_anchor_cell)).
+    anchor: Rc<Cell<Bounds<Pixels>>>,
     use_chat_zoom: bool,
     search: Entity<InputState>,
     focus: FocusHandle,
@@ -122,7 +126,7 @@ impl BranchSwitcher {
         search.update(cx, |input, cx| input.focus(window, cx));
         Self {
             cwd,
-            anchor,
+            anchor: Rc::new(Cell::new(anchor)),
             use_chat_zoom,
             search,
             focus: cx.focus_handle(),
@@ -137,6 +141,33 @@ impl BranchSwitcher {
             copied_reset_task: None,
             _subscription: subscription,
         }
+    }
+
+    /// Follows the host's live record of the trigger's bounds instead of the bounds it was
+    /// opened with.
+    pub fn set_anchor_cell(&mut self, anchor: Rc<Cell<Bounds<Pixels>>>) {
+        self.anchor = anchor;
+    }
+
+    /// Whether a checkout is running. The host keeps the switcher open until it finishes, so
+    /// its result (the new branch, or why git refused) is not lost.
+    pub fn is_switching(&self) -> bool {
+        self.switching.is_some()
+    }
+
+    /// Marks a checkout of `branch` as running (or none), without running git.
+    #[cfg(test)]
+    pub(crate) fn set_switching(&mut self, branch: Option<String>) {
+        self.switching = branch;
+    }
+
+    /// Closes the switcher (Escape, a click outside, the current branch), except while a
+    /// checkout runs: dropping the switcher would drop the checkout's result with it.
+    fn dismiss(&mut self, cx: &mut Context<Self>) {
+        if self.is_switching() {
+            return;
+        }
+        cx.emit(BranchSwitcherEvent::Dismissed);
     }
 
     pub fn search_input(&self) -> &Entity<InputState> {
@@ -192,7 +223,7 @@ impl BranchSwitcher {
         let shown = self.shown_branches(cx);
         let Some(branch) = self.highlighted.and_then(|i| shown.get(i)) else { return };
         if branch.is_current {
-            cx.emit(BranchSwitcherEvent::Dismissed);
+            self.dismiss(cx);
             return;
         }
         if branch.worktree_path.is_some() || self.changed_files() > 0 {
@@ -250,7 +281,7 @@ impl BranchSwitcher {
         match event.keystroke.key.as_str() {
             "escape" => {
                 cx.stop_propagation();
-                cx.emit(BranchSwitcherEvent::Dismissed);
+                self.dismiss(cx);
             }
             "down" => {
                 cx.stop_propagation();
@@ -282,7 +313,7 @@ impl Render for BranchSwitcher {
         let t = cx.soprano_theme().clone();
         let scale = |v: f32| self.scale(&t, v);
         let zoom = self.zoom_factor(&t);
-        let anchor = self.anchor;
+        let anchor = self.anchor.get();
         let position = point(anchor.left(), anchor.top() - scale(GAP));
         let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
 
@@ -319,7 +350,7 @@ impl Render for BranchSwitcher {
                         .items_center()
                         .gap(scale(8.0))
                         .cursor_pointer()
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(BranchSwitcherEvent::Dismissed)))
+                        .on_click(cx.listener(|this, _, _, cx| this.dismiss(cx)))
                         .child(
                             div()
                                 .flex_1()
@@ -453,15 +484,20 @@ impl Render for BranchSwitcher {
             })
             .collect();
 
-        let empty = !loading && rows.is_empty();
+        // A failed load shows only its error, not also "No branches found" (a failed checkout
+        // keeps the list, so a search there can still come up empty).
+        let load_failed =
+            self.error.is_some() && self.branches.as_ref().is_some_and(|b| b.branches.is_empty());
+        let empty = !loading && rows.is_empty() && !load_failed;
+        let has_rows = !rows.is_empty();
         let card = div()
             .id("branch-switcher-popover")
             .debug_selector(|| "branch-switcher-popover".into())
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key_down))
-            .capture_action(cx.listener(|_, _: &Escape, _, cx| {
+            .capture_action(cx.listener(|this, _: &Escape, _, cx| {
                 cx.stop_propagation();
-                cx.emit(BranchSwitcherEvent::Dismissed);
+                this.dismiss(cx);
             }))
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
                 cx.stop_propagation();
@@ -475,11 +511,11 @@ impl Render for BranchSwitcher {
                 cx.stop_propagation();
                 this.activate_highlighted(cx);
             }))
-            .on_mouse_down_out(cx.listener(move |_, event: &gpui::MouseDownEvent, _, cx| {
+            .on_mouse_down_out(cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                 if anchor.contains(&event.position) {
                     return;
                 }
-                cx.emit(BranchSwitcherEvent::Dismissed);
+                this.dismiss(cx);
             }))
             .occlude()
             .w(scale(POPOVER_WIDTH))
@@ -505,7 +541,9 @@ impl Render for BranchSwitcher {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(text_input(&self.search).small().text_size(scale(text_size::BODY))),
+                            .child(
+                                text_input(&self.search).small().scale(zoom).text_size(scale(text_size::BODY)),
+                            ),
                     ),
             )
             .when(changed_files > 0, |col| {
@@ -579,16 +617,22 @@ impl Render for BranchSwitcher {
             })
             .when(empty, |col| {
                 col.child(
-                    div().h(scale(44.0)).flex().items_center().justify_center().child(
-                        div()
-                            .font_family(UI_FONT_FAMILY)
-                            .text_size(scale(text_size::SMALL))
-                            .text_color(t.muted)
-                            .child("No branches found"),
-                    ),
+                    div()
+                        .debug_selector(|| "branch-switcher-empty".into())
+                        .h(scale(44.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .font_family(UI_FONT_FAMILY)
+                                .text_size(scale(text_size::SMALL))
+                                .text_color(t.muted)
+                                .child("No branches found"),
+                        ),
                 )
             })
-            .when(!loading && !empty, |col| {
+            .when(has_rows, |col| {
                 col.child(
                     div()
                         .id("branch-switcher-list")
@@ -703,6 +747,71 @@ mod tests {
 
         let fuzzy: Vec<&str> = matching_branches(&all, "fced").into_iter().map(|b| b.name.as_str()).collect();
         assert_eq!(fuzzy, ["fix/cli5-error-doc"]);
+    }
+
+    type Events = Rc<std::cell::RefCell<Vec<BranchSwitcherEvent>>>;
+
+    /// A switcher over `list` in a test window, with the events it emits.
+    fn open_switcher(
+        list: BranchList,
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<BranchSwitcher>, Events, &mut gpui::VisualTestContext) {
+        cx.update(soprano_ui::init_for_tests);
+        let (switcher, cx) = cx.add_window_view(move |window, cx| {
+            let cwd = PathBuf::from("/work/repo");
+            BranchSwitcher::with_branches(cwd, Bounds::default(), true, list, window, cx)
+        });
+        let events: Events = Rc::default();
+        let recorded = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&switcher, move |_, event: &BranchSwitcherEvent, _| {
+                recorded.borrow_mut().push(event.clone());
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+        (switcher, events, cx)
+    }
+
+    #[gpui::test]
+    fn a_failed_branch_load_shows_only_the_error(cx: &mut gpui::TestAppContext) {
+        let (switcher, _, cx) = open_switcher(BranchList::default(), cx);
+        assert!(cx.debug_bounds("branch-switcher-empty").is_some(), "no branches: the empty state shows");
+
+        switcher.update(cx, |s, cx| {
+            s.error = Some("Could not read git branches.".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("branch-switcher-popover").is_some());
+        assert!(
+            cx.debug_bounds("branch-switcher-empty").is_none(),
+            "the error alone explains the empty list"
+        );
+    }
+
+    #[gpui::test]
+    fn escape_while_a_branch_checkout_runs_keeps_the_switcher_until_it_finishes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let list = BranchList {
+            current_branch: Some("main".into()),
+            changed_files: 0,
+            branches: vec![branch("main", true), branch("feat/a", false)],
+        };
+        let (switcher, events, cx) = open_switcher(list, cx);
+        switcher.update(cx, |s, _| s.switching = Some("feat/a".into()));
+        assert!(switcher.read_with(cx, |s, _| s.is_switching()));
+
+        cx.simulate_keystrokes("escape");
+        cx.simulate_click(gpui::point(gpui::px(5.), gpui::px(5.)), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(events.borrow().is_empty(), "neither Escape nor a click outside drops a running checkout");
+
+        switcher.update(cx, |s, _| s.switching = None);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(events.borrow().as_slice(), [BranchSwitcherEvent::Dismissed]);
     }
 
     #[test]

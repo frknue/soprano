@@ -671,11 +671,10 @@ impl MainView {
                     }
                 }
             }
-            Command::FindInChat => {
-                if let Some(chat) = self.content.read(cx).active_chat(cx) {
-                    chat.update(cx, |chat, cx| chat.open_find(window, cx));
-                }
-            }
+            Command::FindInChat => match self.content.read(cx).active_chat(cx) {
+                Some(chat) => chat.update(cx, |chat, cx| chat.open_find(window, cx)),
+                None => self.toast(ToastLevel::Warning, "Find in Chat works in a Chat UI tab.", cx),
+            },
             Command::OpenSubagent { pane_id, tab_id, subagent_id, reveal } => {
                 self.run(Command::LeavePage, window, cx);
                 self.workspace.update(cx, |ws| ws.focus_tab(&pane_id, &tab_id, reveal));
@@ -1891,10 +1890,10 @@ impl MainView {
             }
             ContentEvent::TerminalDestroyed(id) => self.clipboard.cancel_requests(*id),
             ContentEvent::ShowError(message) => self.toast(ToastLevel::Error, message.clone(), cx),
-            ContentEvent::AgentEvent(event) => {
+            ContentEvent::ChatStatus(event) => {
                 let notifications = self.notifications.clone();
                 let event = event.clone();
-                self.workspace.update(cx, |ws| notifications.borrow_mut().handle_agent_event(ws, event));
+                self.workspace.update(cx, |ws| notifications.borrow_mut().handle_chat_event(ws, event));
             }
             ContentEvent::SurfaceFocused(target) => {
                 let notifications = self.notifications.clone();
@@ -2098,23 +2097,21 @@ impl MainView {
         {
             return FocusedContent::Automations;
         }
-        let content = self.content.read(cx);
-        for (_, item) in content.contents() {
-            let Some(handle) = item.focus_handle(cx) else { continue };
-            if handle.contains_focused(window, cx) {
-                return item.focused_content();
-            }
-        }
-        FocusedContent::Other
+        self.content.read(cx).focused_content(window, cx)
     }
 
-    fn keys_captured(&self, cx: &App) -> bool {
+    fn keys_captured(&self, window: &Window, cx: &App) -> bool {
         self.picker.is_some()
             || self.dialog.is_some()
             || self
                 .settings
                 .as_ref()
                 .is_some_and(|view| view.read(cx).captures_keys() || view.read(cx).is_confirming())
+            // A chat's model picker and menus keep their keys (⌘1–⌘9 pick a model there).
+            || self.content.read(cx).active_chat(cx).is_some_and(|chat| {
+                let chat = chat.read(cx);
+                chat.captures_keys(cx) && chat.contains_focused(window, cx)
+            })
     }
 
     /// The app-level binding `keystroke` triggers inside the Agents window (the dashboard toggle
@@ -2175,7 +2172,7 @@ impl MainView {
             .collect();
         let context = KeyContext {
             focused_content: self.focused_content(window, cx),
-            keys_captured: self.keys_captured(cx),
+            keys_captured: self.keys_captured(window, cx),
             active_target,
             claims: &self.claims,
             pane_hints: &hints,

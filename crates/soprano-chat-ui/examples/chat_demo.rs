@@ -3,31 +3,250 @@
 //! commands for the `/` menu, the answer and the context usage.
 //!
 //! `cargo run -p soprano-chat-ui --example chat_demo`
+//! `-- --snapshot /abs/dir [--size 900x760] [--appearance dark|light] [--theme ID] [--chat-zoom 1.5]`
+//! writes the chat at each stage of a turn (empty, typed, streaming, approval, finished, details,
+//! the `/` menu and the model picker) as PNGs instead of opening a window to use.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use gpui::{App, AppContext as _, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui::{App, AppContext as _, AsyncWindowContext, Bounds, Entity, WindowBounds, WindowOptions, px, size};
 use serde_json::{Value, json};
+use soprano_agents::subagents::SubagentSnapshot;
 use soprano_chat::{
     AcpToolStyle, AgentChatLaunch, AgentChatSession, JsonRpcError, JsonRpcPeer, LaunchSpec, PeerEvent,
     PeerSink,
 };
-use soprano_chat_ui::ChatView;
-use soprano_ui::theme::AppearancePreference;
+use soprano_chat_ui::{ChatView, PopoverKind};
+use soprano_types::SubagentState;
+use soprano_ui::snapshot::{self, Args};
 
 const RECORDING: &str = include_str!("chat_demo.acp.jsonl");
+/// The second prompt's turn: a failed command with long output, a failed read, a diff with
+/// long lines, a question form, and a long Markdown answer.
+const EDGE_RECORDING: &str = include_str!("chat_demo_edge.acp.jsonl");
 /// Pause between replayed messages, so the timeline streams.
 const STEP: Duration = Duration::from_millis(350);
+
+/// Three subagents: one running, one done, one failed.
+fn demo_subagents(now: chrono::DateTime<chrono::Utc>) -> Vec<SubagentSnapshot> {
+    let minutes = |m: i64| Some(now - chrono::Duration::minutes(m));
+    let agent = |id: &str, name: &str, task: &str, state, started, finished| SubagentSnapshot {
+        id: id.into(),
+        name: name.into(),
+        agent_type: Some("scout".into()),
+        task: Some(task.into()),
+        state,
+        started_at: started,
+        finished_at: finished,
+        activity: None,
+        steps: Vec::new(),
+        steps_recorded: true,
+        has_transcript: true,
+    };
+    vec![
+        agent("a", "RouteScout", "Find every caller of redirect()", SubagentState::Running, minutes(2), None),
+        agent(
+            "b",
+            "TestWriter",
+            "Write a test for the query string",
+            SubagentState::Done,
+            minutes(9),
+            minutes(4),
+        ),
+        agent("c", "Checker", "Check the analytics script", SubagentState::Failed, minutes(6), minutes(5)),
+    ]
+}
+
+/// Writes the chat before, during and after the recorded turn, and its menus.
+async fn write_snapshots(
+    directory: PathBuf,
+    chat: Entity<ChatView>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(&directory)?;
+    let mut number = 0;
+    let mut shot = async |name: &str, cx: &mut AsyncWindowContext| -> anyhow::Result<()> {
+        snapshot::redraw(cx).await;
+        number += 1;
+        let path = directory.join(format!("{number:02}-{name}.png"));
+        cx.update(|window, _| snapshot::write_png(window, &path))?
+    };
+    let wait = async |millis: u64, cx: &mut AsyncWindowContext| {
+        cx.background_executor().timer(Duration::from_millis(millis)).await;
+    };
+    wait(300, cx).await;
+    shot("empty", cx).await?;
+    cx.update(|window, cx| {
+        let composer = chat.read(cx).composer().clone();
+        composer.update(cx, |composer, cx| {
+            composer.set_text(
+                "Fix the redirect after login.\nIt should keep the page the person came from.",
+                window,
+                cx,
+            )
+        });
+    })?;
+    shot("typed", cx).await?;
+    cx.update(|window, cx| snapshot::press("enter", window, cx))?;
+    wait(1600, cx).await;
+    shot("streaming", cx).await?;
+    // The recording pauses at its permission request.
+    wait(3800, cx).await;
+    shot("approval", cx).await?;
+    cx.update(|window, cx| {
+        let composer = chat.read(cx).composer().clone();
+        composer.update(cx, |composer, cx| composer.set_text("and run clippy too", window, cx));
+    })?;
+    shot("approval-typed", cx).await?;
+    cx.update(|window, cx| {
+        let composer = chat.read(cx).composer().clone();
+        composer.update(cx, |composer, cx| composer.set_text("", window, cx));
+        chat.read(cx).session().borrow_mut().choose_permission_option("allow_once");
+    })?;
+    wait(800, cx).await;
+    shot("approved-running", cx).await?;
+    wait(3000, cx).await;
+    shot("finished", cx).await?;
+    cx.update(|_, cx| {
+        let timeline = chat.read(cx).timeline().clone();
+        timeline.update(cx, |timeline, cx| timeline.set_detailed(true, cx));
+    })?;
+    shot("details", cx).await?;
+    cx.update(|window, cx| {
+        let timeline = chat.read(cx).timeline().clone();
+        timeline.update(cx, |timeline, cx| timeline.set_detailed(false, cx));
+        let composer = chat.read(cx).composer().clone();
+        composer.update(cx, |composer, cx| composer.set_text("/", window, cx));
+    })?;
+    shot("slash-menu", cx).await?;
+    cx.update(|window, cx| {
+        let composer = chat.read(cx).composer().clone();
+        composer.update(cx, |composer, cx| composer.set_text("/co", window, cx));
+    })?;
+    shot("slash-menu-filtered", cx).await?;
+    cx.update(|window, cx| {
+        let composer = chat.read(cx).composer().clone();
+        composer.update(cx, |composer, cx| composer.set_text("", window, cx));
+        chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
+        snapshot::press("cmd-shift-m", window, cx);
+    })?;
+    shot("model-picker", cx).await?;
+    cx.update(|window, cx| snapshot::press("escape", window, cx))?;
+    shot("after-escape", cx).await?;
+    cx.update(|window, cx| chat.update(cx, |chat, cx| chat.open_find(window, cx)))?;
+    shot("find", cx).await?;
+    cx.update(|window, cx| {
+        chat.update(cx, |chat, cx| chat.close_find(window, cx));
+        let timeline = chat.read(cx).timeline().clone();
+        timeline.update(cx, |timeline, cx| timeline.jump_to_message(-1, cx));
+    })?;
+    shot("scrolled-up", cx).await?;
+    cx.update(|window, cx| {
+        let timeline = chat.read(cx).timeline().clone();
+        timeline.update(cx, |timeline, cx| timeline.jump_to_latest(cx));
+        let composer = chat.read(cx).composer().clone();
+        composer.update(cx, |composer, cx| {
+            composer.set_project_files(
+                ["src/redirect.rs", "src/routes.rs", "tests/redirect.rs", "README.md"]
+                    .map(String::from)
+                    .to_vec(),
+                cx,
+            );
+            composer.set_text("Look at @re", window, cx);
+        });
+    })?;
+    shot("mention-menu", cx).await?;
+    cx.update(|window, cx| {
+        let composer = chat.read(cx).composer().clone();
+        composer.update(cx, |composer, cx| composer.set_text("", window, cx));
+    })?;
+    let resources = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../resources"));
+    cx.update(|_, cx| {
+        let composer = chat.read(cx).composer().clone();
+        composer.update(cx, |composer, cx| {
+            composer
+                .attach_files([resources.join("icons/app-icon.png"), resources.join("icons/LICENSES.md")], cx)
+        });
+    })?;
+    wait(400, cx).await;
+    shot("attachments", cx).await?;
+    cx.update(|_, cx| {
+        let composer = chat.read(cx).composer().clone();
+        composer.update(cx, |composer, cx| {
+            composer.remove_attachment(1, cx);
+            composer.remove_attachment(0, cx);
+        });
+    })?;
+    for (kind, name) in [
+        (PopoverKind::Traits, "popover-thinking"),
+        (PopoverKind::Permissions, "popover-permissions"),
+        (PopoverKind::Context, "popover-context"),
+    ] {
+        cx.update(|window, cx| {
+            let composer = chat.read(cx).composer().clone();
+            composer.update(cx, |composer, cx| composer.toggle_popover(kind, window, cx));
+        })?;
+        shot(name, cx).await?;
+        cx.update(|window, cx| snapshot::press("escape", window, cx))?;
+    }
+    let now = chrono::Utc::now();
+    cx.update(|_, cx| {
+        chat.update(cx, |chat, cx| {
+            chat.set_subagents(demo_subagents(now), cx);
+        })
+    })?;
+    shot("subagents", cx).await?;
+    cx.update(|_, cx| chat.update(cx, |chat, cx| chat.set_subagents(Vec::new(), cx)))?;
+    cx.update(|window, cx| {
+        let composer = chat.read(cx).composer().clone();
+        composer.update(cx, |composer, cx| composer.set_text("Now build the whole workspace.", window, cx));
+        chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
+        snapshot::press("enter", window, cx);
+    })?;
+    wait(1200, cx).await;
+    shot("edge-streaming", cx).await?;
+    cx.update(|window, cx| {
+        let composer = chat.read(cx).composer().clone();
+        composer.update(cx, |composer, cx| composer.set_text("Also update the changelog.", window, cx));
+        snapshot::press("enter", window, cx);
+    })?;
+    shot("queued", cx).await?;
+    wait(2200, cx).await;
+    shot("question", cx).await?;
+    cx.update(|window, cx| snapshot::press("2", window, cx))?;
+    wait(400, cx).await;
+    shot("question-second", cx).await?;
+    cx.update(|window, cx| snapshot::press("1 3 enter", window, cx))?;
+    wait(2500, cx).await;
+    shot("edge-finished", cx).await?;
+    for step in 1..=3 {
+        cx.update(|_, cx| {
+            let timeline = chat.read(cx).timeline().clone();
+            timeline.update(cx, |timeline, cx| timeline.scroll_by(px(-520.), cx));
+        })?;
+        shot(&format!("edge-scrolled-{step}"), cx).await?;
+    }
+    cx.update(|window, cx| {
+        let timeline = chat.read(cx).timeline().clone();
+        timeline.update(cx, |timeline, cx| timeline.set_detailed(true, cx));
+        chat.update(cx, |chat, cx| chat.stop(window, cx));
+    })?;
+    wait(600, cx).await;
+    shot("stopped", cx).await?;
+    Ok(())
+}
 
 #[derive(Default)]
 struct State {
     sink: Option<PeerSink>,
     next_id: u64,
-    /// The permission request waiting for its answer, by our id for it.
-    waiting: Option<(Value, usize, u64)>,
+    /// How many prompts were sent; the second one replays [`EDGE_RECORDING`].
+    prompts: usize,
+    /// The request waiting for its answer, by our id for it: where its recording resumes.
+    waiting: Option<(Value, &'static str, usize, u64)>,
     exited: bool,
 }
 
@@ -43,11 +262,11 @@ impl ReplayAgent {
         }
     }
 
-    /// Plays the recording from `start` for the prompt with request id `prompt`.
-    fn replay(&self, start: usize, prompt: u64) {
+    /// Plays `recording` from `start` for the prompt with request id `prompt`.
+    fn replay(&self, recording: &'static str, start: usize, prompt: u64) {
         let agent = self.clone();
         thread::spawn(move || {
-            for (index, line) in RECORDING.lines().enumerate().skip(start) {
+            for (index, line) in recording.lines().enumerate().skip(start) {
                 thread::sleep(STEP);
                 let Ok(message) = serde_json::from_str::<Value>(line) else { continue };
                 if agent.0.lock().map(|s| s.exited).unwrap_or(true) {
@@ -58,7 +277,7 @@ impl ReplayAgent {
                     match message.get("id") {
                         Some(id) => {
                             if let Ok(mut state) = agent.0.lock() {
-                                state.waiting = Some((id.clone(), index + 1, prompt));
+                                state.waiting = Some((id.clone(), recording, index + 1, prompt));
                             }
                             agent.send(PeerEvent::Request { id: id.clone(), method: method.into(), params });
                             return;
@@ -116,7 +335,11 @@ impl JsonRpcPeer for ReplayAgent {
                  ]},
             ]}),
             "session/prompt" => {
-                self.replay(0, id);
+                let prompts = self.0.lock().map(|mut s| {
+                    s.prompts += 1;
+                    s.prompts
+                });
+                self.replay(if prompts.is_ok_and(|n| n == 2) { EDGE_RECORDING } else { RECORDING }, 0, id);
                 return Ok(id);
             }
             _ => json!({}),
@@ -129,8 +352,8 @@ impl JsonRpcPeer for ReplayAgent {
 
     fn reply(&mut self, id: Value, _result: Result<Value, JsonRpcError>) {
         let waiting = self.0.lock().ok().and_then(|mut s| s.waiting.take_if(|w| w.0 == id));
-        if let Some((_, resume, prompt)) = waiting {
-            self.replay(resume, prompt);
+        if let Some((_, recording, resume, prompt)) = waiting {
+            self.replay(recording, resume, prompt);
         }
     }
 
@@ -150,11 +373,24 @@ impl JsonRpcPeer for ReplayAgent {
 }
 
 fn main() {
+    let args = Args::parse(900., 760.);
+    let mut theme = "folio".to_owned();
+    let mut chat_zoom = 1.0;
+    for (flag, value) in &args.rest {
+        match flag.as_str() {
+            "--theme" => theme = value.clone(),
+            "--chat-zoom" => chat_zoom = value.parse().expect("--chat-zoom takes a number"),
+            _ => panic!("unknown option {flag}"),
+        }
+    }
     gpui_platform::application()
         .with_assets(soprano_ui::SopranoAssets::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../resources")))
-        .run(|cx: &mut App| {
-            soprano_ui::init(cx, "folio", AppearancePreference::System);
-            let bounds = Bounds::centered(None, size(px(900.), px(760.)), cx);
+        .run(move |cx: &mut App| {
+            soprano_ui::init(cx, &theme, args.appearance);
+            soprano_ui::SopranoTheme::set_chat_zoom(chat_zoom, cx);
+            let bounds = Bounds::centered(None, size(px(args.width), px(args.height)), cx);
+            let snapshot = args.directory.clone();
+            let interactive = snapshot.is_none();
             cx.open_window(
                 WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
                 |window, cx| {
@@ -177,10 +413,22 @@ fn main() {
                         chat.start(None, window, cx);
                         chat
                     });
+                    chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
+                    if let Some(directory) = snapshot {
+                        let chat = chat.clone();
+                        window
+                            .spawn(cx, async move |cx| {
+                                let result = write_snapshots(directory, chat, cx).await;
+                                snapshot::finish(result, cx);
+                            })
+                            .detach();
+                    }
                     cx.new(|cx| gpui_component::Root::new(chat, window, cx))
                 },
             )
             .expect("window opens");
-            cx.activate(true);
+            if interactive {
+                cx.activate(true);
+            }
         });
 }

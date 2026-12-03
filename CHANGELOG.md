@@ -414,6 +414,54 @@ the single source of truth for the version shown in **Settings ▸ About**.
   actions. Workspaces saved with depth layers reopen with each layer as its own tab.
 
 ### Fixed
+- **Chat UI audit**: a sweep of the Chat UI fixed about a hundred bugs and rough edges:
+  - **Composer**: in narrow panes the Stop button, the context ring and the question buttons
+    stay inside the composer, and the model, thinking and permission chips shrink instead of
+    disappearing. Pressing 1–9 while the conversation has the keyboard picks a question's
+    option. `⌥Return` adds a line again, and picking a `/` command or an `@` file can be
+    undone with `⌘Z`. The `@` menu says "Indexing files…" while it loads. The menus close
+    when the agent stops. A finished plan no longer reappears in the next turn.
+  - **Keyboard and focus**: clicking a button or the space beside the composer keeps typing in
+    the chat. `⌘1`–`⌘9` in the model picker pick a model instead of launching an agent.
+    `⇧⌘G` in Find in Chat steps back instead of toggling Source Control. Find in Chat works
+    on Linux and Windows (`Ctrl+Shift+F`, `Ctrl+Shift+G`, `Ctrl+Shift+Alt+G`). In the
+    composer, the first `Esc` closes an open find bar and a second one stops the turn.
+    Holding `⌘` shows Steer from anywhere in the chat.
+  - **Conversation**: reading a streaming answer while scrolled up no longer snaps back.
+    Opening a step that is already on screen no longer scrolls it or stops following. A
+    changed chat zoom keeps the same messages in view. The conversation, long output and
+    diffs show scrollbars. Find in Chat searches closed folds and work groups, keeps matches
+    clear of its bar and no longer reflows the row. Command output, approvals and errors can
+    be selected and copied. Clicking a changed file opens its diff for files outside the
+    project and on Windows.
+  - **Rendering**: bold text, headings and table headers render in real Geist weights (the
+    Medium, SemiBold and Bold faces are now bundled, app-wide). Tables size their columns to
+    their content. Inline code sits on a compact chip. Wrapped diff lines keep their gutter.
+    Work-log rows line up on one edge and no longer reserve space for the hover time. Code
+    shows in one font throughout. Chat zoom (`⌘=` / `⌘-`) also scales the chat's buttons,
+    keycaps, status pills and the find bar.
+  - **Agent sessions**: a second approval or question waits until you answer the first,
+    instead of cancelling it. A reply from the Agent Dashboard or the phone to a chat waiting
+    on an approval declines it and redirects the agent. A model or thinking level picked while
+    a chat restarts is kept. Stopping a chat while it reopens a conversation, or a request the
+    agent withdraws, no longer leaves the tab on Working, Approval or Input. When the agent
+    crashes, its turn shows as failed with the reason, not "You stopped". A rejected steer is
+    queued instead of lost. "Compacting context…" resolves. Queued messages no longer notify
+    after every turn.
+  - **Claude Code chats**: stopping a turn no longer shows it as failed. `AskUserQuestion`
+    shows its question card. Replies keep coming after `/clear`. TodoWrite fills the plan
+    strip. Edit diffs show real line numbers, and reopened conversations keep their edits.
+    `/cost` and `/context` show their output.
+  - **Codex chats**: the plan strip shows Codex's plan. Created files show as added and
+    declined ones as declined. Long streaming output no longer slows the chat. Stopping right
+    after sending works. Web searches name their query. Commands show without the
+    `/bin/zsh -lc` wrapper. Tool rows show their arguments and output.
+  - **Host**: a chat you are typing in no longer posts banners for its own turns. Hermes and
+    Antigravity tabs switched back to their terminal CLI (`⇧⌘I`) report status again.
+    Switching to Chat UI drops the CLI's spinner from the tab title. New Chat (`⌘I`) on a
+    remote pane is labelled as the terminal agent it is. The Agents window keeps its composer
+    on the conversation lane at every chat zoom, and its model picker opens on the current
+    model.
 - **Effort in Claude Code chats**: the composer's thinking chip now picks Claude Code's effort
   level (Low through Max, as the model offers them) in Chat UI and the Agent Dashboard, and a
   new Claude Code thread opens with the account's real models instead of the alias list. In a

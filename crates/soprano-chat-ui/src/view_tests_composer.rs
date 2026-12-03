@@ -1,0 +1,352 @@
+//! Regression tests for the composer fixes of the Chat UI audit. Shares the fake agent and chat
+//! helpers of `view_tests`.
+
+use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, point, px};
+use serde_json::{Value, json};
+use soprano_chat::PeerEvent;
+
+use crate::PopoverKind;
+use crate::composer::ComposerView;
+use crate::composer_logic::ComposerPrimaryAction;
+#[allow(unused_imports)]
+use crate::view_tests::*;
+
+fn composer(chat: &Chat, cx: &mut VisualTestContext) -> Entity<ComposerView> {
+    cx.update(|_, cx| chat.view.read(cx).composer().clone())
+}
+
+/// Resizes the window and lets the composer take the width it is painted at.
+fn resize(chat: &Chat, width: f32, cx: &mut VisualTestContext) {
+    cx.simulate_resize(gpui::size(px(width), px(700.)));
+    settle(cx);
+    cx.update(|_, cx| chat.view.update(cx, |_, cx| cx.notify()));
+    settle(cx);
+}
+
+/// A long provider-qualified model, a thinking level and a permission mode, as Claude Code
+/// reports them.
+fn send_long_settings(chat: &Chat, cx: &mut VisualTestContext) {
+    chat.agent.send(json!({"sessionUpdate": "config_option_update", "configOptions": [
+        {"id": "model", "name": "Model", "category": "model", "type": "select",
+         "currentValue": "anthropic/claude-opus-extended",
+         "options": [{"value": "anthropic/claude-opus-extended", "name": "Claude Opus 5.5 Extended Context"},
+                     {"value": "a/two", "name": "Two"}]},
+        {"id": "thinking", "name": "Thinking", "category": "thought_level", "type": "select",
+         "currentValue": "low", "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]},
+        {"id": "mode", "name": "Permissions", "category": "mode", "type": "select",
+         "currentValue": "default", "options": [{"value": "default", "name": "Default"},
+                                                {"value": "acceptEdits", "name": "Accept edits"}]},
+    ]}));
+    settle(cx);
+}
+
+/// Starts a turn, then the agent asks `properties` as one question set.
+fn ask(chat: &Chat, properties: Value, cx: &mut VisualTestContext) -> Value {
+    chat.type_text("Pick", cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    let id = chat.agent.ask(
+        "elicitation/create",
+        json!({
+            "sessionId": "new-session",
+            "message": "How should I fix it?",
+            "mode": "form",
+            "requestedSchema": {"type": "object", "properties": properties},
+        }),
+    );
+    settle(cx);
+    id
+}
+
+fn two_questions() -> Value {
+    json!({
+        "q0": {"type": "string", "title": "Which approach?", "description": "Fix approach",
+               "oneOf": [{"const": "Patch"}, {"const": "Rewrite"}]},
+        "q1": {"type": "string", "title": "Run the tests?", "description": "Tests",
+               "oneOf": [{"const": "Yes"}, {"const": "No"}]},
+    })
+}
+
+fn inside(inner: Bounds<Pixels>, outer: Bounds<Pixels>) -> bool {
+    inner.left() >= outer.left() && inner.right() <= outer.right()
+}
+
+#[gpui::test]
+fn a_narrow_composer_keeps_the_answer_button_and_stop_inside_the_card_while_answering_a_question_set(
+    cx: &mut TestAppContext,
+) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 440.0, cx);
+    send_long_settings(&chat, cx);
+    ask(&chat, two_questions(), cx);
+    chat.focus_composer(cx);
+    // The first answer moves on to the second question: Previous, the pill, ring and Stop.
+    cx.simulate_keystrokes("1");
+    settle(cx);
+    settle(cx);
+    let index = composer(&chat, cx).read_with(cx, |c, _| c.draft().map(|(_, d)| d.index));
+    assert_eq!(index, Some(1));
+    let card = cx.debug_bounds("chat-composer-card").expect("card");
+    let primary = cx.debug_bounds("composer-primary").expect("the round button is drawn");
+    assert!(inside(primary, card), "Stop {primary:?} must stay inside the card {card:?}");
+}
+
+#[gpui::test]
+fn a_digit_typed_while_the_conversation_has_the_keyboard_picks_the_question_option(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+    let id = ask(
+        &chat,
+        json!({"q0": {"type": "string", "title": "Which approach?",
+                      "oneOf": [{"const": "Patch"}, {"const": "Rewrite"}]}}),
+        cx,
+    );
+    // The conversation takes the keyboard.
+    cx.simulate_click(point(px(500.), px(200.)), Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("2");
+    settle(cx);
+    assert_eq!(chat.composer_text(cx), "");
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(chat.agent.answer(&id), Some(Ok(json!({"action": "accept", "content": {"q0": "Rewrite"}}))));
+}
+
+#[gpui::test]
+fn the_composer_forwards_typing_and_digits_from_the_conversation(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    let composer = composer(&chat, cx);
+    cx.update(|window, cx| composer.update(cx, |c, cx| c.type_forwarded("h", window, cx)));
+    cx.run_until_parked();
+    assert_eq!(chat.composer_text(cx), "h");
+    let focused =
+        cx.update(|window, cx| gpui::Focusable::focus_handle(composer.read(cx), cx).is_focused(window));
+    assert!(focused, "the editor takes the keyboard");
+}
+
+#[gpui::test]
+fn the_editor_text_lines_up_with_the_question_panel_text(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+    chat.type_text("Check", cx);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    let glyph = cx.update(|window, cx| {
+        use gpui::EntityInputHandler as _;
+        let editor = chat.view.read(cx).composer().read(cx).editor.clone();
+        let input_bounds = editor.read(cx).input_bounds();
+        editor.update(cx, |state, cx| state.bounds_for_range(0..1, input_bounds, window, cx))
+    });
+    let glyph = glyph.expect("the first character is laid out");
+    let card = cx.debug_bounds("chat-composer-card").expect("card");
+    let inset = f32::from(glyph.left() - card.left());
+    // The panels start 16 px in; the card's 1 px border sits outside them.
+    assert!((15.0..=18.0).contains(&inset), "typed text starts {inset} px into the card, not 16");
+}
+
+#[gpui::test]
+fn a_narrow_composer_shows_a_placeholder_that_fits(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    let placeholder = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let editor = chat.view.read(cx).composer().read(cx).editor.clone();
+            editor.read(cx).presentation().placeholder().to_string()
+        })
+    };
+    resize(&chat, 1000.0, cx);
+    assert_eq!(placeholder(cx), "Ask anything, @ to mention files, / for commands");
+    resize(&chat, 330.0, cx);
+    assert_eq!(placeholder(cx), "Ask, @ files, / commands");
+}
+
+#[gpui::test]
+fn refreshing_the_composer_does_not_reread_the_checkout_on_every_streamed_update(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    let composer = composer(&chat, cx);
+    let marked = crate::mentions::ComposerContextInfo {
+        host: "Marked".into(),
+        folder: "marked".into(),
+        checkout_kind: None,
+        branch: Some("marked".into()),
+    };
+    composer.update(cx, |c, _| c.context_info = marked.clone());
+    cx.update(|window, cx| composer.update(cx, |c, cx| c.refresh(window, cx)));
+    assert_eq!(composer.read_with(cx, |c, _| c.context_info.clone()), marked);
+    // A machine change reads it again.
+    composer.update(cx, |c, cx| c.set_machine_name(Some("box".into()), cx));
+    assert_eq!(composer.read_with(cx, |c, _| c.context_info.host.clone()), "box");
+}
+
+#[gpui::test]
+fn the_mention_menu_says_it_is_indexing_until_the_file_list_arrives(_cx: &mut TestAppContext) {
+    use crate::composer_parts::mention_empty_text;
+    assert_eq!(mention_empty_text("", true), "Indexing files…");
+    assert_eq!(mention_empty_text("comp", true), "Indexing files…");
+    assert_eq!(mention_empty_text("", false), "No files found in this folder.");
+    assert_eq!(mention_empty_text("comp", false), "No files match “@comp”");
+}
+
+#[gpui::test]
+fn option_return_adds_a_newline_instead_of_sending(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    chat.type_text("one", cx);
+    cx.simulate_keystrokes("alt-enter");
+    cx.run_until_parked();
+    chat.type_text("two", cx);
+    settle(cx);
+    assert_eq!(chat.composer_text(cx), "one\ntwo");
+    assert!(chat.agent.sent_prompts().is_empty());
+}
+
+#[gpui::test]
+fn undo_after_picking_a_mention_restores_the_typed_token_and_keeps_earlier_typing(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+    composer(&chat, cx).update(cx, |c, cx| c.set_project_files(vec!["src/composer.rs".into()], cx));
+    chat.type_text("Look at", cx);
+    chat.type_text(" @comp", cx);
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(chat.composer_text(cx), "Look at @src/composer.rs ");
+    cx.dispatch_action(gpui_component::input::Undo);
+    cx.run_until_parked();
+    assert_eq!(chat.composer_text(cx), "Look at @comp");
+    cx.dispatch_action(gpui_component::input::Undo);
+    cx.run_until_parked();
+    let earlier = chat.composer_text(cx);
+    assert!(earlier.len() < "Look at @comp".len(), "earlier typing is still undoable: {earlier:?}");
+}
+
+#[gpui::test]
+fn a_long_question_header_keeps_the_count_and_dismiss_button_in_the_card(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 360.0, cx);
+    let header = "They are only used by the analytics script, which nobody has opened since the spring.";
+    ask(
+        &chat,
+        json!({
+            "q0": {"type": "string", "title": "Keep the old exports?", "description": header,
+                   "oneOf": [{"const": "Keep them"}, {"const": "Drop them"}]},
+            "q1": {"type": "string", "title": "Run the tests?", "description": "Tests",
+                   "oneOf": [{"const": "Yes"}, {"const": "No"}]},
+        }),
+        cx,
+    );
+    let card = cx.debug_bounds("chat-composer-card").expect("card");
+    let end = cx.debug_bounds("composer-question-end").expect("count and dismiss");
+    assert!(inside(end, card), "count and ✕ {end:?} must stay inside the card {card:?}");
+}
+
+#[gpui::test]
+fn releasing_command_elsewhere_or_leaving_the_window_turns_steer_back_into_queue(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    chat.type_text("Build it", cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    chat.type_text("and test", cx);
+    let composer = composer(&chat, cx);
+    let action = |cx: &mut VisualTestContext| cx.update(|_, cx| composer.read(cx).primary_action(cx));
+    assert_eq!(action(cx), ComposerPrimaryAction::Queue);
+    let command = if cfg!(target_os = "macos") {
+        Modifiers::command()
+    } else {
+        Modifiers { control: true, shift: true, ..Modifiers::default() }
+    };
+    cx.simulate_modifiers_change(command);
+    cx.run_until_parked();
+    assert_eq!(action(cx), ComposerPrimaryAction::Steer);
+    // ⌘-Tab away: the release happens in another app.
+    cx.deactivate_window();
+    cx.run_until_parked();
+    assert_eq!(action(cx), ComposerPrimaryAction::Queue);
+    // The chat around the composer reports ⌘ held while the conversation has the keyboard.
+    composer.update(cx, |c, cx| c.set_alternate_held(true, cx));
+    assert_eq!(action(cx), ComposerPrimaryAction::Steer);
+}
+
+#[gpui::test]
+fn the_stop_button_glyph_uses_the_solid_foreground_token(cx: &mut TestAppContext) {
+    use soprano_ui::ActiveSopranoTheme as _;
+    cx.update(soprano_ui::init_for_tests);
+    let theme = cx.update(|cx| cx.soprano_theme().clone());
+    for stopping in [false, true] {
+        let (_, _, glyph) =
+            crate::composer_parts::primary_colors(ComposerPrimaryAction::Stop, stopping, &theme);
+        assert_eq!(glyph, theme.solid_foreground);
+    }
+}
+
+#[gpui::test]
+fn the_model_picker_closes_when_the_agent_stops(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    let composer = composer(&chat, cx);
+    cx.update(|window, cx| composer.update(cx, |c, cx| c.toggle_popover(PopoverKind::Model, window, cx)));
+    cx.run_until_parked();
+    assert!(composer.read_with(cx, |c, _| c.popover.is_some()));
+    chat.agent.state().exited = true;
+    chat.agent.sink().send(PeerEvent::Exit { status: 1, stderr: String::new() });
+    settle(cx);
+    assert!(!chat.view.read_with(cx, |v, _| v.session().borrow().is_running()));
+    assert!(composer.read_with(cx, |c, _| c.popover.is_none()));
+    let focused =
+        cx.update(|window, cx| gpui::Focusable::focus_handle(composer.read(cx), cx).is_focused(window));
+    assert!(focused, "the editor gets the keyboard back for Return to restart");
+}
+
+#[gpui::test]
+fn a_very_narrow_composer_still_shows_a_clickable_model_chip(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 330.0, cx);
+    let composer = composer(&chat, cx);
+    assert_eq!(composer.read_with(cx, |c, _| c.chip_compaction()), 3, "the model chip loses its title");
+    let chip = composer.read_with(cx, |c, _| c.anchors.model.get());
+    assert!(chip.size.width >= px(28.), "the model chip shows its mark and chevron: {chip:?}");
+    cx.simulate_click(chip.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(composer.read_with(cx, |c, _| c.popover.as_ref().map(|p| p.kind)), Some(PopoverKind::Model));
+}
+
+#[gpui::test]
+fn a_narrow_pane_still_switches_the_permission_mode_from_its_shield(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    send_long_settings(&chat, cx);
+    resize(&chat, 380.0, cx);
+    let composer = composer(&chat, cx);
+    assert_eq!(composer.read_with(cx, |c, _| c.chip_compaction()), 2);
+    let shield = cx.debug_bounds("composer-permissions").expect("the shield stays");
+    let card = cx.debug_bounds("chat-composer-card").expect("card");
+    let primary = cx.debug_bounds("composer-primary").expect("the round button");
+    assert!(inside(primary, card), "the round button {primary:?} stays inside the card {card:?}");
+    cx.simulate_click(shield.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        composer.read_with(cx, |c, _| c.popover.as_ref().map(|p| p.kind)),
+        Some(PopoverKind::Permissions)
+    );
+}
+
+#[gpui::test]
+fn the_slash_menu_empty_state_fits_a_narrow_composer(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 420.0, cx);
+    chat.type_text("/", cx);
+    cx.run_until_parked();
+    let menu = cx.debug_bounds("composer-slash-menu").expect("the / menu");
+    let empty = cx.debug_bounds("composer-slash-empty").expect("its empty state");
+    assert!(inside(empty, menu), "the empty state {empty:?} must wrap inside the menu {menu:?}");
+}

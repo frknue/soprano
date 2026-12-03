@@ -29,6 +29,14 @@ pub mod subagents;
 pub mod timeline_view;
 #[cfg(test)]
 mod view_tests;
+#[cfg(test)]
+mod view_tests_composer;
+#[cfg(test)]
+mod view_tests_panels;
+#[cfg(test)]
+mod view_tests_rows;
+#[cfg(test)]
+mod view_tests_timeline;
 pub mod widgets;
 pub mod work_log;
 

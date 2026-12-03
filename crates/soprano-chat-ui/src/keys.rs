@@ -57,7 +57,53 @@ pub fn command_return() -> String {
     }
 }
 
+/// The Return key in a tooltip: "↵" (Enter).
+pub fn enter() -> String {
+    enter_for(KeyPlatform::current())
+}
+
+pub fn enter_for(platform: KeyPlatform) -> String {
+    chord_cap(false, false, false, "enter", platform)
+}
+
+/// Shift-Return in a tooltip: "⇧↵" (Shift+Enter).
+pub fn shift_enter() -> String {
+    shift_enter_for(KeyPlatform::current())
+}
+
+pub fn shift_enter_for(platform: KeyPlatform) -> String {
+    chord_cap(false, false, true, "enter", platform)
+}
+
+/// The Return key named in a sentence ("Press Return to …"): the Mac's keyboards say Return,
+/// the others' Enter.
+pub fn return_word() -> &'static str {
+    return_word_for(KeyPlatform::current())
+}
+
+pub fn return_word_for(platform: KeyPlatform) -> &'static str {
+    match platform {
+        KeyPlatform::Mac => "Return",
+        KeyPlatform::Other => "Enter",
+    }
+}
+
 /// "⌘1" … "⌘9" in the model picker.
 pub fn command_digit(digit: usize) -> String {
     chord_cap(false, true, false, &digit.to_string(), KeyPlatform::current())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_key_legends_use_enter_and_shift_enter_off_the_mac() {
+        assert_eq!(enter_for(KeyPlatform::Mac), "↵");
+        assert_eq!(shift_enter_for(KeyPlatform::Mac), "⇧↵");
+        assert_eq!(return_word_for(KeyPlatform::Mac), "Return");
+        assert_eq!(enter_for(KeyPlatform::Other), "Enter");
+        assert_eq!(shift_enter_for(KeyPlatform::Other), "Shift+Enter");
+        assert_eq!(return_word_for(KeyPlatform::Other), "Enter");
+    }
 }

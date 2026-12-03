@@ -238,6 +238,7 @@ pub struct Icon {
     path: SharedString,
     size: f32,
     color: Option<gpui::Hsla>,
+    group_hover: Option<(SharedString, gpui::Hsla)>,
     rotation: Option<Radians>,
 }
 
@@ -258,7 +259,7 @@ impl Icon {
 
     /// Any SVG the asset source serves.
     pub fn from_path(path: impl Into<SharedString>) -> Self {
-        Self { path: path.into(), size: 14.0, color: None, rotation: None }
+        Self { path: path.into(), size: 14.0, color: None, group_hover: None, rotation: None }
     }
 
     /// Side in designed px.
@@ -269,6 +270,14 @@ impl Icon {
 
     pub fn color(mut self, color: impl Into<gpui::Hsla>) -> Self {
         self.color = Some(color.into());
+        self
+    }
+
+    /// Takes `color` while the element group `group` is hovered. The glyph sets its own color,
+    /// so a hover color on an ancestor never reaches it (a chevron beside a label that
+    /// brightens with it).
+    pub fn group_hover_color(mut self, group: impl Into<SharedString>, color: impl Into<gpui::Hsla>) -> Self {
+        self.group_hover = Some((group.into(), color.into()));
         self
     }
 
@@ -294,6 +303,9 @@ impl RenderOnce for Icon {
             .size(side)
             .flex_none()
             .text_color(color)
+            .when_some(self.group_hover, |svg, (group, hover)| {
+                svg.group_hover(group, move |style| style.text_color(hover))
+            })
             .when_some(self.rotation, |svg, angle| svg.with_transformation(Transformation::rotate(angle)))
     }
 }

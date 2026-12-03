@@ -19,7 +19,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 use soprano_agents::{
-    AgentTranscriptFormat, AgentTranscriptSource, JsonValueExt, TimelineItemKind, ToolCallState,
+    AgentToolCall, AgentTranscriptFormat, AgentTranscriptSource, JsonValueExt, TimelineItemKind,
+    ToolCallState,
 };
 
 use crate::rpc::{
@@ -93,6 +94,8 @@ fn parse_claude_models(models: &[Value]) -> Vec<ClaudeModel> {
 pub enum PendingClaudeRequest {
     Permission {
         request_id: String,
+        /// The tool's input, which an allow hands back as `updatedInput`.
+        input: Value,
     },
     Question {
         request_id: String,
@@ -105,8 +108,18 @@ pub enum PendingClaudeRequest {
 /// Stateful translator from Claude Code `stream-json` stdout objects into ACP [`PeerEvent`]s.
 /// Separated from process I/O so unit tests can exercise every message type deterministically.
 pub struct ClaudeStreamTranslator {
+    /// The conversation's ACP id, fixed once it opens: the chat drops updates stamped with
+    /// any other, so a new Claude Code session (`/clear`) must not change it.
     pub session_id: String,
+    /// The session Claude Code reports running, which `/clear` replaces.
+    pub claude_session_id: String,
     pub pending_prompt_acp_id: Option<u64>,
+    /// The person stopped the running turn. Claude Code ends an interrupted turn as an error
+    /// (`error_during_execution`), which must read as a stop, not a failure.
+    interrupt_requested: bool,
+    /// Whether the running turn showed any reply text; a local slash command (`/cost`) shows
+    /// none and leaves its output in the `result` instead.
+    replied_this_turn: bool,
     pub current_model: String,
     pub available_models: Vec<ClaudeModel>,
     /// The effort level Claude Code applies (its settings' `applied.effort`), or the one picked
@@ -126,6 +139,9 @@ pub struct ClaudeStreamTranslator {
     started_tools: HashSet<String>,
     /// Diff blocks attached to file-edit tool calls so `tool_result` updates preserve them.
     tool_diffs: HashMap<String, Vec<Value>>,
+    /// Tool calls the chat shows otherwise (`TodoWrite` as the plan, `AskUserQuestion` as its
+    /// question), whose results show nothing either.
+    hidden_tools: HashSet<String>,
     /// Pending `control_request`s awaiting an ACP reply (`acp_req_id` -> pending request).
     pub pending_control_requests: HashMap<String, PendingClaudeRequest>,
     next_control_id: u64,
@@ -141,9 +157,13 @@ pub struct ClaudeStreamTranslator {
 
 impl ClaudeStreamTranslator {
     pub fn new(session_id: impl Into<String>) -> Self {
+        let session_id = session_id.into();
         Self {
-            session_id: session_id.into(),
+            claude_session_id: session_id.clone(),
+            session_id,
             pending_prompt_acp_id: None,
+            interrupt_requested: false,
+            replied_this_turn: false,
             current_model: "default".into(),
             available_models: CLAUDE_MODELS
                 .iter()
@@ -158,6 +178,7 @@ impl ClaudeStreamTranslator {
             active_message_id: 0,
             started_tools: HashSet::new(),
             tool_diffs: HashMap::new(),
+            hidden_tools: HashSet::new(),
             pending_control_requests: HashMap::new(),
             next_control_id: 0,
             last_message_input_tokens: None,
@@ -215,6 +236,20 @@ impl ClaudeStreamTranslator {
         Value::Array(config)
     }
 
+    /// A prompt went out: its turn ends with the `result` that answers `acp_id`.
+    pub fn begin_prompt(&mut self, acp_id: u64) {
+        self.pending_prompt_acp_id = Some(acp_id);
+        self.interrupt_requested = false;
+        self.replied_this_turn = false;
+    }
+
+    /// The person stopped the running turn, so its `result` answers as cancelled.
+    pub fn request_interrupt(&mut self) {
+        if self.pending_prompt_acp_id.is_some() {
+            self.interrupt_requested = true;
+        }
+    }
+
     /// A `get_settings` request: its reply carries the effort Claude Code applies.
     pub fn settings_request(&mut self) -> Value {
         self.next_settings_request += 1;
@@ -265,8 +300,9 @@ impl ClaudeStreamTranslator {
         }
         match kind {
             "system" => {
+                // Only `session/new` and `session/load` set the ACP id the updates carry.
                 if let Some(sid) = msg.get("session_id").and_then(Value::non_empty_string) {
-                    self.session_id = sid.to_owned();
+                    self.claude_session_id = sid.to_owned();
                 }
                 if msg.get("subtype").and_then(Value::as_str) == Some("init") {
                     if let Some(model) = msg.get("model").and_then(Value::non_empty_string) {
@@ -335,8 +371,7 @@ impl ClaudeStreamTranslator {
                     Some("content_block_start") => {
                         if let Some(block) = event.get("content_block")
                             && block.get("type").and_then(Value::as_str) == Some("tool_use")
-                            && let Some(update) =
-                                claude_tool_use_to_acp(block, &mut self.started_tools, &mut self.tool_diffs)
+                            && let Some(update) = self.tool_use_update(block)
                         {
                             out.push(self.session_update(update));
                         }
@@ -350,6 +385,7 @@ impl ClaudeStreamTranslator {
                                     && !text.is_empty()
                                 {
                                     self.streamed_text_this_message = true;
+                                    self.replied_this_turn = true;
                                     out.push(self.session_update(json!({
                                         "sessionUpdate": "agent_message_chunk",
                                         "messageId": message_id,
@@ -386,6 +422,7 @@ impl ClaudeStreamTranslator {
                                 if let Some(text) = part.get("text").and_then(Value::as_str)
                                     && !text.is_empty()
                                 {
+                                    self.replied_this_turn = true;
                                     out.push(self.session_update(json!({
                                         "sessionUpdate": "agent_message_chunk",
                                         "messageId": message_id,
@@ -405,11 +442,7 @@ impl ClaudeStreamTranslator {
                                 }
                             }
                             Some("tool_use") => {
-                                if let Some(update) = claude_tool_use_to_acp(
-                                    part,
-                                    &mut self.started_tools,
-                                    &mut self.tool_diffs,
-                                ) {
+                                if let Some(update) = self.tool_use_update(part) {
                                     out.push(self.session_update(update));
                                 }
                             }
@@ -436,6 +469,17 @@ impl ClaudeStreamTranslator {
                 if let Some(parts) =
                     msg.get("message").and_then(|m| m.get("content")).and_then(Value::as_array)
                 {
+                    let results = parts
+                        .iter()
+                        .filter(|p| p.get("type").and_then(Value::as_str) == Some("tool_result"))
+                        .count();
+                    // What the tool did (an edit's patch with the file's own line numbers) describes
+                    // the one tool this message answers.
+                    let patch = msg
+                        .get("tool_use_result")
+                        .or_else(|| msg.get("toolUseResult"))
+                        .filter(|_| results == 1)
+                        .and_then(claude_result_diff);
                     for part in parts {
                         if part.get("type").and_then(Value::as_str) != Some("tool_result") {
                             continue;
@@ -443,9 +487,15 @@ impl ClaudeStreamTranslator {
                         let Some(tool_id) = part.get("tool_use_id").and_then(Value::as_str) else {
                             continue;
                         };
+                        if self.hidden_tools.remove(tool_id) {
+                            continue;
+                        }
                         let is_error = part.get("is_error").and_then(Value::as_bool) == Some(true);
                         let text = claude_tool_result_text(part.get("content"));
                         let mut content = self.tool_diffs.remove(tool_id).unwrap_or_default();
+                        if let Some(patch) = &patch {
+                            content = vec![patch.clone()];
+                        }
                         if let Some(t) = text {
                             content.push(json!({"type": "content", "content": {"type": "text", "text": t}}));
                         }
@@ -479,12 +529,36 @@ impl ClaudeStreamTranslator {
                 }
                 self.started_tools.clear();
                 self.tool_diffs.clear();
+                self.hidden_tools.clear();
                 self.streamed_text_this_message = false;
                 self.streamed_thinking_this_message = false;
+                let is_error = msg.get("is_error").and_then(Value::as_bool) == Some(true);
+                // A local slash command (`/cost`, `/context`, an unknown one) calls no model: its
+                // output is the result's text alone, the turn's only reply.
+                if !is_error
+                    && !std::mem::take(&mut self.replied_this_turn)
+                    && !self.interrupt_requested
+                    && self.pending_prompt_acp_id.is_some()
+                    && let Some(text) = msg.get("result").and_then(Value::as_str).map(local_command_output)
+                    && !text.is_empty()
+                {
+                    self.active_message_id += 1;
+                    out.push(self.session_update(json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "messageId": format!("claude-msg-{}", self.active_message_id),
+                        "content": {"type": "text", "text": text},
+                    })));
+                }
                 if let Some(acp_id) = self.pending_prompt_acp_id.take() {
-                    let is_error = msg.get("is_error").and_then(Value::as_bool) == Some(true);
-                    let subtype = msg.get("subtype").and_then(Value::as_str).unwrap_or("");
-                    let result = if is_error {
+                    // An interrupt ends the turn as `error_during_execution` with an `aborted_*`
+                    // terminal reason: a stop, which holds the queue, not a failure.
+                    let aborted = msg
+                        .get("terminal_reason")
+                        .and_then(Value::as_str)
+                        .is_some_and(|reason| reason.starts_with("aborted"));
+                    let result = if std::mem::take(&mut self.interrupt_requested) || aborted {
+                        Ok(json!({"stopReason": "cancelled"}))
+                    } else if is_error {
                         let message = msg
                             .get("result")
                             .and_then(Value::non_empty_string)
@@ -496,8 +570,6 @@ impl ClaudeStreamTranslator {
                             })
                             .unwrap_or("Claude Code turn failed");
                         Err(JsonRpcError::new(JsonRpcError::INTERNAL_ERROR, message))
-                    } else if subtype == "interrupted" {
-                        Ok(json!({"stopReason": "cancelled"}))
                     } else {
                         Ok(json!({"stopReason": "end_turn"}))
                     };
@@ -532,7 +604,10 @@ impl ClaudeStreamTranslator {
                         let (acp_kind, title) = claude_tool_summary(tool_name, &input);
                         self.pending_control_requests.insert(
                             acp_req_id.clone(),
-                            PendingClaudeRequest::Permission { request_id: request_id.to_owned() },
+                            PendingClaudeRequest::Permission {
+                                request_id: request_id.to_owned(),
+                                input: input.clone(),
+                            },
                         );
                         out.push(PeerEvent::Request {
                             id: Value::String(acp_req_id),
@@ -611,6 +686,74 @@ impl ClaudeStreamTranslator {
             _ => {}
         }
         out
+    }
+
+    /// The ACP update a `tool_use` block makes: a tool call, or for `TodoWrite` the plan.
+    /// A streamed block starts without its input; the `assistant` message repeats it whole.
+    fn tool_use_update(&mut self, block: &Value) -> Option<Value> {
+        let id = block.get("id").and_then(Value::as_str)?;
+        let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
+        let input = block.get("input").cloned().unwrap_or(Value::Null);
+        match name {
+            // The todo list is the composer's plan strip, not a row.
+            "TodoWrite" => {
+                self.hidden_tools.insert(id.to_owned());
+                let todos = input.get("todos").and_then(Value::as_array)?;
+                return Some(json!({"sessionUpdate": "plan", "entries": claude_plan_entries(todos)}));
+            }
+            // Its question shows as the question card.
+            "AskUserQuestion" => {
+                self.hidden_tools.insert(id.to_owned());
+                return None;
+            }
+            _ => {}
+        }
+        let (acp_kind, title) = claude_tool_summary(name, &input);
+        // Until the result reports the real patch: the snippets of an edit, the content of a
+        // write, or at least the file of the edits that send neither.
+        let mut content = Vec::new();
+        match name {
+            "Edit" | "Write" => {
+                if let Some(path) = input.get("file_path").and_then(Value::non_empty_string) {
+                    if name == "Edit" {
+                        let old = input.get("old_string").and_then(Value::as_str).unwrap_or("");
+                        let new = input.get("new_string").and_then(Value::as_str).unwrap_or("");
+                        if !old.is_empty() || !new.is_empty() {
+                            content
+                                .push(json!({"type": "diff", "path": path, "oldText": old, "newText": new}));
+                        }
+                    } else if let Some(new) = input.get("content").and_then(Value::as_str) {
+                        content.push(json!({"type": "diff", "path": path, "newText": new}));
+                    }
+                }
+            }
+            "MultiEdit" | "NotebookEdit" => {
+                if let Some(path) = input
+                    .get("file_path")
+                    .or_else(|| input.get("notebook_path"))
+                    .and_then(Value::non_empty_string)
+                {
+                    content.push(json!({"type": "unified_diff", "path": path, "kind": "update"}));
+                }
+            }
+            _ => {}
+        }
+        if !content.is_empty() {
+            self.tool_diffs.insert(id.to_owned(), content.clone());
+        }
+        let already_started = !self.started_tools.insert(id.to_owned());
+        let mut update = json!({
+            "sessionUpdate": if already_started { "tool_call_update" } else { "tool_call" },
+            "toolCallId": id,
+            "kind": acp_kind,
+            "title": title,
+            "status": "in_progress",
+            "rawInput": input,
+        });
+        if !content.is_empty() {
+            update["content"] = Value::Array(content);
+        }
+        Some(update)
     }
 
     fn session_update(&self, update: Value) -> PeerEvent {
@@ -849,7 +992,7 @@ impl JsonRpcPeer for ClaudeStreamJsonPeer {
             }
             "session/prompt" => {
                 let text = extract_prompt_text(&params);
-                lock(&self.translator).pending_prompt_acp_id = Some(acp_id);
+                lock(&self.translator).begin_prompt(acp_id);
                 let payload = json!({
                     "type": "user",
                     "message": {
@@ -928,6 +1071,7 @@ impl JsonRpcPeer for ClaudeStreamJsonPeer {
 
     fn notify(&mut self, method: &str, _params: Value) {
         if method == "session/cancel" && self.spawned {
+            lock(&self.translator).request_interrupt();
             self.next_control_out_id += 1;
             let req_id = format!("soprano-cancel-{}", self.next_control_out_id);
             self.child.write_json(&json!({
@@ -1074,90 +1218,144 @@ fn replay_claude_transcript(sink: &PeerSink, session_id: &str, home: &Path) {
                 );
             }
             TimelineItemKind::Tool(call) => {
-                let kind = match call.name.as_str() {
-                    "Run" | "Bash" => "execute",
-                    "Read" => "read",
-                    "Search" | "Grep" | "Glob" => "search",
-                    "Edit" | "Write" => "edit",
-                    "Task" | "Agent" => "subagent",
-                    _ => "other",
-                };
-                let status = match call.state {
-                    ToolCallState::Failed => "failed",
-                    ToolCallState::Interrupted => "cancelled",
-                    ToolCallState::Running => "in_progress",
-                    ToolCallState::Succeeded => "completed",
-                };
-                let title = match (kind, call.summary.is_empty()) {
-                    ("subagent", true) => "Subagent".to_owned(),
-                    ("subagent", false) => format!("Subagent: {}", call.summary),
-                    (_, true) => call.name.clone(),
-                    (_, false) => format!("{} {}", call.name, call.summary),
-                };
-                let mut content = Vec::new();
-                if let Some(output) = &call.output
-                    && !output.is_empty()
-                {
-                    content.push(json!({"type": "content", "content": {"type": "text", "text": output}}));
-                }
-                emit_update(
-                    sink,
-                    session_id,
-                    json!({
-                        "sessionUpdate": "tool_call",
-                        "toolCallId": item.id,
-                        "kind": kind,
-                        "title": title,
-                        "status": status,
-                        "rawInput": call.detail.as_ref().map(|d| json!({"command": d})).unwrap_or(Value::Null),
-                        "content": content,
-                    }),
-                );
+                emit_update(sink, session_id, replayed_tool_call(&item.id, call));
             }
             TimelineItemKind::Notice { .. } => {}
         }
     }
 }
 
-fn claude_tool_use_to_acp(
-    block: &Value,
-    started_tools: &mut HashSet<String>,
-    tool_diffs: &mut HashMap<String, Vec<Value>>,
-) -> Option<Value> {
-    let id = block.get("id").and_then(Value::as_str)?;
-    let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
-    let input = block.get("input").cloned().unwrap_or(Value::Null);
-    let (acp_kind, title) = claude_tool_summary(name, &input);
+/// A tool call of a resumed conversation, as the live chat showed it.
+fn replayed_tool_call(id: &str, call: &AgentToolCall) -> Value {
+    let name = call.name.as_str();
+    let summary = &call.summary;
+    let kind = match name {
+        "Run" | "Bash" => "execute",
+        "Read" => "read",
+        "Search" | "Grep" | "Glob" => "search",
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => "edit",
+        "WebSearch" => "web_search",
+        "Task" | "Agent" => "subagent",
+        _ => "other",
+    };
+    let status = match call.state {
+        ToolCallState::Failed => "failed",
+        ToolCallState::Interrupted => "cancelled",
+        ToolCallState::Running => "in_progress",
+        ToolCallState::Succeeded => "completed",
+    };
+    let title = match (name, kind, summary.is_empty()) {
+        (_, "subagent", true) => "Subagent".to_owned(),
+        (_, "subagent", false) => format!("Subagent: {summary}"),
+        ("Grep", _, false) => format!("Searched {summary}"),
+        ("Glob", _, false) => format!("Found {summary}"),
+        (_, _, true) => call.name.clone(),
+        (_, _, false) => format!("{name} {summary}"),
+    };
+    let raw_input = match kind {
+        // The decoder keeps the command as the summary when no description words it.
+        "execute" => json!({"command": call.detail.as_ref().unwrap_or(summary)}),
+        "web_search" => json!({"query": summary}),
+        _ => call.detail.as_ref().map(|d| json!({"command": d})).unwrap_or(Value::Null),
+    };
     let mut content = Vec::new();
-    if matches!(name, "Edit" | "Write")
-        && let Some(path) = input.get("file_path").and_then(Value::non_empty_string)
+    if kind == "edit" && !summary.is_empty() {
+        let diff = call.diff.clone().unwrap_or_default();
+        // A new file's diff is its lines alone, without a hunk header.
+        let created = !diff.is_empty() && !diff.starts_with("@@");
+        let diff = if created {
+            let added = diff.lines().filter(|line| line.starts_with('+')).count();
+            format!("@@ -0,0 +1,{added} @@\n{diff}")
+        } else {
+            diff
+        };
+        content.push(json!({
+            "type": "unified_diff",
+            "path": summary,
+            "kind": if created { "create" } else { "update" },
+            "diff": diff,
+        }));
+    }
+    if let Some(output) = &call.output
+        && !output.is_empty()
     {
-        if name == "Edit" {
-            let old = input.get("old_string").and_then(Value::as_str).unwrap_or("");
-            let new = input.get("new_string").and_then(Value::as_str).unwrap_or("");
-            if !old.is_empty() || !new.is_empty() {
-                content.push(json!({"type": "diff", "path": path, "oldText": old, "newText": new}));
-            }
-        } else if let Some(new) = input.get("content").and_then(Value::as_str) {
-            content.push(json!({"type": "diff", "path": path, "newText": new}));
+        content.push(json!({"type": "content", "content": {"type": "text", "text": output}}));
+    }
+    json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": id,
+        "kind": kind,
+        "title": title,
+        "status": status,
+        "rawInput": raw_input,
+        "content": content,
+    })
+}
+
+/// A local command's output without the `<local-command-stdout>` wrapper Claude Code may
+/// keep around it.
+fn local_command_output(text: &str) -> String {
+    let mut text = text.trim();
+    for tag in ["local-command-stdout", "local-command-stderr"] {
+        if let Some(inner) =
+            text.strip_prefix(&format!("<{tag}>")).and_then(|t| t.strip_suffix(&format!("</{tag}>")))
+        {
+            text = inner.trim();
         }
     }
-    if !content.is_empty() {
-        tool_diffs.insert(id.to_owned(), content.clone());
+    text.to_owned()
+}
+
+/// ACP plan entries from `TodoWrite`'s todos.
+fn claude_plan_entries(todos: &[Value]) -> Vec<Value> {
+    todos
+        .iter()
+        .filter_map(|todo| {
+            let content = todo.get("content").and_then(Value::non_empty_string)?;
+            let status = todo.get("status").and_then(Value::as_str).unwrap_or("pending");
+            Some(json!({"content": content, "status": status, "priority": "medium"}))
+        })
+        .collect()
+}
+
+/// A file tool's result (`tool_use_result`) as a `unified_diff` block: its `structuredPatch`
+/// carries the file's real line numbers, and its `type` tells a new file from an overwrite.
+fn claude_result_diff(result: &Value) -> Option<Value> {
+    let path = result.get("filePath").and_then(Value::non_empty_string)?;
+    let created = result.get("type").and_then(Value::as_str) == Some("create");
+    let mut lines: Vec<String> = Vec::new();
+    for hunk in result.get("structuredPatch").and_then(Value::as_array).into_iter().flatten() {
+        let int = |key: &str| hunk.get(key).and_then(JsonValueExt::int).unwrap_or(0);
+        lines.push(format!(
+            "@@ -{},{} +{},{} @@",
+            int("oldStart"),
+            int("oldLines"),
+            int("newStart"),
+            int("newLines")
+        ));
+        lines.extend(
+            hunk.get("lines")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|line| line.as_str().map(str::to_owned)),
+        );
     }
-    let already_started = !started_tools.insert(id.to_owned());
-    let mut update = json!({
-        "sessionUpdate": if already_started { "tool_call_update" } else { "tool_call" },
-        "toolCallId": id,
-        "kind": acp_kind,
-        "title": title,
-        "status": "in_progress",
-        "rawInput": input,
-    });
-    if !content.is_empty() {
-        update["content"] = Value::Array(content);
+    if lines.is_empty() {
+        // A new file reports no patch, only its content.
+        let content = result.get("content").and_then(Value::as_str).filter(|_| created)?;
+        if !content.is_empty() {
+            let body: Vec<&str> = content.strip_suffix('\n').unwrap_or(content).split('\n').collect();
+            lines.push(format!("@@ -0,0 +1,{} @@", body.len()));
+            lines.extend(body.into_iter().map(|line| format!("+{line}")));
+        }
     }
-    Some(update)
+    Some(json!({
+        "type": "unified_diff",
+        "path": path,
+        "kind": if created { "create" } else { "update" },
+        "diff": lines.join("\n"),
+    }))
 }
 
 fn claude_tool_summary(name: &str, input: &Value) -> (&'static str, String) {
@@ -1347,22 +1545,27 @@ fn claude_ask_user_question_to_elicitation(input: &Value) -> Option<(Value, Vec<
 
 fn claude_control_response(pending: PendingClaudeRequest, result: Result<Value, JsonRpcError>) -> Value {
     match pending {
-        PendingClaudeRequest::Permission { request_id } => {
+        PendingClaudeRequest::Permission { request_id, input } => {
             let allowed = result.ok().is_some_and(|v| {
                 v.get("outcome")
                     .and_then(|o| o.get("optionId"))
                     .and_then(Value::as_str)
                     .is_some_and(|id| id == "allow")
             });
-            let behavior = if allowed { "allow" } else { "deny" };
+            // Claude Code's permission result requires the input of an allow and the reason
+            // of a deny.
+            let decision = if allowed {
+                let input = if input.is_object() { input } else { json!({}) };
+                json!({"behavior": "allow", "updatedInput": input})
+            } else {
+                json!({"behavior": "deny", "message": "User declined tool execution."})
+            };
             json!({
                 "type": "control_response",
                 "response": {
                     "subtype": "success",
                     "request_id": request_id,
-                    "response": {
-                        "behavior": behavior,
-                    },
+                    "response": decision,
                 }
             })
         }
@@ -1476,7 +1679,7 @@ mod tests {
     use super::*;
     use crate::turn_builder::{AcpToolStyle, AcpTurnBuilder};
     use chrono::Utc;
-    use soprano_agents::TurnItemKind;
+    use soprano_agents::{FileChange, FileChangeKind, TurnItemKind};
 
     #[test]
     fn claude_translator_folds_streaming_text_thinking_tools_and_result_into_acp() {
@@ -1802,5 +2005,301 @@ mod tests {
             Some(1),
             "a model without effort levels has no chip"
         );
+    }
+
+    /// Feeds `messages` through `tr`: the turn items its updates build, the other updates by
+    /// kind, and the prompt's answer.
+    struct Fed {
+        builder: AcpTurnBuilder,
+        updates: Vec<Value>,
+        session_ids: Vec<String>,
+        answer: Option<Result<Value, JsonRpcError>>,
+    }
+
+    fn feed(tr: &mut ClaudeStreamTranslator, messages: &[Value]) -> Fed {
+        let mut fed = Fed {
+            builder: AcpTurnBuilder::new(Some("/work".into()), AcpToolStyle::Generic),
+            updates: Vec::new(),
+            session_ids: Vec::new(),
+            answer: None,
+        };
+        fed.builder.add_prompt("Go", Utc::now());
+        for msg in messages {
+            for event in tr.handle_message(msg) {
+                match event {
+                    PeerEvent::Notification { method, params } if method == "session/update" => {
+                        fed.session_ids.push(params["sessionId"].as_str().unwrap_or_default().to_owned());
+                        fed.builder.apply(&params["update"], Utc::now());
+                        fed.updates.push(params["update"].clone());
+                    }
+                    PeerEvent::Response { result, .. } => fed.answer = Some(result),
+                    _ => {}
+                }
+            }
+        }
+        fed
+    }
+
+    fn file_changes(fed: &Fed) -> Vec<FileChange> {
+        fed.builder.thread().turns[0]
+            .items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                TurnItemKind::FileChange(changes) => Some(changes.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn stopping_a_claude_turn_ends_it_interrupted_and_keeps_the_queue() {
+        // How Claude Code ends an interrupted turn: an error, whatever it says.
+        let interrupted = json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "result": "aborted"});
+        let mut tr = ClaudeStreamTranslator::new("sess-stop");
+        tr.begin_prompt(1);
+        tr.request_interrupt();
+        // A cancelled answer is what holds the queue (`AgentChatSession::finish_turn`).
+        assert_eq!(
+            feed(&mut tr, std::slice::from_ref(&interrupted)).answer,
+            Some(Ok(json!({"stopReason": "cancelled"})))
+        );
+
+        // The next turn's failure is a failure again.
+        tr.begin_prompt(2);
+        assert!(matches!(feed(&mut tr, &[interrupted]).answer, Some(Err(_))));
+
+        // An abort Claude Code reports on its own reads as a stop too.
+        tr.begin_prompt(3);
+        let aborted = json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "terminal_reason": "aborted_streaming"});
+        assert_eq!(feed(&mut tr, &[aborted]).answer, Some(Ok(json!({"stopReason": "cancelled"}))));
+
+        // A stop between turns does not cancel the next one.
+        tr.request_interrupt();
+        tr.begin_prompt(4);
+        let done = json!({"type": "result", "subtype": "success", "is_error": false, "result": ""});
+        assert_eq!(feed(&mut tr, &[done]).answer, Some(Ok(json!({"stopReason": "end_turn"}))));
+    }
+
+    #[test]
+    fn a_claude_permission_reply_hands_back_the_input_or_says_why_not() {
+        let mut tr = ClaudeStreamTranslator::new("sess-perm");
+        let input = json!({"command": "rm -rf build"});
+        let ask = json!({"type": "control_request", "request_id": "req-1", "request": {
+            "subtype": "can_use_tool", "tool_name": "Bash", "input": input,
+        }});
+        let reply = |tr: &mut ClaudeStreamTranslator, option: &str| {
+            let events = tr.handle_message(&ask);
+            let [PeerEvent::Request { id, .. }] = events.as_slice() else { panic!("expected a request") };
+            let pending = tr.pending_control_requests.remove(id.as_str().unwrap_or("")).expect("pending");
+            claude_control_response(pending, Ok(json!({"outcome": {"optionId": option}})))["response"]["response"]
+                .clone()
+        };
+        assert_eq!(reply(&mut tr, "allow"), json!({"behavior": "allow", "updatedInput": input}));
+        assert_eq!(
+            reply(&mut tr, "deny"),
+            json!({"behavior": "deny", "message": "User declined tool execution."})
+        );
+    }
+
+    #[test]
+    fn updates_after_claude_starts_a_new_session_still_reach_the_chat() {
+        let mut tr = ClaudeStreamTranslator::new("acp-1");
+        tr.begin_prompt(1);
+        let fed = feed(
+            &mut tr,
+            &[
+                // `/clear` starts a new Claude Code session.
+                json!({"type": "system", "subtype": "init", "session_id": "claude-2", "model": "claude-opus-5-5"}),
+                json!({"type": "stream_event", "event": {"type": "message_start"}}),
+                json!({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hello"}}}),
+                json!({"type": "result", "subtype": "success", "is_error": false, "session_id": "claude-2"}),
+            ],
+        );
+        assert_eq!(tr.claude_session_id, "claude-2");
+        assert!(!fed.session_ids.is_empty());
+        assert!(fed.session_ids.iter().all(|id| id == "acp-1"), "{:?}", fed.session_ids);
+        assert!(
+            fed.builder.thread().turns[0]
+                .items
+                .iter()
+                .any(|i| matches!(&i.kind, TurnItemKind::AssistantMessage { text, .. } if text == "Hello"))
+        );
+    }
+
+    #[test]
+    fn claude_todo_writes_fill_the_plan_strip() {
+        let mut tr = ClaudeStreamTranslator::new("sess-todo");
+        tr.begin_prompt(1);
+        let todos = json!({"todos": [
+            {"content": "Read the code", "status": "completed", "activeForm": "Reading the code"},
+            {"content": "Fix the bug", "status": "in_progress", "activeForm": "Fixing the bug"},
+        ]});
+        let fed = feed(
+            &mut tr,
+            &[
+                // The streamed block starts without its input: no empty plan.
+                json!({"type": "stream_event", "event": {"type": "content_block_start", "content_block": {"type": "tool_use", "id": "todo-1", "name": "TodoWrite", "input": {}}}}),
+                json!({"type": "assistant", "message": {"content": [
+                    {"type": "tool_use", "id": "todo-1", "name": "TodoWrite", "input": todos},
+                    {"type": "tool_use", "id": "ask-1", "name": "AskUserQuestion", "input": {"questions": []}},
+                ]}}),
+                json!({"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "todo-1", "content": "Todos have been modified successfully."}
+                ]}}),
+                json!({"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "ask-1", "content": "User has answered your questions."}
+                ]}}),
+            ],
+        );
+        let plans: Vec<&Value> = fed.updates.iter().filter(|u| u["sessionUpdate"] == "plan").collect();
+        assert_eq!(plans.len(), 1, "{:?}", fed.updates);
+        assert_eq!(
+            plans[0]["entries"],
+            json!([
+                {"content": "Read the code", "status": "completed", "priority": "medium"},
+                {"content": "Fix the bug", "status": "in_progress", "priority": "medium"},
+            ])
+        );
+        assert!(
+            fed.updates.iter().all(|u| u["sessionUpdate"] == "plan"),
+            "neither tool shows a row: {:?}",
+            fed.updates
+        );
+        assert!(fed.builder.thread().turns[0].items.is_empty());
+    }
+
+    #[test]
+    fn a_claude_edit_shows_the_files_real_line_numbers() {
+        let mut tr = ClaudeStreamTranslator::new("sess-diff");
+        tr.begin_prompt(1);
+        let tool_use = |id: &str, name: &str, input: Value| json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": input}]}});
+        let result = |id: &str, structured: Value| json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "content": "ok"}]}, "tool_use_result": structured});
+        let fed = feed(
+            &mut tr,
+            &[
+                tool_use(
+                    "e1",
+                    "Edit",
+                    json!({"file_path": "/work/big.rs", "old_string": "a", "new_string": "b"}),
+                ),
+                result(
+                    "e1",
+                    json!({"filePath": "/work/big.rs", "structuredPatch": [
+                        {"oldStart": 810, "oldLines": 3, "newStart": 810, "newLines": 3, "lines": [" x", "-a", "+b", " y"]}
+                    ]}),
+                ),
+                tool_use("w1", "Write", json!({"file_path": "/work/over.rs", "content": "new\n"})),
+                result(
+                    "w1",
+                    json!({"type": "update", "filePath": "/work/over.rs", "content": "new\n", "structuredPatch": [
+                        {"oldStart": 1, "oldLines": 1, "newStart": 1, "newLines": 1, "lines": ["-old", "+new"]}
+                    ]}),
+                ),
+                tool_use("w2", "Write", json!({"file_path": "/work/fresh.rs", "content": "one\ntwo\n"})),
+                result(
+                    "w2",
+                    json!({"type": "create", "filePath": "/work/fresh.rs", "content": "one\ntwo\n", "structuredPatch": []}),
+                ),
+                tool_use("m1", "MultiEdit", json!({"file_path": "/work/multi.rs", "edits": []})),
+                tool_use(
+                    "n1",
+                    "NotebookEdit",
+                    json!({"notebook_path": "/work/book.ipynb", "new_source": "x"}),
+                ),
+                result("n1", json!({"notebook_path": "/work/book.ipynb"})),
+            ],
+        );
+        let changes = file_changes(&fed);
+        let summary: Vec<(&str, FileChangeKind, Option<&str>)> =
+            changes.iter().map(|c| (c.path.as_str(), c.kind, c.diff.as_deref())).collect();
+        assert_eq!(
+            summary,
+            [
+                ("big.rs", FileChangeKind::Update, Some("@@ -810,3 +810,3 @@\n x\n-a\n+b\n y")),
+                ("over.rs", FileChangeKind::Update, Some("@@ -1,1 +1,1 @@\n-old\n+new")),
+                ("fresh.rs", FileChangeKind::Add, Some("@@ -0,0 +1,2 @@\n+one\n+two")),
+                ("multi.rs", FileChangeKind::Update, None),
+                ("book.ipynb", FileChangeKind::Update, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_resumed_claude_conversation_keeps_its_edited_files_and_commands() {
+        let call = |name: &str, summary: &str, detail: Option<&str>, diff: Option<&str>| AgentToolCall {
+            detail: detail.map(str::to_owned),
+            diff: diff.map(str::to_owned),
+            state: ToolCallState::Succeeded,
+            ..AgentToolCall::new(name, summary)
+        };
+        let calls = [
+            call("Edit", "src/a.rs", None, Some("@@ -3,2 +3,2 @@\n x\n-old\n+new")),
+            call("Write", "notes.txt", None, Some("+one\n+two")),
+            call("MultiEdit", "src/b.rs", None, None),
+            call("Bash", "ls -la", None, None),
+            call("Bash", "List the files", Some("ls -la"), None),
+            call("Grep", "foo in src", None, None),
+        ];
+        let mut builder = AcpTurnBuilder::new(Some("/work".into()), AcpToolStyle::Generic);
+        builder.add_prompt("Go", Utc::now());
+        for (index, call) in calls.iter().enumerate() {
+            builder.apply(&replayed_tool_call(&format!("t{index}"), call), Utc::now());
+        }
+        let items = &builder.thread().turns[0].items;
+        let change = |index: usize| match &items[index].kind {
+            TurnItemKind::FileChange(changes) => {
+                changes.iter().map(|c| (c.path.clone(), c.kind, c.diff.clone())).collect::<Vec<_>>()
+            }
+            other => panic!("expected a file change: {other:?}"),
+        };
+        assert_eq!(
+            change(0),
+            [("src/a.rs".into(), FileChangeKind::Update, Some("@@ -3,2 +3,2 @@\n x\n-old\n+new".into()))]
+        );
+        assert_eq!(
+            change(1),
+            [("notes.txt".into(), FileChangeKind::Add, Some("@@ -0,0 +1,2 @@\n+one\n+two".into()))]
+        );
+        assert_eq!(change(2), [("src/b.rs".into(), FileChangeKind::Update, None)]);
+        for index in [3, 4] {
+            let TurnItemKind::Command(command) = &items[index].kind else { panic!("expected a command") };
+            assert_eq!(command.command, "ls -la");
+        }
+        let TurnItemKind::ToolCall(search) = &items[5].kind else { panic!("expected a search") };
+        assert_eq!(search.title, "Searched foo in src");
+    }
+
+    #[test]
+    fn a_claude_local_command_shows_its_output_as_the_reply() {
+        let mut tr = ClaudeStreamTranslator::new("sess-local");
+        tr.begin_prompt(1);
+        let fed = feed(
+            &mut tr,
+            &[json!({"type": "result", "subtype": "success", "is_error": false, "num_turns": 0,
+                "result": "<local-command-stdout>Total cost: $0.0123</local-command-stdout>"})],
+        );
+        assert_eq!(fed.answer, Some(Ok(json!({"stopReason": "end_turn"}))));
+        let replies: Vec<&str> = fed.builder.thread().turns[0]
+            .items
+            .iter()
+            .filter_map(|i| match &i.kind {
+                TurnItemKind::AssistantMessage { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replies, ["Total cost: $0.0123"]);
+
+        // A turn that replied is not repeated by its result.
+        tr.begin_prompt(2);
+        let fed = feed(
+            &mut tr,
+            &[
+                json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]}}),
+                json!({"type": "result", "subtype": "success", "is_error": false, "result": "Done."}),
+            ],
+        );
+        let messages = fed.updates.iter().filter(|u| u["sessionUpdate"] == "agent_message_chunk").count();
+        assert_eq!(messages, 1);
     }
 }
