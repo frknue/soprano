@@ -236,18 +236,21 @@ pub struct ComposerContextInfo {
 }
 
 impl ComposerContextInfo {
-    /// Resolves host, folder, checkout kind, and current git branch for `cwd`.
+    /// Resolves host, folder, checkout kind, and current git branch for `cwd`. On a remote
+    /// machine `cwd` is that machine's path: the local disk's checkout at the same path (if
+    /// any) says nothing about it, so only host and folder are shown.
     pub fn from_cwd(cwd: &Path, remote_machine: Option<&str>) -> Self {
-        let host = remote_machine
-            .map(str::trim)
-            .filter(|m| !m.is_empty())
-            .map_or_else(local_host_name, str::to_owned);
+        let remote = remote_machine.map(str::trim).filter(|m| !m.is_empty());
+        let host = remote.map_or_else(local_host_name, str::to_owned);
         let cwd_str = cwd.to_string_lossy();
         let folder = cwd
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| cwd_str.to_string());
+        if remote.is_some() {
+            return Self { host, folder, checkout_kind: None, branch: None };
+        }
         let checkout_kind = repository_root(&cwd_str).and_then(|root| {
             let meta = std::fs::metadata(root.join(".git")).ok()?;
             Some(if meta.is_dir() { "Main checkout" } else { "Worktree" })
@@ -436,6 +439,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_thread_on_a_machine_shows_no_local_branch_in_the_composer_context_bar() {
+        // This crate's own checkout: a local git folder at a path a remote machine may share.
+        let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let remote = ComposerContextInfo::from_cwd(cwd, Some("build-box"));
+        assert_eq!(remote.host, "build-box");
+        assert_eq!(remote.folder, "soprano-chat-ui");
+        assert_eq!((remote.checkout_kind, remote.branch), (None, None));
+        let local = ComposerContextInfo::from_cwd(cwd, Some("  "));
+        assert_eq!(local.host, "Local");
+    }
+
+    #[test]
     fn mention_token_matches_at_start_or_after_whitespace_and_replaces_cleanly() {
         assert_eq!(MentionToken::at("@", 1), Some(MentionToken { range: 0..1, query: "".into() }));
         assert_eq!(
@@ -506,8 +521,7 @@ mod tests {
         std::fs::create_dir_all(&wt).expect("wt");
         std::fs::write(wt.join(".git"), format!("gitdir: {}\n", wt_git.display())).expect("gitdir");
 
-        let wt_info = ComposerContextInfo::from_cwd(&wt, Some("devbox"));
-        assert_eq!(wt_info.host, "devbox");
+        let wt_info = ComposerContextInfo::from_cwd(&wt, None);
         assert_eq!(wt_info.folder, "soprano-orca");
         assert_eq!(wt_info.checkout_kind, Some("Worktree"));
         assert_eq!(wt_info.branch.as_deref(), Some("feat/orca"));

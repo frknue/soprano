@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use gpui::{App, FontWeight};
 
-/// UI font: every label, row and control.
+/// UI font: every label, row and control. Bundled as static Regular, Medium, SemiBold and Bold
+/// faces: GPUI picks the nearest loaded face and never synthesizes a weight.
 pub const UI_FONT_FAMILY: &str = "Geist";
 /// Terminal and code font (ligatures off; normal text is Medium).
 pub const TERMINAL_FONT_FAMILY: &str = "JetBrains Mono";
@@ -96,6 +97,9 @@ mod tests {
             .collect();
         for expected in [
             "Geist.ttf",
+            "Geist-Medium.ttf",
+            "Geist-SemiBold.ttf",
+            "Geist-Bold.ttf",
             "GeistMono-Variable.ttf",
             "GeistMono-Italic-Variable.ttf",
             "JetBrainsMono-Variable.ttf",
@@ -105,5 +109,60 @@ mod tests {
             assert!(names.iter().any(|n| n == expected), "missing {expected}");
         }
         assert!(names.iter().all(|n| n.ends_with(".ttf")));
+    }
+
+    /// A font's table `tag`.
+    fn table<'a>(font: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
+        let u16_at = |at: usize| u16::from_be_bytes([font[at], font[at + 1]]) as usize;
+        let u32_at =
+            |at: usize| u32::from_be_bytes([font[at], font[at + 1], font[at + 2], font[at + 3]]) as usize;
+        (0..u16_at(4)).map(|index| 12 + index * 16).find(|&record| &font[record..record + 4] == tag).map(
+            |record| {
+                let (offset, length) = (u32_at(record + 8), u32_at(record + 12));
+                &font[offset..offset + length]
+            },
+        )
+    }
+
+    /// The family a face groups under: its typographic family (name 16), else its family (1).
+    fn family(font: &[u8]) -> String {
+        let name = table(font, b"name").expect("a name table");
+        let u16_at = |at: usize| u16::from_be_bytes([name[at], name[at + 1]]);
+        let strings = u16_at(4) as usize;
+        let records: Vec<(u16, u16, &[u8])> = (0..u16_at(2) as usize)
+            .map(|index| {
+                let record = 6 + index * 12;
+                let (length, offset) = (u16_at(record + 8) as usize, u16_at(record + 10) as usize);
+                (u16_at(record), u16_at(record + 6), &name[strings + offset..strings + offset + length])
+            })
+            .collect();
+        let windows = |id: u16| {
+            records.iter().find(|(platform, name_id, _)| *platform == 3 && *name_id == id).map(
+                |(_, _, raw)| {
+                    let units: Vec<u16> =
+                        raw.chunks(2).map(|pair| u16::from_be_bytes([pair[0], pair[1]])).collect();
+                    String::from_utf16_lossy(&units)
+                },
+            )
+        };
+        windows(16).or_else(|| windows(1)).expect("a family name")
+    }
+
+    #[test]
+    fn the_bundled_ui_font_resolves_distinct_faces_for_regular_semibold_and_bold() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/fonts");
+        let mut weights: Vec<u16> = font_files(&dir)
+            .expect("fonts folder")
+            .iter()
+            .map(|path| std::fs::read(path).expect("font"))
+            .filter(|font| family(font) == UI_FONT_FAMILY)
+            .map(|font| {
+                let os2 = table(&font, b"OS/2").expect("an OS/2 table");
+                u16::from_be_bytes([os2[4], os2[5]])
+            })
+            .collect();
+        weights.sort_unstable();
+        // Regular, MEDIUM labels, SEMIBOLD headings and table headers, BOLD strong text.
+        assert_eq!(weights, [400, 500, 600, 700]);
     }
 }

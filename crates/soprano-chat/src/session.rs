@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use serde_json::{Map, Value, json};
 use soprano_agents::{
-    ApprovalDecision, ApprovalKind, ApprovalOption, ApprovalRequest, ChatThread, Date, JsonValueExt,
-    TurnItemKind, UserInputOption, UserInputQuestion, UserInputRequest, UserMessage,
+    ApprovalDecision, ApprovalKind, ApprovalOption, ApprovalOptions, ApprovalRequest, ChatThread, Date,
+    JsonValueExt, TurnItemKind, UserInputOption, UserInputQuestion, UserInputRequest, UserMessage,
 };
 use soprano_types::{AgentCatalog, AgentProfile, AgentStatus, AgentWaitingReason};
 
@@ -592,6 +592,32 @@ enum Pending {
     },
 }
 
+/// A request from the agent the person answers, and the turn item it shows as.
+struct InteractionRequest {
+    interaction: ChatInteraction,
+    /// The peer that asked, and its request id.
+    peer_id: u64,
+    id: Value,
+    reason: AgentWaitingReason,
+    message: Option<String>,
+    item: InteractionItem,
+}
+
+enum InteractionItem {
+    Approval(ApprovalRequest),
+    UserInput(UserInputRequest),
+}
+
+impl ChatInteraction {
+    /// The answer to the request when nobody answered it.
+    fn cancelled_reply(&self) -> Value {
+        match self {
+            Self::Permission(_) => json!({"outcome": {"outcome": "cancelled"}}),
+            Self::Question(_) => json!({"action": "cancel"}),
+        }
+    }
+}
+
 type MakePeer = Box<dyn FnMut(&AgentChatLaunch) -> Box<dyn JsonRpcPeer>>;
 type EventCallback = Box<dyn FnMut(&AgentChatEvent)>;
 type Waker = crate::rpc::WakerSlot;
@@ -642,6 +668,14 @@ pub struct AgentChatSession {
     interaction_reply: Option<(u64, Value)>,
     /// The turn item of the approval or question on screen.
     interaction_item_id: Option<String>,
+    /// Requests the agent made while another was on screen, oldest first. Agents running tools
+    /// in parallel ask more than one at a time; each waits its turn for the person's answer.
+    queued_interactions: VecDeque<InteractionRequest>,
+    /// The "Compacting context…" notice while omp compacts, which its end rewrites.
+    compaction_notice: Option<String>,
+    /// Why the conversation could not open. The process is then ended, and its exit reports
+    /// this instead of the signal that ended it.
+    open_failure: Option<String>,
     next_local_id: u64,
     next_peer_id: u64,
 
@@ -685,6 +719,9 @@ impl AgentChatSession {
             pending: HashMap::new(),
             interaction_reply: None,
             interaction_item_id: None,
+            queued_interactions: VecDeque::new(),
+            compaction_notice: None,
+            open_failure: None,
             next_local_id: 1,
             next_peer_id: 1,
             events,
@@ -838,6 +875,7 @@ impl AgentChatSession {
     /// conversation, and a load it blocks would open a new one instead.
     pub fn start(&mut self, resuming: Option<&str>) {
         self.phase = ChatPhase::Starting;
+        self.open_failure = None;
         self.report(AgentChatEvent::status(AgentStatus::Starting));
         self.changed();
         // A start while an agent still runs replaces it: that process is asked to end and
@@ -848,6 +886,8 @@ impl AgentChatSession {
             if !peer.has_exited() {
                 self.retiring.insert(peer_id, peer);
             }
+            // Its `session/load` answer will never be read: the replay ends here.
+            self.builder.set_replaying(false);
         }
         self.retire_opening_option();
         self.retiring.retain(|_, peer| !peer.has_exited());
@@ -906,6 +946,7 @@ impl AgentChatSession {
         self.plan.clear();
         self.commands.clear();
         self.context_usage = None;
+        self.compaction_notice = None;
         self.start(conversation_id.as_deref());
     }
 
@@ -924,6 +965,10 @@ impl AgentChatSession {
         self.interaction = None;
         self.interaction_reply = None;
         self.interaction_item_id = None;
+        self.queued_interactions.clear();
+        // A conversation still reopening never gets its `session/load` answer, which ends the
+        // replay: its last turn would show as running forever.
+        self.builder.set_replaying(false);
         if self.turn_started_at.take().is_some() {
             self.builder.finish_turn(Some("cancelled"), None, now());
         }
@@ -1003,13 +1048,18 @@ impl AgentChatSession {
                     self.changed();
                     self.send(&text);
                 }
+                // The message never reached the turn: it waits for the next one instead.
                 Err(error) if !error.is_closed() => {
+                    if let Some(steer_id) = steer_id {
+                        self.builder.remove_steer(&steer_id);
+                    }
                     self.builder.add_notice(
                         &format!("Could not steer the agent: {}", error.message),
                         true,
                         None,
                     );
                     self.changed();
+                    self.send(&text);
                 }
                 _ => {}
             },
@@ -1061,11 +1111,9 @@ impl AgentChatSession {
             return;
         }
         self.builder.set_replaying(false);
-        self.builder.add_notice(
-            &format!("The agent could not start a conversation: {}", error.message),
-            true,
-            None,
-        );
+        let message = format!("The agent could not start a conversation: {}", error.message);
+        self.builder.add_notice(&message, true, None);
+        self.open_failure = Some(message);
         if let Some((_, peer)) = self.peer.as_mut() {
             peer.terminate();
         }
@@ -1078,10 +1126,14 @@ impl AgentChatSession {
             self.pending.retain(|(id, _), _| *id != peer_id);
         }
         self.peer = None;
-        self.shutdown();
-        let reason = if status == 0 {
-            "The agent exited.".to_owned()
-        } else {
+        // A conversation that could not open was ended on purpose: the timeline already says
+        // why, and the signal that ended the process says nothing.
+        let open_failure = self.open_failure.take();
+        let failed = status != 0 || open_failure.is_some();
+        let reason = open_failure.clone().unwrap_or_else(|| {
+            if status == 0 {
+                return "The agent exited.".to_owned();
+            }
             let lines: Vec<&str> = stderr.split('\n').filter(|l| !l.is_empty()).collect();
             let last_lines = lines[lines.len().saturating_sub(6)..].join("\n");
             if last_lines.is_empty() {
@@ -1089,13 +1141,19 @@ impl AgentChatSession {
             } else {
                 format!("The agent exited with status {status}:\n{last_lines}")
             }
-        };
-        self.builder.add_notice(&reason, status != 0, Some(now()));
-        self.phase = ChatPhase::Stopped(if status == 0 { None } else { Some(reason.clone()) });
+        });
+        if self.turn_started_at.take().is_some() {
+            // The turn failed with the exit; `shutdown` would end it as if the person stopped it.
+            self.builder.finish_turn(None, Some(&reason), now());
+        } else if open_failure.is_none() {
+            self.builder.add_notice(&reason, failed, Some(now()));
+        }
+        self.shutdown();
+        self.phase = ChatPhase::Stopped(failed.then(|| reason.clone()));
         self.report(AgentChatEvent::Status {
-            status: if status == 0 { AgentStatus::Stopped } else { AgentStatus::Error },
+            status: if failed { AgentStatus::Error } else { AgentStatus::Stopped },
             waiting_reason: None,
-            notify: status != 0,
+            notify: failed,
             message: Some(reason),
         });
         self.changed();
@@ -1139,6 +1197,26 @@ impl AgentChatSession {
         let params = json!({"sessionId": session_id, "prompt": [{"type": "text", "text": text}]});
         self.send_request("_session/steering", params, Pending::Steering { steer_id, text: text.to_owned() });
         true
+    }
+
+    /// A message the person typed while the agent waits on them: with an approval pending, it
+    /// declines it and goes into the turn the agent continues (as the composer's Return does);
+    /// otherwise it is [`send`](Self::send). False when it could not be sent.
+    pub fn reply(&mut self, text: &str) -> bool {
+        if text.trim().is_empty() || !self.is_running() {
+            return false;
+        }
+        let decline = match &self.interaction {
+            Some(ChatInteraction::Permission(permission)) => permission.options.decline_option().cloned(),
+            _ => None,
+        };
+        match decline {
+            Some(decline) => {
+                self.choose_permission_option(&decline.id);
+                self.steer(text)
+            }
+            None => self.send(text),
+        }
     }
 
     /// Drops a queued prompt before it is sent.
@@ -1193,6 +1271,10 @@ impl AgentChatSession {
         }
         let Some(session_id) = self.session_id.clone() else { return };
         let started = now();
+        // A plan the agent finished belongs to the last turn; an unfinished one stays.
+        if !self.plan.is_empty() && self.plan.iter().all(|e| e.status == PlanEntryStatus::Completed) {
+            self.plan.clear();
+        }
         self.builder.add_prompt(text, started);
         self.phase = ChatPhase::Working;
         self.turn_started_at = Some(started);
@@ -1216,10 +1298,16 @@ impl AgentChatSession {
             Ok(result) => {
                 let stop_reason = result.get("stopReason").and_then(Value::as_str);
                 self.builder.finish_turn(stop_reason, None, now());
+                // The next queued message goes out at once: the agent keeps working, so the
+                // turn's end is no news (`send_next_queued_prompt` reports it running).
+                let continues = self.peer.is_some()
+                    && !self.queue.is_empty()
+                    && self.interaction.is_none()
+                    && self.opening_in_flight.is_none();
                 if stop_reason == Some("cancelled") {
                     sends_queue = false;
                     self.report(AgentChatEvent::status(AgentStatus::Idle));
-                } else {
+                } else if !continues {
                     let message = self.last_reply();
                     self.report(AgentChatEvent::Status {
                         status: AgentStatus::Waiting,
@@ -1285,8 +1373,21 @@ impl AgentChatSession {
     // MARK: - Settings
 
     /// Changes one of the agent's session settings, such as the model, thinking level or mode.
+    ///
+    /// While the conversation is still opening (a start or restart; the old process may still
+    /// be ending) the choice is kept and applied once it is open, before any prompt.
     pub fn set_config_option(&mut self, id: &str, value: &str) {
-        if self.peer.is_none() {
+        if !self.is_running() {
+            return;
+        }
+        if self.phase == ChatPhase::Starting || self.peer.is_none() {
+            self.opening_options.retain(|(option, _)| option != id);
+            self.opening_options.push_back((id.to_owned(), value.to_owned()));
+            // The chip shows the choice until the opened conversation reports its settings.
+            if let Some(option) = self.config_options.iter_mut().find(|o| o.id == id) {
+                option.current_value = value.to_owned();
+            }
+            self.changed();
             return;
         }
         let Some(session_id) = self.session_id.clone() else { return };
@@ -1412,21 +1513,56 @@ impl AgentChatSession {
         if let Some((peer_id, id)) = reply {
             self.reply_to(peer_id, id, result);
         }
+        self.show_next_interaction();
+    }
+
+    /// The next request waiting for an answer; with none, the turn runs on.
+    fn show_next_interaction(&mut self) {
+        if let Some(next) = self.queued_interactions.pop_front() {
+            self.show_interaction(next);
+            return;
+        }
         if self.phase == ChatPhase::Working {
             self.report(AgentChatEvent::status(AgentStatus::Running));
         }
         self.changed();
     }
 
-    /// Withdraws a pending request when its turn ends or the agent leaves.
+    /// Withdraws the pending requests when their turn ends or the person stops it.
     fn fail_interaction(&mut self) {
+        // The waiting ones first, so withdrawing the one on screen shows none of them.
+        for request in std::mem::take(&mut self.queued_interactions) {
+            let reply = request.interaction.cancelled_reply();
+            self.reply_to(request.peer_id, request.id, Ok(reply));
+        }
         let Some(interaction) = &self.interaction else { return };
-        let is_permission = matches!(interaction, ChatInteraction::Permission(_));
+        let reply = interaction.cancelled_reply();
         self.withdraw_interaction_item();
-        if is_permission {
-            self.resolve_interaction(Ok(json!({"outcome": {"outcome": "cancelled"}})));
+        self.resolve_interaction(Ok(reply));
+    }
+
+    /// The agent gave up on a request it made (`$/cancel_request`, e.g. after steering). `id`
+    /// names it; without one, the request on screen.
+    fn withdraw_request(&mut self, id: Option<&Value>) {
+        let on_screen =
+            self.interaction_reply.as_ref().is_some_and(|(_, reply_id)| id.is_none_or(|id| id == reply_id));
+        let request = if on_screen {
+            self.withdraw_interaction_item();
+            self.interaction = None;
+            self.interaction_item_id = None;
+            self.interaction_reply.take()
         } else {
-            self.resolve_interaction(Ok(json!({"action": "cancel"})));
+            let Some(id) = id else { return };
+            let Some(index) = self.queued_interactions.iter().position(|r| r.id == *id) else { return };
+            self.queued_interactions.remove(index).map(|r| (r.peer_id, r.id))
+        };
+        // JSON-RPC answers a cancelled request all the same.
+        if let Some((peer_id, id)) = request {
+            let cancelled = JsonRpcError::new(JsonRpcError::REQUEST_CANCELLED, "Request cancelled");
+            self.reply_to(peer_id, id, Err(cancelled));
+        }
+        if on_screen {
+            self.show_next_interaction();
         }
     }
 
@@ -1466,30 +1602,39 @@ impl AgentChatSession {
                 }
             }
             "_omp/compaction/start" => {
-                self.builder.add_notice("Compacting context…", false, Some(now()));
+                let notice = self.builder.add_notice("Compacting context…", false, Some(now()));
+                self.compaction_notice = Some(notice);
                 self.changed();
             }
             "_omp/compaction/end" => {
-                if let Some(message) = params.get("errorMessage").and_then(Value::non_empty_string) {
-                    self.builder.add_notice(
-                        &format!("Context compaction failed: {message}"),
-                        true,
-                        Some(now()),
-                    );
-                } else if params.get("aborted").and_then(Value::as_bool) != Some(true)
-                    && params.get("skipped").and_then(Value::as_bool) != Some(true)
-                {
-                    self.builder.add_notice("Context compacted", false, Some(now()));
+                // One row per compaction: its progress notice says how it ended, or goes when
+                // nothing was compacted. Agents that only report the end get a new row.
+                let outcome =
+                    if let Some(message) = params.get("errorMessage").and_then(Value::non_empty_string) {
+                        Some((format!("Context compaction failed: {message}"), true))
+                    } else if params.get("aborted").and_then(Value::as_bool) != Some(true)
+                        && params.get("skipped").and_then(Value::as_bool) != Some(true)
+                    {
+                        Some(("Context compacted".to_owned(), false))
+                    } else {
+                        None
+                    };
+                match (self.compaction_notice.take(), outcome) {
+                    (Some(notice), Some((text, is_error))) => {
+                        self.builder.replace_notice(&notice, &text, is_error, Some(now()));
+                    }
+                    (Some(notice), None) => self.builder.remove_item(&notice),
+                    (None, Some((text, is_error))) => {
+                        self.builder.add_notice(&text, is_error, Some(now()));
+                    }
+                    (None, None) => {}
                 }
                 self.changed();
             }
             "$/cancel_request" => {
-                // The agent withdrew the question it asked, e.g. after steering.
-                self.withdraw_interaction_item();
-                self.interaction_reply = None;
-                self.interaction = None;
-                self.interaction_item_id = None;
-                self.changed();
+                // omp names the request `requestId` (ACP); JSON-RPC's usual key is `id`.
+                let id = params.get("requestId").or_else(|| params.get("id"));
+                self.withdraw_request(id);
             }
             _ => {}
         }
@@ -1602,24 +1747,21 @@ impl AgentChatSession {
                     title: title.clone(),
                 };
                 let request = ApprovalRequest {
-                    id: String::new(),
+                    id: self.local_id("approval"),
                     kind: permission.kind,
                     detail: permission.subject(),
                     reason: permission.reason(),
                     options: permission.options.clone(),
                     decision: None,
                 };
-                self.present(
-                    ChatInteraction::Permission(permission),
+                self.present(InteractionRequest {
+                    interaction: ChatInteraction::Permission(permission),
                     peer_id,
                     id,
-                    AgentWaitingReason::Approval,
-                    Some(title),
-                );
-                let item_id = self.local_id("approval");
-                self.interaction_item_id = Some(item_id.clone());
-                self.builder.add_approval(ApprovalRequest { id: item_id, ..request }, now());
-                self.changed();
+                    reason: AgentWaitingReason::Approval,
+                    message: Some(title),
+                    item: InteractionItem::Approval(request),
+                });
             }
             "elicitation/create" => {
                 let question = (params.get("mode").and_then(Value::as_str).unwrap_or("form") == "form")
@@ -1637,16 +1779,14 @@ impl AgentChatSession {
                 let message = question.fields.first().map(|f| f.title.clone());
                 let item_id = self.local_id("question");
                 let request = question.user_input_request(&item_id);
-                self.present(
-                    ChatInteraction::Question(question),
+                self.present(InteractionRequest {
+                    interaction: ChatInteraction::Question(question),
                     peer_id,
                     id,
-                    AgentWaitingReason::Question,
+                    reason: AgentWaitingReason::Question,
                     message,
-                );
-                self.interaction_item_id = Some(item_id);
-                self.builder.add_user_input(request, now());
-                self.changed();
+                    item: InteractionItem::UserInput(request),
+                });
             }
             _ => self.reply_to(
                 peer_id,
@@ -1656,18 +1796,30 @@ impl AgentChatSession {
         }
     }
 
-    fn present(
-        &mut self,
-        interaction: ChatInteraction,
-        peer_id: u64,
-        id: Value,
-        reason: AgentWaitingReason,
-        message: Option<String>,
-    ) {
-        // A newer request replaces one the agent left unanswered.
-        self.fail_interaction();
+    /// Shows the agent's request, or queues it behind the one on screen: a request is never
+    /// answered on the person's behalf because another came in.
+    fn present(&mut self, request: InteractionRequest) {
+        if self.interaction.is_some() {
+            self.queued_interactions.push_back(request);
+            return;
+        }
+        self.show_interaction(request);
+    }
+
+    fn show_interaction(&mut self, request: InteractionRequest) {
+        let InteractionRequest { interaction, peer_id, id, reason, message, item } = request;
         self.interaction = Some(interaction);
         self.interaction_reply = Some((peer_id, id));
+        match item {
+            InteractionItem::Approval(request) => {
+                self.interaction_item_id = Some(request.id.clone());
+                self.builder.add_approval(request, now());
+            }
+            InteractionItem::UserInput(request) => {
+                self.interaction_item_id = Some(request.id.clone());
+                self.builder.add_user_input(request, now());
+            }
+        }
         self.report(AgentChatEvent::Status {
             status: AgentStatus::Waiting,
             waiting_reason: Some(reason),

@@ -285,11 +285,31 @@ pub fn entry(item: &TurnItem) -> Option<WorkLogEntry> {
     })
 }
 
+/// The steps a group summary counts: the agent's own work. An approval or a question is the
+/// person's part, listed in the group but never described as an action the agent took.
+fn counted_work(entries: &[WorkLogEntry]) -> Vec<&WorkLogEntry> {
+    entries
+        .iter()
+        .filter(|e| e.is_tool_like() && !matches!(e.kind, WorkLogKind::Approval | WorkLogKind::UserInput))
+        .collect()
+}
+
+/// What a group without counted work did: asked for approval, asked questions, else thought.
+fn uncounted_summary(entries: &[WorkLogEntry]) -> (String, IconName) {
+    let count = |kind: WorkLogKind| entries.iter().filter(|e| e.kind == kind).count();
+    let times = |n: usize| if n == 1 { String::new() } else { format!(" (×{n})") };
+    match (count(WorkLogKind::Approval), count(WorkLogKind::UserInput)) {
+        (0, 0) => (format!("Thought{}", times(entries.len())), WORK_REASONING),
+        (0, questions) => (format!("Asked for input{}", times(questions)), WORK_MESSAGE),
+        (approvals, _) => (format!("Asked for approval{}", times(approvals)), SHIELD),
+    }
+}
+
 /// "Read 3 files and ran 2 commands", "Thought", "Thought (×3)".
 pub fn summary(entries: &[WorkLogEntry]) -> String {
-    let tools: Vec<&WorkLogEntry> = entries.iter().filter(|e| e.is_tool_like()).collect();
+    let tools = counted_work(entries);
     if !entries.is_empty() && tools.is_empty() {
-        return if entries.len() == 1 { "Thought".into() } else { format!("Thought (×{})", entries.len()) };
+        return uncounted_summary(entries).0;
     }
     let mut order: Vec<WorkLogAction> = Vec::new();
     let mut grouped: HashMap<WorkLogAction, Vec<&WorkLogEntry>> = HashMap::new();
@@ -333,9 +353,9 @@ pub fn summary(entries: &[WorkLogEntry]) -> String {
 
 /// Icon of a group header: the shared action's icon, brain for reasoning-only, hammer when mixed.
 pub fn summary_icon(entries: &[WorkLogEntry]) -> IconName {
-    let tools: Vec<&WorkLogEntry> = entries.iter().filter(|e| e.is_tool_like()).collect();
+    let tools = counted_work(entries);
     if !entries.is_empty() && tools.is_empty() {
-        return WORK_REASONING;
+        return uncounted_summary(entries).1;
     }
     let actions: BTreeSet<u8> = tools.iter().map(|e| e.action() as u8).collect();
     if actions.len() != 1 {
@@ -595,6 +615,26 @@ mod tests {
         assert_eq!(summary(&entries[..3]), "Read 2 files and ran 1 command");
         assert_eq!(summary_icon(&entries[..2]), WORK_READ);
         assert_eq!(summary_icon(&entries[..3]), WORK_MIXED);
+    }
+
+    #[test]
+    fn an_approved_command_is_summarised_as_one_command_not_a_tool() {
+        let request = soprano_agents::ApprovalRequest {
+            id: "a1".into(),
+            kind: ApprovalKind::Command,
+            detail: "make".into(),
+            reason: None,
+            options: Vec::new(),
+            decision: Some(ApprovalDecision::Accept),
+        };
+        let approval = entry(&item("a1", TurnItemKind::Approval(request), TurnItemStatus::Completed))
+            .expect("approval entry");
+        let entries = vec![approval.clone(), command("c1", "make")];
+        assert_eq!(summary(&entries), "Ran 1 command");
+        assert_eq!(summary_icon(&entries), WORK_COMMAND);
+        // A group of nothing but the person's answers still says what happened.
+        assert_eq!(summary(std::slice::from_ref(&approval)), "Asked for approval");
+        assert_eq!(summary_icon(std::slice::from_ref(&approval)), SHIELD);
     }
 
     #[test]

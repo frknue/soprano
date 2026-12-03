@@ -18,6 +18,15 @@ Herdr (GPUI), alles andere wie die Swift-App: Funktionen, Tastenkürzel, CLI, Um
 - Swift-Quellen gelöscht (in der Git-Historie, letzter Swift-Stand: Commit `7eac737`); Gespeichertes aus den
   `UserDefaults` der Swift-App wird beim ersten Start übernommen.
 - Packaging und CI für alle drei Systeme (`scripts/`, `.github/workflows/`), `docs/RELEASING.md`.
+- 2026-12-03 Chat-UI-Audit (Branch `fix/chat-ui-audit`): 11 Finder (Code, Session, Peers, Host,
+  Konventionen, Snapshots dunkel/900 px und hell/420 px) und Skeptiker pro Bereich; 95 Befunde
+  bestätigt und behoben, Regressionstests in `soprano-chat-ui/src/view_tests_*.rs` und
+  `soprano-chat/tests`. `chat_demo` hat jetzt `--snapshot` (29 Zustände, zweite Aufnahme
+  `chat_demo_edge.acp.jsonl`: Frage-Formular, fehlgeschlagene Befehle, lange Diffs/Markdown).
+  Bekannt, nicht vom Branch: `soprano` sidebar-Test `a_click_on_a_row_selects_it_…` scheitert auf
+  jedem Feature-Branch (liest den echten Git-Branch des Checkouts); `cargo test -p
+  soprano-editor` bricht als Ganzes ab (Watcher-Threads unter dem gpui-Test-Scheduler), auch
+  auf `main`.
 - README, AGENTS.md, CHANGELOG (`[Unreleased]`) aktualisiert.
 - Sichtprüfung per `debug-snapshot` (Dev-Build): Palette, Settings, Dashboard, Automations,
   Splits, Browser, Files/Changes, Editor, Markdown, Chat, Dialoge, Menüs; Befunde behoben.
@@ -197,15 +206,11 @@ Herdr (GPUI), alles andere wie die Swift-App: Funktionen, Tastenkürzel, CLI, Um
   - Ctrl+Z im Agent-Tab: Startzeile läuft weiter, Agent bleibt suspendiert zurück (zsh und bash
     im PTY nachgestellt; `while [ -n "$(jobs -s)" ]; do fg; done` hilft in zsh, in bash nicht
     beim zweiten Mal).
-  - omp-Chat mit Freigaben: zwei gleichzeitige Anfragen, die erste wird als abgelehnt
-    beantwortet (`session.rs` `present`); Dashboard-Antwort während einer Chat-Freigabe wartet
-    stumm in der Warteschlange.
   - Kleineres: Return im Agent-Terminal setzt Working ohne Prompt; Aliase für Agent-Kommandos
     greifen nicht (gequotetes Kommandowort); neuer omp-Thread in gelöschtem Ordner verwirft den
     Entwurf; Thread-Fenster landet in der Automations-Session, wenn die aktiv ist; `⌘Q`
     mehrfach stapelt Speichern-Fragen; Commands-Menü im Agents-Fenster fast ganz aus;
-    fish/nu/elvish als Login-Shell passen nicht zur Startzeile; Chat stoppen beim Laden lässt
-    den letzten Turn „laufen“; Modellwahl direkt nach Chat-Restart geht verloren.
+    fish/nu/elvish als Login-Shell passen nicht zur Startzeile.
   - In Furkans erstem Screenshot sitzt eine kleine Pille am unteren Composer-Rand; in den
     Snapshots nicht nachstellbar.
 - Anhänge im Dashboard: nur in Tests und im Demo-Snapshot geprüft, nicht in der laufenden App
@@ -223,8 +228,7 @@ Herdr (GPUI), alles andere wie die Swift-App: Funktionen, Tastenkürzel, CLI, Um
   Ampel-Position (20, 19), Verschieben am 52-px-Band, das Menü „Agent Dashboard“ bei aktivem
   Agents-Fenster, „Choose Folder…“, Threads mit Codex/Claude Code/OpenCode, Freigaben
   (Approvals) eines omp-Chat-Threads (beantwortbar nur im Chat-Tab des Hauptfensters, das
-  Dashboard zeigt den Status). Der Modell-Picker markiert das aktuelle Modell, wählt es aber
-  nicht vor. Banner richten sich weiter nur nach dem Hauptfenster (Agents-Fenster vorn zählt
+  Dashboard zeigt den Status). Banner richten sich weiter nur nach dem Hauptfenster (Agents-Fenster vorn zählt
   als „nicht aktiv“). Zwei Threads im selben Ordner können in verschiedenen Fenstern landen,
   wenn das erste Terminal sein Verzeichnis erst nach dem ersten Thread meldet.
   Linux/Windows: natives Titelband statt eigener Fensterknöpfe, nicht gebaut.

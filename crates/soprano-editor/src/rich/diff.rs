@@ -146,19 +146,27 @@ fn side(
         .min_h(z(LINE_HEIGHT))
         .when_some(tint, |row, tint| row.bg(tint))
         .child(
+            // The tinted gutter spans every visual line of a wrapped row; the number stays on
+            // the first.
             div()
+                .debug_selector(|| "diff-gutter".into())
                 .flex_shrink_0()
                 .w(z(layout.number_width))
-                .h(z(LINE_HEIGHT))
+                .min_h(z(LINE_HEIGHT))
+                .self_stretch()
                 .pr(z(GUTTER_PADDING))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_end()
                 .when_some(tint, |gutter, tint| gutter.bg(tint))
                 .text_size(z(DIFF_FONT_SIZE))
                 .text_color(number_color)
-                .children(side.number.map(|number| number.to_string())),
+                .child(
+                    div()
+                        .h(z(LINE_HEIGHT))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .children(side.number.map(|number| number.to_string())),
+                ),
         )
         .child(
             div()
@@ -334,7 +342,8 @@ impl RenderOnce for DiffFoldRow {
                     .w(z(self.number_width))
                     .flex()
                     .justify_center()
-                    .child(icon(IconName::ChevronsUpDown).size(10.0 * zoom).color(colors.muted)),
+                    // `Icon` applies the theme's zoom itself.
+                    .child(icon(IconName::ChevronsUpDown).size(10.0).color(colors.muted)),
             )
             .child(
                 div()
@@ -631,6 +640,26 @@ mod tests {
         let long = format!("@@ -1,1 +1,1 @@\n+{}\n", "x".repeat(5000));
         let diff = InlineDiff::new(&long, "x.txt", false);
         assert_eq!(hunk_document_width(&diff, 0.0, 1.0), 12.0 + 2000.0 + 12.0);
+    }
+
+    struct NarrowDiff(Arc<InlineDiff>);
+
+    impl gpui::Render for NarrowDiff {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div().w(px(200.0)).child(HunkDiff::new("hunks", self.0.clone()))
+        }
+    }
+
+    #[gpui::test]
+    fn a_wrapped_diff_lines_gutter_tint_spans_every_visual_line(cx: &mut gpui::TestAppContext) {
+        cx.update(soprano_ui::init_for_tests);
+        let text = format!("@@ -0,0 +1,1 @@\n+{}\n", "word ".repeat(30));
+        let diff = Arc::new(InlineDiff::new(&text, "x.txt", false));
+        let (_, cx) = cx.add_window_view(move |_, _| NarrowDiff(diff.clone()));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let gutter = cx.debug_bounds("diff-gutter").expect("the line's gutter");
+        assert!(gutter.size.height >= px(3.0 * LINE_HEIGHT), "{gutter:?}");
     }
 
     #[test]

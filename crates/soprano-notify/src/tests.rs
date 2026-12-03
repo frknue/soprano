@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use soprano_ipc::agent_event::agent_event_request;
 use soprano_ipc::{AgentEvent, AgentEventState, Request};
-use soprano_model::{PaneType, Workspace, WorkspaceChange};
+use soprano_model::{PaneContentKind, PaneType, Workspace, WorkspaceChange};
 use soprano_platform::StateStore;
 use soprano_types::TerminalTarget;
 use soprano_types::program_status::{BlockedKind, ProgramState, ProgramStatus};
@@ -1313,6 +1313,56 @@ fn an_osc_notification_does_not_silence_later_status_reports() {
     );
 
     assert_eq!(waiting(&workspace), Some(AgentStatus::Running));
+}
+
+/// What a chat tab reports through the content host (`ContentEvent::ChatStatus`).
+fn chat_status(target: &TerminalTarget, state: AgentEventState, notify: bool) -> AgentEvent {
+    AgentEvent {
+        pane_id: target.pane_id.clone(),
+        tab_id: target.tab_id.clone(),
+        state,
+        notify,
+        title: "Hermes".to_owned(),
+        body: String::new(),
+        profile_id: None,
+        process_id: None,
+        message: None,
+        reason: None,
+        conversation: None,
+    }
+}
+
+/// Regression: chat statuses went through the hook path, which marks a tab hook-reported for
+/// good, so after Chat UI → Terminal Hermes' OSC 7501 reports were dropped and its pill stayed
+/// Starting.
+#[test]
+fn a_hermes_tab_switched_from_chat_ui_to_its_cli_reports_status_through_osc_7501() {
+    let mut workspace = Workspace::new();
+    let pane_id = workspace.active_pane_id().to_owned();
+    let tab_id = workspace
+        .add_tab_to_pane(&pane_id, PaneType::Agent, Some("hermes"), Some(PaneContentKind::CHAT))
+        .expect("tab added");
+    let target = TerminalTarget::new(pane_id, tab_id);
+    let fake = Fake::new(SystemAuthorization::Authorized);
+    let mut notifications = manager(&fake);
+    notifications.handle_chat_event(&mut workspace, chat_status(&target, AgentEventState::Running, false));
+    notifications.handle_chat_event(&mut workspace, chat_status(&target, AgentEventState::Ready, false));
+    assert_eq!(status(&workspace, &target), Some(AgentStatus::Idle));
+
+    assert!(workspace.toggle_tab_chat_mode(&target.pane_id, &target.tab_id));
+    assert_eq!(status(&workspace, &target), Some(AgentStatus::Starting));
+    notifications.handle_program_status(
+        &mut workspace,
+        target.clone(),
+        report(ProgramState::Working, None, Some("hermes")),
+    );
+    assert_eq!(status(&workspace, &target), Some(AgentStatus::Running));
+    notifications.handle_program_status(
+        &mut workspace,
+        target.clone(),
+        report(ProgramState::Done, None, Some("hermes")),
+    );
+    assert_eq!(fake.posted().iter().map(|b| b.title.as_str()).collect::<Vec<_>>(), ["Hermes finished"]);
 }
 
 #[test]

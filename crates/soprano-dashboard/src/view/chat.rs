@@ -36,10 +36,10 @@ impl AgentDashboard {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (gutter, lane) = self.lane(theme);
-        self.timeline.update(cx, |timeline, cx| timeline.set_bottom_inset(theme.z(16.0), cx));
+        self.timeline.update(cx, |timeline, cx| timeline.set_bottom_inset(theme.cz(16.0), cx));
         let controls = self.controls();
         self.sync_mention_menu(window, cx);
-        let composer = div().w(theme.z(lane)).child(self.render_composer(theme, cx));
+        let composer = div().w(theme.cz(lane)).child(self.render_composer(theme, cx));
         let body: AnyElement = match (&self.draft, self.selected()) {
             // A new thread: headline and composer in the middle of the column.
             (Some(draft), _) => div()
@@ -51,7 +51,7 @@ impl AgentDashboard {
                 .min_h_0()
                 .items_center()
                 .justify_center()
-                .px(theme.z(gutter))
+                .px(theme.cz(gutter))
                 .pb(theme.z(TOPBAR_HEIGHT))
                 .child(self.render_hero(draft, theme, cx))
                 .child(composer)
@@ -75,9 +75,9 @@ impl AgentDashboard {
                     div()
                         .flex_none()
                         .w_full()
-                        .pt(theme.z(8.))
-                        .pb(theme.z(gutter))
-                        .px(theme.z(gutter))
+                        .pt(theme.cz(8.))
+                        .pb(theme.cz(gutter))
+                        .px(theme.cz(gutter))
                         .bg(theme.background)
                         .flex()
                         .justify_center()

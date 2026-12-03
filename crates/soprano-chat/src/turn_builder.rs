@@ -171,16 +171,13 @@ impl AcpTurnBuilder {
     }
 
     /// A notice or error: in the running turn, else the last one, else before the first.
-    pub fn add_notice(&mut self, text: &str, is_error: bool, date: Option<Date>) {
+    /// Returns its id, for [`Self::replace_notice`] and [`Self::remove_item`].
+    pub fn add_notice(&mut self, text: &str, is_error: bool, date: Option<Date>) -> String {
         self.close_chunk(date);
-        let kind = if is_error {
-            TurnItemKind::Error { message: text.to_owned() }
-        } else {
-            TurnItemKind::Notice { text: text.to_owned() }
-        };
+        let id = self.local_id("notice");
         let item = TurnItem {
-            id: self.local_id("notice"),
-            kind,
+            id: id.clone(),
+            kind: notice_kind(text, is_error),
             status: TurnItemStatus::Completed,
             started_at: date,
             completed_at: date,
@@ -188,6 +185,26 @@ impl AcpTurnBuilder {
         match self.thread.turns.last_mut() {
             Some(turn) => turn.items.push(item),
             None => self.thread.preamble.push(item),
+        }
+        id
+    }
+
+    /// Rewrites a notice where it stands: a progress notice that now says how it ended.
+    pub fn replace_notice(&mut self, id: &str, text: &str, is_error: bool, date: Option<Date>) {
+        let thread = &mut self.thread;
+        let mut items = thread.preamble.iter_mut().chain(thread.turns.iter_mut().flat_map(|t| &mut t.items));
+        if let Some(item) = items.find(|i| i.id == id) {
+            item.kind = notice_kind(text, is_error);
+            item.completed_at = date.or(item.completed_at);
+        }
+    }
+
+    /// Takes an item out of the conversation: a progress notice for something that did not
+    /// happen after all.
+    pub fn remove_item(&mut self, id: &str) {
+        self.thread.preamble.retain(|i| i.id != id);
+        for turn in &mut self.thread.turns {
+            turn.items.retain(|i| i.id != id);
         }
     }
 
@@ -683,7 +700,7 @@ impl AcpTurnBuilder {
                 name: other.unwrap_or("tool").to_owned(),
                 category: ToolCategory::Other,
                 title,
-                input: None,
+                input: input_text(&tool.args),
                 output: optional_output,
             }),
         }
@@ -789,7 +806,19 @@ fn status_of(status: Option<&str>) -> Option<TurnItemStatus> {
         "in_progress" => Some(TurnItemStatus::Running),
         "completed" => Some(TurnItemStatus::Completed),
         "failed" => Some(TurnItemStatus::Failed),
+        // A call cut short (Claude's interrupted tools, Codex's interrupted subagent calls)
+        // stops running and must not read as succeeded once a replay ends.
+        "cancelled" => Some(TurnItemStatus::Interrupted),
+        "declined" => Some(TurnItemStatus::Declined),
         _ => None,
+    }
+}
+
+fn notice_kind(text: &str, is_error: bool) -> TurnItemKind {
+    if is_error {
+        TurnItemKind::Error { message: text.to_owned() }
+    } else {
+        TurnItemKind::Notice { text: text.to_owned() }
     }
 }
 

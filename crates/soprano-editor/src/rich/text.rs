@@ -38,6 +38,9 @@ pub struct RichText {
     underline_hovered_link: bool,
     document_order: u64,
     selection_color: Option<Hsla>,
+    /// Ranges drawn on a rounded chip (inline code), and the chip's color.
+    chips: Vec<Range<usize>>,
+    chip_color: Option<Hsla>,
     inner: Option<Inner>,
 }
 
@@ -70,6 +73,8 @@ impl RichText {
             underline_hovered_link: false,
             document_order: 0,
             selection_color: None,
+            chips: Vec::new(),
+            chip_color: None,
             inner: None,
         }
     }
@@ -114,6 +119,14 @@ impl RichText {
 
     pub fn selection_color(mut self, color: Hsla) -> Self {
         self.selection_color = Some(color);
+        self
+    }
+
+    /// Draws each of `ranges` on a rounded `color` chip, one per visual line it spans: the
+    /// glyphs' height plus 12 %, so chips on adjacent lines keep a gap (Swift's inline code).
+    pub fn chips(mut self, ranges: Vec<Range<usize>>, color: Hsla) -> Self {
+        self.chips = ranges;
+        self.chip_color = Some(color);
         self
     }
 
@@ -304,6 +317,11 @@ impl Element for RichText {
                 .with_document_order(self.document_order)],
             cx,
         );
+        if let Some(color) = self.chip_color {
+            for range in &self.chips {
+                paint_chips(&layout, &self.text, range.clone(), color, window);
+            }
+        }
         let fallback = || cx.try_global::<SopranoTheme>().map(|theme| theme.selection);
         if let Some(color) = self.selection_color.or_else(fallback) {
             for range in projection.ranges().iter().flatten().cloned() {
@@ -382,6 +400,65 @@ impl Element for RichText {
     }
 }
 
+/// The chips behind `range` of `layout`, one per visual line, under the text.
+fn paint_chips(layout: &TextLayout, text: &str, range: Range<usize>, color: Hsla, window: &mut Window) {
+    let Some(line) = layout.line_layout_for_index(range.start) else { return };
+    let font_size = line.font_size();
+    let glyph_height = line.ascent() + line.descent().abs();
+    let left = layout.bounds().left();
+    let line_height = layout.line_height();
+    let radius = font_size * (4.0 / 14.0);
+    for segment in chip_segments(text, range, left, |index| layout.position_for_index(index)) {
+        window.paint_quad(PaintQuad {
+            bounds: chip_bounds(segment, line_height, glyph_height, font_size * (3.0 / 14.0)),
+            background: color.into(),
+            corner_radii: Corners::all(radius),
+            border_widths: Edges::default(),
+            border_color: transparent_black(),
+            border_style: BorderStyle::default(),
+        });
+    }
+}
+
+/// The part of `range` on each visual line, as `(left, right, line top)`. `position` gives a
+/// character boundary's place; at a wrap it reports the end of the earlier line, so a
+/// character whose end lies on a lower line starts that line (at `line_left`).
+fn chip_segments(
+    text: &str,
+    range: Range<usize>,
+    line_left: Pixels,
+    position: impl Fn(usize) -> Option<Point<Pixels>>,
+) -> Vec<(Pixels, Pixels, Pixels)> {
+    let mut segments: Vec<(Pixels, Pixels, Pixels)> = Vec::new();
+    let Some(slice) = text.get(range.clone()) else { return segments };
+    for (offset, ch) in slice.char_indices() {
+        if ch == '\n' {
+            continue;
+        }
+        let start = range.start + offset;
+        let (Some(a), Some(b)) = (position(start), position(start + ch.len_utf8())) else { continue };
+        let (left, top) = if b.y > a.y { (line_left, b.y) } else { (a.x, a.y) };
+        match segments.last_mut() {
+            Some(segment) if segment.2 == top => segment.1 = b.x,
+            _ => segments.push((left, b.x, top)),
+        }
+    }
+    segments
+}
+
+/// A chip around one segment: `glyph_height` plus 12 % centered on its line (at most the line
+/// less 3 px, so adjacent lines' chips never touch), widened by `pad` either side.
+fn chip_bounds(
+    (left, right, top): (Pixels, Pixels, Pixels),
+    line_height: Pixels,
+    glyph_height: Pixels,
+    pad: Pixels,
+) -> Bounds<Pixels> {
+    let height = (glyph_height * 1.12).min(line_height - px(3.0)).max(px(0.0));
+    let y = top + (line_height - height) / 2.0;
+    Bounds::from_corners(Point::new(left - pad, y), Point::new(right + pad, y + height))
+}
+
 /// The selection behind `range` of `layout`: line by line, from the start to the end edge.
 fn paint_selection(layout: &TextLayout, range: Range<usize>, color: Hsla, window: &mut Window) {
     let (Some(start), Some(end)) =
@@ -423,6 +500,22 @@ fn paint_selection(layout: &TextLayout, range: Range<usize>, color: Hsla, window
 mod tests {
     use super::*;
     use gpui::FontWeight;
+
+    #[test]
+    fn inline_code_on_adjacent_wrapped_lines_draws_separate_rounded_chips() {
+        // "aa bbbb cc" at 10 px a character, wrapped after "bb": "aa bb" | "bb cc".
+        let text = "aa bbbb cc";
+        let position = |index: usize| {
+            let (x, y) = if index <= 5 { (index, 0) } else { (index - 5, 1) };
+            Some(Point::new(px(x as f32 * 10.0), px(y as f32 * 20.0)))
+        };
+        let segments = chip_segments(text, 3..7, px(0.0), position);
+        assert_eq!(segments, [(px(30.0), px(50.0), px(0.0)), (px(0.0), px(20.0), px(20.0))]);
+        let first = chip_bounds(segments[0], px(20.0), px(18.0), px(3.0));
+        let second = chip_bounds(segments[1], px(20.0), px(18.0), px(3.0));
+        assert!(first.bottom() < second.top(), "{first:?} {second:?}");
+        assert_eq!((first.left(), first.right()), (px(27.0), px(53.0)));
+    }
 
     #[test]
     fn underlining_a_link_splits_the_runs_around_it() {

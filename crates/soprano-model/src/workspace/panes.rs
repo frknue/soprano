@@ -8,6 +8,7 @@ use super::{Place, TabSpec, TerminalLifecycleAction, Workspace, WorkspaceChange,
 use crate::agent_instance::AgentInstance;
 use crate::pane::{PaneContentKind, PaneState, PaneTab, PaneType, Remote};
 use crate::split_node::{SplitBranchSide, SplitNode};
+use crate::terminal_title;
 use soprano_types::TerminalTarget;
 use soprano_types::{NavigationDirection, SplitDirection};
 
@@ -130,19 +131,33 @@ impl Workspace {
     /// terminal running an agent typed into it becomes that agent's chat: its shell ends with
     /// the CLI, and switching back opens the agent's own CLI.
     pub fn toggle_tab_chat_mode(&mut self, pane_id: &str, tab_id: &str) -> bool {
-        let Some(tab) = self.tab_mut(pane_id, tab_id) else { return false };
-        if !tab.can_toggle_chat() {
+        let target = TerminalTarget::new(pane_id, tab_id);
+        if !self.tab(pane_id, tab_id).is_some_and(|tab| tab.can_toggle_chat() && tab.agent.is_some()) {
             return false;
         }
+        // A Codex CLI's readiness fallback would mark the chat that replaces it ready before
+        // its own session has reported.
+        self.cancel_agent_readiness_generation(&target);
+        let Some(tab) = self.tab_mut(pane_id, tab_id) else { return false };
         let was_chat = tab.is_chat();
         tab.pane_type = PaneType::Agent;
         let Some(agent) = tab.agent.as_mut() else { return false };
         agent.status = soprano_types::AgentStatus::Starting;
         agent.needs_attention = false;
         agent.waiting_reason = None;
+        agent.exit_code = None;
+        agent.started_at = Some(std::time::SystemTime::now());
         // The ending CLI's own shutdown report names this process; it must not stop the view
         // that replaces it (a stop from the tab's process turns an agent tab into a terminal).
         agent.process_id = None;
+        if !was_chat {
+            // A chat shows its title as is, and only some agents retitle a chat: the CLI's
+            // spinner glyphs or shell prompt would stay. The terminal shows its own title
+            // through `terminal_title` again, so switching back needs nothing.
+            let name = Self::agent_name(&agent.profile_id);
+            let cleaned = terminal_title::display_in(&tab.title, None, Some(&name), "");
+            tab.title = if cleaned == name { Self::agent_title(&name, tab.cwd.as_deref()) } else { cleaned };
+        }
         tab.content_kind = (!was_chat).then(|| PaneContentKind::CHAT.to_owned());
         self.events.push(WorkspaceEvent::Terminal(TerminalLifecycleAction::Restart(TerminalTarget::new(
             pane_id, tab_id,

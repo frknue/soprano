@@ -5,7 +5,7 @@
 //! Ctrl+Shift+Alt; plain Ctrl chords stay Ctrl, and caps spell the modifiers out
 //! (`Ctrl+Shift+D`).
 
-use gpui::{App, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window, div};
+use gpui::{App, IntoElement, ParentElement, RenderOnce, SharedString, Styled, Window, div, prelude::*};
 use soprano_types::{KeyBinding, KeyBindingMode};
 
 use crate::fonts::size;
@@ -130,6 +130,8 @@ pub struct Keycaps {
     groups: Vec<Vec<SharedString>>,
     size: KeycapSize,
     color: Option<gpui::Hsla>,
+    cap_width: Option<f32>,
+    scale: f32,
 }
 
 impl Keycaps {
@@ -139,6 +141,8 @@ impl Keycaps {
             groups: vec![caps.into_iter().map(Into::into).collect()],
             size: KeycapSize::Regular,
             color: None,
+            cap_width: None,
+            scale: 1.0,
         }
     }
 
@@ -148,6 +152,8 @@ impl Keycaps {
             groups: groups.into_iter().map(|caps| caps.into_iter().map(Into::into).collect()).collect(),
             size: KeycapSize::Regular,
             color: None,
+            cap_width: None,
+            scale: 1.0,
         }
     }
 
@@ -161,44 +167,58 @@ impl Keycaps {
         self.color = Some(color);
         self
     }
+
+    /// Every cap exactly `width` px wide (before zoom), its legend centred: a column of
+    /// single-key caps (an option list's 1–9) lines up, where padding around glyphs of
+    /// different widths would make "1" narrower than "2".
+    pub fn cap_width(mut self, width: f32) -> Self {
+        self.cap_width = Some(width);
+        self
+    }
+
+    /// Multiplies every designed length on top of the window zoom (a chat view passes its chat
+    /// zoom factor). Default 1.0.
+    pub fn scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
+        self
+    }
 }
 
 impl RenderOnce for Keycaps {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.soprano_theme();
+        let scale = self.scale;
+        let z = |designed: f32| theme.z(designed * scale);
         let text = self.color.unwrap_or(theme.dim);
         let (font, height) = match self.size {
             KeycapSize::Regular => (size::SMALL, 18.0),
             KeycapSize::Small => (10.0, 16.0),
         };
+        let cap_width = self.cap_width;
         let cap = |legend: SharedString| {
             div()
                 .flex()
                 .flex_none()
                 .items_center()
                 .justify_center()
-                .h(theme.z(height))
-                .min_w(theme.z(height))
-                .px(theme.z(5.))
-                .rounded(theme.z(4.))
+                .h(z(height))
+                .min_w(z(height))
+                .px(z(5.))
+                .when_some(cap_width, |cap, width| cap.w(z(width)).min_w(z(width)).px_0())
+                .rounded(z(4.))
                 .border_1()
                 .border_color(theme.border)
                 .bg(theme.raised)
-                .text_size(theme.z(font))
+                .text_size(z(font))
                 .text_color(text)
                 .whitespace_nowrap()
                 .child(legend)
         };
         let group_count = self.groups.len();
-        div().flex().flex_row().flex_none().items_center().gap(theme.z(3.)).children(
+        div().flex().flex_row().flex_none().items_center().gap(z(3.)).children(
             self.groups.into_iter().enumerate().flat_map(|(index, caps)| {
                 let separator = (index + 1 < group_count).then(|| {
-                    div()
-                        .px(theme.z(2.))
-                        .text_size(theme.z(font))
-                        .text_color(theme.dim)
-                        .child("or")
-                        .into_any_element()
+                    div().px(z(2.)).text_size(z(font)).text_color(theme.dim).child("or").into_any_element()
                 });
                 caps.into_iter()
                     .map(|legend| cap(legend).into_any_element())
@@ -273,6 +293,29 @@ mod tests {
     #[test]
     fn a_binding_without_a_key_has_no_caps() {
         assert!(mac(&binding(KeyBindingMode::Direct, "", false, false, false), "a").is_empty());
+    }
+
+    #[gpui::test]
+    fn caps_of_one_width_line_up_whatever_their_glyph(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, Render};
+        struct Column;
+        impl Render for Column {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().flex().flex_col().items_start().children(["1", "2", "10"].into_iter().map(|key| {
+                    div()
+                        .flex()
+                        .debug_selector(move || format!("cap-{key}"))
+                        .child(Keycaps::new([key]).small().cap_width(18.0))
+                }))
+            }
+        }
+        cx.update(crate::init_for_tests);
+        let (_, cx) = cx.add_window_view(|_, _| Column);
+        cx.run_until_parked();
+        let mut width = |selector: &'static str| cx.debug_bounds(selector).expect("cap drawn").size.width;
+        let one = width("cap-1");
+        assert!(one > gpui::px(0.));
+        assert_eq!((width("cap-2"), width("cap-10")), (one, one));
     }
 
     #[test]

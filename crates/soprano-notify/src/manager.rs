@@ -274,6 +274,18 @@ impl NotificationManager {
         self.apply_agent_event(workspace, event, Channel::Hook, now);
     }
 
+    /// A chat tab's status, reported the way a hook does. Unlike a hook it does not mark the
+    /// tab as hook-reported: the tab may switch to its terminal CLI, and agents that report
+    /// only through OSC 7501 (Antigravity, Hermes) must be heard there again.
+    pub fn handle_chat_event(&mut self, workspace: &mut Workspace, event: AgentEvent) {
+        self.handle_chat_event_at(workspace, event, Instant::now());
+    }
+
+    /// [`Self::handle_chat_event`] at a given time (duplicate suppression is time based).
+    pub fn handle_chat_event_at(&mut self, workspace: &mut Workspace, event: AgentEvent, now: Instant) {
+        self.apply_agent_event(workspace, event, Channel::Hook, now);
+    }
+
     /// An OSC 7501 report from a terminal (the Program Status Protocol). It is how agents on a
     /// remote machine report (Soprano's helper there writes it), and how agents that speak the
     /// protocol report from a local pane Soprano's hooks don't cover. Only the root record

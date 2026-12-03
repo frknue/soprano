@@ -11,7 +11,7 @@ use gpui::{
 };
 use soprano_agents::AgentTimelineActivity;
 use soprano_ui::ActiveSopranoTheme;
-use soprano_ui::fonts::{MONO_FONT_FAMILY, UI_FONT_FAMILY};
+use soprano_ui::fonts::UI_FONT_FAMILY;
 
 /// Which part of the line a range shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,7 +116,7 @@ impl RenderOnce for ActivityLine {
             .map(|(range, part)| {
                 let (font, run_color) = match part {
                     ActivityPart::Title => (Font { weight: self.title_weight, ..ui.clone() }, color),
-                    ActivityPart::Code => (gpui::font(MONO_FONT_FAMILY), code_color),
+                    ActivityPart::Code => (gpui::font(crate::widgets::CODE_FONT_FAMILY), code_color),
                     ActivityPart::Elapsed => (
                         Font { features: FontFeatures(Arc::new(vec![("tnum".into(), 1)])), ..ui.clone() },
                         color,

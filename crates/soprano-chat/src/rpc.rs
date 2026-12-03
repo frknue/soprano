@@ -30,6 +30,8 @@ pub struct JsonRpcError {
 impl JsonRpcError {
     pub const METHOD_NOT_FOUND: i64 = -32_601;
     pub const INTERNAL_ERROR: i64 = -32_603;
+    /// The answer to a request its sender withdrew (`$/cancel_request`).
+    pub const REQUEST_CANCELLED: i64 = -32_800;
 
     pub fn new(code: i64, message: impl Into<String>) -> Self {
         Self { code, message: message.into() }

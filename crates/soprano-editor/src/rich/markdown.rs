@@ -341,7 +341,8 @@ impl RenderOnce for Markdown {
             Source::Blocks(blocks) => blocks.clone(),
         };
         let colors = SurfaceColors::of(cx);
-        let zoom = self.scale.unwrap_or_else(|| cx.global::<SopranoTheme>().zoom());
+        let theme_zoom = cx.try_global::<SopranoTheme>().map_or(1.0, SopranoTheme::zoom);
+        let zoom = self.scale.unwrap_or(theme_zoom);
         let body = self.text_color.unwrap_or_else(|| colors.foreground.opacity(self.style.foreground_alpha));
         let on_link = self.on_link.clone().unwrap_or_else(|| {
             Rc::new(|destination: &str, _: &mut Window, cx: &mut App| {
@@ -355,9 +356,11 @@ impl RenderOnce for Markdown {
             colors,
             body,
             zoom,
+            icon_scale: zoom / theme_zoom,
             on_link,
             document: self.document.clone(),
             order: std::cell::Cell::new(0),
+            text_system: cx.text_system().clone(),
             anchors: self.anchors.clone().zip(self.scroll.clone()),
         };
         let rendered = ctx.blocks(&blocks, Nest::default());
@@ -405,10 +408,15 @@ struct Ctx {
     colors: SurfaceColors,
     body: Hsla,
     zoom: f32,
+    /// What an `Icon` size is multiplied by: `Icon` applies the theme's zoom itself, so only
+    /// the part of `zoom` beyond it (the chat's own zoom).
+    icon_scale: f32,
     on_link: LinkHandler,
     document: Option<Rc<ReaderDocument>>,
     order: std::cell::Cell<u64>,
     anchors: Option<(Rc<AnchorTracker>, ScrollHandle)>,
+    /// Measures table cells for their columns' widths.
+    text_system: Arc<gpui::TextSystem>,
 }
 
 /// Where a block sits: inside a list item (tight spacing), how deep in lists and quotes.
@@ -634,7 +642,7 @@ impl Ctx {
         column.into_any_element()
     }
 
-    /// A run of inline text: marks as highlights, inline code in the code font on a
+    /// A run of inline text: marks as highlights, inline code in the code font on a rounded
     /// `foreground 10%` chip, links in the link color (the reader: only links that lead
     /// somewhere).
     fn rich_text(&self, text: InlineText, look: TextLook) -> AnyElement {
@@ -642,6 +650,7 @@ impl Ctx {
         let link_color = self.colors.info;
         let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
         let mut overrides: Vec<(std::ops::Range<usize>, SharedString)> = Vec::new();
+        let mut chips: Vec<std::ops::Range<usize>> = Vec::new();
         for span in &text.spans {
             let marks = span.marks;
             let mut style = HighlightStyle::default();
@@ -659,8 +668,10 @@ impl Ctx {
                 style.strikethrough = Some(StrikethroughStyle { thickness: px(1.0), color: None });
             }
             if marks.code {
+                // A run background would be a square slab as tall as the line, merging with
+                // the next line's; the chip is drawn by `RichText` instead.
                 style.color = Some(self.colors.foreground);
-                style.background_color = Some(chip);
+                chips.push(span.range.clone());
                 overrides.push((span.range.clone(), TERMINAL_FONT_FAMILY.into()));
             }
             if marks.link && !self.reader() {
@@ -704,6 +715,7 @@ impl Ctx {
             .font_overrides(overrides)
             .document_order(order)
             .selection_color(self.colors.selection)
+            .chips(chips, chip)
             .underline_hovered_link(self.reader());
         if !links.is_empty() {
             element = element.links(links, self.on_link.clone()).link_titles(titles);
@@ -816,6 +828,7 @@ impl Ctx {
         let side = self.z((look.size - 2.0).max(10.0));
         let tint = if checked { self.colors.merged } else { self.colors.muted };
         div()
+            .debug_selector(|| "markdown-task-box".into())
             .size(side)
             .flex_shrink_0()
             .rounded(self.z(3.0))
@@ -826,9 +839,11 @@ impl Ctx {
             .justify_center()
             .when(checked, |square| {
                 square.bg(tint).child(
-                    icon(IconName::Check)
-                        .size((look.size - 4.0).max(8.0) * self.zoom)
-                        .color(self.colors.background),
+                    div().debug_selector(|| "markdown-task-check".into()).child(
+                        icon(IconName::Check)
+                            .size((look.size - 4.0).max(8.0) * self.icon_scale)
+                            .color(self.colors.background),
+                    ),
                 )
             })
             .into_any_element()
@@ -857,6 +872,15 @@ impl Ctx {
     /// A GFM table with row rules only; cells wrap (chat) or the table scrolls sideways at
     /// its natural width (reader).
     fn table(&self, table: &MarkdownTable) -> AnyElement {
+        let spans_rows = std::iter::once(&table.header)
+            .chain(&table.rows)
+            .any(|row| row.iter().any(|cell| cell.rowspan > 1));
+        if self.reader() || spans_rows { self.grid_table(table) } else { self.chat_table(table) }
+    }
+
+    /// A table on a grid: the reader's (at its natural width) and a chat table whose cells
+    /// span rows, in equal columns.
+    fn grid_table(&self, table: &MarkdownTable) -> AnyElement {
         let count = table.column_count().max(1);
         let reader = self.reader();
         let (size, line_height) = if reader {
@@ -938,6 +962,151 @@ impl Ctx {
             grid.into_any_element()
         }
     }
+
+    /// The rows of a chat table and how each cell looks.
+    fn table_rows<'a>(&self, table: &'a MarkdownTable) -> Vec<(TextLook, &'a [TableCell])> {
+        let size = self.style.font_size;
+        let line_height = (size * self.style.line_height).round();
+        let look = |header: bool| TextLook {
+            size,
+            line_height,
+            weight: if header { FontWeight::SEMIBOLD } else { FontWeight::NORMAL },
+            color: if header { self.colors.foreground } else { self.body },
+        };
+        (!table.header.is_empty())
+            .then(|| (look(true), table.header.as_slice()))
+            .into_iter()
+            .chain(table.rows.iter().map(|row| (look(false), row.as_slice())))
+            .collect()
+    }
+
+    /// A chat table as rows of cells whose columns take their natural widths when they fit
+    /// and otherwise shrink toward their longest word (Swift `MarkdownTableView.columnWidths`):
+    /// short columns stay narrow and a path stays whole. Each column is the same flex track in
+    /// every row, so the columns line up.
+    fn chat_table(&self, table: &MarkdownTable) -> AnyElement {
+        let count = table.column_count().max(1);
+        let rows = self.table_rows(table);
+        let pad = |column: usize, span: usize| {
+            (if column == 0 { 0.0 } else { 12.0 }, if column + span == count { 0.0 } else { 12.0 })
+        };
+        let mut natural = vec![0.0f32; count];
+        let mut minimum = vec![0.0f32; count];
+        for (look, cells) in &rows {
+            for (column, cell) in cells.iter().enumerate().take(count) {
+                if cell.is_covered() || cell.colspan > 1 {
+                    continue;
+                }
+                let (left, right) = pad(column, 1);
+                let (whole, word) = self.measure(&cell.inlines, *look);
+                natural[column] = natural[column].max(whole + left + right);
+                minimum[column] = minimum[column].max(word + left + right);
+            }
+        }
+        let tracks = column_tracks(&natural, &minimum);
+        let rule = self.colors.border.opacity(0.6);
+        let row_count = rows.len();
+        let empty = TableCell::new(Vec::new());
+        let mut column_box = div().flex().flex_col().w_full();
+        for (row_index, (look, cells)) in rows.into_iter().enumerate() {
+            let header = look.weight == FontWeight::SEMIBOLD;
+            let mut row = div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .text_size(self.z(look.size))
+                .line_height(self.z(look.line_height))
+                .when(row_index + 1 < row_count, |row| row.border_b_1().border_color(rule));
+            for column in 0..count {
+                // A cell covered by a neighbor's span is not drawn; a short row gets empty cells.
+                let cell = cells.get(column).unwrap_or(&empty);
+                if cell.is_covered() {
+                    continue;
+                }
+                let span = cell.colspan.clamp(1, count - column);
+                let (basis, grow) = tracks[column..column + span]
+                    .iter()
+                    .fold((0.0, 0.0), |(basis, grow), track| (basis + track.0, grow + track.1));
+                let (left, right) = pad(column, span);
+                let cell_box = div()
+                    .debug_selector(|| format!("markdown-table-cell-{row_index}-{column}"))
+                    .flex_basis(self.z(basis))
+                    .flex_grow(grow)
+                    .flex_shrink(1.0)
+                    .min_w_0()
+                    .py(self.z(if header { 9.0 } else { 7.0 }))
+                    .pl(self.z(left))
+                    .pr(self.z(right))
+                    .map(|cell_box| match table.alignment(column) {
+                        Some(TableAlignment::Center) => cell_box.text_center(),
+                        Some(TableAlignment::Right) => cell_box.text_right(),
+                        _ => cell_box,
+                    })
+                    .child(self.paragraph(&cell.inlines, look));
+                row = row.child(cell_box);
+            }
+            column_box = column_box.child(row);
+        }
+        column_box.into_any_element()
+    }
+
+    /// How wide `inlines` are set on one line in `look`, and their longest word (designed
+    /// px): inline code in the code font, strong text in its weight.
+    fn measure(&self, inlines: &[MarkdownInline], look: TextLook) -> (f32, f32) {
+        let mut fonts: HashMap<(bool, u16), gpui::FontId> = HashMap::new();
+        let (mut widest_line, mut longest_word) = (0.0f32, 0.0f32);
+        for piece in flatten(inlines, false) {
+            let InlinePiece::Text(text) = piece else { continue };
+            let (mut line, mut word) = (0.0f32, 0.0f32);
+            for (index, ch) in text.text.char_indices() {
+                if ch == '\n' {
+                    widest_line = widest_line.max(line);
+                    longest_word = longest_word.max(word);
+                    (line, word) = (0.0, 0.0);
+                    continue;
+                }
+                let marks = text.spans.iter().find(|span| span.range.contains(&index)).map(|span| span.marks);
+                let code = marks.is_some_and(|marks| marks.code);
+                let weight = match marks {
+                    Some(marks) if marks.strong && look.weight.0 >= FontWeight::SEMIBOLD.0 => {
+                        FontWeight::BOLD
+                    }
+                    Some(marks) if marks.strong => FontWeight::SEMIBOLD,
+                    _ => look.weight,
+                };
+                let font_id = *fonts.entry((code, weight.0 as u16)).or_insert_with(|| {
+                    let family = if code { TERMINAL_FONT_FAMILY } else { UI_FONT_FAMILY };
+                    self.text_system.resolve_font(&gpui::Font { weight, ..gpui::font(family) })
+                });
+                let advance = self
+                    .text_system
+                    .advance(font_id, px(look.size), ch)
+                    .map_or(look.size * 0.6, |size| f32::from(size.width));
+                line += advance;
+                if ch.is_whitespace() {
+                    longest_word = longest_word.max(word);
+                    word = 0.0;
+                } else {
+                    word += advance;
+                }
+            }
+            widest_line = widest_line.max(line);
+            longest_word = longest_word.max(word);
+        }
+        (widest_line, longest_word)
+    }
+}
+
+/// Each column's flex track, `(basis, grow)` in designed px: it starts at its longest word and
+/// grows by what its other words need, so columns reach their natural widths together once
+/// the table fits and short or single-word columns never take more. One extra pixel absorbs
+/// shaping that measures a hair wider than the summed advances.
+fn column_tracks(natural: &[f32], minimum: &[f32]) -> Vec<(f32, f32)> {
+    natural
+        .iter()
+        .zip(minimum)
+        .map(|(&natural, &minimum)| (minimum.ceil() + 1.0, (natural - minimum).max(0.0)))
+        .collect()
 }
 
 /// A `data:image/…;base64,…` URI as an image GPUI can draw.
@@ -1084,6 +1253,66 @@ mod tests {
                 MarkdownStyle::ASSISTANT,
             )
         }
+    }
+
+    struct Table;
+
+    impl gpui::Render for Table {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let table = "| File | Change | Lines |\n|---|---|---|\n\
+                         | src/redirect.rs | Keeps the query string when the shop redirects | +2 −1 |\n";
+            div().w(px(420.0)).child(Markdown::new("table", table, MarkdownStyle::ASSISTANT))
+        }
+    }
+
+    #[gpui::test]
+    fn a_chat_table_gives_short_columns_their_natural_width_and_keeps_paths_whole(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(soprano_ui::init_for_tests);
+        let (_, cx) = cx.add_window_view(|_, _| Table);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let mut cell = |row: usize, column: usize| {
+            let selector: &'static str =
+                Box::leak(format!("markdown-table-cell-{row}-{column}").into_boxed_str());
+            cx.debug_bounds(selector).expect("a table cell")
+        };
+        let (path, change, lines) = (cell(1, 0), cell(1, 1), cell(1, 2));
+        // The path stays whole: its 15 characters (8.4 px each here) and the gap to the next
+        // column.
+        assert!(path.size.width >= px(15.0 * 8.4 + 12.0), "{path:?}");
+        // The prose column takes what the others leave; the counts keep to their width.
+        assert!(lines.size.width < px(80.0), "{lines:?}");
+        assert!(change.size.width > px(200.0), "{change:?}");
+        // Each column lines up with its header.
+        assert_eq!(cell(0, 2).left(), lines.left());
+        assert_eq!(path.size.width + change.size.width + lines.size.width, px(420.0));
+    }
+
+    struct TaskList;
+
+    impl gpui::Render for TaskList {
+        fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+            // As the chat sets it: the window zoom times its own.
+            let zoom = cx.global::<SopranoTheme>().chat_zoom();
+            Markdown::new("tasks", "- [x] done", MarkdownStyle::ASSISTANT).scale(zoom)
+        }
+    }
+
+    #[gpui::test]
+    fn a_task_list_check_stays_inside_its_square_at_150_percent_zoom(cx: &mut gpui::TestAppContext) {
+        cx.update(soprano_ui::init_for_tests);
+        cx.update(|cx| SopranoTheme::set_zoom(1.5, cx));
+        let (_, cx) = cx.add_window_view(|_, _| TaskList);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let square = cx.debug_bounds("markdown-task-box").expect("the task's square");
+        let check = cx.debug_bounds("markdown-task-check").expect("its check");
+        // 14 px prose: a 12 px square, a 10 px check, both at 150 %.
+        assert_eq!(square.size.width, px(18.0));
+        assert_eq!(check.size.width, px(15.0));
+        assert!(square.contains(&check.origin) && square.contains(&check.bottom_right()));
     }
 
     #[gpui::test]

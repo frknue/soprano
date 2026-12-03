@@ -105,6 +105,23 @@ impl TimelineExpansion {
             ids.remove(id);
         }
     }
+
+    /// Opens `id` in any set; `true` when it was closed.
+    pub fn open(&mut self, set: ExpansionSet, id: &str) -> bool {
+        match set {
+            // Entries and messages are open while listed, whatever the work log's default.
+            ExpansionSet::Entries | ExpansionSet::Messages => self.set_mut(set).insert(id.to_owned()),
+            ExpansionSet::Turns | ExpansionSet::Groups | ExpansionSet::Diffs => {
+                let was_open = match set {
+                    ExpansionSet::Turns => self.is_turn_open(id),
+                    ExpansionSet::Groups => self.is_group_open(id),
+                    _ => self.is_diff_open(id),
+                };
+                self.set(set, id, true);
+                !was_open
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -356,12 +373,147 @@ impl TimelineRow {
 
 /// Indices into `rows` matching `query` (case-insensitive substring match). Empty for blank queries.
 pub fn find_matching_rows(rows: &[TimelineRow], query: &str) -> Vec<usize> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    let needle = trimmed.to_lowercase();
+    let Some(needle) = find_needle(query) else { return Vec::new() };
     rows.iter().enumerate().filter_map(|(index, row)| row.matches_query(&needle).then_some(index)).collect()
+}
+
+fn find_needle(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_lowercase())
+}
+
+/// One Find-in-Chat match: a row of the fully open timeline and what has to open for its match
+/// to show in the timeline as the person left it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FindHit {
+    pub row_id: String,
+    /// In order: the turn's fold, the work group, then the entry, diff or message itself.
+    pub reveal: Vec<(ExpansionSet, String)>,
+}
+
+/// The rows matching `query` in the timeline with every fold, group, entry, diff and message
+/// open, so work behind a closed "Worked for …" fold or group is found too. `shown` are the rows
+/// on screen under `expansion`.
+pub fn find_hits(
+    thread: &ChatThread,
+    expansion: &TimelineExpansion,
+    shown: &[TimelineRow],
+    query: &str,
+) -> Vec<FindHit> {
+    let Some(needle) = find_needle(query) else { return Vec::new() };
+    // A running turn's last group in the minimal work log is its live row, never a header.
+    let live_rows: HashMap<&str, &str> = shown
+        .iter()
+        .filter_map(|row| match &row.content {
+            TimelineRowContent::LiveWork(model) => Some((model.group_id.as_str(), row.id.as_str())),
+            _ => None,
+        })
+        .collect();
+    let shown: HashSet<&str> = shown.iter().map(|row| row.id.as_str()).collect();
+    // Entries and messages only change how a row draws, not which rows there are.
+    let open = TimelineExpansion { closed_folders: expansion.closed_folders.clone(), ..Default::default() };
+    let mut hits = Vec::new();
+    let mut add = |row: &TimelineRow, structure: Vec<(ExpansionSet, String)>| {
+        if !row.matches_query(&needle) {
+            return;
+        }
+        let row_id = match &row.content {
+            TimelineRowContent::WorkGroup(model) if !shown.contains(row.id.as_str()) => {
+                live_rows.get(model.group_id.as_str()).map_or(row.id.as_str(), |live| *live)
+            }
+            _ => row.id.as_str(),
+        };
+        let mut reveal = if shown.contains(row_id) { Vec::new() } else { structure };
+        reveal.extend(hidden_match(row, &needle, expansion));
+        hits.push(FindHit { row_id: row_id.to_owned(), reveal });
+    };
+    for row in &preamble_rows(thread) {
+        add(row, Vec::new());
+    }
+    for turn in &thread.turns {
+        let mut rows = Vec::new();
+        TurnRows::new(turn, &open, &mut rows).append();
+        let fold_closed =
+            !expansion.is_turn_open(&turn.id) && shown.contains(format!("fold:{}", turn.id).as_str());
+        let mut group: Option<&str> = None;
+        for row in &rows {
+            // The group a step belongs to: the header above a grouped step; a lone step is a
+            // group of one, shown as the live row while its turn runs in the minimal work log.
+            let step_group = match &row.content {
+                TimelineRowContent::WorkGroup(model) => {
+                    group = Some(&model.group_id);
+                    None
+                }
+                TimelineRowContent::WorkEntry(WorkEntryRowModel { grouped: true, .. })
+                | TimelineRowContent::FileDiff(FileDiffRowModel { grouped: true, .. }) => {
+                    group.map(str::to_owned)
+                }
+                TimelineRowContent::WorkEntry(model) => {
+                    group = None;
+                    Some(format!("group:{}", model.entry.id))
+                }
+                TimelineRowContent::FileDiff(model) => {
+                    group = None;
+                    model.id.rsplit_once(':').map(|(item, _)| format!("group:{item}"))
+                }
+                _ => {
+                    group = None;
+                    None
+                }
+            };
+            let mut structure = Vec::new();
+            if fold_closed {
+                structure.push((ExpansionSet::Turns, turn.id.clone()));
+            }
+            if let Some(group_id) = step_group.filter(|id| !expansion.is_group_open(id)) {
+                structure.push((ExpansionSet::Groups, group_id));
+            }
+            add(row, structure);
+        }
+    }
+    for row in &queued_rows(thread) {
+        add(row, Vec::new());
+    }
+    hits
+}
+
+/// What to open when `row` matches only in text its closed state hides: a step's output, a
+/// diff's code, the folded end of a long message.
+fn hidden_match(
+    row: &TimelineRow,
+    needle: &str,
+    expansion: &TimelineExpansion,
+) -> Option<(ExpansionSet, String)> {
+    let has = |text: &str| text.to_lowercase().contains(needle);
+    let opt = |text: Option<&str>| text.is_some_and(has);
+    match &row.content {
+        TimelineRowContent::WorkEntry(model) => {
+            let entry = &model.entry;
+            let header = has(&entry.label)
+                || opt(entry.detail.as_deref())
+                || entry.changed_files.iter().any(|p| has(p));
+            (!header && !expansion.entries.contains(&entry.id) && opt(entry.body.as_deref()))
+                .then(|| (ExpansionSet::Entries, entry.id.clone()))
+        }
+        TimelineRowContent::FileDiff(model) => {
+            let header = has(&model.change.path) || opt(model.change.move_path.as_deref());
+            (!header && !expansion.is_diff_open(&model.id) && opt(model.change.diff.as_deref()))
+                .then(|| (ExpansionSet::Diffs, model.id.clone()))
+        }
+        TimelineRowContent::User(model) => {
+            let id = &model.message.id;
+            (!expansion.messages.contains(id) && match_below_fold(&model.message.text, needle))
+                .then(|| (ExpansionSet::Messages, id.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// Whether the first match of `needle` sits where a long message's bubble cuts off (176 px,
+/// about seven lines) rather than in the part it always shows.
+fn match_below_fold(text: &str, needle: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.find(needle).is_some_and(|at| at > 400 || lower[..at].matches('\n').count() >= 6)
 }
 
 /// Fold label: "Worked for 3m 12s", "You stopped after 12s"; "Worked" for a replayed turn.
@@ -394,34 +546,45 @@ pub fn timeline_rows(
     empty_text: &str,
     expansion: &TimelineExpansion,
 ) -> Vec<TimelineRow> {
-    let mut rows = Vec::new();
-    for item in &thread.preamble {
-        match &item.kind {
-            TurnItemKind::Error { message } => rows.push(TimelineRow::new(
-                format!("error:{}", item.id),
-                TimelineRowContent::Error { message: message.clone(), date: item.started_at },
-            )),
-            TurnItemKind::Notice { text } => rows.push(TimelineRow::new(
-                format!("notice:{}", item.id),
-                TimelineRowContent::Notice { text: text.clone() },
-            )),
-            _ => {}
-        }
-    }
+    let mut rows = preamble_rows(thread);
     if thread.turns.is_empty() && thread.queue.is_empty() && rows.is_empty() {
         return vec![TimelineRow::new("empty".into(), TimelineRowContent::Empty(empty_text.to_owned()))];
     }
     for turn in &thread.turns {
         TurnRows::new(turn, expansion, &mut rows).append();
     }
-    for queued in &thread.queue {
-        rows.push(TimelineRow::new(
-            format!("queued:{}", queued.id),
-            TimelineRowContent::Queued(queued.clone()),
-        ));
-    }
+    rows.extend(queued_rows(thread));
     apply_spacing(&mut rows);
     rows
+}
+
+/// Errors and notices before the first turn.
+fn preamble_rows(thread: &ChatThread) -> Vec<TimelineRow> {
+    thread
+        .preamble
+        .iter()
+        .filter_map(|item| match &item.kind {
+            TurnItemKind::Error { message } => Some(TimelineRow::new(
+                format!("error:{}", item.id),
+                TimelineRowContent::Error { message: message.clone(), date: item.started_at },
+            )),
+            TurnItemKind::Notice { text } => Some(TimelineRow::new(
+                format!("notice:{}", item.id),
+                TimelineRowContent::Notice { text: text.clone() },
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+fn queued_rows(thread: &ChatThread) -> Vec<TimelineRow> {
+    thread
+        .queue
+        .iter()
+        .map(|queued| {
+            TimelineRow::new(format!("queued:{}", queued.id), TimelineRowContent::Queued(queued.clone()))
+        })
+        .collect()
 }
 
 enum Piece<'a> {
@@ -1155,5 +1318,38 @@ mod tests {
         assert_eq!(login_matches.len(), 2);
         assert!(matches!(rows[login_matches[0]].content, TimelineRowContent::User(_)));
         assert!(matches!(rows[login_matches[1]].content, TimelineRowContent::Assistant(_)));
+    }
+
+    #[test]
+    fn every_find_hit_shows_once_what_hides_it_opens() {
+        let mut first = command("c1", TurnItemStatus::Completed);
+        first.started_at = Some(at(1));
+        let mut second = command("c2", TurnItemStatus::Completed);
+        second.started_at = Some(at(2));
+        let answer = TurnItem {
+            id: "a1".into(),
+            kind: TurnItemKind::AssistantMessage { text: "Ran the tests.".into(), is_final: true },
+            status: TurnItemStatus::Completed,
+            started_at: Some(at(3)),
+            completed_at: Some(at(4)),
+        };
+        let running = running_turn(vec![first.clone(), second.clone()]);
+        let mut finished = running_turn(vec![first, second, answer]);
+        finished.turns[0].status = TurnStatus::Completed;
+        for thread in [running, finished] {
+            for base in [TimelineExpansion::minimal(), TimelineExpansion::default()] {
+                let shown = timeline_rows(&thread, "", &base);
+                let hits = find_hits(&thread, &base, &shown, "ran");
+                assert!(!hits.is_empty());
+                for hit in hits {
+                    let mut expansion = base.clone();
+                    for (set, id) in &hit.reveal {
+                        expansion.open(*set, id);
+                    }
+                    let rows = timeline_rows(&thread, "", &expansion);
+                    assert!(rows.iter().any(|r| r.id == hit.row_id), "{hit:?} in {:?}", ids(&rows));
+                }
+            }
+        }
     }
 }

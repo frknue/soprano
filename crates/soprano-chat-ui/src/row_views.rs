@@ -5,17 +5,18 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, FontFeatures, FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit,
+    AnyElement, Context, Entity, FontFeatures, FontWeight, Hsla, InteractiveElement, IntoElement, ObjectFit,
     ParentElement, ScrollEvent, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, TextRun,
-    Window, div, img, linear_color_stop, linear_gradient, prelude::*, px, relative,
+    Window, canvas, div, img, linear_color_stop, linear_gradient, prelude::*, px, relative,
 };
+use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
 use soprano_agents::{ApprovalKind, ApprovalOptions, TurnItemStatus, UserMessage};
-use soprano_editor::rich::{DiffStat, HunkDiff, Markdown, MarkdownStyle};
+use soprano_editor::rich::{DiffStat, HunkDiff, Markdown, MarkdownStyle, RichText};
 use soprano_platform::paths::abbreviate_home;
 use soprano_text::hunks::InlineDiff;
-use soprano_ui::button::{ButtonSize, ButtonVariant, IconButtonSize};
-use soprano_ui::fonts::{MONO_FONT_FAMILY, UI_FONT_FAMILY};
-use soprano_ui::{ActiveSopranoTheme, Button, IconButton, IconName, SopranoTheme, file_type_icon, icon};
+use soprano_ui::button::IconButtonSize;
+use soprano_ui::fonts::UI_FONT_FAMILY;
+use soprano_ui::{ActiveSopranoTheme, IconButton, IconName, SopranoTheme, file_type_icon, icon};
 
 use crate::attachments::{Attachment, split_message_attachments};
 use crate::changed_file_tree::{self, ChangedFileNode};
@@ -25,7 +26,10 @@ use crate::rows::{
     TimelineRowContent, UserRowModel, WorkEntryRowModel, WorkGroupRowModel,
 };
 use crate::timeline_view::TimelineView;
-use crate::widgets::{Chevron, WorkLogLine, label, text_size};
+use crate::widgets::{
+    BODY_INSET, CODE_FONT_FAMILY, Chevron, TimelineButton, TimelineButtonStyle, WorkLogLine, icon_slot,
+    label, text_size,
+};
 use crate::work_log::{self, WorkLogKind, timeline_icon};
 
 /// A user bubble's text folds above this height.
@@ -65,6 +69,11 @@ impl TimelineView {
         let width = f32::from(self.viewport.width) / zoom;
         let lane = crate::timeline_view::lane_width(width);
         let group = Self::row_group(&row.id);
+        // Whether the pointer is over the row, kept with the row's element: work-log lines lay
+        // out their time only then (a hover style is known too late to take room).
+        let hover =
+            window.use_keyed_state(SharedString::from(format!("{}-hovered", row.id)), cx, |_, _| false);
+        let hovered = *hover.read(cx);
         let content: AnyElement = match &row.content {
             TimelineRowContent::User(model) => self.render_user(&row.id, model, lane, window, cx),
             TimelineRowContent::Fold(model) => self.render_fold(&row.id, model, cx),
@@ -72,13 +81,15 @@ impl TimelineView {
                 render_working(*started_at, *stopping, &t)
             }
             TimelineRowContent::Assistant(model) => self.render_assistant(&row.id, model, lane, cx),
-            TimelineRowContent::WorkGroup(model) => self.render_group(&row.id, model, cx),
-            TimelineRowContent::WorkEntry(model) => self.render_entry(&row.id, model, cx),
-            TimelineRowContent::FileDiff(model) => self.render_file_diff(&row.id, model, lane, window, cx),
+            TimelineRowContent::WorkGroup(model) => self.render_group(&row.id, model, hovered, cx),
+            TimelineRowContent::WorkEntry(model) => self.render_entry(&row.id, model, hovered, cx),
+            TimelineRowContent::FileDiff(model) => {
+                self.render_file_diff(&row.id, model, lane, hovered, window, cx)
+            }
             TimelineRowContent::LiveWork(model) => self.render_live(&row.id, Some(model), cx),
             TimelineRowContent::Thinking => self.render_live(&row.id, None, cx),
             TimelineRowContent::Approval(request) => self.render_approval(&row.id, request, cx),
-            TimelineRowContent::Error { message, date } => render_error(message, *date, &t),
+            TimelineRowContent::Error { message, date } => render_error(&row.id, message, *date, &t, cx),
             TimelineRowContent::Notice { text } => render_notice(text, &t),
             TimelineRowContent::ChangedFiles(model) => {
                 div().px(t.cz(4.0)).child(self.render_card(&row.id, model, lane - 8.0, cx)).into_any_element()
@@ -93,24 +104,32 @@ impl TimelineView {
                 .into_any_element(),
         };
         let find_state = self.row_find_state(index);
+        // The current match's bar is drawn over the row, never as a border or padding: those
+        // would narrow the content, rewrap it and move every row below on each step.
         let lane_box = div()
+            .relative()
             .w(t.cz(lane))
             .flex_none()
             .when_some(find_state, |el, is_current| {
-                if is_current {
-                    el.rounded(t.cz(6.0))
-                        .bg(t.accent.opacity(0.10))
-                        .border_l_2()
-                        .border_color(t.accent)
-                        .pl(t.cz(6.0))
-                } else {
-                    el.rounded(t.cz(6.0)).bg(t.accent.opacity(0.04))
-                }
+                el.rounded(t.cz(6.0)).bg(t.accent.opacity(if is_current { 0.10 } else { 0.04 }))
             })
-            .child(content);
+            .child(content)
+            .when(find_state == Some(true), |el| {
+                el.child(
+                    div().absolute().left_0().top_0().bottom_0().w(px(2.0)).rounded_l(t.cz(6.0)).bg(t.accent),
+                )
+            });
         div()
             .id(SharedString::from(row.id.clone()))
             .group(group)
+            .on_hover(move |hovered, _, cx| {
+                hover.update(cx, |state, cx| {
+                    if *state != *hovered {
+                        *state = *hovered;
+                        cx.notify();
+                    }
+                })
+            })
             .w_full()
             .flex()
             .justify_center()
@@ -140,7 +159,18 @@ impl TimelineView {
         let content_width = max_bubble - 24.0;
         let (body, attachments) = split_message_attachments(&model.message.text);
         let has_body = !body.is_empty();
-        let full_height = if has_body { text_height(&body, content_width, window, cx) } else { 0.0 };
+        // The Markdown's height as last laid out (its blank lines are 10 px gaps, its code
+        // smaller), kept with the row; the source text's height stands in until then.
+        let measured = window.use_keyed_state(
+            SharedString::from(format!("{row_id}-text-height")),
+            cx,
+            |_, _| None::<f32>,
+        );
+        let full_height = match *measured.read(cx) {
+            _ if !has_body => 0.0,
+            Some(height) => height,
+            None => text_height(&body, content_width, window, cx),
+        };
         let collapsible = has_body && full_height > COLLAPSED_HEIGHT + 24.0;
         let folded = collapsible && !model.expanded;
         let message_id = model.message.id.clone();
@@ -167,7 +197,7 @@ impl TimelineView {
                         .relative()
                         .w_full()
                         .when(folded, |text| text.max_h(t.cz(COLLAPSED_HEIGHT)).overflow_hidden())
-                        .child(markdown)
+                        .child(measure_height(markdown, measured, t.chat_zoom()))
                         .when(folded, |text| {
                             text.child(div().absolute().left_0().right_0().bottom_0().h(t.cz(28.0)).bg(
                                 linear_gradient(
@@ -180,17 +210,22 @@ impl TimelineView {
                 )
                 .when(collapsible, |bubble| {
                     bubble.child(
-                        div().mt(t.cz(6.0)).mr(t.cz(-4.0)).child(
-                            Button::new(
-                                SharedString::from(format!("{row_id}-toggle")),
-                                if model.expanded { "Show less" } else { "Show full message" },
-                            )
-                            .variant(ButtonVariant::Ghost)
-                            .size(ButtonSize::Xs)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle(ExpansionSet::Messages, &message_id, cx)
-                            })),
-                        ),
+                        div()
+                            .debug_selector(|| "user-message-fold".into())
+                            .mt(t.cz(6.0))
+                            .mr(t.cz(-4.0))
+                            .child(
+                                TimelineButton::new(
+                                    format!("{row_id}-toggle"),
+                                    if model.expanded { "Show less" } else { "Show full message" },
+                                    TimelineButtonStyle::GhostMuted,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.toggle(ExpansionSet::Messages, &message_id, cx)
+                                    },
+                                )),
+                            ),
                     )
                 })
         });
@@ -242,6 +277,7 @@ impl TimelineView {
             if copied { IconName::Check } else { IconName::Copy },
         )
         .size(IconButtonSize::Pane)
+        .scale(t.chat_zoom_factor())
         .when(copied, |button| button.color(t.accent))
         .tooltip("Copy message")
         .on_click(cx.listener(move |this, _, _, cx| this.copy(&row, text.clone(), cx)))
@@ -363,21 +399,23 @@ impl TimelineView {
                     .child(div().mr(t.cz(4.0)).child(label("Queued", text_size::SMALL, t.muted, cx)))
                     .when(self.can_send_queued_now(), |footer| {
                         footer.child(
-                            Button::new(SharedString::from(format!("{row_id}-send")), "Send now")
-                                .icon(IconName::ArrowUp)
-                                .variant(ButtonVariant::Ghost)
-                                .size(ButtonSize::Xs)
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.send_queued_now(&send_id, cx)),
-                                ),
+                            TimelineButton::new(
+                                format!("{row_id}-send"),
+                                "Send now",
+                                TimelineButtonStyle::GhostMuted,
+                            )
+                            .icon(IconName::ArrowUp)
+                            .on_click(cx.listener(move |this, _, _, cx| this.send_queued_now(&send_id, cx))),
                         )
                     })
                     .child(
-                        Button::new(SharedString::from(format!("{row_id}-remove")), "Remove")
-                            .icon(timeline_icon::CLOSE)
-                            .variant(ButtonVariant::Ghost)
-                            .size(ButtonSize::Xs)
-                            .on_click(cx.listener(move |this, _, _, cx| this.remove_queued(&remove_id, cx))),
+                        TimelineButton::new(
+                            format!("{row_id}-remove"),
+                            "Remove",
+                            TimelineButtonStyle::GhostMuted,
+                        )
+                        .icon(timeline_icon::CLOSE)
+                        .on_click(cx.listener(move |this, _, _, cx| this.remove_queued(&remove_id, cx))),
                     ),
             )
             .into_any_element()
@@ -426,17 +464,14 @@ impl TimelineView {
                                     .child(model.label.clone()),
                             )
                             .child(
-                                div()
-                                    .text_color(t.muted)
-                                    .group_hover(header, |s| s.text_color(t.foreground))
-                                    .child(
-                                        icon(if model.expanded {
-                                            IconName::ChevronDown
-                                        } else {
-                                            IconName::ChevronRight
-                                        })
-                                        .size(11.0 * t.chat_zoom_factor()),
-                                    ),
+                                icon(if model.expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(11.0 * t.chat_zoom_factor())
+                                .color(t.muted)
+                                .group_hover_color(header, t.foreground),
                             ),
                     )
                     .child(div().flex_1())
@@ -458,6 +493,7 @@ impl TimelineView {
         &mut self,
         row_id: &str,
         model: &WorkGroupRowModel,
+        hovered: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = cx.soprano_theme().clone();
@@ -475,7 +511,7 @@ impl TimelineView {
                     .label_hover(t.foreground)
                     .icon_color(if model.failed { t.failed.opacity(0.85) } else { t.muted })
                     .chevron(Chevron::AfterLabel(model.expanded))
-                    .time(format::timestamp(model.date)),
+                    .when(hovered, |line| line.time(format::timestamp(model.date))),
             )
             .hover(|s| s.text_color(t.foreground))
             .into_any_element()
@@ -487,6 +523,7 @@ impl TimelineView {
         &mut self,
         row_id: &str,
         model: &WorkEntryRowModel,
+        hovered: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = cx.soprano_theme().clone();
@@ -507,7 +544,7 @@ impl TimelineView {
             .shimmer(entry.is_active(), if entry.is_active() { t.foreground } else { label_color })
             .detail(detail, entry.detail_is_code)
             .note(note)
-            .time(format::timestamp(entry.started_at))
+            .when(hovered, |line| line.time(format::timestamp(entry.started_at)))
             .chevron(Chevron::Trailing(can_expand.then_some(model.expanded)));
         div()
             .py(t.cz(pad))
@@ -525,7 +562,7 @@ impl TimelineView {
             )
             .when(expanded && entry.body_is_markdown, |column| {
                 column.child(
-                    div().mt(t.cz(2.0)).mb(t.cz(8.0)).pl(t.cz(30.0)).pr(t.cz(4.0)).child(
+                    div().mt(t.cz(2.0)).mb(t.cz(8.0)).pl(t.cz(BODY_INSET)).pr(t.cz(4.0)).child(
                         Markdown::new(
                             SharedString::from(format!("{row_id}-body")),
                             entry.body.clone().unwrap_or_default(),
@@ -538,27 +575,30 @@ impl TimelineView {
             })
             .when(expanded && !entry.body_is_markdown, |column| {
                 let scroll = self.scroll_handle(row_id, "output");
+                let output = entry.body.clone().unwrap_or_default();
                 column.child(
                     div()
+                        .debug_selector(|| "work-log-output".into())
                         .mt(t.cz(2.0))
                         .mb(t.cz(8.0))
-                        .ml(t.cz(30.0))
+                        .ml(t.cz(BODY_INSET))
                         .rounded(t.cz(6.0))
                         .bg(panel_fill(&t))
                         .p(t.cz(8.0))
                         .on_scroll(contain_scroll(scroll.clone()))
-                        .child(
+                        .child(capped_scroll(
+                            format!("{row_id}-output"),
+                            &scroll,
+                            ENTRY_BODY_MAX_HEIGHT,
+                            false,
+                            &t,
                             div()
-                                .id(SharedString::from(format!("{row_id}-output")))
-                                .max_h(t.cz(ENTRY_BODY_MAX_HEIGHT))
-                                .overflow_y_scroll()
-                                .track_scroll(&scroll)
-                                .font_family(MONO_FONT_FAMILY)
+                                .font_family(CODE_FONT_FAMILY)
                                 .text_size(t.cz(text_size::CODE))
                                 .line_height(t.cz((text_size::CODE * 1.625).round()))
                                 .text_color(t.muted)
-                                .child(entry.body.clone().unwrap_or_default()),
-                        ),
+                                .child(selectable(format!("{row_id}-output-text"), output, &t)),
+                        )),
                 )
             })
             .into_any_element()
@@ -572,6 +612,7 @@ impl TimelineView {
         row_id: &str,
         model: &FileDiffRowModel,
         lane: f32,
+        hovered: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -590,7 +631,7 @@ impl TimelineView {
                 let lines = diff.additions;
                 Some(
                     div()
-                        .font_family(MONO_FONT_FAMILY)
+                        .font_family(CODE_FONT_FAMILY)
                         .text_size(t.cz(text_size::SMALL))
                         .text_color(t.muted)
                         .child(format!("{lines} {}", if lines == 1 { "line" } else { "lines" }))
@@ -613,10 +654,10 @@ impl TimelineView {
             .shimmer(model.is_active(), t.foreground)
             .note(note)
             .failed(failed)
-            .time(format::timestamp(model.date))
+            .when(hovered, |line| line.time(format::timestamp(model.date)))
             .chevron(Chevron::Trailing(model.can_expand().then_some(model.expanded)));
         let open = model.expanded && diff.is_some();
-        let indent = if lane < DIFF_NARROW_WIDTH { 0.0 } else { 30.0 };
+        let indent = if lane < DIFF_NARROW_WIDTH { 0.0 } else { BODY_INSET };
         let body = diff.filter(|_| open).map(|diff| {
             let scroll = self.scroll_handle(row_id, "diff");
             let wraps = wraps(&diff, lane - indent, window);
@@ -638,19 +679,16 @@ impl TimelineView {
                 .py(t.cz(4.0))
                 .overflow_hidden()
                 .on_scroll(contain_scroll(scroll.clone()))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("{row_id}-diff")))
-                        .max_h(t.cz(DIFF_BODY_MAX_HEIGHT))
-                        .overflow_y_scroll()
-                        .when(!wraps, |body| body.overflow_x_scroll())
-                        .track_scroll(&scroll)
-                        .child(
-                            HunkDiff::new(SharedString::from(format!("{row_id}-hunks")), diff)
-                                .scale(t.chat_zoom())
-                                .wrap(wraps),
-                        ),
-                )
+                .child(capped_scroll(
+                    format!("{row_id}-diff"),
+                    &scroll,
+                    DIFF_BODY_MAX_HEIGHT,
+                    !wraps,
+                    &t,
+                    HunkDiff::new(SharedString::from(format!("{row_id}-hunks")), diff)
+                        .scale(t.chat_zoom())
+                        .wrap(wraps),
+                ))
         });
         div()
             .py(t.cz(pad))
@@ -706,11 +744,13 @@ impl TimelineView {
                         .items_start()
                         .min_h(t.cz(24.0))
                         .child(
-                            div().flex_none().pt(t.cz(4.0)).pl(t.cz(6.0)).pr(t.cz(10.0)).child(
+                            icon_slot(
                                 icon(timeline_icon::WORK_REASONING)
                                     .size(13.0 * t.chat_zoom_factor())
                                     .color(t.muted),
-                            ),
+                                &t,
+                            )
+                            .pt(t.cz(4.0)),
                         )
                         .child(
                             div()
@@ -755,10 +795,9 @@ impl TimelineView {
         let approve = request.options.approve_option().map(|o| o.id.clone());
         let more: Vec<(String, String)> =
             request.options.more_options().into_iter().map(|o| (o.id.clone(), o.name.clone())).collect();
+        // All three sit inline in the 20 px status bar, without a fill (Swift `inline(muted:)`).
         let inline_button = |id: &str, title: &'static str, muted: bool| {
-            Button::new(SharedString::from(format!("{row_id}-{id}")), title)
-                .variant(if muted { ButtonVariant::Text } else { ButtonVariant::Ghost })
-                .size(ButtonSize::Xs)
+            TimelineButton::new(format!("{row_id}-{id}"), title, TimelineButtonStyle::Inline { muted })
         };
         div()
             .py(t.cz(2.0))
@@ -772,38 +811,42 @@ impl TimelineView {
             .child({
                 let scroll = self.scroll_handle(row_id, "detail");
                 div()
-                    .ml(t.cz(32.0))
+                    .debug_selector(|| "approval-detail".into())
+                    .ml(t.cz(BODY_INSET))
                     .mr(t.cz(4.0))
                     .mb(t.cz(4.0))
                     .on_scroll(contain_scroll(scroll.clone()))
-                    .child(
+                    .child(capped_scroll(
+                        format!("{row_id}-detail"),
+                        &scroll,
+                        APPROVAL_DETAIL_MAX_HEIGHT,
+                        false,
+                        &t,
                         div()
-                            .id(SharedString::from(format!("{row_id}-detail")))
-                            .max_h(t.cz(APPROVAL_DETAIL_MAX_HEIGHT))
-                            .overflow_y_scroll()
-                            .track_scroll(&scroll)
-                            .font_family(MONO_FONT_FAMILY)
+                            .font_family(CODE_FONT_FAMILY)
                             .text_size(t.cz(text_size::SMALL))
                             .line_height(t.cz(20.0))
                             .text_color(t.foreground)
-                            .child(detail),
-                    )
+                            .child(selectable(format!("{row_id}-detail-text"), detail, &t)),
+                    ))
             })
             .when_some(request.reason.clone().filter(|r| !r.is_empty()), |column, reason| {
                 column.child(
                     div()
-                        .ml(t.cz(30.0))
+                        .debug_selector(|| "approval-reason".into())
+                        .ml(t.cz(BODY_INSET))
                         .mr(t.cz(4.0))
                         .mb(t.cz(4.0))
                         .font_family(UI_FONT_FAMILY)
                         .text_size(t.cz(text_size::SMALL))
                         .text_color(t.muted)
-                        .child(reason),
+                        .child(selectable(format!("{row_id}-reason"), reason, &t)),
                 )
             })
             .child(
                 div()
-                    .ml(t.cz(34.0))
+                    .debug_selector(|| "approval-status".into())
+                    .ml(t.cz(BODY_INSET))
                     .mb(t.cz(4.0))
                     .h(t.cz(20.0))
                     .flex()
@@ -897,6 +940,7 @@ impl TimelineView {
                                 timeline_icon::UNFOLD_ALL,
                             )
                             .size(IconButtonSize::Pane)
+                            .scale(t.chat_zoom_factor())
                             .tooltip(tip)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let closed = if all_open { all_paths.clone() } else { HashSet::new() };
@@ -1000,7 +1044,7 @@ impl TimelineView {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .font_family(MONO_FONT_FAMILY)
+                    .font_family(CODE_FONT_FAMILY)
                     .text_size(t.cz(if is_directory { text_size::TINY } else { text_size::SMALL }))
                     .text_color(if is_directory { t.muted.opacity(0.9) } else { t.foreground.opacity(0.85) })
                     .group_hover(hover, |s| s.text_color(t.foreground))
@@ -1046,6 +1090,42 @@ fn contain_scroll(handle: ScrollHandle) -> impl Fn(&ScrollEvent, &mut Window, &m
     }
 }
 
+/// A box at most `max_height` tall that scrolls `content` (sideways too with `horizontal`, with
+/// room under it for that scrollbar), under Herdr's auto-hiding scrollbar (shown while it
+/// scrolls), as Swift's overlay scrollers. `content` is the scroll box's own child: the box
+/// measures how far it scrolls from its children only.
+fn capped_scroll(
+    id: String,
+    scroll: &ScrollHandle,
+    max_height: f32,
+    horizontal: bool,
+    t: &SopranoTheme,
+    content: impl IntoElement,
+) -> gpui::Div {
+    let scrollbar_id = SharedString::from(format!("{id}-scrollbar"));
+    div()
+        .relative()
+        .child(
+            div()
+                .id(SharedString::from(id))
+                .max_h(t.cz(max_height))
+                .overflow_y_scroll()
+                .when(horizontal, |body| body.overflow_x_scroll().flex().flex_col())
+                .track_scroll(scroll)
+                .child(content)
+                .when(horizontal, |body| body.child(div().flex_none().h(t.cz(8.0)))),
+        )
+        .child(
+            div().absolute().inset_0().child(
+                Scrollbar::new(scroll)
+                    .id(scrollbar_id)
+                    .axis(if horizontal { ScrollbarAxis::Both } else { ScrollbarAxis::Vertical })
+                    .viewport_from_layout()
+                    .mode(ScrollbarMode::Scrolling),
+            ),
+        )
+}
+
 fn approval_icon(kind: ApprovalKind) -> IconName {
     match kind {
         ApprovalKind::Command => timeline_icon::WORK_COMMAND,
@@ -1078,20 +1158,23 @@ fn render_working(started_at: Option<soprano_agents::Date>, stopping: bool, t: &
         .into_any_element()
 }
 
-/// A failure in the error color with its time.
-fn render_error(message: &str, date: Option<soprano_agents::Date>, t: &SopranoTheme) -> AnyElement {
+/// A failure in the error color (selectable, so it can be copied) with its time, whose tooltip
+/// is the full date.
+fn render_error(
+    row_id: &str,
+    message: &str,
+    date: Option<soprano_agents::Date>,
+    t: &SopranoTheme,
+    cx: &mut gpui::App,
+) -> AnyElement {
     div()
         .py(t.cz(2.0))
         .min_h(t.cz(28.0))
         .flex()
         .items_start()
         .child(
-            div()
-                .flex_none()
-                .pt(t.cz(4.0))
-                .pl(t.cz(6.0))
-                .pr(t.cz(10.0))
-                .child(icon(IconName::CircleAlert).size(13.0 * t.chat_zoom_factor()).color(t.failed)),
+            icon_slot(icon(IconName::CircleAlert).size(13.0 * t.chat_zoom_factor()).color(t.failed), t)
+                .pt(t.cz(4.0)),
         )
         .child(
             div()
@@ -1102,20 +1185,23 @@ fn render_error(message: &str, date: Option<soprano_agents::Date>, t: &SopranoTh
                 .text_size(t.cz(text_size::BODY))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(t.failed)
-                .child(message.to_owned()),
+                .child(selectable(format!("{row_id}-message"), message.to_owned(), t)),
         )
         .child(
             div()
+                .debug_selector(|| "error-row-time".into())
                 .flex_none()
                 .pt(t.cz(4.0))
                 .pl(t.cz(8.0))
                 .pr(t.cz(2.0))
-                .font_family(UI_FONT_FAMILY)
-                .text_size(t.cz(text_size::SMALL))
-                .text_color(t.muted)
-                .child(format::timestamp(date)),
+                .child(time_label(date, t, cx)),
         )
         .into_any_element()
+}
+
+/// Text that takes part in the window's selection (drag, ⌘C) in the inherited text style.
+fn selectable(id: String, text: impl Into<SharedString>, t: &SopranoTheme) -> RichText {
+    RichText::new(SharedString::from(id), text).selection_color(t.selection)
 }
 
 /// "Context compacted" divider: hairlines on both sides of a muted label.
@@ -1269,6 +1355,29 @@ fn time_label(date: Option<soprano_agents::Date>, t: &SopranoTheme, _cx: &mut gp
         .into_any_element()
 }
 
+/// `content` with its laid-out height (in designed pixels) kept in `height`; a change redraws
+/// the row.
+fn measure_height(content: impl IntoElement, height: Entity<Option<f32>>, zoom: f32) -> gpui::Div {
+    div().relative().child(content).child(
+        canvas(
+            move |bounds, _, cx| {
+                let laid_out = f32::from(bounds.size.height) / zoom;
+                height.update(cx, |height, cx| {
+                    if height.is_none_or(|old| (old - laid_out).abs() > 0.5) {
+                        *height = Some(laid_out);
+                        cx.notify();
+                    }
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full(),
+    )
+}
+
 /// The height plain text takes at the user bubble's 14 px prose, wrapped to `width`.
 fn text_height(text: &str, width: f32, window: &mut Window, cx: &gpui::App) -> f32 {
     let t = cx.soprano_theme();
@@ -1282,7 +1391,7 @@ fn text_height(text: &str, width: f32, window: &mut Window, cx: &gpui::App) -> f
         strikethrough: None,
     };
     let line_height = t.cz(BODY_LINE_HEIGHT);
-    match window.text_system().shape_text(
+    let shaped = match window.text_system().shape_text(
         SharedString::from(text.to_owned()),
         font_size,
         &[run],
@@ -1293,16 +1402,65 @@ fn text_height(text: &str, width: f32, window: &mut Window, cx: &gpui::App) -> f
             lines.iter().map(|line| f32::from(line.size(line_height).height)).sum::<f32>() / t.chat_zoom()
         }
         Err(_) => text.lines().count() as f32 * BODY_LINE_HEIGHT,
+    };
+    // Blank lines render as one paragraph gap per run, not as lines.
+    let (blank, gaps) = blank_lines(text);
+    shaped - blank as f32 * BODY_LINE_HEIGHT + gaps as f32 * MarkdownStyle::USER.block_margin()
+}
+
+/// How many lines of `text` are blank, and in how many runs between other lines.
+fn blank_lines(text: &str) -> (usize, usize) {
+    let (mut blank, mut gaps, mut in_run, mut seen_text) = (0, 0, false, false);
+    // Split as the text is shaped: every `\n` starts a line, a trailing one too.
+    for line in text.split('\n') {
+        if line.trim().is_empty() {
+            blank += 1;
+            in_run = true;
+        } else {
+            if in_run && seen_text {
+                gaps += 1;
+            }
+            (in_run, seen_text) = (false, true);
+        }
     }
+    (blank, gaps)
 }
 
 /// Whether a diff `width` wide wraps its lines: at least 40 columns of code fit beside the
 /// number gutter; narrower, lines stay whole and the diff scrolls sideways.
 fn wraps(diff: &InlineDiff, width: f32, window: &mut Window) -> bool {
     use soprano_editor::rich::diff::{DIFF_FONT_SIZE, digit_width, number_width};
-    let text_width = width
-        - number_width(diff.max_number, window)
-        - soprano_text::diff::CODE_INSET
-        - soprano_text::diff::CODE_TRAILING;
-    text_width >= InlineDiff::MINIMUM_WRAP_COLUMNS as f32 * digit_width(DIFF_FONT_SIZE, window)
+    // `HunkDiff` draws no number column for a diff without positions.
+    let numbers = if diff.max_number > 0 { number_width(diff.max_number, window) } else { 0.0 };
+    wraps_beside(width, numbers, digit_width(DIFF_FONT_SIZE, window))
+}
+
+/// Whether 40 columns of `digit`-wide code fit in a diff box `width` wide (its 1 px border on
+/// each side included) beside a `numbers`-wide number column.
+fn wraps_beside(width: f32, numbers: f32, digit: f32) -> bool {
+    let text_width =
+        width - 2.0 - numbers - soprano_text::diff::CODE_INSET - soprano_text::diff::CODE_TRAILING;
+    text_width >= InlineDiff::MINIMUM_WRAP_COLUMNS as f32 * digit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_lines_count_once_per_paragraph_gap() {
+        assert_eq!(blank_lines("a\n\nb\n\n\nc"), (3, 2));
+        assert_eq!(blank_lines("\n\na\nb\n\n"), (4, 0));
+    }
+
+    #[test]
+    fn an_unnumbered_diff_wraps_wherever_forty_columns_of_code_fit() {
+        // 40 columns of 7 px, 12 px inset and trailing, the box's 1 px borders.
+        let fits = 40.0 * 7.0 + 12.0 + 12.0 + 2.0;
+        assert!(wraps_beside(fits, 0.0, 7.0));
+        assert!(!wraps_beside(fits - 1.0, 0.0, 7.0));
+        // A numbered diff needs its number column too.
+        assert!(!wraps_beside(fits, 34.0, 7.0));
+        assert!(wraps_beside(fits + 34.0, 34.0, 7.0));
+    }
 }

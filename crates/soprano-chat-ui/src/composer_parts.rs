@@ -11,7 +11,7 @@ use gpui::{
 use soprano_agents::ApprovalOptions;
 use soprano_chat::{AgentChatPlanEntry, ChatInteraction, ChatPhase, PlanEntryStatus};
 use soprano_ui::button::{ButtonSize, IconButtonSize};
-use soprano_ui::fonts::{MONO_FONT_FAMILY, UI_FONT_FAMILY};
+use soprano_ui::fonts::UI_FONT_FAMILY;
 use soprano_ui::{
     ActiveSopranoTheme, Button, Icon, IconButton, IconName, Keycaps, SopranoTheme, agent_icon_stem,
     file_type_icon, icon,
@@ -133,6 +133,7 @@ impl ComposerView {
                                 if expanded { IconName::ChevronUp } else { IconName::ChevronDown },
                             )
                             .size(IconButtonSize::Pane)
+                            .scale(t.chat_zoom_factor())
                             .tooltip(if expanded { "Show the current step" } else { "Show every step" })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.plan_expanded = !this.plan_expanded;
@@ -205,6 +206,7 @@ impl ComposerView {
                                     buttons.child(
                                         Button::new("composer-decline", "Decline")
                                             .size(ButtonSize::Xs)
+                                            .scale(t.chat_zoom_factor())
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.choose_permission(&id, window, cx)
                                             })),
@@ -215,6 +217,7 @@ impl ComposerView {
                                         Button::new("composer-approve", "Approve")
                                             .primary()
                                             .size(ButtonSize::Xs)
+                                            .scale(t.chat_zoom_factor())
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.choose_permission(&id, window, cx)
                                             })),
@@ -224,6 +227,7 @@ impl ComposerView {
                                     buttons.child(
                                         IconButton::new("composer-approval-more", IconName::Ellipsis)
                                             .size(IconButtonSize::Pane)
+                                            .scale(t.chat_zoom_factor())
                                             .tooltip("More approval options")
                                             .on_click(cx.listener(
                                                 move |this, event: &gpui::ClickEvent, window, cx| {
@@ -241,7 +245,7 @@ impl ComposerView {
                 )
                 .child(
                     div()
-                        .font_family(MONO_FONT_FAMILY)
+                        .font_family(crate::widgets::CODE_FONT_FAMILY)
                         .text_size(t.cz(text_size::SMALL))
                         .text_color(t.foreground)
                         .line_clamp(4)
@@ -291,40 +295,53 @@ impl ComposerView {
                         .flex()
                         .items_center()
                         .gap(t.cz(6.0))
+                        // A form field's description can be a whole sentence: the chip gives way
+                        // (its full text in the tooltip) before the count and ✕ do.
                         .when(!question.header.is_empty(), |top| {
                             top.child(
                                 div()
+                                    .id("composer-question-header")
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .h(t.cz(20.0))
                                     .px(t.cz(6.0))
                                     .rounded(t.cz(4.0))
                                     .bg(t.foreground.opacity(0.06))
                                     .flex()
                                     .items_center()
-                                    .child(text(
-                                        question.header.clone(),
-                                        text_size::SMALL,
-                                        FontWeight::MEDIUM,
-                                        t.muted,
-                                        &t,
-                                    )),
+                                    .font_family(UI_FONT_FAMILY)
+                                    .text_size(t.cz(text_size::SMALL))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.muted)
+                                    .tooltip(soprano_ui::tooltip(question.header.clone()))
+                                    .child(div().min_w_0().truncate().child(question.header.clone())),
                             )
                         })
-                        .child(div().flex_1())
-                        .when(total > 1, |top| {
-                            top.child(text(
-                                format!("{}/{total}", draft.index + 1),
-                                text_size::SMALL,
-                                FontWeight::NORMAL,
-                                t.muted,
-                                &t,
-                            ))
-                        })
                         .child(
-                            IconButton::new("composer-question-dismiss", timeline_icon::CLOSE)
-                                .size(IconButtonSize::Pane)
-                                .tooltip("Dismiss question without answering")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.decline_question(window, cx)),
+                            div()
+                                .debug_selector(|| "composer-question-end".into())
+                                .ml_auto()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(t.cz(6.0))
+                                .when(total > 1, |end| {
+                                    end.child(text(
+                                        format!("{}/{total}", draft.index + 1),
+                                        text_size::SMALL,
+                                        FontWeight::NORMAL,
+                                        t.muted,
+                                        &t,
+                                    ))
+                                })
+                                .child(
+                                    IconButton::new("composer-question-dismiss", timeline_icon::CLOSE)
+                                        .size(IconButtonSize::Pane)
+                                        .scale(t.chat_zoom_factor())
+                                        .tooltip("Dismiss question without answering")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.decline_question(window, cx)
+                                        })),
                                 ),
                         ),
                 )
@@ -414,14 +431,21 @@ impl ComposerView {
                                             )
                                         }),
                                 )
+                                // One cap width for every digit, so the column lines up.
                                 .when(index < 9, |row| {
                                     row.child(
                                         div()
+                                            .debug_selector(move || format!("composer-question-key-{index}"))
                                             .flex_none()
                                             .w(t.cz(20.0))
                                             .flex()
                                             .justify_end()
-                                            .child(Keycaps::new([(index + 1).to_string()]).small()),
+                                            .child(
+                                                Keycaps::new([(index + 1).to_string()])
+                                                    .small()
+                                                    .cap_width(16.0)
+                                                    .scale(t.chat_zoom_factor()),
+                                            ),
                                     )
                                 })
                         })),
@@ -500,6 +524,7 @@ impl ComposerView {
         let can_attach = self.can_attach();
         let open = self.popover.as_ref().map(|p| p.kind);
         let options = self.session.borrow().config_options().to_vec();
+        let profile_id = self.session.borrow().launch.profile_id.clone();
         let anchors = self.anchors.clone();
 
         let attach_button = div()
@@ -521,7 +546,9 @@ impl ComposerView {
             .when(!can_attach, |button| button.opacity(0.45))
             .child(icon(IconName::Plus).size(15.0 * zoom).color(t.muted));
 
-        let permissions_chip = option_of(&options, MODE_CATEGORY).filter(|_| compaction < 2).map(|mode| {
+        // The shield is a glyph already and the mode has no other way in: it stays until the
+        // narrowest composer.
+        let permissions_chip = option_of(&options, MODE_CATEGORY).filter(|_| compaction < 3).map(|mode| {
             let detail = current_value_entry(mode)
                 .and_then(|v| v.detail.clone())
                 .map(|d| format!(". {d}"))
@@ -566,10 +593,16 @@ impl ComposerView {
                 .then(|| value.map(|v| v.name.clone()).unwrap_or_else(|| model.current_value.clone()));
             let tip = format!("Model: {}", value.map_or(model.current_value.as_str(), |v| v.name.as_str()));
             let anchors = anchors.clone();
-            chip("composer-model", title, None, false, open == Some(PopoverKind::Model), running, &t)
-                .when(!has_thinking, |c| {
+            // Without its title the model shows as the agent's mark and a chevron, so the chip
+            // stays findable rather than an empty box.
+            let glyph_only = title.is_none();
+            let leading = glyph_only.then(|| agent_glyph(&profile_id, 14.0, t.muted, &t));
+            chip("composer-model", title, leading, false, open == Some(PopoverKind::Model), running, &t)
+                .when(!has_thinking || glyph_only, |c| {
                     c.child(icon(IconName::ChevronDown).size(11.0 * zoom).color(t.muted))
                 })
+                // Only a title can give way; the mark and chevron keep their size.
+                .when(glyph_only, |c| c.flex_none())
                 .tooltip(soprano_ui::tooltip(tip))
                 .on_click(
                     cx.listener(|this, _, window, cx| this.toggle_popover(PopoverKind::Model, window, cx)),
@@ -589,6 +622,7 @@ impl ComposerView {
                 .then(|| icon(IconName::Brain).size(14.0 * zoom).color(t.muted).into_any_element());
             let title = (compaction < 1).then_some(title);
             chip("composer-traits", title, glyph, true, open == Some(PopoverKind::Traits), running, &t)
+                .flex_none()
                 .pl(t.cz(4.0))
                 .child(icon(IconName::ChevronDown).size(11.0 * zoom).color(t.muted))
                 .tooltip(soprano_ui::tooltip(tip))
@@ -621,12 +655,22 @@ impl ComposerView {
                             .text_color(t.failed)
                             .child(error)
                     }))
+                    // The chips give way (the model's title truncates) before the round button,
+                    // the answer pill or the context ring would be pushed out of the card.
                     .child(
-                        div().flex().items_center().gap(t.cz(0.0)).children(model_chip).children(traits_chip),
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .gap(t.cz(0.0))
+                            .children(model_chip)
+                            .children(traits_chip),
                     )
                     .child(
                         div()
                             .ml(t.cz(4.0))
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap(t.cz(8.0))
@@ -647,6 +691,7 @@ impl ComposerView {
                 actions.push(
                     Button::new("composer-previous", "Previous")
                         .size(ButtonSize::Sm)
+                        .scale(t.chat_zoom_factor())
                         .on_click(cx.listener(|this, _, window, cx| this.previous_question(window, cx)))
                         .into_any_element(),
                 );
@@ -783,6 +828,7 @@ impl ComposerView {
         Some(
             div()
                 .id("composer-slash-menu")
+                .debug_selector(|| "composer-slash-menu".into())
                 .absolute()
                 .left_0()
                 .right_0()
@@ -800,14 +846,17 @@ impl ComposerView {
                 .occlude()
                 .map(|list| {
                     if commands.is_empty() {
+                        // Wraps: the message is longer than a narrow composer.
                         return list.child(
-                            div().min_h(t.cz(28.0)).px(t.cz(8.0)).flex().items_center().child(text(
-                                empty,
-                                text_size::ROW,
-                                FontWeight::NORMAL,
-                                t.muted,
-                                &t,
-                            )),
+                            div().min_h(t.cz(28.0)).px(t.cz(8.0)).py(t.cz(4.0)).flex().items_center().child(
+                                div()
+                                    .debug_selector(|| "composer-slash-empty".into())
+                                    .min_w_0()
+                                    .font_family(UI_FONT_FAMILY)
+                                    .text_size(t.cz(text_size::ROW))
+                                    .text_color(t.muted)
+                                    .child(empty),
+                            ),
                         );
                     }
                     list.children(commands.into_iter().enumerate().map(|(index, command)| {
@@ -837,24 +886,27 @@ impl ComposerView {
                             })
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .flex()
                                     .items_baseline()
                                     .gap(t.cz(6.0))
-                                    .child(text(
-                                        format!("/{}", command.name),
-                                        text_size::BODY,
-                                        FontWeight::MEDIUM,
-                                        t.foreground,
-                                        &t,
-                                    ))
-                                    .when_some(command.hint.clone(), |title, hint| {
-                                        title.child(text(
-                                            hint,
-                                            text_size::ROW,
-                                            FontWeight::NORMAL,
-                                            t.muted,
+                                    .child(
+                                        text(
+                                            format!("/{}", command.name),
+                                            text_size::BODY,
+                                            FontWeight::MEDIUM,
+                                            t.foreground,
                                             &t,
-                                        ))
+                                        )
+                                        .flex_none(),
+                                    )
+                                    .when_some(command.hint.clone(), |title, hint| {
+                                        title.child(
+                                            text(hint, text_size::ROW, FontWeight::NORMAL, t.muted, &t)
+                                                .min_w_0()
+                                                .truncate(),
+                                        )
                                     }),
                             )
                             .when_some(command.description.clone(), |row, description| {
@@ -882,11 +934,7 @@ impl ComposerView {
         let t = cx.soprano_theme().clone();
         let zoom = t.chat_zoom_factor();
         let matches = self.shown_mentions();
-        let empty = if menu.token.query.is_empty() {
-            "No files found in this folder.".to_owned()
-        } else {
-            format!("No files match “@{}”", menu.token.query)
-        };
+        let empty = mention_empty_text(&menu.token.query, self.indexing_files());
         Some(
             div()
                 .id("composer-mention-menu")
@@ -964,6 +1012,18 @@ impl ComposerView {
                 })
                 .into_any_element(),
         )
+    }
+}
+
+/// The muted single row of the `@` menu when no file is listed: while the folder's files are
+/// still being listed, that rather than "no files".
+pub(crate) fn mention_empty_text(query: &str, indexing: bool) -> String {
+    if indexing {
+        "Indexing files…".to_owned()
+    } else if query.is_empty() {
+        "No files found in this folder.".to_owned()
+    } else {
+        format!("No files match “@{query}”")
     }
 }
 
@@ -1060,6 +1120,7 @@ fn chip(
     div()
         .id(id)
         .relative()
+        .min_w_0()
         .h(t.cz(28.0))
         .pl(t.cz(7.0))
         .pr(t.cz(8.0))
@@ -1074,7 +1135,28 @@ fn chip(
         .font_weight(FontWeight::MEDIUM)
         .text_color(text_color)
         .children(leading)
-        .when_some(title, |chip, title| chip.child(div().whitespace_nowrap().truncate().child(title)))
+        .when_some(title, |chip, title| {
+            chip.child(div().min_w_0().whitespace_nowrap().truncate().child(title))
+        })
+}
+
+/// The round button's fill, hover fill and glyph color.
+pub(crate) fn primary_colors(
+    action: ComposerPrimaryAction,
+    stopping: bool,
+    t: &SopranoTheme,
+) -> (Hsla, Hsla, Hsla) {
+    match action {
+        ComposerPrimaryAction::SendDisabled => {
+            (t.foreground.opacity(0.12), t.foreground.opacity(0.12), t.muted)
+        }
+        ComposerPrimaryAction::Stop => (
+            t.failed.opacity(if stopping { 0.45 } else { 0.9 }),
+            t.failed.opacity(if stopping { 0.45 } else { 1.0 }),
+            t.solid_foreground,
+        ),
+        _ => (t.accent, t.accent.blend(t.background.opacity(0.1)), t.accent_foreground),
+    }
 }
 
 /// The round primary button: send (arrow up), steer, queue, stop (dimmed while stopping), or
@@ -1089,17 +1171,7 @@ fn primary_button(
 ) -> AnyElement {
     let enabled = action != ComposerPrimaryAction::SendDisabled && !stopping;
     let tip = if stopping { "Stopping…".to_owned() } else { action.tooltip(agent_name, can_steer) };
-    let (fill, hover_fill, foreground) = match action {
-        ComposerPrimaryAction::SendDisabled => {
-            (t.foreground.opacity(0.12), t.foreground.opacity(0.12), t.muted)
-        }
-        ComposerPrimaryAction::Stop => (
-            t.failed.opacity(if stopping { 0.45 } else { 0.9 }),
-            t.failed.opacity(if stopping { 0.45 } else { 1.0 }),
-            gpui::white(),
-        ),
-        _ => (t.accent, t.accent.blend(t.background.opacity(0.1)), t.accent_foreground),
-    };
+    let (fill, hover_fill, foreground) = primary_colors(action, stopping, t);
     let icon_size = 14.0 * t.chat_zoom_factor();
     let glyph: AnyElement = match action {
         ComposerPrimaryAction::Send | ComposerPrimaryAction::SendDisabled => {
@@ -1120,6 +1192,8 @@ fn primary_button(
     };
     div()
         .id("composer-primary")
+        .debug_selector(|| "composer-primary".into())
+        .flex_none()
         .size(t.cz(32.0))
         .rounded(t.cz(16.0))
         .bg(fill)

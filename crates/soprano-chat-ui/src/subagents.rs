@@ -11,7 +11,7 @@
 //! ```
 
 use std::collections::HashSet;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
     ClickEvent, Context, EventEmitter, FontWeight, IntoElement, ParentElement, Render, Styled, Task, Window,
@@ -33,6 +33,10 @@ const VISIBLE_ROWS: f32 = 5.5;
 /// Delay before a single click on a row body toggles its inline steps, so the row does not shift
 /// upward (the card grows up from the composer) before the second click of a double-click lands.
 const SINGLE_CLICK_DELAY: Duration = Duration::from_millis(220);
+/// How long after a delayed single-click toggle a double-click on the same row still counts as
+/// that click's second half: macOS's default double-click interval, which outlasts the delay
+/// (GPUI doesn't expose the user's setting).
+const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// What the Subagents section tells the chat that hosts it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +53,9 @@ pub struct SubagentsPanel {
     expanded: HashSet<String>,
     /// A pending single-click row toggle waiting out the double-click window.
     pending_toggle: Option<(String, Task<()>)>,
+    /// The last delayed single-click toggle that fired, and when, so a slow double-click's
+    /// second click can undo it.
+    last_toggle: Option<(String, Instant)>,
     /// Redraws once a second while a Working pill counts.
     clock: Option<Task<()>>,
 }
@@ -62,6 +69,7 @@ impl SubagentsPanel {
             folded: None,
             expanded: HashSet::new(),
             pending_toggle: None,
+            last_toggle: None,
             clock: None,
         }
     }
@@ -125,6 +133,7 @@ impl SubagentsPanel {
     }
 
     fn toggle_row(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.last_toggle = None;
         if self.pending_toggle.as_ref().is_some_and(|(pending, _)| pending == id) {
             self.pending_toggle = None;
         }
@@ -135,6 +144,8 @@ impl SubagentsPanel {
     }
 
     fn schedule_toggle_row(&mut self, id: &str, cx: &mut Context<Self>) {
+        // A new click starts over: the toggle before it was meant on its own.
+        self.last_toggle = None;
         if let Some((prev_id, _)) = self.pending_toggle.take()
             && prev_id != id
         {
@@ -147,6 +158,8 @@ impl SubagentsPanel {
                 if panel.pending_toggle.as_ref().is_some_and(|(pending, _)| pending == &target) {
                     panel.pending_toggle = None;
                     panel.toggle_row(&target, cx);
+                    let now = cx.background_executor().now();
+                    panel.last_toggle = Some((target.clone(), now));
                 }
             });
         });
@@ -156,6 +169,15 @@ impl SubagentsPanel {
     fn open_row(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.pending_toggle.as_ref().is_some_and(|(pending, _)| pending == id) {
             self.pending_toggle = None;
+        }
+        // A double-click slower than the toggle delay: its first click already toggled the
+        // steps, which the double-click didn't mean.
+        let now = cx.background_executor().now();
+        if let Some((toggled, at)) = self.last_toggle.take()
+            && toggled == id
+            && now.saturating_duration_since(at) < DOUBLE_CLICK_INTERVAL
+        {
+            self.toggle_row(id, cx);
         }
         cx.emit(SubagentsPanelEvent::Open(id.to_owned()));
     }
@@ -190,7 +212,9 @@ impl SubagentsPanel {
         let chevron_id = id.clone();
         let steps_open_id = id.clone();
         let selector = format!("subagent-row-{id}");
+        let toggle_selector = format!("subagent-toggle-{id}");
         let steps_selector = format!("subagent-steps-{id}");
+        let pill_selector = format!("subagent-pill-{id}");
         let has_more = !subagent.steps.is_empty() || subagent.task.is_some() || !subagent.steps_recorded;
         let started_at = subagent.started_at.map(SystemTime::from);
         let hover = t.hover;
@@ -216,10 +240,15 @@ impl SubagentsPanel {
                     this.schedule_toggle_row(&id, cx);
                 }
             }))
-            .child(StatusPill::new(Some(StatusPillSpec::for_subagent(subagent.state, started_at))))
+            .child(div().debug_selector(move || pill_selector.clone()).flex_none().child(
+                StatusPill::new(Some(StatusPillSpec::for_subagent(subagent.state, started_at))).scale(zoom),
+            ))
+            // Name and type give way before the chevron does (a Claude subagent is named by its
+            // task, often longer than the cap); the pill and chevron keep their size.
             .child(
                 div()
-                    .flex_none()
+                    .flex_shrink_1()
+                    .min_w_0()
                     .max_w(t.cz(180.0))
                     .truncate()
                     .font_family(UI_FONT_FAMILY)
@@ -231,7 +260,8 @@ impl SubagentsPanel {
             .when_some(subagent.agent_type.clone(), |row, agent_type| {
                 row.child(
                     div()
-                        .flex_none()
+                        .flex_shrink_1()
+                        .min_w_0()
                         .max_w(t.cz(120.0))
                         .truncate()
                         .font_family(UI_FONT_FAMILY)
@@ -252,6 +282,7 @@ impl SubagentsPanel {
                 row.child(
                     div()
                         .id(gpui::ElementId::Name(format!("chat-subagent-toggle-{chevron_id}").into()))
+                        .debug_selector(move || toggle_selector.clone())
                         .flex_none()
                         .flex()
                         .items_center()
@@ -259,6 +290,10 @@ impl SubagentsPanel {
                         .w(t.cz(18.0))
                         .h(t.cz(18.0))
                         .rounded(t.cz(4.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        // Its own tooltip over the row's: a click here toggles at once.
+                        .tooltip(soprano_ui::tooltip(if expanded { "Hide steps" } else { "Show steps" }))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.toggle_row(&chevron_id, cx);
@@ -333,6 +368,7 @@ impl Render for SubagentsPanel {
         let header = SectionHeader::new("chat-subagents-header", "Subagents")
             .count(total)
             .collapsed(folded)
+            .scale(zoom)
             .on_toggle(cx.listener(|this, _, _, cx| this.toggle_fold(cx)))
             .h(t.cz(31.0))
             .pl(t.cz(12.0))

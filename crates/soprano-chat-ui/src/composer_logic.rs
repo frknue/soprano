@@ -9,6 +9,7 @@ use std::ops::Range;
 
 use soprano_agents::{ChatThread, UserInputQuestion, UserInputRequest};
 use soprano_chat::{AgentChatCommand, AgentChatConfigOption, ConfigOptionValue};
+use soprano_ui::keycaps::KeyPlatform;
 
 /// What the composer's round primary button does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -488,27 +489,47 @@ impl AnswerDraft {
     }
 }
 
-/// What the editor's placeholder says.
+/// What the editor's placeholder says in a composer `width` px wide (unzoomed). The editor
+/// draws its placeholder on one line without wrapping, so a composer too narrow for the full
+/// sentence gets the short one rather than a sentence cut mid-word.
 pub fn placeholder(
     question: Option<&UserInputQuestion>,
     is_stopped: bool,
     has_permission: bool,
     agent_name: &str,
+    width: f32,
+    platform: KeyPlatform,
 ) -> String {
-    if let Some(question) = question {
-        return if question.allows_other {
-            "Type your own answer, or leave this blank to use the selected option".into()
+    let (full, short) = if let Some(question) = question {
+        if question.allows_other {
+            (
+                "Type your own answer, or leave this blank to use the selected option".to_owned(),
+                "Type your own answer (optional)".to_owned(),
+            )
         } else {
-            "Choose an option above".into()
-        };
-    }
-    if is_stopped {
-        return format!("{agent_name} stopped. Press Return to restart it.");
-    }
-    if has_permission {
-        return "Send a message to decline and redirect the agent".into();
-    }
-    "Ask anything, @ to mention files, / for commands".into()
+            ("Choose an option above".to_owned(), "Choose an option above".to_owned())
+        }
+    } else if is_stopped {
+        let key = crate::keys::return_word_for(platform);
+        (
+            format!("{agent_name} stopped. Press {key} to restart it."),
+            format!("{agent_name} stopped. {key} restarts it."),
+        )
+    } else if has_permission {
+        (
+            "Send a message to decline and redirect the agent".to_owned(),
+            "Message to decline and redirect".to_owned(),
+        )
+    } else {
+        ("Ask anything, @ to mention files, / for commands".to_owned(), "Ask, @ files, / commands".to_owned())
+    };
+    if placeholder_fits(&full, width) { full } else { short }
+}
+
+/// Whether `text` fits the editor of a composer `width` px wide: about 7.5 px a character at
+/// 14 px, inside the editor's 16 px insets and a little slack.
+fn placeholder_fits(text: &str, width: f32) -> bool {
+    text.chars().count() as f32 * 7.5 <= width - 40.0
 }
 
 #[cfg(test)]
@@ -692,19 +713,43 @@ mod tests {
     #[test]
     fn the_placeholder_says_what_return_does() {
         let q = question("q0", false, true);
+        let wide = |q: Option<&UserInputQuestion>, stopped, permission| {
+            placeholder(q, stopped, permission, "omp", 720.0, KeyPlatform::Mac)
+        };
         assert_eq!(
-            placeholder(Some(&q), false, false, "omp"),
+            wide(Some(&q), false, false),
             "Type your own answer, or leave this blank to use the selected option"
         );
+        assert_eq!(wide(Some(&question("q", false, false)), false, false), "Choose an option above");
+        assert_eq!(wide(None, true, false), "omp stopped. Press Return to restart it.");
+        assert_eq!(wide(None, false, true), "Send a message to decline and redirect the agent");
+        assert_eq!(wide(None, false, false), "Ask anything, @ to mention files, / for commands");
         assert_eq!(
-            placeholder(Some(&question("q", false, false)), false, false, "omp"),
-            "Choose an option above"
+            placeholder(None, true, false, "omp", 720.0, KeyPlatform::Other),
+            "omp stopped. Press Enter to restart it."
         );
-        assert_eq!(placeholder(None, true, false, "omp"), "omp stopped. Press Return to restart it.");
-        assert_eq!(placeholder(None, false, true, "omp"), "Send a message to decline and redirect the agent");
+    }
+
+    #[test]
+    fn a_narrow_composer_shows_a_question_placeholder_that_fits() {
+        let q = question("q0", false, true);
+        let narrow = |q: Option<&UserInputQuestion>, stopped, permission| {
+            placeholder(q, stopped, permission, "omp", 396.0, KeyPlatform::Mac)
+        };
+        assert_eq!(narrow(Some(&q), false, false), "Type your own answer (optional)");
+        assert_eq!(narrow(None, false, true), "Message to decline and redirect");
+        // Wide enough for the whole sentence below the question's cut-off.
         assert_eq!(
-            placeholder(None, false, false, "omp"),
+            placeholder(None, false, false, "omp", 460.0, KeyPlatform::Mac),
             "Ask anything, @ to mention files, / for commands"
+        );
+        assert_eq!(
+            placeholder(None, false, false, "omp", 320.0, KeyPlatform::Mac),
+            "Ask, @ files, / commands"
+        );
+        assert_eq!(
+            placeholder(None, true, false, "a-very-long-agent-name", 300.0, KeyPlatform::Other),
+            "a-very-long-agent-name stopped. Enter restarts it."
         );
     }
 }

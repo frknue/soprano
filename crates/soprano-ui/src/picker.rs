@@ -273,6 +273,15 @@ impl PickerState {
         self.results.get(self.selected).map(|&r| self.item(r))
     }
 
+    /// Selects the result whose id is `id`; false (the selection unchanged) when none is.
+    pub fn select_id(&mut self, id: &str) -> bool {
+        let Some(position) = self.results.iter().position(|&r| self.item(r).id.as_ref() == id) else {
+            return false;
+        };
+        self.selected = position;
+        true
+    }
+
     /// The list rows: with an empty query, a head before each run of one group; while
     /// typing, the ranked results alone.
     pub fn rows(&self) -> Vec<PickerRow> {
@@ -429,6 +438,22 @@ impl Picker {
         &self.state
     }
 
+    /// Selects the row whose item id is `id` and scrolls it into view (a model picker opens on
+    /// the current model, so Return keeps it). Nothing changes when no row has that id.
+    pub fn select_id(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.state.select_id(id) {
+            self.scroll_to_selection();
+            cx.notify();
+        }
+    }
+
+    fn scroll_to_selection(&mut self) {
+        let selected = self.state.selected_index();
+        if let Some(row) = self.state.rows().iter().position(|row| *row == PickerRow::Item(selected)) {
+            self.scroll.scroll_to_item(row);
+        }
+    }
+
     fn apply_query(&mut self, query: &str) {
         let extra = self.query_items.as_ref().map(|provider| provider(query)).unwrap_or_default();
         self.state.set_query_with_extra(query, extra);
@@ -447,10 +472,7 @@ impl Picker {
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         self.state.move_selection(delta);
-        let selected = self.state.selected_index();
-        if let Some(row) = self.state.rows().iter().position(|row| *row == PickerRow::Item(selected)) {
-            self.scroll.scroll_to_item(row);
-        }
+        self.scroll_to_selection();
         cx.notify();
     }
 
@@ -774,6 +796,16 @@ mod tests {
     #[test]
     fn a_command_without_a_shortcut_has_no_keycaps() {
         assert!(item("plain", "Plain", None).keycaps.is_empty());
+    }
+
+    #[test]
+    fn selecting_by_id_moves_to_that_result_and_an_unknown_id_keeps_the_selection() {
+        let items = vec![item("model:a", "A", None), item("model:b", "B", None), item("model:c", "C", None)];
+        let mut state = PickerState::new(items);
+        assert!(state.select_id("model:c"));
+        assert_eq!(state.selected_item().map(|item| item.id.to_string()), Some("model:c".to_owned()));
+        assert!(!state.select_id("model:z"));
+        assert_eq!(state.selected_index(), 2);
     }
 
     #[test]

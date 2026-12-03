@@ -15,7 +15,7 @@ use crate::fonts::size;
 pub type ToggleHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 /// Called with a chosen segment.
 pub type IndexHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
-use crate::theme::ActiveSopranoTheme;
+use crate::theme::{ActiveSopranoTheme, REM, SopranoTheme};
 
 /// An on/off switch, 28×16. On tracks are ink (`solid`) with a `solid_foreground` knob; off
 /// tracks are `input` with a `muted` knob. No motion: the knob jumps.
@@ -191,6 +191,7 @@ pub struct TextInput {
     always_accent: bool,
     invalid: bool,
     text_size: Option<gpui::Pixels>,
+    scale: f32,
     prefix: Option<gpui::AnyElement>,
     suffix: Option<gpui::AnyElement>,
 }
@@ -208,6 +209,7 @@ impl TextInput {
             always_accent: false,
             invalid: false,
             text_size: None,
+            scale: 1.0,
             prefix: None,
             suffix: None,
         }
@@ -229,6 +231,13 @@ impl TextInput {
     /// Overrides the input's text size (e.g. for chat-zoomed popovers).
     pub fn text_size(mut self, size: gpui::Pixels) -> Self {
         self.text_size = Some(size);
+        self
+    }
+
+    /// Multiplies the box's designed lengths (and its default text size) on top of the window
+    /// zoom (a chat view passes its chat zoom factor). Default 1.0.
+    pub fn scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
         self
     }
 
@@ -273,27 +282,36 @@ impl RenderOnce for TextInput {
         } else {
             theme.input
         };
-        let text_size = self.text_size.unwrap_or_else(|| theme.z(size::ROW));
+        let scale = self.scale;
+        let z = |designed: f32| theme.z(designed * scale);
+        let text_size = self.text_size.unwrap_or_else(|| z(size::ROW));
         div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(theme.z(8.))
-            .h(theme.z(height))
-            .px(theme.z(10.))
-            .rounded(theme.z(radius))
+            .gap(z(8.))
+            .h(z(height))
+            .px(z(10.))
+            .rounded(z(radius))
             .border_1()
             .border_color(border)
             .bg(theme.background)
             .text_size(text_size)
             .text_color(theme.foreground)
             .children(self.prefix)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.state).appearance(false).text_size(text_size)),
-            )
+            .child(div().flex_1().min_w_0().child(
+                scaled_input(Input::new(&self.state).appearance(false), scale, theme).text_size(text_size),
+            ))
             .children(self.suffix)
     }
+}
+
+/// gpui-component's default (medium) single-line input, 2 rem tall with 8 px vertical padding
+/// and 0.875 rem text, multiplied by `scale` on top of the window zoom. At 1.0 it is left as
+/// it is; a chat view passes its chat zoom factor so the field fits its scaled box.
+pub fn scaled_input(input: Input, scale: f32, theme: &SopranoTheme) -> Input {
+    if scale == 1.0 {
+        return input;
+    }
+    input.h(theme.z(2.0 * REM * scale)).py(gpui::px(8.0 * scale)).text_size(theme.z(0.875 * REM * scale))
 }

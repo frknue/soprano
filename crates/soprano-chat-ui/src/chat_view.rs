@@ -21,8 +21,8 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     App, Bounds, ClickEvent, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Render, Styled, Subscription,
-    Task, Window, canvas, div, prelude::*,
+    FontWeight, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton, ParentElement, Pixels, Render,
+    Styled, Subscription, Task, Window, canvas, div, prelude::*, px,
 };
 use gpui_component::input::{self as component_input, Input, InputEvent, InputState};
 use soprano_agents::{AgentTimeline, ChatThread, SubagentSnapshot};
@@ -365,9 +365,11 @@ impl ChatView {
         self.render_now(window, cx);
     }
 
-    /// Sends a prompt from outside the chat (the dashboard's reply): queued while a turn runs.
+    /// Sends a prompt from outside the chat (the dashboard's or a phone's reply) as the
+    /// composer's Return would: it declines a pending approval and steers the turn, else it is
+    /// queued while a turn runs.
     pub fn submit_prompt(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let sent = self.session.borrow_mut().send(text);
+        let sent = self.session.borrow_mut().reply(text);
         if sent {
             self.timeline.update(cx, |timeline, cx| timeline.jump_to_latest(cx));
         }
@@ -420,6 +422,14 @@ impl ChatView {
         self.focus_handle.contains_focused(window, cx)
     }
 
+    /// Whether a menu or card floating over the composer has the keys (the model picker and
+    /// the other settings popovers, the `/` and `@` menus, the branch switcher). The host then
+    /// passes every key through instead of running its own chords, so ⌘1–⌘9 pick a model
+    /// rather than launch an agent.
+    pub fn captures_keys(&self, cx: &App) -> bool {
+        self.composer.read(cx).captures_keys()
+    }
+
     /// Gives the composer the keyboard.
     pub fn focus_composer(&self, window: &mut Window, cx: &mut App) {
         let editor = self.composer.read(cx).editor.clone();
@@ -462,7 +472,11 @@ impl ChatView {
         if !query.is_empty() {
             self.active_timeline().update(cx, |timeline, cx| timeline.set_find_query(&query, cx));
         }
-        self.find_input.update(cx, |input, cx| input.focus(window, cx));
+        // The previous query comes back selected, so typing starts a new search.
+        self.find_input.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
         cx.notify();
     }
 
@@ -485,6 +499,47 @@ impl ChatView {
 
     pub fn is_find_open(&self) -> bool {
         self.find_open
+    }
+
+    #[cfg(test)]
+    pub(crate) fn find_input(&self) -> &Entity<InputState> {
+        &self.find_input
+    }
+
+    /// Whether the chat's own root (not the composer, find bar or conversation) has the keyboard.
+    #[cfg(test)]
+    pub(crate) fn root_is_focused(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn focus_root(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus_handle, cx);
+    }
+
+    /// Escape from anywhere in the chat while the find bar shows: it closes the bar before the
+    /// composer would stop the turn with it, unless one of the composer's own menus is open
+    /// (Escape closes the topmost thing first).
+    fn escape_closes_find(
+        &mut self,
+        _: &component_input::Escape,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.find_open {
+            return;
+        }
+        let composer = self.composer.read(cx);
+        let menu_open = composer.slash.is_some()
+            || composer.mention.is_some()
+            || composer.popover.is_some()
+            || composer.branch_switcher.is_some()
+            || composer.more_menu.is_some();
+        if menu_open {
+            return;
+        }
+        cx.stop_propagation();
+        self.close_find(window, cx);
     }
 
     pub fn find_next(&mut self, cx: &mut Context<Self>) {
@@ -532,24 +587,24 @@ impl ChatView {
     /// and forwards plain keys typed in the timeline to the composer.
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
-        let cmd = if cfg!(target_os = "macos") {
-            keystroke.modifiers.platform && !keystroke.modifiers.control && !keystroke.modifiers.alt
-        } else {
-            keystroke.modifiers.control && keystroke.modifiers.shift && !keystroke.modifiers.alt
-        };
-        if cmd && !keystroke.modifiers.shift && keystroke.key == "f" {
+        // ⌘ is Ctrl+Shift and ⇧⌘ Ctrl+Shift+Alt off the Mac, so Shift alone can't tell ⌘G
+        // from ⇧⌘G there.
+        if keys::is_command(&keystroke.modifiers) && keystroke.key == "f" {
             self.open_find(window, cx);
             cx.stop_propagation();
             return;
         }
-        if self.find_open && cmd && keystroke.key == "g" {
-            if keystroke.modifiers.shift {
-                self.find_prev(cx);
-            } else {
+        if self.find_open && keystroke.key == "g" {
+            if keys::is_command(&keystroke.modifiers) {
                 self.find_next(cx);
+                cx.stop_propagation();
+                return;
             }
-            cx.stop_propagation();
-            return;
+            if keys::is_command_shift(&keystroke.modifiers) {
+                self.find_prev(cx);
+                cx.stop_propagation();
+                return;
+            }
         }
         if self.find_open && keystroke.key == "escape" && !keystroke.modifiers.modified() {
             self.close_find(window, cx);
@@ -563,7 +618,11 @@ impl ChatView {
             }
             return;
         }
-        if !self.timeline.focus_handle(cx).contains_focused(window, cx) {
+        // The conversation, or the chat itself after a click on its blank gutter, keeps the
+        // keyboard for the composer: typing goes there and Escape stops the turn.
+        let in_conversation = self.timeline.focus_handle(cx).contains_focused(window, cx)
+            || self.focus_handle.is_focused(window);
+        if !in_conversation {
             return;
         }
         if keystroke.key == "escape" && *self.session.borrow().phase() == ChatPhase::Working {
@@ -581,11 +640,7 @@ impl ChatView {
             return;
         }
         cx.stop_propagation();
-        let editor = self.composer.read(cx).editor.clone();
-        editor.update(cx, |editor, cx| {
-            editor.focus(window, cx);
-            editor.insert(typed, window, cx);
-        });
+        self.composer.update(cx, |composer, cx| composer.type_forwarded(&typed, window, cx));
     }
 
     fn render_find_bar(&self, t: &SopranoTheme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -599,19 +654,27 @@ impl ChatView {
             format!("{current} / {total}")
         };
         let fill = if t.is_dark() { t.popover } else { t.background };
+        let zoom = t.chat_zoom_factor();
+        // At most 310 wide, and never wider than the pane less its margins, so a narrow pane
+        // shrinks the input instead of clipping the bar's left side. Before the first paint
+        // the pane's width is unknown (0): take the full width then.
+        let full = f32::from(t.cz(310.0));
+        let pane = f32::from(self.bounds.get().size.width);
+        let width = if pane > 0.0 { full.min((pane - 2.0 * f32::from(t.cz(12.0))).max(0.0)) } else { full };
         div()
             .id("agent-chat-find-bar")
+            .debug_selector(|| "agent-chat-find-bar".into())
             .absolute()
-            .top(t.z(10.0))
-            .right(t.z(12.0))
-            .w(t.z(310.0))
-            .h(t.z(34.0))
-            .px(t.z(8.0))
+            .top(t.cz(10.0))
+            .right(t.cz(12.0))
+            .w(px(width))
+            .h(t.cz(34.0))
+            .px(t.cz(8.0))
             .flex()
             .flex_row()
             .items_center()
-            .gap(t.z(6.0))
-            .rounded(t.z(8.0))
+            .gap(t.cz(6.0))
+            .rounded(t.cz(8.0))
             .border_1()
             .border_color(t.border)
             .bg(fill)
@@ -625,19 +688,18 @@ impl ChatView {
                 MouseButton::Left,
                 cx.listener(|_, _, _, cx| cx.emit(ChatViewEvent::FocusRequested)),
             )
-            .child(icon(IconName::Search).size(13.0).color(t.muted))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.find_input).appearance(false).cleanable(false)),
-            )
+            .child(icon(IconName::Search).size(13.0 * zoom).color(t.muted))
+            .child(div().flex_1().min_w_0().child(soprano_ui::controls::scaled_input(
+                Input::new(&self.find_input).appearance(false).cleanable(false),
+                zoom,
+                t,
+            )))
             .when(!count_text.is_empty(), |bar| {
                 bar.child(
                     div()
                         .flex_none()
                         .font_family(UI_FONT_FAMILY)
-                        .text_size(t.z(text_size::SMALL))
+                        .text_size(t.cz(text_size::SMALL))
                         .text_color(if total == 0 { t.failed } else { t.muted })
                         .whitespace_nowrap()
                         .child(count_text),
@@ -646,20 +708,23 @@ impl ChatView {
             .child(
                 IconButton::new("chat-find-prev", IconName::ChevronUp)
                     .size(IconButtonSize::Pane)
-                    .tooltip("Previous match (⇧Enter)")
+                    .scale(zoom)
+                    .tooltip(format!("Previous match ({})", keys::shift_enter()))
                     .disabled(total == 0)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.find_prev(cx))),
             )
             .child(
                 IconButton::new("chat-find-next", IconName::ChevronDown)
                     .size(IconButtonSize::Pane)
-                    .tooltip("Next match (Enter)")
+                    .scale(zoom)
+                    .tooltip(format!("Next match ({})", keys::enter()))
                     .disabled(total == 0)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.find_next(cx))),
             )
             .child(
                 IconButton::new("chat-find-close", IconName::X)
                     .size(IconButtonSize::Pane)
+                    .scale(zoom)
                     .tooltip("Close (Esc)")
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_find(window, cx))),
             )
@@ -759,11 +824,9 @@ impl ChatView {
                         )
                     }),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .child(StatusPill::new(Some(StatusPillSpec::for_subagent(snapshot.state, started_at)))),
-            )
+            .child(div().flex_none().child(
+                StatusPill::new(Some(StatusPillSpec::for_subagent(snapshot.state, started_at))).scale(zoom),
+            ))
     }
 }
 
@@ -805,6 +868,15 @@ impl Render for ChatView {
         let composer_width = (width - gutter * 2.0).clamp(0.0, CHAT_MAX_WIDTH);
         self.composer.update(cx, |composer, _| composer.set_width(composer_width));
         self.active_timeline().update(cx, |timeline, cx| timeline.set_bottom_inset(t.cz(16.0), cx));
+        // The open find bar floats over the top of the conversation it searches: that timeline
+        // starts below it, the other (left behind by entering or leaving a subagent) doesn't.
+        let find_inset = t.cz(10.0) + t.cz(34.0) + t.cz(8.0);
+        let subagent_inset = if self.find_open { find_inset } else { px(0.) };
+        let main_inset = if self.open_subagent.is_none() { subagent_inset } else { px(0.) };
+        self.timeline.update(cx, |timeline, cx| timeline.set_top_inset(main_inset, cx));
+        if let Some(open) = &self.open_subagent {
+            open.timeline.update(cx, |timeline, cx| timeline.set_top_inset(subagent_inset, cx));
+        }
         let bounds = self.bounds.clone();
         let open_header =
             self.open_subagent.as_ref().map(|open| self.render_subagent_header(&open.snapshot, &t, cx));
@@ -814,7 +886,14 @@ impl Render for ChatView {
             .id("agent-chat")
             .key_context("AgentChat")
             .track_focus(&self.focus_handle)
+            .capture_action(cx.listener(Self::escape_closes_find))
             .on_key_down(cx.listener(Self::key_down))
+            // ⌘ turns the composer's queue button into steer wherever the chat has the keyboard
+            // (the conversation, the find bar), not only while the composer has it.
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                let held = keys::holds_command(&event.modifiers);
+                this.composer.update(cx, |composer, cx| composer.set_alternate_held(held, cx));
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, _, _, cx| cx.emit(ChatViewEvent::FocusRequested)),
@@ -843,6 +922,17 @@ impl Render for ChatView {
             .when(!viewing_subagent, |view| {
                 view.child(
                     div()
+                        .id("agent-chat-bottom")
+                        // A click on the blank strip around the composer leaves the keyboard in
+                        // it (as Swift's chat did) rather than parking it on the chat root.
+                        // The root still reports the click, so no FocusRequested here.
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.focus_composer(window, cx);
+                                window.prevent_default();
+                            }),
+                        )
                         .flex_none()
                         .w_full()
                         .pt(t.cz(8.0))
