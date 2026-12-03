@@ -166,6 +166,38 @@ impl Workspace {
         true
     }
 
+    /// Turns a terminal in which `profile_id`'s CLI was just typed into that agent's new chat in
+    /// `cwd`: the CLI and its shell end. Nothing is resumed, so the CLI's conversation must still
+    /// be empty. False for other tabs, remote ones, and terminals opened for one command.
+    pub fn open_typed_agent_as_chat(
+        &mut self,
+        pane_id: &str,
+        tab_id: &str,
+        profile_id: &str,
+        cwd: Option<&str>,
+    ) -> bool {
+        if !crate::pane::chat_supports(profile_id) {
+            return false;
+        }
+        let Some(tab) = self.tab_mut(pane_id, tab_id) else { return false };
+        if tab.pane_type != PaneType::Terminal || tab.remote.is_some() || tab.startup_command.is_some() {
+            return false;
+        }
+        if let Some(cwd) = cwd {
+            tab.cwd = Some(cwd.to_owned());
+        }
+        tab.pane_type = PaneType::Agent;
+        // A report the CLI already sent names its conversation and process: neither is the chat's.
+        tab.agent = Some(AgentInstance::new(tab_id, profile_id));
+        tab.title = Self::agent_title(&Self::agent_name(profile_id), tab.cwd.as_deref());
+        tab.content_kind = Some(PaneContentKind::CHAT.to_owned());
+        self.events.push(WorkspaceEvent::Terminal(TerminalLifecycleAction::Restart(TerminalTarget::new(
+            pane_id, tab_id,
+        ))));
+        self.notify_model(true);
+        true
+    }
+
     /// Opens a terminal running `<launcher> web` (omp's web UI) beside the active pane, on
     /// this computer.
     pub fn spawn_omp_web(&mut self, launcher: &Path) -> Option<String> {

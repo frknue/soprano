@@ -327,6 +327,26 @@ fn switching_a_typed_omp_to_chat_survives_the_cli_shutdown_report() {
     );
 }
 
+#[test]
+fn late_reports_of_the_cli_a_chat_replaced_change_nothing() {
+    let mut workspace = Workspace::new();
+    let target = first_target(&workspace);
+    let mut notifications = manager(&Fake::new(SystemAuthorization::Authorized));
+    assert!(workspace.open_typed_agent_as_chat(&target.pane_id, &target.tab_id, "omp", None));
+    let own_pid = std::process::id().to_string();
+
+    let payload = r#"{"session_id":"0199-aaaa","cwd":"/tmp/project"}"#;
+    let ready = ["ready", "--profile", "omp", "--pid", &own_pid, "--message-json", payload];
+    notifications.handle_agent_event(&mut workspace, event(&ready, &target));
+    let stopped = ["stopped", "--profile", "omp", "--pid", &own_pid];
+    notifications.handle_agent_event(&mut workspace, event(&stopped, &target));
+
+    let tab = workspace.tab(&target.pane_id, &target.tab_id).expect("tab");
+    assert!(tab.is_chat());
+    let agent = tab.agent.as_ref().expect("agent");
+    assert_eq!((agent.conversation.as_ref(), agent.process_id), (None, None));
+}
+
 #[cfg(unix)]
 #[test]
 fn manual_omp_clears_its_badge_when_its_process_exits_without_shutdown_hook() {

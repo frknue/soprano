@@ -543,6 +543,11 @@ impl TerminalView {
         self.grid.borrow().terminal.child_pid()
     }
 
+    /// The process in the foreground of the terminal (the shell, or what it runs).
+    pub fn foreground_pid(&self) -> Option<u32> {
+        self.grid.borrow().terminal.foreground_pid()
+    }
+
     pub fn foreground_process_name(&self) -> Option<String> {
         self.grid.borrow().terminal.foreground_process_name()
     }

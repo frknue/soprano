@@ -270,6 +270,11 @@ impl NotificationManager {
 
     /// [`Self::handle_agent_event`] at a given time (duplicate suppression is time based).
     pub fn handle_agent_event_at(&mut self, workspace: &mut Workspace, event: AgentEvent, now: Instant) {
+        // A chat's agent runs without the pane's identity, so this is the CLI the chat replaced,
+        // on its way out: its conversation, process and stop are not the chat's.
+        if workspace.tab(&event.pane_id, &event.tab_id).is_some_and(|tab| tab.is_chat()) {
+            return;
+        }
         self.hook_reported.insert(TerminalTarget::new(&event.pane_id, &event.tab_id));
         self.apply_agent_event(workspace, event, Channel::Hook, now);
     }

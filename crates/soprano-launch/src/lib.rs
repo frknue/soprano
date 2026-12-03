@@ -16,6 +16,7 @@ pub mod remote;
 pub mod resources;
 pub mod shell_integration;
 pub mod spec;
+pub mod typed;
 
 pub use approvals::bypass_approvals;
 pub use chat::ChatLaunch;
@@ -30,3 +31,4 @@ pub use shell_integration::{ShellFeatures, ShellIntegrationConfig, ShellIntegrat
 pub use spec::{
     AccountAdjustments, AgentRequest, LaunchContext, LaunchSpec, Platform, fallback_shell, launch_arguments,
 };
+pub use typed::{typed_account_differs, typed_chat_agent};

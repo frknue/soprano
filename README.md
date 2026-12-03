@@ -642,9 +642,20 @@ Turn on **Settings ▸ Chat UI** (`chatUi.enabled` and per-agent `chatUi.agents`
 Chat UI and its terminal CLI at any time with `⇧⌘I` (`toggle-chat-ui`) or the pane header's
 mode toggle button (preserving the conversation). That includes an agent you typed into a
 terminal (`omp`, `codex`, …) once it has reported its conversation: switching moves that
-conversation into a chat, and switching back opens the agent's own CLI. Search inside an open
-chat with `⌘F` (or `⌃A` → `F` / `find-in-chat`), stepping through matches with `Return` /
-`⇧Return` or `⌘G` / `⇧⌘G`.
+conversation into a chat, and switching back opens the agent's own CLI.
+
+With Chat UI on, typing a plain `claude`, `codex`, `omp`, `opencode` or `agy` at a shell prompt
+(macOS and Linux, with shell integration) opens its chat right away: the terminal's shell ends
+and the tab becomes a new chat in the same folder. No hooks are needed. Permission-bypass
+options, Claude Code's `--effort`, `--teammate-mode` and `--remote-control`, and Codex's
+`-c notify=…` are allowed but not passed on to the chat. Anything else stays in the terminal: a
+first prompt, `-p` / `exec` runs, subcommands, resumed conversations, other options, an agent
+started by a script, a shell with background jobs, a remote terminal, Hermes, agents set to
+**CLI** under **Settings ▸ Chat UI**, and agents whose shell sets another account than Soprano's
+own environment (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, an API key, …).
+
+Search inside an open chat with `⌘F` (or `⌃A` → `F` / `find-in-chat`), stepping through matches
+with `Return` / `⇧Return` or `⌘G` / `⇧⌘G`.
 
 Open one wherever a terminal opens: `⌘I` (`new-chat`) or **New \<Agent\> Chat Pane** in the
 sidebar **+** menu beside the focused pane, and from the command palette **New \<Agent\> Chat**,

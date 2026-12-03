@@ -10,6 +10,12 @@ the single source of truth for the version shown in **Settings ▸ About**.
 ## [Unreleased]
 
 ### Added
+- **Agents typed into a terminal open in Chat UI**: with **Settings ▸ Chat UI** on
+  (`chatUi.enabled`), a plain `claude`, `codex`, `omp`, `opencode` or `agy` typed at a shell
+  prompt on macOS or Linux turns that terminal into the agent's chat, unless the agent is set to
+  **CLI** there (`chatUi.agents`). A start with a prompt, a subcommand, a conversation to resume
+  or other options stays in the terminal, and so does one in a shell with background jobs or with
+  another account (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, …) than Soprano's own.
 - **Enter subagents in Chat UI**: double-click any subagent row in the **Subagents** section
   above the composer (or under a Chat UI tab in the sidebar) to open its full transcript
   inline with live updates while it runs, `⌘F` find support, and a **Back** header (`Esc`

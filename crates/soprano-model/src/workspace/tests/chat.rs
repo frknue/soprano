@@ -158,6 +158,40 @@ fn a_chat_opened_from_a_remote_pane_becomes_a_terminal_agent_tab() {
     assert!(!active_tab(&workspace).is_chat());
 }
 
+#[test]
+fn an_agent_just_typed_into_a_terminal_becomes_its_new_chat_in_the_shells_folder() {
+    let mut workspace = Workspace::new();
+    let pane = workspace.active_pane_id().to_owned();
+    let tab = active_tab_id(&workspace, &pane);
+    // The CLI's own start report may come first; its empty conversation cannot be resumed.
+    workspace.attach_agent_if_needed(&pane, &tab, "claude-code").expect("agent");
+    workspace.record_agent_conversation(AgentConversation::new("empty"), &pane, &tab, None);
+
+    assert!(workspace.open_typed_agent_as_chat(&pane, &tab, "claude-code", Some("/work/repo")));
+    let chat = workspace.tab(&pane, &tab).expect("tab");
+    assert!(chat.is_chat());
+    assert_eq!(chat.title, "Claude Code: repo");
+    assert_eq!(chat.cwd.as_deref(), Some("/work/repo"));
+    assert_eq!(chat.agent.as_ref().and_then(|a| a.conversation.as_ref()), None);
+
+    // Switched back, the CLI stays: the tab is the agent's own now, not a terminal.
+    assert!(workspace.toggle_tab_chat_mode(&pane, &tab));
+    assert!(!workspace.open_typed_agent_as_chat(&pane, &tab, "claude-code", None));
+    assert!(!workspace.tab(&pane, &tab).expect("tab").is_chat());
+}
+
+#[test]
+fn a_remote_terminal_and_a_program_without_a_chat_stay_terminals() {
+    let mut workspace = Workspace::new();
+    let pane = workspace.active_pane_id().to_owned();
+    let tab = active_tab_id(&workspace, &pane);
+    assert!(!workspace.open_typed_agent_as_chat(&pane, &tab, "terminal", None));
+
+    assert!(workspace.move_tab_to_machine(&pane, &tab, "vps"));
+    assert!(!workspace.open_typed_agent_as_chat(&pane, &tab, "claude-code", None));
+    assert_eq!(workspace.tab(&pane, &tab).map(|t| t.pane_type), Some(PaneType::Terminal));
+}
+
 /// Regression: the chat kept the CLI's raw OSC title (`✳ Fix the bug`, `user@host: ~/dir`),
 /// which only the terminal's header cleans.
 #[test]

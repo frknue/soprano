@@ -49,6 +49,9 @@ use crate::workspace::{WorkspaceHandle, WorkspaceUpdate};
 /// `runningCommandSampleInterval`). Shell integration reports the end of a command at once;
 /// the sample catches the start.
 pub const RUNNING_COMMAND_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+/// How long, and how often, a command that just started is checked for being an agent.
+const TYPED_AGENT_WATCH: Duration = Duration::from_secs(3);
+const TYPED_AGENT_POLL: Duration = Duration::from_millis(25);
 /// How long a starting Codex agent may stay "starting" before it counts as ready.
 pub const CODEX_READINESS_DELAY: Duration = Duration::from_millis(2500);
 /// How long an agent gets to say what a new thread would offer: its login shell starts first.
@@ -1186,7 +1189,12 @@ impl ContentHost {
                     ws.agent_command_did_finish(target, exit_code);
                 });
             }
-            TerminalEvent::RunningCommandChanged(_) => self.sample_running_commands(cx),
+            TerminalEvent::RunningCommandChanged(running) => {
+                self.sample_running_commands(cx);
+                if *running {
+                    self.watch_for_typed_agent(target, view, cx);
+                }
+            }
             TerminalEvent::ChildExited { exit_code } => {
                 let exit_code = *exit_code;
                 self.workspace.update(cx, |ws| ws.agent_process_did_exit(target, exit_code));
@@ -1233,6 +1241,68 @@ impl ContentHost {
             }
             TerminalEvent::ClipboardWrite { .. } | TerminalEvent::ClipboardReadRequested(_) => {}
         }
+    }
+
+    /// A command started in a terminal: if it turns out to be an agent that opens in Chat UI by
+    /// default (Settings ▸ Chat UI), the tab becomes its chat. Shell functions and launchers run
+    /// other programs first, so the foreground is looked at for a moment.
+    fn watch_for_typed_agent(
+        &mut self,
+        target: &TerminalTarget,
+        view: Entity<TerminalView>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_local_shell =
+            self.workspace.read(cx).tab(&target.pane_id, &target.tab_id).is_some_and(|tab| {
+                tab.pane_type == PaneType::Terminal && tab.remote.is_none() && tab.startup_command.is_none()
+            });
+        if !is_local_shell || !self.shell.read(cx).settings.chat_ui.enabled {
+            return;
+        }
+        let target = target.clone();
+        let view = view.downgrade();
+        cx.spawn(async move |this, cx| {
+            let started = std::time::Instant::now();
+            while started.elapsed() < TYPED_AGENT_WATCH {
+                let Ok(Some(pid)) = view
+                    .update(cx, |view, _| view.is_running_command().then(|| view.foreground_pid()).flatten())
+                else {
+                    return;
+                };
+                if let Some(profile_id) = soprano_term::os::process_arguments(pid)
+                    .and_then(|argv| soprano_launch::typed_chat_agent(&argv))
+                {
+                    let _ = this.update(cx, |this, cx| this.open_typed_agent(&target, profile_id, pid, cx));
+                    return;
+                }
+                cx.background_executor().timer(TYPED_AGENT_POLL).await;
+            }
+        })
+        .detach();
+    }
+
+    /// Opens the chat of the agent running as `pid` in `target`'s terminal, unless its CLI is
+    /// the default or ending the shell would end other jobs of it.
+    fn open_typed_agent(
+        &mut self,
+        target: &TerminalTarget,
+        profile_id: &str,
+        pid: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.shell.read(cx).launches_as_chat(profile_id) || shell_has_other_jobs(pid) {
+            return;
+        }
+        // An unreadable environment could name any account.
+        if soprano_term::os::process_environment(pid).is_none_or(|environment| {
+            soprano_launch::typed_account_differs(&environment, &self.launch_context.base_env)
+        }) {
+            return;
+        }
+        let cwd = soprano_term::os::process_cwd(pid).map(|cwd| cwd.to_string_lossy().into_owned());
+        self.workspace.update(cx, |ws| {
+            ws.open_typed_agent_as_chat(&target.pane_id, &target.tab_id, profile_id, cwd.as_deref())
+        });
     }
 
     /// Publishes which terminals, in every window, are running a command.
@@ -1435,6 +1505,22 @@ impl ContentHost {
             _ => {}
         }
     }
+}
+
+/// Whether the shell that runs `pid` in its foreground has background jobs too. Copies of the
+/// shell itself are its prompt's helpers. Unknown counts as yes: the jobs would end unasked.
+fn shell_has_other_jobs(pid: u32) -> bool {
+    use soprano_ipc::agent_event::process::parent_and_name;
+    let Some((shell, _)) = parent_and_name(pid as i32) else { return true };
+    let shell = shell as u32;
+    let (Some(name), Some(children)) =
+        (soprano_term::os::process_name(shell), soprano_term::os::process_children(shell))
+    else {
+        return true;
+    };
+    children.into_iter().any(|child| {
+        child != pid && soprano_term::os::process_name(child).is_some_and(|child_name| child_name != name)
+    })
 }
 
 /// The launch spec for a tab (`TerminalConfig.forCommand` / `.forAgent` / plain shell).
@@ -1851,6 +1937,39 @@ pub(crate) mod tests {
             workspace.read(cx).agent(&chat.pane_id, &chat.tab_id).map(|agent| agent.needs_attention)
         });
         assert_eq!(marked, Some(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_background_job_of_the_shell_is_noticed_and_a_lone_command_is_not() {
+        let check = |script: &str| {
+            let mut shell = std::process::Command::new("/bin/sh").args(["-c", script]).spawn().expect("sh");
+            let children = || soprano_term::os::process_children(shell.id()).unwrap_or_default();
+            let sleeping = |seconds: &str| {
+                children().into_iter().find(|pid| {
+                    soprano_term::os::process_arguments(*pid).is_some_and(|argv| argv == ["sleep", seconds])
+                })
+            };
+            let has_job = script.contains('&');
+            let mut foreground = None;
+            for _ in 0..500 {
+                foreground = sleeping("31").filter(|_| !has_job || sleeping("30").is_some());
+                if foreground.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let result = foreground.map(super::shell_has_other_jobs);
+            let started = children();
+            shell.kill().expect("kill");
+            shell.wait().expect("wait");
+            for pid in started {
+                let _ = std::process::Command::new("/bin/kill").arg(pid.to_string()).status();
+            }
+            result
+        };
+        assert_eq!(check("sleep 31; :"), Some(false));
+        assert_eq!(check("sleep 30 & sleep 31; :"), Some(true));
     }
 
     #[gpui::test]
