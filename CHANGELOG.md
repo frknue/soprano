@@ -16,6 +16,9 @@ the single source of truth for the version shown in **Settings ▸ About**.
   **CLI** there (`chatUi.agents`). A start with a prompt, a subcommand, a conversation to resume
   or other options stays in the terminal, and so does one in a shell with background jobs or with
   another account (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, …) than Soprano's own.
+- **History follows Chat UI**: with **Settings ▸ Chat UI** on, resuming a session from **History**
+  (`⇧⌘H`) opens its chat, unless the agent is set to **CLI** there. **Resume in Terminal** opens
+  one session in its CLI.
 - **Enter subagents in Chat UI**: double-click any subagent row in the **Subagents** section
   above the composer (or under a Chat UI tab in the sidebar) to open its full transcript
   inline with live updates while it runs, `⌘F` find support, and a **Back** header (`Esc`

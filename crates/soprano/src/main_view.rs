@@ -1738,10 +1738,11 @@ impl MainView {
                 let directory = directory.to_string_lossy().into_owned();
                 self.workspace.update(cx, |ws| ws.spawn_terminal(Some(&directory)));
             }
-            SidebarEvent::ResumeSession { profile_id, conversation, chat, new_tab } => {
+            SidebarEvent::ResumeSession { profile_id, conversation, mode, new_tab } => {
                 let profile_id = profile_id.clone();
                 let conversation = conversation.clone();
-                let (chat, new_tab) = (*chat, *new_tab);
+                let chat = self.shell.read(cx).resumes_as_chat(&profile_id, *mode);
+                let new_tab = *new_tab;
                 let opened = self
                     .workspace
                     .update(cx, |ws| ws.resume_agent_session(&profile_id, conversation, chat, new_tab));

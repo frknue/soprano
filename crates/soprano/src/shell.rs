@@ -164,6 +164,15 @@ impl Shell {
         soprano_model::chat_supports(profile_id) && self.settings.chat_ui.default_opens_in_chat(profile_id)
     }
 
+    /// Whether a session of `profile_id` resumed from History opens in Chat UI.
+    pub fn resumes_as_chat(&self, profile_id: &str, mode: soprano_explorer::ResumeMode) -> bool {
+        match mode {
+            soprano_explorer::ResumeMode::Default => self.launches_as_chat(profile_id),
+            soprano_explorer::ResumeMode::Chat => soprano_model::chat_supports(profile_id),
+            soprano_explorer::ResumeMode::Terminal => false,
+        }
+    }
+
     pub fn new(state: StateStore, settings: AppSettings, keybindings: KeyBindingConfig) -> Self {
         let sidebar_visible = state.get::<bool>(SIDEBAR_VISIBLE_KEY).unwrap_or(true);
         let sidebar_width = SidebarWidthStore::LEFT.load(&state);
@@ -374,5 +383,25 @@ mod tests {
             shell.shortcut(&["no-such-binding", "command-palette"]),
             shell.shortcut(&["command-palette"])
         );
+    }
+
+    #[test]
+    fn a_session_resumed_from_history_follows_chat_ui_unless_a_mode_was_chosen() {
+        use soprano_explorer::ResumeMode;
+        let mut shell = Shell::new(
+            StateStore::in_memory(),
+            AppSettings::default_settings(),
+            soprano_config::DefaultKeybindings::config(),
+        );
+        let opens = |shell: &Shell| {
+            [ResumeMode::Default, ResumeMode::Chat, ResumeMode::Terminal]
+                .map(|mode| shell.resumes_as_chat("claude-code", mode))
+        };
+        shell.settings.chat_ui.enabled = false;
+        assert_eq!(opens(&shell), [false, true, false]);
+        shell.settings.chat_ui.enabled = true;
+        assert_eq!(opens(&shell), [true, true, false]);
+        shell.settings.chat_ui.agents.insert("claude-code".into(), soprano_config::ChatLaunchMode::Cli);
+        assert_eq!(opens(&shell), [false, true, false]);
     }
 }

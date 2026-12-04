@@ -50,7 +50,7 @@ pub enum SidebarEvent {
     ResumeSession {
         profile_id: String,
         conversation: soprano_types::AgentConversation,
-        chat: bool,
+        mode: ResumeMode,
         new_tab: bool,
     },
     /// Hand the keyboard back to the focused pane (Esc in a panel).
@@ -62,6 +62,15 @@ pub enum SidebarEvent {
     ShowInfo(String),
     /// A failure to show as a toast.
     ShowError(String),
+}
+
+/// What a session resumed from History opens as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeMode {
+    /// What launching its agent opens (Settings ▸ Chat UI).
+    Default,
+    Chat,
+    Terminal,
 }
 
 impl gpui::EventEmitter<SidebarEvent> for FilesPanel {}

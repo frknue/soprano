@@ -29,7 +29,7 @@ use soprano_ui::icons::{Icon, agent_icon_stem};
 use soprano_ui::{ActiveSopranoTheme, ContextMenu, IconName, MenuItem, SopranoTheme, icon};
 
 use crate::chords;
-use crate::{SidebarEvent, ui};
+use crate::{ResumeMode, SidebarEvent, ui};
 
 /// Minimum interval between automatic refreshes on reactivation.
 const AUTO_REFRESH_COOLDOWN: Duration = Duration::from_secs(3);
@@ -84,7 +84,7 @@ impl HistoryPanel {
                             this.set_search_query(query, cx);
                         }
                         InputEvent::PressEnter { .. } => {
-                            this.resume_selected_or_first(false, false, cx);
+                            this.resume_selected_or_first(ResumeMode::Default, false, cx);
                         }
                         _ => {
                             let _ = window;
@@ -317,24 +317,24 @@ impl HistoryPanel {
     fn resume_session(
         &self,
         session: &AgentSessionSummary,
-        chat: bool,
+        mode: ResumeMode,
         new_tab: bool,
         cx: &mut Context<Self>,
     ) {
         cx.emit(SidebarEvent::ResumeSession {
             profile_id: session.profile_id.to_owned(),
             conversation: session.conversation(),
-            chat,
+            mode,
             new_tab,
         });
     }
 
-    fn resume_selected_or_first(&self, chat: bool, new_tab: bool, cx: &mut Context<Self>) {
+    fn resume_selected_or_first(&self, mode: ResumeMode, new_tab: bool, cx: &mut Context<Self>) {
         let key = self.selected_key.as_deref().or_else(|| self.visible_keys.first().map(String::as_str));
         if let Some(key) = key
             && let Some(item) = self.find_session_by_key(key)
         {
-            self.resume_session(&item.session, chat, new_tab, cx);
+            self.resume_session(&item.session, mode, new_tab, cx);
         }
     }
 
@@ -379,7 +379,7 @@ impl HistoryPanel {
                 }
                 "enter" => {
                     cx.stop_propagation();
-                    self.resume_selected_or_first(false, false, cx);
+                    self.resume_selected_or_first(ResumeMode::Default, false, cx);
                 }
                 "space" => {
                     cx.stop_propagation();
@@ -471,21 +471,35 @@ impl HistoryPanel {
                 let this = this.clone();
                 let session = session.clone();
                 move |_, cx| {
-                    let _ = this.update(cx, |panel, cx| panel.resume_session(&session, false, false, cx));
+                    let _ = this.update(cx, |panel, cx| {
+                        panel.resume_session(&session, ResumeMode::Default, false, cx)
+                    });
                 }
             }),
             MenuItem::new("Resume in New Tab").icon(IconName::Plus).on_select({
                 let this = this.clone();
                 let session = session.clone();
                 move |_, cx| {
-                    let _ = this.update(cx, |panel, cx| panel.resume_session(&session, false, true, cx));
+                    let _ = this.update(cx, |panel, cx| {
+                        panel.resume_session(&session, ResumeMode::Default, true, cx)
+                    });
                 }
             }),
             MenuItem::new("Resume in Chat").icon(IconName::MessageSquare).on_select({
                 let this = this.clone();
                 let session = session.clone();
                 move |_, cx| {
-                    let _ = this.update(cx, |panel, cx| panel.resume_session(&session, true, false, cx));
+                    let _ = this
+                        .update(cx, |panel, cx| panel.resume_session(&session, ResumeMode::Chat, false, cx));
+                }
+            }),
+            MenuItem::new("Resume in Terminal").icon(IconName::Terminal).on_select({
+                let this = this.clone();
+                let session = session.clone();
+                move |_, cx| {
+                    let _ = this.update(cx, |panel, cx| {
+                        panel.resume_session(&session, ResumeMode::Terminal, false, cx)
+                    });
                 }
             }),
         ];
@@ -978,7 +992,7 @@ impl HistoryPanel {
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.selected_key = Some(click_key.clone());
                 if event.click_count() >= 2 {
-                    this.resume_session(&dbl_session, false, false, cx);
+                    this.resume_session(&dbl_session, ResumeMode::Default, false, cx);
                 } else {
                     cx.notify();
                 }
@@ -1001,6 +1015,7 @@ impl HistoryPanel {
         let s_pane = session.clone();
         let s_tab = session.clone();
         let s_chat = session.clone();
+        let s_terminal = session.clone();
         let copy_cmd = session.resume_command();
 
         let mut turns = div()
@@ -1060,7 +1075,7 @@ impl HistoryPanel {
             true,
             cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.resume_session(&s_pane, false, false, cx);
+                this.resume_session(&s_pane, ResumeMode::Default, false, cx);
             }),
         ));
         actions = actions.child(action_pill(
@@ -1071,7 +1086,7 @@ impl HistoryPanel {
             false,
             cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.resume_session(&s_tab, false, true, cx);
+                this.resume_session(&s_tab, ResumeMode::Default, true, cx);
             }),
         ));
         actions = actions.child(action_pill(
@@ -1082,7 +1097,18 @@ impl HistoryPanel {
             false,
             cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.resume_session(&s_chat, true, false, cx);
+                this.resume_session(&s_chat, ResumeMode::Chat, false, cx);
+            }),
+        ));
+        actions = actions.child(action_pill(
+            SharedString::from(format!("history-resume-terminal-{key}")),
+            t,
+            IconName::Terminal,
+            "Terminal",
+            false,
+            cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.resume_session(&s_terminal, ResumeMode::Terminal, false, cx);
             }),
         ));
         actions = actions.child(action_pill(
@@ -1342,14 +1368,14 @@ mod tests {
         // Searching filters to the matching session and resuming emits SidebarEvent::ResumeSession.
         panel.update(cx, |panel, cx| {
             panel.set_search_query("shipping".into(), cx);
-            panel.resume_selected_or_first(false, false, cx);
+            panel.resume_selected_or_first(ResumeMode::Default, false, cx);
         });
         panel.read_with(cx, |panel, _| assert_eq!(panel.matched_count(), 1));
 
         let emitted = events.lock().unwrap();
         assert!(matches!(
             emitted.as_slice(),
-            [SidebarEvent::ResumeSession { profile_id, conversation, chat: false, new_tab: false }]
+            [SidebarEvent::ResumeSession { profile_id, conversation, mode: ResumeMode::Default, new_tab: false }]
                 if profile_id == "claude-code" && conversation.id == "sess-1"
         ));
     }
