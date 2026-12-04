@@ -1281,8 +1281,7 @@ impl ContentHost {
         .detach();
     }
 
-    /// Opens the chat of the agent running as `pid` in `target`'s terminal, unless its CLI is
-    /// the default or ending the shell would end other jobs of it.
+    /// Opens the chat of the agent running as `pid` in `target`'s terminal.
     fn open_typed_agent(
         &mut self,
         target: &TerminalTarget,
@@ -1290,19 +1289,24 @@ impl ContentHost {
         pid: u32,
         cx: &mut Context<Self>,
     ) {
-        if !self.shell.read(cx).launches_as_chat(profile_id) || shell_has_other_jobs(pid) {
-            return;
-        }
-        // An unreadable environment could name any account.
-        if soprano_term::os::process_environment(pid).is_none_or(|environment| {
-            soprano_launch::typed_account_differs(&environment, &self.launch_context.base_env)
-        }) {
+        if !self.opens_typed_agent(profile_id, pid, cx) {
             return;
         }
         let cwd = soprano_term::os::process_cwd(pid).map(|cwd| cwd.to_string_lossy().into_owned());
         self.workspace.update(cx, |ws| {
             ws.open_typed_agent_as_chat(&target.pane_id, &target.tab_id, profile_id, cwd.as_deref())
         });
+    }
+
+    /// Whether the agent running as `pid` opens as a chat: not when its CLI is the default, when
+    /// ending the shell would end other jobs of it, or when it runs with another account. An
+    /// unreadable environment could name any account.
+    fn opens_typed_agent(&self, profile_id: &str, pid: u32, cx: &App) -> bool {
+        self.shell.read(cx).launches_as_chat(profile_id)
+            && !shell_has_other_jobs(pid)
+            && soprano_term::os::process_environment(pid).is_some_and(|environment| {
+                !soprano_launch::typed_account_differs(&environment, &self.launch_context.base_env)
+            })
     }
 
     /// Publishes which terminals, in every window, are running a command.
@@ -1970,6 +1974,77 @@ pub(crate) mod tests {
         };
         assert_eq!(check("sleep 31; :"), Some(false));
         assert_eq!(check("sleep 30 & sleep 31; :"), Some(true));
+    }
+
+    /// The program the next test runs: macOS hides the environment of the system's own programs.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "run by a_typed_agent_opens_as_a_chat_only_with_chat_ui_on_and_the_chats_account"]
+    fn stand_in_for_a_typed_agent() {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn a_typed_agent_opens_as_a_chat_only_with_chat_ui_on_and_the_chats_account(cx: &mut TestAppContext) {
+        use soprano_config::ChatLaunchMode;
+        let (_, host, _, cx) = host(Workspace::new(), cx);
+        let program = std::env::current_exe().expect("test program");
+        let type_agent = |variables: &[(&str, &str)]| {
+            let mut shell = std::process::Command::new("/bin/sh")
+                .args(["-c", "\"$0\" --ignored --exact content::tests::stand_in_for_a_typed_agent; :"])
+                .arg(&program)
+                .env_clear()
+                .envs(variables.iter().copied())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("sh");
+            let mut agent = None;
+            for _ in 0..500 {
+                // Until it runs the program, the child is still a copy of the shell.
+                agent = soprano_term::os::process_children(shell.id()).unwrap_or_default().into_iter().find(
+                    |pid| {
+                        soprano_term::os::process_arguments(*pid)
+                            .is_some_and(|argv| argv.get(1).is_some_and(|option| option == "--ignored"))
+                    },
+                );
+                if agent.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if agent.is_none() {
+                let _ = shell.kill();
+            }
+            (shell, agent.expect("the stand-in runs"))
+        };
+        let (mut shell, agent) = type_agent(&[("PATH", "/bin")]);
+        let (mut other_shell, other_account) = type_agent(&[("PATH", "/bin"), ("CLAUDE_CONFIG_DIR", "/x")]);
+        let mut opens = |pid: u32, enabled: bool, mode: ChatLaunchMode| {
+            cx.update(|_, cx| {
+                host.update(cx, |host, cx| {
+                    host.shell.update(cx, |shell, _| {
+                        shell.settings.chat_ui.enabled = enabled;
+                        shell.settings.chat_ui.agents.insert("claude-code".into(), mode);
+                    });
+                    host.opens_typed_agent("claude-code", pid, cx)
+                })
+            })
+        };
+        let results = [
+            opens(agent, true, ChatLaunchMode::Chat),
+            opens(agent, false, ChatLaunchMode::Chat),
+            opens(agent, true, ChatLaunchMode::Cli),
+            opens(other_account, true, ChatLaunchMode::Chat),
+        ];
+        for pid in [agent, other_account] {
+            let _ = std::process::Command::new("/bin/kill").arg(pid.to_string()).status();
+        }
+        for shell in [&mut shell, &mut other_shell] {
+            shell.kill().expect("kill");
+            shell.wait().expect("wait");
+        }
+        assert_eq!(results, [true, false, false, false]);
     }
 
     #[gpui::test]

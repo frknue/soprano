@@ -464,6 +464,8 @@ mod tests {
     use crate::rich::markdown::{anchor_block, document_text};
 
     fn setup(cx: &mut TestAppContext) {
+        // Real file watchers wake tasks from outside the test scheduler.
+        cx.executor().allow_parking();
         cx.update(|cx| {
             soprano_ui::init_for_tests(cx);
             cx.bind_keys(key_bindings(cx));
