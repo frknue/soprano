@@ -1067,6 +1067,9 @@ impl ContentHost {
                 cx.emit(ContentEvent::SurfaceFocused(target.clone()));
             }
             ChatViewEvent::RestartRequested => self.workspace.update(cx, |ws| ws.restart_agent(target)),
+            ChatViewEvent::ReturnToTerminalRequested => {
+                self.workspace.update(cx, |ws| ws.return_chat_to_terminal(pane, tab));
+            }
             ChatViewEvent::SubagentOpened(id) => {
                 if let Some((feed, _)) = &self.subagents {
                     feed.read(cx).pin(tab, id.as_deref());
@@ -1941,6 +1944,43 @@ pub(crate) mod tests {
             workspace.read(cx).agent(&chat.pane_id, &chat.tab_id).map(|agent| agent.needs_attention)
         });
         assert_eq!(marked, Some(false));
+    }
+
+    #[gpui::test]
+    fn returning_from_chat_ui_replaces_the_tab_with_a_plain_shell_terminal(cx: &mut TestAppContext) {
+        cx.update(soprano_ui::init_for_tests);
+        let mut workspace = Workspace::new();
+        let pane = workspace.spawn_agent("omp", Some("/work/repo"), true).expect("chat pane");
+        let tab = workspace.pane(&pane).expect("pane").tabs[0].id.clone();
+        let target = TerminalTarget::new(&pane, &tab);
+        // Keep the chat stopped so ContentHost builds a real ChatView without spawning `omp`.
+        workspace.stop_agent(&target);
+        let (workspace, host, terminals, cx) = host(workspace, cx);
+        cx.update(|_, cx| {
+            assert!(
+                matches!(host.read(cx).content(&target), Some(PaneContent::Chat(_))),
+                "the chat view is hosted before returning"
+            );
+        });
+        terminals.created.borrow_mut().clear();
+
+        cx.update(|_, cx| {
+            host.update(cx, |host, cx| {
+                host.handle_chat_event(&target, "omp", &ChatViewEvent::ReturnToTerminalRequested, cx)
+            });
+        });
+        cx.run_until_parked();
+
+        let tab_state = cx.update(|_, cx| workspace.read(cx).tab(&pane, &tab).cloned().expect("tab"));
+        assert_eq!(tab_state.pane_type, PaneType::Terminal);
+        assert!(!tab_state.is_chat());
+        assert!(tab_state.agent.is_none());
+        assert_eq!(tab_state.cwd.as_deref(), Some("/work/repo"));
+        assert_eq!(tab_state.title, "repo");
+        let created = terminals.created.borrow();
+        assert_eq!(created.len(), 1, "returning to terminal starts a fresh shell");
+        assert_eq!(created[0].cwd.as_deref(), Some(Path::new("/work/repo")));
+        assert_eq!(created[0].argv, vec!["/bin/zsh", "-l"]);
     }
 
     #[cfg(unix)]

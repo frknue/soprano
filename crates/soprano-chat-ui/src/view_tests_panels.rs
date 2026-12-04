@@ -11,6 +11,7 @@ use serde_json::json;
 use soprano_chat::ChatPhase;
 use soprano_types::SubagentState;
 
+use crate::ChatViewEvent;
 use crate::view_tests::*;
 
 /// Lays the chat out at `width` × 700: the composer takes the painted width on its next render.
@@ -570,4 +571,94 @@ fn a_dashboard_reply_to_a_chat_waiting_on_an_approval_declines_it_and_steers_the
     );
     assert!(chat.agent.sent_prompts().contains(&"_session/steering: no, use the other file".to_owned()));
     assert!(chat.queued(cx).is_empty(), "the reply does not wait in the queue");
+}
+
+#[gpui::test]
+fn double_control_c_shows_a_return_hint_and_requests_return_to_terminal(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    chat.focus_composer(cx);
+    cx.run_until_parked();
+
+    let return_count = || {
+        chat.events.borrow().iter().filter(|e| matches!(e, ChatViewEvent::ReturnToTerminalRequested)).count()
+    };
+    let armed = |cx: &mut VisualTestContext| cx.update(|_, cx| chat.view.read(cx).is_return_armed());
+
+    // First Ctrl+C arms and shows the hint without returning yet.
+    cx.simulate_keystrokes("ctrl-c");
+    cx.run_until_parked();
+    assert!(armed(cx));
+    assert!(cx.debug_bounds("agent-chat-return-hint").is_some(), "return hint pill should be painted");
+    assert_eq!(return_count(), 0);
+
+    // Key repeat while holding Ctrl+C must not trigger the return.
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("ctrl-c").expect("ctrl-c"),
+        is_held: true,
+        prefer_character_input: false,
+    });
+    cx.run_until_parked();
+    assert!(armed(cx));
+    assert_eq!(return_count(), 0);
+
+    // Second Ctrl+C within the window disarms and requests returning to a plain terminal.
+    cx.simulate_keystrokes("ctrl-c");
+    cx.run_until_parked();
+    assert!(!armed(cx));
+    assert!(cx.debug_bounds("agent-chat-return-hint").is_none());
+    assert_eq!(return_count(), 1);
+
+    // Works when focus is on the chat root (outside the composer) too.
+    cx.update(|window, cx| chat.view.update(cx, |view, cx| view.focus_root(window, cx)));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-c");
+    cx.run_until_parked();
+    assert!(armed(cx));
+    cx.simulate_keystrokes("ctrl-c");
+    cx.run_until_parked();
+    assert!(!armed(cx));
+    assert_eq!(return_count(), 2);
+}
+
+#[gpui::test]
+fn another_key_or_the_timeout_disarms_control_c_return_to_terminal(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    chat.focus_composer(cx);
+    cx.run_until_parked();
+
+    let return_count = || {
+        chat.events.borrow().iter().filter(|e| matches!(e, ChatViewEvent::ReturnToTerminalRequested)).count()
+    };
+    let armed = |cx: &mut VisualTestContext| cx.update(|_, cx| chat.view.read(cx).is_return_armed());
+
+    // Typing another key disarms immediately and still reaches the composer.
+    cx.simulate_keystrokes("ctrl-c");
+    cx.run_until_parked();
+    assert!(armed(cx));
+    cx.simulate_keystrokes("a");
+    cx.run_until_parked();
+    assert!(!armed(cx));
+    assert_eq!(chat.composer_text(cx), "a");
+    assert_eq!(return_count(), 0);
+
+    // After disarming, a single Ctrl+C only re-arms.
+    cx.simulate_keystrokes("ctrl-c");
+    cx.run_until_parked();
+    assert!(armed(cx));
+    assert_eq!(return_count(), 0);
+
+    // Letting the window expire disarms automatically.
+    cx.executor().advance_clock(crate::chat_view::RETURN_TO_TERMINAL_WINDOW + Duration::from_millis(50));
+    cx.run_until_parked();
+    assert!(!armed(cx));
+    assert!(cx.debug_bounds("agent-chat-return-hint").is_none());
+    assert_eq!(return_count(), 0);
+
+    // A fresh Ctrl+C after timeout only arms, does not return.
+    cx.simulate_keystrokes("ctrl-c");
+    cx.run_until_parked();
+    assert!(armed(cx));
+    assert_eq!(return_count(), 0);
 }

@@ -10,6 +10,9 @@ the single source of truth for the version shown in **Settings ▸ About**.
 ## [Unreleased]
 
 ### Added
+- **Return from Chat UI to a terminal with double `Ctrl+C`**: pressing `Ctrl+C` twice within
+  1.5 seconds in a Chat UI tab stops the agent and turns the tab back into a plain shell
+  terminal in the same folder (the first press shows a brief hint; any other key cancels it).
 - **Agents typed into a terminal open in Chat UI**: with **Settings ▸ Chat UI** on
   (`chatUi.enabled`), a plain `claude`, `codex`, `omp`, `opencode` or `agy` typed at a shell
   prompt on macOS or Linux turns that terminal into the agent's chat, unless the agent is set to

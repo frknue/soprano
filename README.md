@@ -657,6 +657,10 @@ own environment (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, an API key, …).
 Search inside an open chat with `⌘F` (or `⌃A` → `F` / `find-in-chat`), stepping through matches
 with `Return` / `⇧Return` or `⌘G` / `⇧⌘G`.
 
+Press `Ctrl+C` twice within 1.5 seconds inside a Chat UI tab to stop the agent and return the
+tab to a plain shell terminal in the same folder (the first press shows a brief hint; any other
+key cancels it).
+
 Open one wherever a terminal opens: `⌘I` (`new-chat`) or **New \<Agent\> Chat Pane** in the
 sidebar **+** menu beside the focused pane, and from the command palette **New \<Agent\> Chat**,
 **New \<Agent\> Chat in This Pane** (a pane tab), **New \<Agent\> Chat Tab**, or

@@ -198,6 +198,38 @@ impl Workspace {
         true
     }
 
+    /// Stops a chat tab's agent and turns the tab back into a plain shell terminal in the same
+    /// directory. False for non-chat tabs.
+    pub fn return_chat_to_terminal(&mut self, pane_id: &str, tab_id: &str) -> bool {
+        let target = TerminalTarget::new(pane_id, tab_id);
+        if !self.tab(pane_id, tab_id).is_some_and(PaneTab::is_chat) {
+            return false;
+        }
+        self.cancel_agent_readiness_generation(&target);
+        let Some(tab) = self.tab_mut(pane_id, tab_id) else { return false };
+        let cwd = tab
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.conversation.as_ref().and_then(|c| c.cwd.clone()))
+            .or_else(|| tab.cwd.clone())
+            .or_else(|| {
+                tab.agent
+                    .as_ref()
+                    .and_then(|agent| AgentCatalog::shared().profile(&agent.profile_id))
+                    .and_then(|profile| profile.cwd)
+            });
+        tab.cwd = cwd;
+        tab.pane_type = PaneType::Terminal;
+        tab.content_kind = None;
+        tab.agent = None;
+        tab.startup_command = None;
+        tab.title =
+            tab.cwd.as_deref().and_then(crate::file_url::last_segment).unwrap_or("Terminal").to_owned();
+        self.events.push(WorkspaceEvent::Terminal(TerminalLifecycleAction::Restart(target)));
+        self.notify_model(true);
+        true
+    }
+
     /// Opens a terminal running `<launcher> web` (omp's web UI) beside the active pane, on
     /// this computer.
     pub fn spawn_omp_web(&mut self, launcher: &Path) -> Option<String> {

@@ -29,7 +29,7 @@ use soprano_agents::{AgentTimeline, ChatThread, SubagentSnapshot};
 use soprano_chat::{AgentChatEvent, AgentChatSession, ChatPhase};
 use soprano_ui::button::{IconButton, IconButtonSize};
 use soprano_ui::fonts::UI_FONT_FAMILY;
-use soprano_ui::{ActiveSopranoTheme, IconName, SopranoTheme, StatusPill, StatusPillSpec, icon};
+use soprano_ui::{ActiveSopranoTheme, IconName, Keycaps, SopranoTheme, StatusPill, StatusPillSpec, icon};
 
 use crate::composer::{ComposerEvent, ComposerView};
 use crate::keys;
@@ -40,6 +40,8 @@ use crate::widgets::text_size;
 
 /// Delay that batches streamed chunks into one redraw.
 const RENDER_DELAY: Duration = Duration::from_millis(50);
+/// How long a first `Ctrl+C` stays armed for a second press to return to a plain terminal.
+pub(crate) const RETURN_TO_TERMINAL_WINDOW: Duration = Duration::from_millis(1500);
 
 /// What the chat tells the tab that hosts it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +53,8 @@ pub enum ChatViewEvent {
     FocusRequested,
     /// Restart the agent through the tab, so its status starts over too.
     RestartRequested,
+    /// Stop the chat agent and turn the tab back into a plain shell terminal (double `Ctrl+C`).
+    ReturnToTerminalRequested,
     /// The person entered (`Some(id)`) or left (`None`) a subagent's conversation.
     SubagentOpened(Option<String>),
 }
@@ -79,6 +83,8 @@ pub struct ChatView {
     bounds: Rc<Cell<Bounds<Pixels>>>,
     subagents: Entity<SubagentsPanel>,
     open_subagent: Option<OpenSubagent>,
+    return_armed: bool,
+    return_arm_timer: Option<Task<()>>,
     _pump: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -191,6 +197,8 @@ impl ChatView {
             bounds: Rc::new(Cell::new(Bounds::default())),
             subagents,
             open_subagent: None,
+            return_armed: false,
+            return_arm_timer: None,
             _pump: pump,
             _subscriptions: subscriptions,
         }
@@ -413,6 +421,8 @@ impl ChatView {
         }
         self.reported.borrow_mut().clear();
         self.render_scheduled = None;
+        self.return_armed = false;
+        self.return_arm_timer = None;
     }
 
     /// Whether the keyboard is anywhere in the chat: the composer, one of its popovers, or
@@ -501,6 +511,10 @@ impl ChatView {
         self.find_open
     }
 
+    pub fn is_return_armed(&self) -> bool {
+        self.return_armed
+    }
+
     #[cfg(test)]
     pub(crate) fn find_input(&self) -> &Entity<InputState> {
         &self.find_input
@@ -581,6 +595,106 @@ impl ChatView {
         self.timeline.update(cx, |timeline, cx| timeline.reload(false, cx));
         self.composer.update(cx, |composer, cx| composer.refresh(window, cx));
         cx.notify();
+    }
+
+    fn arm_return(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.return_armed = true;
+        self.return_arm_timer = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(RETURN_TO_TERMINAL_WINDOW).await;
+            this.update(cx, |this, cx| {
+                this.return_armed = false;
+                this.return_arm_timer = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn disarm_return(&mut self, cx: &mut Context<Self>) {
+        self.return_arm_timer = None;
+        if self.return_armed {
+            self.return_armed = false;
+            cx.notify();
+        }
+    }
+
+    fn focused_input_has_selection(&self, window: &Window, cx: &App) -> bool {
+        let editor = self.composer.read(cx).editor.read(cx);
+        if editor.focus_handle(cx).is_focused(window) && !editor.selected_range().is_empty() {
+            return true;
+        }
+        let find = self.find_input.read(cx);
+        find.focus_handle(cx).is_focused(window) && !find.selected_range().is_empty()
+    }
+
+    /// Double `Ctrl+C` stops the chat and returns the tab to a plain shell terminal: the first
+    /// press arms a brief hint, a second press within [`RETURN_TO_TERMINAL_WINDOW`] emits
+    /// [`ChatViewEvent::ReturnToTerminalRequested`], and any other key disarms immediately.
+    fn capture_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if is_ctrl_c(event) {
+            if !self.return_armed
+                && !cfg!(target_os = "macos")
+                && self.focused_input_has_selection(window, cx)
+            {
+                return;
+            }
+            if event.is_held {
+                cx.stop_propagation();
+                return;
+            }
+            cx.stop_propagation();
+            if self.return_armed {
+                self.disarm_return(cx);
+                cx.emit(ChatViewEvent::ReturnToTerminalRequested);
+            } else {
+                self.arm_return(window, cx);
+            }
+            return;
+        }
+        if self.return_armed {
+            self.disarm_return(cx);
+        }
+    }
+
+    fn render_return_hint(&self, t: &SopranoTheme) -> impl IntoElement {
+        let fill = if t.is_dark() { t.popover } else { t.background };
+        let zoom = t.chat_zoom_factor();
+        div()
+            .id("agent-chat-return-hint-wrap")
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(t.cz(10.0))
+            .px(t.cz(12.0))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .id("agent-chat-return-hint")
+                    .debug_selector(|| "agent-chat-return-hint".into())
+                    .max_w_full()
+                    .h(t.cz(26.0))
+                    .px(t.cz(10.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.cz(5.0))
+                    .rounded(t.cz(13.0))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(fill)
+                    .shadow_md()
+                    .overflow_hidden()
+                    .font_family(UI_FONT_FAMILY)
+                    .text_size(t.cz(text_size::SMALL))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.foreground)
+                    .child(icon(IconName::Terminal).size(12.0 * zoom).color(t.muted))
+                    .child(div().flex_none().whitespace_nowrap().child("Press"))
+                    .child(Keycaps::new([keys::ctrl_c()]).small().scale(zoom))
+                    .child(div().min_w_0().truncate().child("again to return to terminal")),
+            )
     }
 
     /// Handles find shortcuts (⌘F / ⌘G / ⇧⌘G), Escape to close find or cancel a running turn,
@@ -830,6 +944,12 @@ impl ChatView {
     }
 }
 
+fn is_ctrl_c(event: &KeyDownEvent) -> bool {
+    let keystroke = &event.keystroke;
+    let m = &keystroke.modifiers;
+    keystroke.key.eq_ignore_ascii_case("c") && m.control && !m.alt && !m.platform && !m.shift && !m.function
+}
+
 fn spawn_subagent_clock(cx: &mut Context<ChatView>) -> Task<()> {
     cx.spawn(async move |this, cx| {
         loop {
@@ -887,6 +1007,7 @@ impl Render for ChatView {
             .key_context("AgentChat")
             .track_focus(&self.focus_handle)
             .capture_action(cx.listener(Self::escape_closes_find))
+            .capture_key_down(cx.listener(Self::capture_key_down))
             .on_key_down(cx.listener(Self::key_down))
             // ⌘ turns the composer's queue button into steer wherever the chat has the keyboard
             // (the conversation, the find bar), not only while the composer has it.
@@ -917,7 +1038,8 @@ impl Render for ChatView {
                     .w_full()
                     .overflow_hidden()
                     .child(active_timeline)
-                    .when(self.find_open, |view| view.child(self.render_find_bar(&t, cx))),
+                    .when(self.find_open, |view| view.child(self.render_find_bar(&t, cx)))
+                    .when(self.return_armed, |view| view.child(self.render_return_hint(&t))),
             )
             .when(!viewing_subagent, |view| {
                 view.child(

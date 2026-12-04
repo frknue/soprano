@@ -3,6 +3,7 @@
 use super::*;
 use crate::pane::{PaneContentKind, PaneType};
 use crate::session::WorkspaceSession;
+use crate::{TerminalLifecycleAction, WorkspaceEvent};
 use soprano_types::SplitDirection;
 use soprano_types::{AgentConversation, AgentStatus};
 
@@ -224,4 +225,42 @@ fn switching_a_starting_codex_tab_to_chat_ui_cancels_the_cli_readiness_fallback(
 
     assert!(workspace.tab(&pane, &tab).is_some_and(|t| t.is_chat()));
     assert_eq!(workspace.agent(&pane, &tab).map(|a| a.status), Some(AgentStatus::Starting));
+}
+
+#[test]
+fn returning_a_chat_tab_to_terminal_replaces_it_with_a_shell_in_the_same_folder() {
+    let mut workspace = Workspace::new();
+    let shell_pane = workspace.active_pane_id().to_owned();
+    let shell_tab = active_tab_id(&workspace, &shell_pane);
+    assert!(!workspace.return_chat_to_terminal(&shell_pane, &shell_tab), "a plain shell is not a chat");
+
+    let cli_pane = workspace.spawn_agent("claude-code", Some("/work/cli"), false).expect("cli pane");
+    let cli_tab = active_tab_id(&workspace, &cli_pane);
+    assert!(!workspace.return_chat_to_terminal(&cli_pane, &cli_tab), "a CLI agent tab is not a chat");
+
+    let chat_pane = workspace.spawn_agent("claude-code", Some("/work/repo"), true).expect("chat pane");
+    let chat_tab = active_tab_id(&workspace, &chat_pane);
+    workspace.record_agent_conversation(
+        AgentConversation { id: "conv-1".into(), cwd: Some("/work/repo/sub".into()), transcript_path: None },
+        &chat_pane,
+        &chat_tab,
+        None,
+    );
+    let _ = workspace.take_events();
+
+    assert!(workspace.return_chat_to_terminal(&chat_pane, &chat_tab));
+    let tab = workspace.tab(&chat_pane, &chat_tab).expect("tab");
+    assert_eq!(tab.pane_type, PaneType::Terminal);
+    assert!(!tab.is_chat());
+    assert!(tab.agent.is_none());
+    assert!(tab.content_kind.is_none());
+    assert!(tab.startup_command.is_none());
+    assert_eq!(tab.cwd.as_deref(), Some("/work/repo/sub"));
+    assert_eq!(tab.title, "sub");
+    assert_eq!(
+        workspace.take_events(),
+        vec![WorkspaceEvent::Terminal(TerminalLifecycleAction::Restart(TerminalTarget::new(
+            &chat_pane, &chat_tab
+        )))]
+    );
 }

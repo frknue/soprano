@@ -93,6 +93,15 @@ pub fn command_digit(digit: usize) -> String {
     chord_cap(false, true, false, &digit.to_string(), KeyPlatform::current())
 }
 
+/// "⌃C" (Ctrl+C) in the return-to-terminal hint.
+pub fn ctrl_c() -> String {
+    ctrl_c_for(KeyPlatform::current())
+}
+
+pub fn ctrl_c_for(platform: KeyPlatform) -> String {
+    chord_cap(true, false, false, "c", platform)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,8 +111,10 @@ mod tests {
         assert_eq!(enter_for(KeyPlatform::Mac), "↵");
         assert_eq!(shift_enter_for(KeyPlatform::Mac), "⇧↵");
         assert_eq!(return_word_for(KeyPlatform::Mac), "Return");
+        assert_eq!(ctrl_c_for(KeyPlatform::Mac), "⌃C");
         assert_eq!(enter_for(KeyPlatform::Other), "Enter");
         assert_eq!(shift_enter_for(KeyPlatform::Other), "Shift+Enter");
         assert_eq!(return_word_for(KeyPlatform::Other), "Enter");
+        assert_eq!(ctrl_c_for(KeyPlatform::Other), "Ctrl+C");
     }
 }
