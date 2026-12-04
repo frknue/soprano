@@ -179,6 +179,21 @@ impl LaunchSpec {
         raw.finish(ctx, pane_id, tab_id)
     }
 
+    /// A plain login shell that replaces a Chat UI tab after double `Ctrl+C`: on zsh, starts
+    /// through `SopranoZsh/.zshenv` (like [`fallback_shell`] after a CLI agent exits) so extra
+    /// `Ctrl+C` presses cannot abort `.zshrc`, Powerlevel10k, plugins or aliases before the
+    /// first prompt.
+    pub fn fallback_default_shell(
+        ctx: &LaunchContext,
+        cwd: Option<&str>,
+        pane_id: &str,
+        tab_id: &str,
+    ) -> Self {
+        let raw =
+            RawConfig { cwd: cwd.map(|c| expand(ctx, c)), protect_zsh_startup: true, ..RawConfig::default() };
+        raw.finish(ctx, pane_id, tab_id)
+    }
+
     /// Runs `arguments` in the login shell, then leaves the pane in an interactive login shell
     /// (`TerminalConfig.forCommand`).
     pub fn for_command(
@@ -460,6 +475,8 @@ pub(crate) struct RawConfig {
     pub(crate) cwd: Option<PathBuf>,
     pub(crate) env: BTreeMap<String, String>,
     pub(crate) initial_input: Option<String>,
+    /// Start zsh through `SopranoZsh/.zshenv` so extra `Ctrl+C` presses cannot abort startup.
+    pub(crate) protect_zsh_startup: bool,
 }
 
 impl RawConfig {
@@ -512,13 +529,32 @@ impl RawConfig {
             env.insert("LANG".into(), utf8.into());
         }
         let argv = self.argv.unwrap_or_else(|| login_shell_argv(&ctx.login_shell));
-        let argv = apply_shell_integration(
-            argv,
-            &mut env,
-            ctx.resources.ghostty_resources_dir(),
-            &ctx.home,
-            ctx.shell_integration.mode,
-        );
+        let zsh_startup = (self.protect_zsh_startup
+            && soprano_platform::shell::shell_name(&ctx.login_shell) == "zsh")
+            .then(|| ctx.resources.zsh_startup_dir())
+            .flatten();
+        let argv = if let Some(dir) = zsh_startup {
+            // `SopranoZsh/.zshenv` restores the user's ZDOTDIR, ignores SIGINT until the first
+            // prompt (including across Powerlevel10k), and loads Ghostty's zsh integration.
+            match env.get("ZDOTDIR").cloned() {
+                Some(previous) => {
+                    env.insert("SOPRANO_ZSH_ZDOTDIR".into(), previous);
+                }
+                None => {
+                    env.remove("SOPRANO_ZSH_ZDOTDIR");
+                }
+            }
+            env.insert("ZDOTDIR".into(), path_string(&dir));
+            argv
+        } else {
+            apply_shell_integration(
+                argv,
+                &mut env,
+                ctx.resources.ghostty_resources_dir(),
+                &ctx.home,
+                ctx.shell_integration.mode,
+            )
+        };
         for (key, value) in self.env {
             ctx.platform.insert(&mut env, key, value);
         }

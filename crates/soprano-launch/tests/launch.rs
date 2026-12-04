@@ -1099,3 +1099,72 @@ fn every_pane_gets_its_own_program_resume_token_and_never_an_inherited_one() {
     assert_ne!(tokens[0], tokens[1]);
     assert_ne!(tokens[1], tokens[2]);
 }
+
+#[test]
+fn fallback_default_shell_uses_soprano_zsh_and_preserves_user_zdotdir() {
+    let mut ctx = context("/bin/zsh");
+    ctx.resources = Resources::at(Some(resources_root()));
+    let spec = LaunchSpec::fallback_default_shell(&ctx, Some("/work/repo"), "pane-1", "tab-1");
+    assert_eq!(spec.argv, vec!["/bin/zsh", "-l"]);
+    assert_eq!(spec.env["ZDOTDIR"], format!("{}/SopranoZsh", bundle()));
+    assert!(!spec.env.contains_key("SOPRANO_ZSH_ZDOTDIR"));
+    assert!(!spec.env.contains_key("GHOSTTY_ZSH_ZDOTDIR"));
+    assert!(spec.env.contains_key("GHOSTTY_RESOURCES_DIR"));
+
+    ctx.base_env = env_of(&[("ZDOTDIR", "/custom/zsh")]);
+    let spec = LaunchSpec::fallback_default_shell(&ctx, Some("/work/repo"), "pane-1", "tab-1");
+    assert_eq!(spec.env["ZDOTDIR"], format!("{}/SopranoZsh", bundle()));
+    assert_eq!(spec.env["SOPRANO_ZSH_ZDOTDIR"], "/custom/zsh");
+    assert!(!spec.env.contains_key("GHOSTTY_ZSH_ZDOTDIR"));
+
+    // Non-zsh shells are not given SopranoZsh's ZDOTDIR.
+    let bash_ctx = context("/opt/homebrew/bin/bash");
+    let bash_spec = LaunchSpec::fallback_default_shell(&bash_ctx, None, "pane-1", "tab-1");
+    assert!(!bash_spec.env.contains_key("ZDOTDIR"));
+    assert!(!bash_spec.env.contains_key("SOPRANO_ZSH_ZDOTDIR"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn fallback_default_shell_survives_sigint_during_zshrc_and_powerlevel10k() {
+    if !Path::new("/bin/zsh").exists() {
+        return;
+    }
+    let directory = tempfile::tempdir().expect("tempdir");
+    let home = directory.path().to_string_lossy().into_owned();
+    let zshrc = r#"() {
+    emulate -L zsh
+    (( $+__p9k_trapped )) || { local -i __p9k_trapped; trap : INT; trap "trap ${(q)__p9k_trapint:--} INT" EXIT }
+}
+kill -INT $$
+echo rc-finished
+_report() { [[ -z ${ZDOTDIR+x} ]] && echo zdotdir-restored; (( $+__p9k_trapped )) || echo p10k-traps-again; trap; exit }
+precmd_functions+=(_report)"#;
+    std::fs::write(directory.path().join(".zshrc"), zshrc).expect("write .zshrc");
+
+    let mut ctx = context("/bin/zsh");
+    ctx.home = directory.path().to_path_buf();
+    ctx.base_env = env_of(&[("HOME", &home), ("PATH", "/usr/bin:/bin")]);
+    let spec = LaunchSpec::fallback_default_shell(&ctx, Some(&home), "pane-1", "tab-1");
+
+    let line = spec.argv.iter().map(|a| soprano_launch::shell_quoted(a)).collect::<Vec<_>>().join(" ");
+    let mut env = spec.env.clone();
+    env.insert("TERM".into(), "dumb".into());
+    let output = std::process::Command::new("/usr/bin/script")
+        .args(["-q", "/dev/null", "/bin/bash", "--noprofile", "--norc", "-c", &format!("exec -l {line}")])
+        .env_clear()
+        .envs(&env)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .expect("ran");
+    let lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
+        .split(['\n', '\r'])
+        .filter(|l| !l.is_empty())
+        .map(|l| l.trim_matches([' ', '\t']).to_owned())
+        .collect();
+    assert!(lines.iter().any(|l| l.ends_with("rc-finished")), "{lines:?}");
+    assert!(lines.iter().any(|l| l == "zdotdir-restored"), "{lines:?}");
+    assert!(lines.iter().any(|l| l == "p10k-traps-again"), "{lines:?}");
+    assert!(!lines.iter().any(|l| l.contains("INT")), "{lines:?}");
+}

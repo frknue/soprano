@@ -56,6 +56,9 @@ const TYPED_AGENT_POLL: Duration = Duration::from_millis(25);
 pub const CODEX_READINESS_DELAY: Duration = Duration::from_millis(2500);
 /// How long an agent gets to say what a new thread would offer: its login shell starts first.
 const THREAD_OPTIONS_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a fresh shell opened from Chat UI via double `Ctrl+C` drops follow-up `Ctrl+C`
+/// presses (unless another key is typed first) so extra taps from habit cannot abort startup.
+const RETURN_TO_TERMINAL_CTRL_C_GRACE: Duration = Duration::from_millis(1500);
 
 /// One tab's content.
 #[derive(Clone)]
@@ -286,6 +289,8 @@ pub struct ContentHost {
     remote_sessions: HashMap<String, Machine>,
     /// Tabs whose next launch is a restart.
     restarting: HashSet<TerminalTarget>,
+    /// Tabs whose `Chat` view is being replaced by a plain shell after double `Ctrl+C`.
+    returning_from_chat: HashSet<TerminalTarget>,
     last_restore_generation: u64,
     copy_mode_target: Option<TerminalTarget>,
     /// The subagent monitor chat views show their tab agent's subagents from.
@@ -338,6 +343,7 @@ impl ContentHost {
             subscriptions: HashMap::new(),
             remote_sessions: HashMap::new(),
             restarting: HashSet::new(),
+            returning_from_chat: HashSet::new(),
             last_restore_generation,
             copy_mode_target: None,
             subagents: None,
@@ -631,11 +637,22 @@ impl ContentHost {
                             self.schedule_readiness(target, cx);
                         }
                     }
-                    Some(_) => {
+                    Some(previous) => {
                         // Mode switched (Chat <-> Terminal) or a stopped/failed placeholder:
                         // tear down the previous view and build the matching one.
+                        let returned_from_chat =
+                            matches!(previous, PaneContent::Chat(_)) && tab.pane_type == PaneType::Terminal;
+                        if returned_from_chat {
+                            self.returning_from_chat.insert(target.clone());
+                        }
                         self.remove_content(target, cx);
-                        self.ensure_content(&tab, &target.pane_id, Some(true), window, cx);
+                        let content = self.ensure_content(&tab, &target.pane_id, Some(true), window, cx);
+                        self.returning_from_chat.remove(target);
+                        if returned_from_chat && let PaneContent::Terminal(view) = content {
+                            view.update(cx, |view, cx| {
+                                view.ignore_ctrl_c_for(RETURN_TO_TERMINAL_CTRL_C_GRACE, cx);
+                            });
+                        }
                     }
                     None => {
                         self.ensure_content(&tab, &target.pane_id, None, window, cx);
@@ -1119,8 +1136,21 @@ impl ContentHost {
     /// session's machine.
     pub fn launch_for(&mut self, tab: &PaneTab, target: &TerminalTarget, cx: &App) -> TerminalLaunch {
         let restarting = self.restarting.remove(target);
+        let returned_from_chat = self.returning_from_chat.remove(target);
         let Some((machine, session)) = self.remote_session_of(target, cx) else {
-            return terminal_launch(&launch_spec(&self.launch_context, tab, &target.pane_id));
+            let spec =
+                if returned_from_chat && tab.pane_type == PaneType::Terminal && tab.startup_command.is_none()
+                {
+                    LaunchSpec::fallback_default_shell(
+                        &self.launch_context,
+                        tab.cwd.as_deref(),
+                        &target.pane_id,
+                        &tab.id,
+                    )
+                } else {
+                    launch_spec(&self.launch_context, tab, &target.pane_id)
+                };
+            return terminal_launch(&spec);
         };
         let generation = restarting.then(now_stamp);
         let remote = RemoteTarget {
@@ -1981,6 +2011,226 @@ pub(crate) mod tests {
         assert_eq!(created.len(), 1, "returning to terminal starts a fresh shell");
         assert_eq!(created[0].cwd.as_deref(), Some(Path::new("/work/repo")));
         assert_eq!(created[0].argv, vec!["/bin/zsh", "-l"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn extra_control_c_presses_after_returning_from_chat_ui_do_not_abort_shell_startup(
+        cx: &mut TestAppContext,
+    ) {
+        struct ZshStartupTerminals {
+            home: std::path::PathBuf,
+            target_pane: String,
+        }
+
+        impl TerminalFactory for ZshStartupTerminals {
+            fn create(
+                &self,
+                mut launch: TerminalLaunch,
+                settings: TerminalSettings,
+                window: &mut Window,
+                cx: &mut App,
+            ) -> anyhow::Result<Entity<TerminalView>> {
+                if launch.env.get("SOPRANO_PANE_ID").map(String::as_str) != Some(self.target_pane.as_str()) {
+                    anyhow::bail!("skip non-target pane in test");
+                }
+                // Keep the test isolated from the user's real shell startup files while keeping
+                // whatever ZDOTDIR / SOPRANO_ZSH_ZDOTDIR the launch spec selected.
+                let home = self.home.display().to_string();
+                launch.cwd = Some(self.home.clone());
+                launch.env.insert("HOME".into(), home.clone());
+                if !launch.env.contains_key("ZDOTDIR") {
+                    launch.env.insert("ZDOTDIR".into(), home);
+                } else if launch.env.contains_key("SOPRANO_ZSH_ZDOTDIR") {
+                    launch.env.insert("SOPRANO_ZSH_ZDOTDIR".into(), home);
+                }
+                TerminalView::spawn(launch, settings, window, cx)
+            }
+
+            fn restart(&self, _: &Entity<TerminalView>, _: TerminalLaunch, _: &mut App) -> bool {
+                false
+            }
+
+            fn run_detached(&self, _: Vec<String>) {}
+        }
+
+        let home = tempfile::tempdir().expect("home");
+        let started = home.path().join("started");
+        let proceed = home.path().join("proceed");
+        let finished = home.path().join("finished");
+        let plugin = home.path().join("plugin.zsh");
+        std::fs::write(
+            &plugin,
+            format!(": > '{}'\nwhile [[ ! -f '{}' ]]; do :; done\n", started.display(), proceed.display()),
+        )
+        .expect("plugin");
+        std::fs::write(
+            home.path().join(".zshrc"),
+            format!("source '{}'\n: > '{}'\n", plugin.display(), finished.display()),
+        )
+        .expect("zshrc");
+
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            soprano_ui::init_for_tests(cx);
+            gpui_component::init(cx);
+            cx.bind_keys(soprano_term::default_key_bindings());
+        });
+
+        let mut workspace = Workspace::new();
+        let pane =
+            workspace.spawn_agent("omp", Some(&home.path().display().to_string()), true).expect("chat");
+        let tab = workspace.pane(&pane).expect("pane").tabs[0].id.clone();
+        let target = TerminalTarget::new(&pane, &tab);
+        workspace.stop_agent(&target);
+
+        let resources_root = soprano_platform::paths::normalize(
+            &std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources"),
+        );
+        let mut ctx = context();
+        ctx.home = home.path().to_path_buf();
+        ctx.resources = Resources::at(Some(resources_root));
+
+        let host_slot: Rc<RefCell<Option<Entity<ContentHost>>>> = Rc::default();
+        let stash = host_slot.clone();
+        let factory =
+            Rc::new(ZshStartupTerminals { home: home.path().to_path_buf(), target_pane: pane.clone() });
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let workspace = WorkspaceHandle::new(workspace, cx);
+            let shell = cx.new(|_| {
+                Shell::new(
+                    StateStore::in_memory(),
+                    AppSettings::default_settings(),
+                    DefaultKeybindings::config(),
+                )
+            });
+            let host = cx.new(|cx| {
+                ContentHost::new(
+                    workspace.clone(),
+                    shell.clone(),
+                    factory,
+                    ctx,
+                    TerminalSettings::default(),
+                    cx.new(|_| soprano_editor::EditorDocuments::new()),
+                    StateStore::in_memory(),
+                    window,
+                    cx,
+                )
+            });
+            *stash.borrow_mut() = Some(host.clone());
+            let tree = cx.new(|cx| crate::views::split_tree::SplitTree::new(workspace, host, shell, cx));
+            gpui_component::Root::new(tree, window, cx)
+        });
+        cx.run_until_parked();
+        let host = host_slot.borrow().clone().expect("host");
+
+        // Double Ctrl+C returns the chat tab to a plain terminal, which MainView immediately focuses.
+        cx.update(|window, cx| {
+            host.update(cx, |host, cx| {
+                host.handle_chat_event(&target, "omp", &ChatViewEvent::ReturnToTerminalRequested, cx)
+            });
+            let _ = window;
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let terminal = host.read(cx).active_terminal(cx).expect("terminal");
+            window.focus(&terminal.focus_handle(cx), cx);
+        });
+        cx.run_until_parked();
+
+        // Wait until .zshrc is mid-startup, then mash extra Ctrl+C presses as users do.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !started.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            cx.run_until_parked();
+        }
+        assert!(started.exists(), ".zshrc should have started");
+
+        cx.simulate_keystrokes("ctrl-c ctrl-c");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(100));
+        std::fs::write(&proceed, "").expect("proceed");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !finished.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+        let terminal = cx.update(|_, cx| host.read(cx).active_terminal(cx)).expect("terminal");
+        cx.update(|_, cx| terminal.update(cx, |terminal, cx| terminal.destroy(cx)));
+        cx.run_until_parked();
+
+        assert!(finished.exists(), "extra Ctrl+C presses aborted .zshrc before it finished");
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn post_return_ctrl_c_grace_drops_plain_and_held_ctrl_c_until_another_key_or_timeout(
+        cx: &mut TestAppContext,
+    ) {
+        let folder = tempfile::tempdir().expect("folder");
+        let ready = folder.path().join("ready");
+        let output = folder.path().join("bytes");
+        let script = format!("stty raw -echo; : > '{}'; head -c 3 > '{}'", ready.display(), output.display());
+        let launch = TerminalLaunch {
+            argv: vec!["/bin/sh".into(), "-c".into(), script],
+            env: [("PATH".to_owned(), "/bin:/usr/bin".to_owned())].into(),
+            ..TerminalLaunch::default()
+        };
+
+        cx.executor().allow_parking();
+        let (view, cx) = cx.add_window_view(move |window, cx| {
+            TerminalView::new(launch, TerminalSettings::default(), window, cx).expect("terminal")
+        });
+        cx.run_until_parked();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !ready.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready.exists(), "program did not start");
+
+        cx.update(|window, cx| {
+            window.focus(&view.focus_handle(cx), cx);
+            view.update(cx, |view, cx| view.ignore_ctrl_c_for(RETURN_TO_TERMINAL_CTRL_C_GRACE, cx));
+        });
+        cx.run_until_parked();
+
+        // Plain and held Ctrl+C are dropped during the grace window.
+        cx.simulate_keystrokes("ctrl-c");
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("ctrl-c").expect("ctrl-c"),
+            is_held: true,
+            prefer_character_input: false,
+        });
+        cx.run_until_parked();
+
+        // Any other key clears the guard immediately, so the next Ctrl+C goes through.
+        cx.simulate_keystrokes("a ctrl-c");
+        cx.run_until_parked();
+
+        // Re-arming and letting the timeout expire also restores Ctrl+C.
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| view.ignore_ctrl_c_for(RETURN_TO_TERMINAL_CTRL_C_GRACE, cx));
+        });
+        cx.simulate_keystrokes("ctrl-c");
+        cx.executor().advance_clock(RETURN_TO_TERMINAL_CTRL_C_GRACE + Duration::from_millis(100));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-c");
+        cx.run_until_parked();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let bytes = loop {
+            let read = std::fs::read(&output).ok().filter(|b| b.len() >= 3);
+            if read.is_some() || std::time::Instant::now() > deadline {
+                break read;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        cx.update(|_, cx| view.update(cx, |view, cx| view.destroy(cx)));
+        cx.run_until_parked();
+
+        assert_eq!(bytes.as_deref(), Some(&b"a\x03\x03"[..]));
     }
 
     #[cfg(unix)]

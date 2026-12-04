@@ -184,6 +184,10 @@ pub struct TerminalView {
     clipboard_coordinator: Option<Rc<ClipboardConfirmationCoordinator>>,
     /// Key presses the program got; only their releases reach it.
     delivered_presses: DeliveredPresses,
+    /// Drops plain `Ctrl+C` presses (including key repeats) until this timer ends or another key
+    /// is typed, so extra `Ctrl+C` taps after returning from Chat UI cannot abort shell startup.
+    ignore_ctrl_c: bool,
+    ignore_ctrl_c_timer: Option<Task<()>>,
     /// The pending wake-up at a synchronized-output hold's deadline.
     render_hold: Option<(Instant, Task<()>)>,
     _reader: Task<()>,
@@ -312,6 +316,8 @@ impl TerminalView {
             destroyed: false,
             clipboard_coordinator: None,
             delivered_presses: DeliveredPresses::default(),
+            ignore_ctrl_c: false,
+            ignore_ctrl_c_timer: None,
             render_hold: None,
             _reader: Self::read_output(rx, cx),
             _blink: Self::blink(cx),
@@ -866,6 +872,7 @@ impl TerminalView {
         self.key_router.reset();
         self.delivered_presses.clear();
         self.suppressed_copy_mode_key_ups.clear();
+        self.clear_ignore_ctrl_c();
         self.focus_tracker.reset();
         self.render_hold = None;
         if self.destroyed {
@@ -1168,6 +1175,26 @@ impl TerminalView {
 
     // MARK: - Keyboard
 
+    /// Drops plain `Ctrl+C` presses (including repeats) for `duration` or until another key is
+    /// typed: used when returning from Chat UI via double `Ctrl+C`, where follow-up taps from
+    /// habit would otherwise reach the fresh shell while its startup files are still loading.
+    pub fn ignore_ctrl_c_for(&mut self, duration: Duration, cx: &mut Context<Self>) {
+        self.ignore_ctrl_c = true;
+        self.ignore_ctrl_c_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(duration).await;
+            this.update(cx, |this, _| {
+                this.ignore_ctrl_c = false;
+                this.ignore_ctrl_c_timer = None;
+            })
+            .ok();
+        }));
+    }
+
+    fn clear_ignore_ctrl_c(&mut self) {
+        self.ignore_ctrl_c = false;
+        self.ignore_ctrl_c_timer = None;
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.destroyed {
             return;
@@ -1191,6 +1218,12 @@ impl TerminalView {
         }
         if self.handle_copy_mode_key(k, cx) {
             return;
+        }
+        if self.ignore_ctrl_c {
+            if is_plain_ctrl_c(k) {
+                return;
+            }
+            self.clear_ignore_ctrl_c();
         }
         let no_modifiers = !k.modifiers.modified();
         // `performable:y=copy_to_clipboard` (SopranoCopyMode.conf): with a highlight, `y`
@@ -1487,6 +1520,15 @@ impl TerminalView {
 }
 
 // MARK: - Helpers
+
+fn is_plain_ctrl_c(k: &gpui::Keystroke) -> bool {
+    k.key.eq_ignore_ascii_case("c")
+        && k.modifiers.control
+        && !k.modifiers.alt
+        && !k.modifiers.platform
+        && !k.modifiers.shift
+        && !k.modifiers.function
+}
 
 /// A length in device pixels.
 fn device(v: Pixels, scale: f32) -> u32 {
@@ -2129,6 +2171,9 @@ impl EntityInputHandler for TerminalView {
         if self.copy_mode.is_some() {
             return;
         }
+        if !text.is_empty() {
+            self.clear_ignore_ctrl_c();
+        }
         self.write(text.as_bytes());
         cx.notify();
     }
@@ -2460,5 +2505,13 @@ mod tests {
         let first = crate::PtyMessage::Data(vec![b'a']);
         assert_eq!(output_turn(first, &rx, std::time::Duration::ZERO).count(), 1, "the rest waits");
         assert_eq!(rx.len(), 1);
+    }
+
+    #[test]
+    fn plain_ctrl_c_matches_only_unmodified_ctrl_c() {
+        assert!(super::is_plain_ctrl_c(&gpui::Keystroke::parse("ctrl-c").expect("ctrl-c")));
+        assert!(!super::is_plain_ctrl_c(&gpui::Keystroke::parse("ctrl-shift-c").expect("ctrl-shift-c")));
+        assert!(!super::is_plain_ctrl_c(&gpui::Keystroke::parse("cmd-c").expect("cmd-c")));
+        assert!(!super::is_plain_ctrl_c(&gpui::Keystroke::parse("c").expect("c")));
     }
 }

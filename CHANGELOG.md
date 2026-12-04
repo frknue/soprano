@@ -426,6 +426,9 @@ the single source of truth for the version shown in **Settings ▸ About**.
   actions. Workspaces saved with depth layers reopen with each layer as its own tab.
 
 ### Fixed
+- **Extra `Ctrl+C` presses after returning from Chat UI no longer abort shell startup**: pressing
+  `Ctrl+C` more than twice to leave a Chat UI tab no longer interrupts `.zshrc` (Powerlevel10k,
+  plugins, aliases, `PATH`) or other shells while the replacement terminal starts.
 - **Chat UI audit**: a sweep of the Chat UI fixed about a hundred bugs and rough edges:
   - **Composer**: in narrow panes the Stop button, the context ring and the question buttons
     stay inside the composer, and the model, thinking and permission chips shrink instead of
