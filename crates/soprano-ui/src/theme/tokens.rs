@@ -508,9 +508,15 @@ mod tests {
 
     #[test]
     fn surfaces_step_from_chrome_to_canvas_to_cards_on_dark_themes() {
-        let t = HerdrColors::derive(&FOLIO_INK.terminal);
         let l = |c: Color| crate::color::relative_luminance(c);
-        assert!(l(t.chrome) < l(t.canvas) && l(t.canvas) < l(t.background) && l(t.background) < l(t.raised));
+        for theme in ALL_THEMES.iter().filter(|theme| theme.appearance().is_dark()) {
+            let t = HerdrColors::derive(&theme.terminal);
+            assert!(
+                l(t.chrome) < l(t.canvas) && l(t.canvas) < l(t.background) && l(t.background) < l(t.raised),
+                "{}",
+                theme.id
+            );
+        }
     }
 
     #[test]

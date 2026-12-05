@@ -778,9 +778,59 @@ pub static ATOM_ONE_DARK: AppTheme = AppTheme {
     },
 };
 
+/// T3 Code Dark (T3 Code's default dark theme).
+pub static T3_CODE_DARK: AppTheme = AppTheme {
+    id: "t3-code-dark",
+    name: "T3 Code Dark",
+    colors: ThemeColors {
+        bg_base: c(0x0a0a0a),
+        bg_panel: c(0x000000),
+        bg_raised: c(0x111111),
+        bg_overlay: c(0x191919),
+        text_primary: c(0xf5f5f5),
+        text_muted: c(0x818181),
+        accent: c(0x346bf1),
+        accent_strong: c(0x51a2ff),
+        border_subtle: c(0x191919),
+        border_strong: c(0x262626),
+        success: c(0x00d492),
+        danger: c(0xff6467),
+        blue: c(0x51a2ff),
+        cyan: c(0x29b8db),
+        yellow: c(0xffb900),
+        gray: c(0x666666),
+        appearance: Appearance::Dark,
+    },
+    terminal: TerminalColors {
+        background: c(0x0a0a0a),
+        foreground: c(0xf5f5f5),
+        cursor: c(0xb4cbff),
+        cursor_accent: c(0x0a0a0a),
+        selection_background: c(0x343a47),
+        ansi: [
+            c(0x191919),
+            c(0xfb414a),
+            c(0x0dbc79),
+            c(0xfe9a00),
+            c(0x51a2ff),
+            c(0xe879f9),
+            c(0x11a8cd),
+            c(0xe5e5e5),
+            c(0x666666),
+            c(0xff6467),
+            c(0x23d18b),
+            c(0xffb900),
+            c(0x8ec5ff),
+            c(0xf4a8ff),
+            c(0x29b8db),
+            c(0xf5f5f5),
+        ],
+    },
+};
+
 /// Every concrete palette, in picker order. `folio` is not listed: it resolves to one of the
 /// first two.
-pub static ALL_THEMES: [&AppTheme; 9] = [
+pub static ALL_THEMES: [&AppTheme; 10] = [
     &FOLIO_PAPER,
     &FOLIO_INK,
     &GRUVBOX_DARK,
@@ -790,6 +840,7 @@ pub static ALL_THEMES: [&AppTheme; 9] = [
     &NORD,
     &TOKYO_NIGHT,
     &ATOM_ONE_DARK,
+    &T3_CODE_DARK,
 ];
 
 /// One entry of the theme picker and the `theme` key's allowed values.
@@ -839,6 +890,7 @@ mod tests {
                 "nord",
                 "tokyo-night",
                 "atom-one-dark",
+                "t3-code-dark",
             ]
         );
         let options = theme_options();
@@ -920,6 +972,7 @@ mod tests {
             (&NORD, "2e3440"),
             (&TOKYO_NIGHT, "1a1b26"),
             (&ATOM_ONE_DARK, "21252b"),
+            (&T3_CODE_DARK, "0a0a0a"),
         ] {
             assert!(theme.terminal.ghostty_configuration().contains(&format!("background = {background}")));
         }

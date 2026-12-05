@@ -22,6 +22,7 @@ pub const KNOWN_THEME_IDS: &[&str] = &[
     "nord",
     "tokyo-night",
     "atom-one-dark",
+    "t3-code-dark",
 ];
 
 pub fn is_known_theme_id(id: &str) -> bool {
@@ -251,8 +252,9 @@ mod tests {
 
     #[test]
     fn folio_and_every_palette_are_known_theme_ids() {
-        assert_eq!(KNOWN_THEME_IDS.len(), 10);
+        assert_eq!(KNOWN_THEME_IDS.len(), 11);
         assert!(is_known_theme_id("folio-ink"));
+        assert!(is_known_theme_id("t3-code-dark"));
         assert!(!is_known_theme_id("mission-control"));
     }
 }

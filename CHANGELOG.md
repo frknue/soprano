@@ -10,6 +10,7 @@ the single source of truth for the version shown in **Settings ▸ About**.
 ## [Unreleased]
 
 ### Added
+- **T3 Code Dark theme**: added T3 Code's default dark theme (`t3-code-dark`) to **Settings ▸ General ▸ Theme** and the `"theme"` setting.
 - **Return from Chat UI to a terminal with double `Ctrl+C`**: pressing `Ctrl+C` twice within
   1.5 seconds in a Chat UI tab stops the agent and turns the tab back into a plain shell
   terminal in the same folder (the first press shows a brief hint; any other key cancels it).

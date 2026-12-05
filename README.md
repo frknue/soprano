@@ -1154,7 +1154,7 @@ default.
   // Comments and trailing commas are allowed. The UI preserves both when it
   // writes to this file.
   // folio (default) | folio-paper | folio-ink | gruvbox-dark | catppuccin-mocha
-  // dracula | solarized-dark | nord | tokyo-night | atom-one-dark
+  // dracula | solarized-dark | nord | tokyo-night | atom-one-dark | t3-code-dark
   "theme": "folio",
   "appearance": "system",               // system | light | dark
   "hideWindowBar": false,               // opt in to full-window panes

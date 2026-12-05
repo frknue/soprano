@@ -14,8 +14,8 @@ pub use manager::ThemeManager;
 pub use palettes::{
     ALL_THEMES, ATOM_ONE_DARK, AppTheme, Appearance, AppearancePreference, CATPPUCCIN_MOCHA, DRACULA,
     FOLIO_ID, FOLIO_INK, FOLIO_PAPER, GRAPH_LANE_COUNT, GRUVBOX_DARK, MINIMUM_LANE_DISTANCE, NORD,
-    SOLARIZED_DARK, SyntaxColors, TOKYO_NIGHT, TerminalColors, ThemeColors, ThemeOption, is_known_theme_id,
-    theme_for, theme_options,
+    SOLARIZED_DARK, SyntaxColors, T3_CODE_DARK, TOKYO_NIGHT, TerminalColors, ThemeColors, ThemeOption,
+    is_known_theme_id, theme_for, theme_options,
 };
 pub use tokens::{HerdrColors, Lamp, SemanticColors, StatusTone, SyntaxTokens, Tokens};
 
