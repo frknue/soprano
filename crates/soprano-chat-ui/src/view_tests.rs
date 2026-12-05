@@ -581,7 +581,7 @@ fn a_transcript_reads_as_the_timeline_with_prompt_jumps_and_following(cx: &mut T
     assert_eq!(users, 3);
     assert!(timeline.read_with(cx, |t, _| t.is_following()));
 
-    timeline.update(cx, |t, cx| t.set_detailed(false, cx));
+    assert!(!timeline.read_with(cx, |t, _| t.is_detailed()));
     let folds: Vec<String> = timeline.read_with(cx, |t, _| {
         t.rows()
             .iter()
@@ -794,6 +794,17 @@ fn opening_a_step_during_a_running_turn_keeps_following(cx: &mut TestAppContext)
     settle(cx);
     let timeline = cx.update(|_, cx| chat.view.read(cx).timeline().clone());
     assert!(timeline.read_with(cx, |t, _| t.is_following()));
+    let group_id = timeline
+        .read_with(cx, |t, _| {
+            t.rows().iter().find_map(|r| match &r.content {
+                TimelineRowContent::LiveWork(model) => Some(model.group_id.clone()),
+                _ => None,
+            })
+        })
+        .expect("the compact live row");
+    timeline.update(cx, |t, cx| t.toggle(crate::rows::ExpansionSet::Groups, &group_id, cx));
+    cx.run_until_parked();
+    assert!(timeline.read_with(cx, |t, _| t.is_following()));
     let entry = timeline.read_with(cx, |t, _| {
         t.rows().iter().find_map(|r| match &r.content {
             TimelineRowContent::WorkEntry(model) => Some(model.entry.id.clone()),
@@ -840,6 +851,9 @@ fn the_pointer_over_the_work_log_shows_its_times_and_the_chat_stays_up(cx: &mut 
             "content": [{"type": "content", "content": {"type": "text", "text": "Notes"}}],
         }));
     }
+    settle(cx);
+    let timeline = cx.update(|_, cx| chat.view.read(cx).timeline().clone());
+    timeline.update(cx, |t, cx| t.set_detailed(true, cx));
     settle(cx);
     let work_rows = |chat: &Chat, cx: &mut VisualTestContext| {
         chat.rows(cx)

@@ -16,9 +16,9 @@ use crate::work_log::{self, WorkLogEntry, WorkLogKind};
 /// What the person opened or closed in the timeline. Ids are turn, group and item ids.
 ///
 /// `turns`, `groups` and `diffs` hold what the person toggled away from the work log's default:
-/// closed in the minimal work log, open in the detailed one (`detailed`). Read them through
-/// [`is_turn_open`](Self::is_turn_open) and friends.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// closed in the minimal work log (the default), open in the detailed one (`detailed`). Read
+/// them through [`is_turn_open`](Self::is_turn_open) and friends.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TimelineExpansion {
     /// Finished turns whose "Worked for …" fold was toggled.
     pub turns: HashSet<String>,
@@ -36,20 +36,6 @@ pub struct TimelineExpansion {
     pub detailed: bool,
 }
 
-impl Default for TimelineExpansion {
-    fn default() -> Self {
-        Self {
-            turns: HashSet::new(),
-            groups: HashSet::new(),
-            entries: HashSet::new(),
-            messages: HashSet::new(),
-            closed_folders: HashMap::new(),
-            diffs: HashSet::new(),
-            detailed: true,
-        }
-    }
-}
-
 /// The sets read against the work log's default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpansionSet {
@@ -62,7 +48,11 @@ pub enum ExpansionSet {
 
 impl TimelineExpansion {
     pub fn minimal() -> Self {
-        Self { detailed: false, ..Self::default() }
+        Self::default()
+    }
+
+    pub fn detailed() -> Self {
+        Self { detailed: true, ..Self::default() }
     }
 
     pub fn is_turn_open(&self, turn_id: &str) -> bool {
@@ -411,7 +401,10 @@ pub fn find_hits(
         .collect();
     let shown: HashSet<&str> = shown.iter().map(|row| row.id.as_str()).collect();
     // Entries and messages only change how a row draws, not which rows there are.
-    let open = TimelineExpansion { closed_folders: expansion.closed_folders.clone(), ..Default::default() };
+    let open = TimelineExpansion {
+        closed_folders: expansion.closed_folders.clone(),
+        ..TimelineExpansion::detailed()
+    };
     let mut hits = Vec::new();
     let mut add = |row: &TimelineRow, structure: Vec<(ExpansionSet, String)>| {
         if !row.matches_query(&needle) {
@@ -534,9 +527,10 @@ pub fn fold_label(turn: &Turn) -> String {
 /// - Consecutive tool items form a work group: one summary row ("Read 2 files and ran 1
 ///   command"), or a single entry row when the group holds one tool call. A file change shows
 ///   as one diff row per file.
-/// - The detailed work log opens folds, groups and diffs by default; a running turn's trailing
-///   group then shows like any open group, its running step shimmering. Collapsing that group
-///   gives the minimal live row.
+/// - By default (the minimal work log) folds, groups and diffs start closed and a running turn's
+///   trailing group collapses to one live row; clicking any of them opens it. The detailed work
+///   log opens folds, groups and diffs by default; a running turn's trailing group then shows
+///   like any open group, its running step shimmering.
 /// - "Thinking" ends a running turn that shows no live tool, waits on nobody and has not just
 ///   answered.
 /// - The turn's answer carries the changed-files card, computed from its edits.
@@ -1092,7 +1086,7 @@ mod tests {
         );
         builder.finish_turn(Some("end_turn"), None, at(52));
         let thread = builder.thread();
-        let rows = timeline_rows(thread, "", &TimelineExpansion::minimal());
+        let rows = timeline_rows(thread, "", &TimelineExpansion::default());
         assert_eq!(rows[0].id, format!("user:{}", thread.turns[0].user_message.id));
         let TimelineRowContent::Fold(fold) = &rows[1].content else { panic!("no fold") };
         assert_eq!(fold.label, "Worked for 52s");
@@ -1102,8 +1096,8 @@ mod tests {
             Some(vec![ChangedFileStat { path: "a.swift".into(), additions: 1, deletions: 0 }])
         );
         assert_eq!(rows.len(), 3);
-        // Open (the detailed default), the edit shows as its file's diff row.
-        let open = timeline_rows(thread, "", &TimelineExpansion::default());
+        // In the detailed work log, the edit shows as its file's diff row.
+        let open = timeline_rows(thread, "", &TimelineExpansion::detailed());
         assert!(open.iter().any(|r| matches!(r.content, TimelineRowContent::FileDiff(_))));
     }
 
@@ -1176,16 +1170,16 @@ mod tests {
             ["user:m", "working:turn", "thinking:turn"]
         );
 
-        // The minimal log shows the running tool as the live row instead of "Thinking".
+        // The default minimal log shows the running tool as the live row instead of "Thinking".
         let thread = running_turn(vec![command("c1", TurnItemStatus::Running)]);
-        let rows = timeline_rows(&thread, "", &TimelineExpansion::minimal());
+        let rows = timeline_rows(&thread, "", &TimelineExpansion::default());
         assert_eq!(ids(&rows), ["user:m", "working:turn", "live:turn"]);
         let TimelineRowContent::LiveWork(live) = &rows[2].content else { panic!("no live row") };
         assert!(live.active);
         assert_eq!(work_log::live_label(&live.entry), "Running cargo");
 
         // The detailed log lists the running step like any open group.
-        let rows = timeline_rows(&thread, "", &TimelineExpansion::default());
+        let rows = timeline_rows(&thread, "", &TimelineExpansion::detailed());
         assert_eq!(ids(&rows), ["user:m", "working:turn", "entry:c1"]);
     }
 
@@ -1223,7 +1217,7 @@ mod tests {
         let mut thread = running_turn(vec![first, second]);
         thread.turns[0].steers = vec![UserMessage::new("s1", "Keep the tests", Some(at(3)))];
         thread.queue = vec![UserMessage::new("q1", "Later", Some(at(6)))];
-        let rows = timeline_rows(&thread, "", &TimelineExpansion::default());
+        let rows = timeline_rows(&thread, "", &TimelineExpansion::detailed());
         // The detailed log's finished last step leaves the turn "Thinking".
         assert_eq!(
             ids(&rows),
@@ -1239,7 +1233,12 @@ mod tests {
             command("c1", TurnItemStatus::Completed),
             command("c2", TurnItemStatus::Running),
         ]);
-        let rows = timeline_rows(&thread, "", &TimelineExpansion::default());
+        let compact = timeline_rows(&thread, "", &TimelineExpansion::default());
+        let compact_spacing: Vec<(&str, f32)> =
+            compact.iter().map(|r| (r.id.as_str(), r.bottom_spacing)).collect();
+        assert_eq!(compact_spacing, [("user:m", 16.0), ("working:turn", 6.0), ("live:turn", 8.0)]);
+
+        let rows = timeline_rows(&thread, "", &TimelineExpansion::detailed());
         let spacing: Vec<(&str, f32)> = rows.iter().map(|r| (r.id.as_str(), r.bottom_spacing)).collect();
         assert_eq!(
             spacing,
@@ -1280,17 +1279,71 @@ mod tests {
     }
 
     #[test]
-    fn expansion_is_read_against_the_detailed_default() {
-        let mut expansion = TimelineExpansion::default();
-        assert!(expansion.is_group_open("g"));
-        expansion.toggle(ExpansionSet::Groups, "g");
-        assert!(!expansion.is_group_open("g"));
-        expansion.set(ExpansionSet::Groups, "g", true);
-        assert!(expansion.is_group_open("g"));
-        let mut minimal = TimelineExpansion::minimal();
-        minimal.set(ExpansionSet::Diffs, "d", true);
-        assert!(minimal.is_diff_open("d"));
+    fn expansion_is_read_against_the_work_log_default() {
+        let mut compact = TimelineExpansion::default();
+        assert!(!compact.detailed);
+        assert!(!compact.is_turn_open("t"));
+        assert!(!compact.is_group_open("g"));
+        assert!(!compact.is_diff_open("d"));
+        compact.toggle(ExpansionSet::Groups, "g");
+        assert!(compact.is_group_open("g"));
+        compact.set(ExpansionSet::Diffs, "d", true);
+        assert!(compact.is_diff_open("d"));
+
+        let mut detailed = TimelineExpansion::detailed();
+        assert!(detailed.is_group_open("g"));
+        detailed.toggle(ExpansionSet::Groups, "g");
+        assert!(!detailed.is_group_open("g"));
+        detailed.set(ExpansionSet::Groups, "g", true);
+        assert!(detailed.is_group_open("g"));
         let _ = json!(null);
+    }
+
+    #[test]
+    fn a_running_turn_keeps_earlier_groups_and_live_work_compact_until_opened() {
+        let commentary = TurnItem::with_status(
+            "a1",
+            TurnItemKind::AssistantMessage { text: "Checking records.".into(), is_final: false },
+            TurnItemStatus::Completed,
+        );
+        let thread = running_turn(vec![
+            command("c1", TurnItemStatus::Completed),
+            command("c2", TurnItemStatus::Completed),
+            commentary,
+            command("c3", TurnItemStatus::Completed),
+            command("c4", TurnItemStatus::Running),
+        ]);
+        let mut expansion = TimelineExpansion::default();
+        let rows = timeline_rows(&thread, "", &expansion);
+        assert_eq!(ids(&rows), ["user:m", "working:turn", "group:c1", "assistant:a1", "live:turn"]);
+        assert!(matches!(&rows[2].content, TimelineRowContent::WorkGroup(g) if !g.expanded));
+        assert!(matches!(&rows[4].content, TimelineRowContent::LiveWork(l) if !l.expanded));
+
+        // Clicking an earlier group expands its entries without opening the live group.
+        expansion.toggle(ExpansionSet::Groups, "group:c1");
+        let rows = timeline_rows(&thread, "", &expansion);
+        assert_eq!(
+            ids(&rows),
+            ["user:m", "working:turn", "group:c1", "entry:c1", "entry:c2", "assistant:a1", "live:turn"]
+        );
+
+        // Clicking the live row expands the running group's entries too.
+        expansion.toggle(ExpansionSet::Groups, "group:c3");
+        let rows = timeline_rows(&thread, "", &expansion);
+        assert_eq!(
+            ids(&rows),
+            [
+                "user:m",
+                "working:turn",
+                "group:c1",
+                "entry:c1",
+                "entry:c2",
+                "assistant:a1",
+                "live:turn",
+                "entry:c3",
+                "entry:c4",
+            ]
+        );
     }
 
     #[test]
@@ -1337,7 +1390,7 @@ mod tests {
         let mut finished = running_turn(vec![first, second, answer]);
         finished.turns[0].status = TurnStatus::Completed;
         for thread in [running, finished] {
-            for base in [TimelineExpansion::minimal(), TimelineExpansion::default()] {
+            for base in [TimelineExpansion::minimal(), TimelineExpansion::detailed()] {
                 let shown = timeline_rows(&thread, "", &base);
                 let hits = find_hits(&thread, &base, &shown, "ran");
                 assert!(!hits.is_empty());

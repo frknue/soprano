@@ -264,6 +264,9 @@ the single source of truth for the version shown in **Settings ▸ About**.
   the command palette. Terminals and agents keep running while they move.
 
 ### Changed
+- **Compact work log by default in Chat UI**: tool groups, live running steps, file diffs, and
+  finished turns (**Worked for …**) now start collapsed in Chat UI instead of expanding every
+  command inline; click any summary, live work line, diff, or fold to expand its details.
 - **Switch Between Chat UI and Terminal** (`⇧⌘I`, `toggle-chat-ui`) and the pane header's
   mode toggle now also work on an agent you typed into a terminal (`omp`, `codex`,
   `claude`, `agy`, …) once it has reported its conversation through its Soprano

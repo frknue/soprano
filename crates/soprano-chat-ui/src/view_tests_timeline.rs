@@ -179,6 +179,8 @@ fn opening_a_step_at_the_end_of_a_following_chat_keeps_its_header_in_view(cx: &m
     };
     *text = "Done.".into();
     let (timeline, cx) = open_timeline(cx, thread, size(px(800.), px(300.)));
+    timeline.view.update(cx, |t, cx| t.set_detailed(true, cx));
+    draw(cx);
     assert!(timeline.view.read_with(cx, |t, _| t.is_following()));
     let step = timeline.index_of("entry:c2", cx).expect("the last command");
     assert!(timeline.painted_top(step, cx).is_some_and(|top| top < timeline.viewport(cx).bottom() - px(60.)));

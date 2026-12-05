@@ -110,11 +110,11 @@ pub fn shimmer_label(
 /// Where a work-log line's chevron sits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Chevron {
-    /// No chevron and no slot (approvals, the live row).
+    /// No chevron and no slot (approvals, Thinking).
     None,
     /// In the trailing 16 px slot; `None` leaves the slot empty.
     Trailing(Option<bool>),
-    /// Right after the label (group summaries).
+    /// Right after the label (group summaries, live work rows).
     AfterLabel(bool),
 }
 

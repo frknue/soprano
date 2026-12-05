@@ -772,7 +772,10 @@ impl TimelineView {
                     .icon_color(t.foreground)
                     .label_color(t.muted)
                     .shimmer(active, t.foreground)
-                    .chevron(Chevron::None),
+                    .chevron(match model {
+                        Some(model) => Chevron::AfterLabel(model.expanded),
+                        None => Chevron::None,
+                    }),
             )
             .into_any_element()
     }

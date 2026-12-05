@@ -49,11 +49,27 @@ fn row_id(chat: &Chat, cx: &mut VisualTestContext, matches: fn(&TimelineRowConte
     id.expect("the row")
 }
 
+/// Opens the running turn's compact live work group so its entry/diff rows appear.
+fn expand_live_group(chat: &Chat, cx: &mut VisualTestContext) {
+    let timeline = cx.update(|_, cx| chat.view.read(cx).timeline().clone());
+    let group_id = timeline
+        .read_with(cx, |t, _| {
+            t.rows().iter().find_map(|r| match &r.content {
+                TimelineRowContent::LiveWork(model) => Some(model.group_id.clone()),
+                _ => None,
+            })
+        })
+        .expect("the compact live row");
+    timeline.update(cx, |t, cx| t.toggle(ExpansionSet::Groups, &group_id, cx));
+    settle(cx);
+}
+
 #[gpui::test]
 fn a_work_log_line_gives_its_label_the_full_width_when_not_hovered(cx: &mut TestAppContext) {
     let (chat, cx) = chat_with_prompt("Build it", cx);
     run_make(&chat, "ok");
     settle(cx);
+    expand_live_group(&chat, cx);
     let entry = row_id(&chat, cx, |row| matches!(row, TimelineRowContent::WorkEntry(_)));
     let (label, time) = (format!("work-log-label:{entry}"), format!("work-log-time:{entry}"));
     cx.simulate_mouse_move(point(px(1.), px(1.)), None, Modifiers::none());
@@ -76,6 +92,7 @@ fn a_command_outputs_text_can_be_selected_and_copied(cx: &mut TestAppContext) {
     let (chat, cx) = chat_with_prompt("Build it", cx);
     run_make(&chat, "error: expected one of `,` or `)`");
     settle(cx);
+    expand_live_group(&chat, cx);
     let timeline = cx.update(|_, cx| chat.view.read(cx).timeline().clone());
     let entry = timeline.read_with(cx, |t, _| {
         t.rows().iter().find_map(|r| match &r.content {
@@ -143,6 +160,7 @@ fn stepping_to_a_find_match_does_not_change_its_rows_layout(cx: &mut TestAppCont
     let (chat, cx) = chat_with_prompt("Build it", cx);
     run_make(&chat, "ok");
     settle(cx);
+    expand_live_group(&chat, cx);
     draw(cx);
     let label = format!(
         "work-log-label:{}",
@@ -202,6 +220,7 @@ fn an_unwrapped_diff_scrolls_sideways_under_its_scrollbar(cx: &mut TestAppContex
     chat.agent.send(json!({"sessionUpdate": "tool_call_update", "toolCallId": "w1", "status": "completed",
         "content": [{"type": "diff", "path": "/work/repo/src/main.rs", "oldText": "", "newText": content}]}));
     settle(cx);
+    expand_live_group(&chat, cx);
     let timeline = cx.update(|_, cx| chat.view.read(cx).timeline().clone());
     let (row, diff, open) = timeline
         .read_with(cx, |t, _| {
@@ -218,4 +237,41 @@ fn an_unwrapped_diff_scrolls_sideways_under_its_scrollbar(cx: &mut TestAppContex
     draw(cx);
     let max = timeline.read_with(cx, |t, _| t.diff_scrolls[&format!("{row}|diff")].max_offset());
     assert!(max.x > px(0.), "{max:?}");
+}
+
+#[gpui::test]
+fn clicking_a_compact_work_group_and_live_row_expands_and_collapses_their_steps(cx: &mut TestAppContext) {
+    let (chat, cx) = chat_with_prompt("Check DNS", cx);
+    for (id, cmd) in [("t1", "dig A hub"), ("t2", "dig A abtool")] {
+        chat.agent.send(json!({"sessionUpdate": "tool_call", "toolCallId": id, "name": "bash",
+            "title": format!("$ {cmd}"), "status": "completed", "rawInput": {"command": cmd},
+            "rawOutput": {"content": [{"type": "text", "text": "ok"}], "details": {"exitCode": 0}}}));
+    }
+    chat.agent.send(json!({"sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "Checking IPv6 next."}}));
+    chat.agent.send(json!({"sessionUpdate": "tool_call", "toolCallId": "t3", "name": "bash",
+        "title": "$ dig AAAA hub", "status": "in_progress", "rawInput": {"command": "dig AAAA hub"}}));
+    settle(cx);
+    draw(cx);
+
+    // Compact by default: the earlier group and the live row are both collapsed.
+    assert!(!chat.rows(cx).iter().any(|r| matches!(r, TimelineRowContent::WorkEntry(_))));
+    let group_row = row_id(&chat, cx, |row| matches!(row, TimelineRowContent::WorkGroup(g) if !g.expanded));
+    let live_row = row_id(&chat, cx, |row| matches!(row, TimelineRowContent::LiveWork(l) if !l.expanded));
+
+    // Clicking the collapsed group expands its two commands.
+    let group_center = bounds(&format!("work-log-label:{group_row}"), cx).center();
+    cx.simulate_click(group_center, Modifiers::none());
+    draw(cx);
+    assert_eq!(chat.rows(cx).iter().filter(|r| matches!(r, TimelineRowContent::WorkEntry(_))).count(), 2);
+
+    // Clicking the live row expands the running command too; clicking again collapses it.
+    let live_center = bounds(&format!("work-log-label:{live_row}"), cx).center();
+    cx.simulate_click(live_center, Modifiers::none());
+    draw(cx);
+    assert_eq!(chat.rows(cx).iter().filter(|r| matches!(r, TimelineRowContent::WorkEntry(_))).count(), 3);
+    let live_center = bounds(&format!("work-log-label:{live_row}"), cx).center();
+    cx.simulate_click(live_center, Modifiers::none());
+    draw(cx);
+    assert_eq!(chat.rows(cx).iter().filter(|r| matches!(r, TimelineRowContent::WorkEntry(_))).count(), 2);
 }
