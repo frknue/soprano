@@ -46,7 +46,14 @@ pub fn gutter(width: f32) -> f32 {
 
 /// The chat lane's width in a column `width` wide: the lane cap inside the page gutters.
 pub fn lane_width(width: f32) -> f32 {
-    (width - gutter(width) * 2.0).clamp(0.0, CHAT_MAX_WIDTH)
+    lane_width_for(width, false)
+}
+
+/// The chat lane's width in a column `width` wide: inside the page gutters, capped at
+/// [`CHAT_MAX_WIDTH`] unless `full_width` is set.
+pub fn lane_width_for(width: f32, full_width: bool) -> f32 {
+    let available = (width - gutter(width) * 2.0).max(0.0);
+    if full_width { available } else { available.min(CHAT_MAX_WIDTH) }
 }
 
 /// What the timeline tells its host.
@@ -98,6 +105,8 @@ pub struct TimelineView {
     find_marks: HashMap<usize, bool>,
     /// Last effective chat zoom used to measure list rows; changes invalidate cached heights.
     last_chat_zoom: f32,
+    /// Last full-width layout mode used to measure list rows; changes invalidate cached heights.
+    last_chat_full_width: bool,
 }
 
 impl EventEmitter<TimelineEvent> for TimelineView {}
@@ -148,6 +157,7 @@ impl TimelineView {
             find_current: None,
             find_marks: HashMap::new(),
             last_chat_zoom: cx.soprano_theme().chat_zoom(),
+            last_chat_full_width: cx.soprano_theme().chat_full_width(),
         };
         view.reload(true, cx);
         view
@@ -785,8 +795,12 @@ impl Render for TimelineView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.soprano_theme().clone();
         let chat_zoom = t.chat_zoom();
-        if (chat_zoom - self.last_chat_zoom).abs() > f32::EPSILON {
+        let chat_full_width = t.chat_full_width();
+        if (chat_zoom - self.last_chat_zoom).abs() > f32::EPSILON
+            || chat_full_width != self.last_chat_full_width
+        {
             self.last_chat_zoom = chat_zoom;
+            self.last_chat_full_width = chat_full_width;
             // Every height changed; remeasuring keeps the row in view where splicing would
             // reset the anchor to the first row.
             self.list.remeasure();
@@ -923,8 +937,11 @@ mod tests {
         assert_eq!(gutter(479.0), NARROW_GUTTER);
         assert_eq!(gutter(480.0), GUTTER);
         assert_eq!(lane_width(1200.0), CHAT_MAX_WIDTH);
+        assert_eq!(lane_width_for(1200.0, true), 1200.0 - GUTTER * 2.0);
         assert_eq!(lane_width(600.0), 560.0);
+        assert_eq!(lane_width_for(600.0, true), 560.0);
         assert_eq!(lane_width(400.0), 376.0);
         assert_eq!(lane_width(10.0), 0.0);
+        assert_eq!(lane_width_for(10.0, true), 0.0);
     }
 }

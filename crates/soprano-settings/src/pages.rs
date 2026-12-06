@@ -12,8 +12,8 @@ use soprano_accounts::presentation::{
     SectionFooter,
 };
 use soprano_config::{
-    AppSettings, AppearancePreference, ChatLaunchMode, ConfigIssue, DefaultKeybindings, Limits, Severity,
-    prefix_legend_for,
+    AppSettings, AppearancePreference, ChatLaunchMode, ChatWidth, ConfigIssue, DefaultKeybindings, Limits,
+    Severity, prefix_legend_for,
 };
 use soprano_launch::MachineCheck;
 use soprano_mobile::{QrMatrix, TailscaleStatus};
@@ -197,6 +197,41 @@ impl SettingsView {
             ])
             .into_any_element(),
         );
+
+        let width = chat_settings.width;
+        let width_index = ChatWidth::ALL.iter().position(|w| *w == width).unwrap_or_default();
+        let width_control =
+            SegmentedControl::new("settings-chat-width", ChatWidth::ALL.map(chat_ui::width_title))
+                .selected(width_index)
+                .well()
+                .on_select({
+                    let view = cx.entity().downgrade();
+                    move |index, window, cx| {
+                        let next_width = ChatWidth::ALL[index];
+                        let _ = view.update(cx, |this, cx| {
+                            if chat_ui::set_width(&this.store, next_width) {
+                                this.reload(window, cx);
+                                this.apply_theme_fallback(cx);
+                            }
+                        });
+                    }
+                });
+        let width_row = form
+            .row(chat_ui::WIDTH_ROW_TITLE)
+            .description(chat_ui::WIDTH_ROW_DESCRIPTION)
+            .reset_when(
+                width != ChatWidth::Default,
+                "reset-chat-ui-width",
+                cx.listener(|this, _: &ClickEvent, window, cx| {
+                    if chat_ui::reset_width(&this.store) {
+                        this.reload(window, cx);
+                        this.apply_theme_fallback(cx);
+                    }
+                }),
+            )
+            .control(width_control)
+            .render(t);
+        sections.push(form.section(chat_ui::LAYOUT_SECTION_TITLE).rows(vec![width_row]));
 
         let profiles = self.snapshot.resolved.agents.clone();
         let chat_agents: Vec<AgentProfile> =

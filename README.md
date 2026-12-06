@@ -637,12 +637,13 @@ A chat runs an agent without a terminal, like Orca's Chat UI: Soprano drives **o
 bidirectional `stream-json` protocol — all launched through your login shell like an agent
 pane.
 
-Turn on **Settings ▸ Chat UI** (`chatUi.enabled` and per-agent `chatUi.agents` in
-`settings.json`) to launch agents in Chat UI by default, or switch any open agent tab between
-Chat UI and its terminal CLI at any time with `⇧⌘I` (`toggle-chat-ui`) or the pane header's
-mode toggle button (preserving the conversation). That includes an agent you typed into a
-terminal (`omp`, `codex`, …) once it has reported its conversation: switching moves that
-conversation into a chat, and switching back opens the agent's own CLI.
+Turn on **Settings ▸ Chat UI** (`chatUi.enabled`, `chatUi.width`: `"default"` | `"full"`, and
+per-agent `chatUi.agents` in `settings.json`) to launch agents in Chat UI by default, choose
+between the centered column and full window width, or switch any open agent tab between Chat UI
+and its terminal CLI at any time with `⇧⌘I` (`toggle-chat-ui`) or the pane header's mode toggle
+button (preserving the conversation). That includes an agent you typed into a terminal (`omp`,
+`codex`, …) once it has reported its conversation: switching moves that conversation into a chat,
+and switching back opens the agent's own CLI.
 
 With Chat UI on, typing a plain `claude`, `codex`, `omp`, `opencode` or `agy` at a shell prompt
 (macOS and Linux, with shell integration) opens its chat right away: the terminal's shell ends

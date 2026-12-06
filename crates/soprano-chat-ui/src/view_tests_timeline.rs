@@ -276,6 +276,38 @@ fn changing_chat_zoom_while_scrolled_up_keeps_the_same_row_in_view(cx: &mut Test
 }
 
 #[gpui::test]
+fn toggling_full_width_chat_remeasures_wrapped_timeline_rows(cx: &mut TestAppContext) {
+    let long_answer = "word ".repeat(160);
+    let now = Some(chrono::Utc::now());
+    let thread = ChatThread::from_transcript(
+        &AgentTimeline::new(vec![
+            AgentTimelineItem::new("p0", now, TimelineItemKind::Prompt("Explain".into())),
+            AgentTimelineItem::new("r0", now, TimelineItemKind::Reply(long_answer)),
+        ]),
+        false,
+    );
+    let (timeline, cx) = open_timeline(cx, thread, size(px(1600.), px(600.)));
+    let answer = timeline.index_of("assistant:r0", cx).expect("first answer");
+    timeline.scroll_to(answer, 0., cx);
+    draw(cx);
+    let default_height = timeline
+        .view
+        .read_with(cx, |t, _| t.list.bounds_for_item(answer).expect("default bounds").size.height);
+
+    cx.update(|_, cx| SopranoTheme::set_chat_full_width(true, cx));
+    draw(cx);
+    draw(cx);
+    let full_height = timeline
+        .view
+        .read_with(cx, |t, _| t.list.bounds_for_item(answer).expect("full-width bounds").size.height);
+
+    assert!(
+        full_height < default_height,
+        "full-width layout should wrap fewer lines: default={default_height:?}, full={full_height:?}"
+    );
+}
+
+#[gpui::test]
 fn arrow_keys_scroll_one_zoomed_step_at_double_chat_zoom(cx: &mut TestAppContext) {
     let (timeline, cx) = open_timeline(cx, long_transcript(6, "passed", false), size(px(800.), px(500.)));
     cx.update(|_, cx| SopranoTheme::set_chat_zoom(2.0, cx));

@@ -35,7 +35,7 @@ use crate::composer::{ComposerEvent, ComposerView};
 use crate::keys;
 use crate::source::{SessionSource, SharedSession, TranscriptSource};
 use crate::subagents::{SubagentsPanel, SubagentsPanelEvent};
-use crate::timeline_view::{CHAT_MAX_WIDTH, TimelineView, gutter};
+use crate::timeline_view::{TimelineView, gutter, lane_width_for};
 use crate::widgets::text_size;
 
 /// Delay that batches streamed chunks into one redraw.
@@ -985,7 +985,7 @@ impl Render for ChatView {
         let zoom = t.chat_zoom();
         let width = f32::from(self.bounds.get().size.width) / zoom;
         let gutter = gutter(width);
-        let composer_width = (width - gutter * 2.0).clamp(0.0, CHAT_MAX_WIDTH);
+        let composer_width = lane_width_for(width, t.chat_full_width());
         self.composer.update(cx, |composer, _| composer.set_width(composer_width));
         self.active_timeline().update(cx, |timeline, cx| timeline.set_bottom_inset(t.cz(16.0), cx));
         // The open find bar floats over the top of the conversation it searches: that timeline

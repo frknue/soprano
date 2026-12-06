@@ -52,6 +52,7 @@ pub fn run() {
         let settings = config.settings();
         let keybindings = config.keybindings();
         soprano_ui::init(cx, &settings.theme_id, theme_appearance(settings.appearance));
+        soprano_ui::SopranoTheme::set_chat_full_width(settings.chat_ui.width.is_full(), cx);
         cx.bind_keys(soprano_term::default_key_bindings());
         // Tab and Shift-Tab belong to terminals and the dashboard, not Root's focus traversal.
         cx.bind_keys(crate::keyboard::tab_passthrough_bindings());

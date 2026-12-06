@@ -28,7 +28,7 @@ use soprano_chat_ui::composer_logic::option_title;
 use soprano_chat_ui::mentions::{
     ComposerContextInfo, MENTION_ROW_LIMIT, MentionMenu, MentionToken, list_project_files, matching_files,
 };
-use soprano_chat_ui::timeline_view::{gutter, lane_width};
+use soprano_chat_ui::timeline_view::{gutter, lane_width_for};
 use soprano_chat_ui::{BranchSwitcher, BranchSwitcherEvent, TimelineSource, TimelineView, TranscriptSource};
 use soprano_model::Workspace;
 use soprano_platform::StateStore;
@@ -1661,7 +1661,7 @@ impl AgentDashboard {
         if width <= 0.0 {
             return (soprano_chat_ui::timeline_view::GUTTER, soprano_chat_ui::timeline_view::CHAT_MAX_WIDTH);
         }
-        (gutter(width), lane_width(width))
+        (gutter(width), lane_width_for(width, theme.chat_full_width()))
     }
 }
 

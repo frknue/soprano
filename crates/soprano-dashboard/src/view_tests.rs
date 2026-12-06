@@ -1307,3 +1307,30 @@ fn the_dashboard_model_picker_opens_with_the_current_model_selected(cx: &mut Tes
     });
     assert_eq!(selected.as_deref(), Some(format!("{}a/haiku", super::MODEL_ID_PREFIX).as_str()));
 }
+
+#[gpui::test]
+fn full_width_chat_expands_the_dashboard_composer_to_the_column_gutters(cx: &mut TestAppContext) {
+    use soprano_chat_ui::timeline_view::lane_width_for;
+    use soprano_ui::SopranoTheme;
+
+    let mut workspace = Workspace::new();
+    let target = spawn(&mut workspace, "codex", "/tmp/projects/storefront");
+    set_status(&mut workspace, &target, AgentStatus::Running);
+    let (_harness, cx) = open(cx, workspace, replying(), 1600., 900.);
+
+    for full_width in [false, true, false] {
+        cx.update(|_, cx| SopranoTheme::set_chat_full_width(full_width, cx));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        let column = f32::from(bounds(cx, "agent-dashboard-detail").size.width);
+        let composer = f32::from(bounds(cx, "agent-dashboard-composer").size.width);
+        let expected = lane_width_for(column, full_width);
+        assert!(
+            (composer - expected).abs() < 1.0,
+            "full_width={full_width}: composer {composer}, expected {expected}"
+        );
+        if full_width {
+            assert!(composer > soprano_chat_ui::timeline_view::CHAT_MAX_WIDTH + 100.0);
+        }
+    }
+}

@@ -97,6 +97,38 @@ fn clicking_the_gutter_beside_the_composer_keeps_typing_in_the_composer(cx: &mut
 }
 
 #[gpui::test]
+fn full_width_chat_expands_composer_to_the_pane_gutters_and_restores_default_cap(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1200., cx);
+
+    let default_card = cx.debug_bounds("chat-composer-card").expect("composer card");
+    assert!(
+        (f32::from(default_card.size.width) - crate::timeline_view::CHAT_MAX_WIDTH).abs() < 1.0,
+        "default width caps at CHAT_MAX_WIDTH: {default_card:?}"
+    );
+
+    cx.update(|_, cx| soprano_ui::SopranoTheme::set_chat_full_width(true, cx));
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    let full_card = cx.debug_bounds("chat-composer-card").expect("full-width composer card");
+    let expected_full = 1200.0 - crate::timeline_view::GUTTER * 2.0;
+    assert!(
+        (f32::from(full_card.size.width) - expected_full).abs() < 1.0,
+        "full width spans pane minus gutters ({expected_full}): {full_card:?}"
+    );
+
+    cx.update(|_, cx| soprano_ui::SopranoTheme::set_chat_full_width(false, cx));
+    cx.run_until_parked();
+    cx.update(|window, _| window.refresh());
+    let restored_card = cx.debug_bounds("chat-composer-card").expect("restored composer card");
+    assert!(
+        (f32::from(restored_card.size.width) - crate::timeline_view::CHAT_MAX_WIDTH).abs() < 1.0,
+        "turning full width off restores CHAT_MAX_WIDTH: {restored_card:?}"
+    );
+}
+
+#[gpui::test]
 fn escape_on_the_focused_chat_root_stops_the_running_turn(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
     chat.start(cx);

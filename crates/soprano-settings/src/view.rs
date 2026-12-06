@@ -492,6 +492,7 @@ impl SettingsView {
         if manager.theme_id() != settings.theme_id || manager.appearance() != appearance {
             SopranoTheme::update_settings(&settings.theme_id.clone(), appearance, cx);
         }
+        SopranoTheme::set_chat_full_width(settings.chat_ui.width.is_full(), cx);
     }
 
     pub(crate) fn open_settings_file(&mut self, cx: &mut Context<Self>) {

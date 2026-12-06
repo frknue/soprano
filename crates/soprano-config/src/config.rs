@@ -13,7 +13,7 @@ use soprano_types::{
 };
 
 use crate::app_settings::{
-    AppSettings, AppearancePreference, ChatLaunchMode, KNOWN_THEME_IDS, is_known_theme_id,
+    AppSettings, AppearancePreference, ChatLaunchMode, ChatWidth, KNOWN_THEME_IDS, is_known_theme_id,
 };
 use crate::automation::{Automation, AutomationEntry, resolve_automations};
 use crate::default_keybindings::DefaultKeybindings;
@@ -80,6 +80,8 @@ pub struct MobileConfig {
 pub struct ChatUiConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents: Option<BTreeMap<String, String>>,
 }
@@ -364,6 +366,16 @@ impl SopranoConfig {
         if let Some(chat_ui) = &self.chat_ui {
             if let Some(enabled) = chat_ui.enabled {
                 settings.chat_ui.enabled = enabled;
+            }
+            if let Some(raw_width) = &chat_ui.width {
+                match ChatWidth::from_raw(raw_width) {
+                    Some(width) => settings.chat_ui.width = width,
+                    None => {
+                        issues.push(ConfigIssue::warning(format!(
+                            "chatUi.width: unknown width \"{raw_width}\". Use \"default\" or \"full\"."
+                        )));
+                    }
+                }
             }
             if let Some(agent_modes) = &chat_ui.agents {
                 for (id, raw_mode) in agent_modes {
@@ -1403,14 +1415,20 @@ mod tests {
     #[test]
     fn chat_ui_settings_resolve_enabled_per_agent_modes_and_warn_on_invalid_mode() {
         let resolved = resolve(
-            r#"{ "chatUi": { "enabled": true, "agents": { "codex": "cli", "claude-code": "chat", "omp": "invalid" } } }"#,
+            r#"{ "chatUi": { "enabled": true, "width": "full", "agents": { "codex": "cli", "claude-code": "chat", "omp": "invalid" } } }"#,
         );
         assert!(resolved.settings.chat_ui.enabled);
+        assert_eq!(resolved.settings.chat_ui.width, ChatWidth::Full);
         assert!(!resolved.settings.chat_ui.default_opens_in_chat("codex"));
         assert!(resolved.settings.chat_ui.default_opens_in_chat("claude-code"));
         assert!(resolved.settings.chat_ui.default_opens_in_chat("omp"));
         assert_eq!(resolved.issues.len(), 1);
         assert!(resolved.issues[0].message.contains("chatUi.agents.omp"));
+
+        let bad_width = resolve(r#"{ "chatUi": { "width": "ultrawide" } }"#);
+        assert_eq!(bad_width.settings.chat_ui.width, ChatWidth::Default);
+        assert_eq!(bad_width.issues.len(), 1);
+        assert!(bad_width.issues[0].message.contains("chatUi.width"));
     }
 
     #[test]

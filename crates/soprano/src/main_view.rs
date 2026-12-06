@@ -1976,6 +1976,7 @@ impl MainView {
         let settings = snapshot.resolved.settings.clone();
         let keybindings = snapshot.resolved.keybindings.clone();
         SopranoTheme::update_settings(&settings.theme_id, theme_appearance(settings.appearance), cx);
+        SopranoTheme::set_chat_full_width(settings.chat_ui.width.is_full(), cx);
         window_chrome::apply_window_bar(window, settings.hide_window_bar);
         self.resolver.apply_config(keybindings.clone());
         menus::install(&keybindings, cx);

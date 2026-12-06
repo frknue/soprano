@@ -67,7 +67,7 @@ impl TimelineView {
         let t = cx.soprano_theme().clone();
         let zoom = t.chat_zoom();
         let width = f32::from(self.viewport.width) / zoom;
-        let lane = crate::timeline_view::lane_width(width);
+        let lane = crate::timeline_view::lane_width_for(width, t.chat_full_width());
         let group = Self::row_group(&row.id);
         // Whether the pointer is over the row, kept with the row's element: work-log lines lay
         // out their time only then (a hover style is known too late to take room).

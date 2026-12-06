@@ -226,7 +226,9 @@ pub fn template_for(settings: &AppSettings, keybindings: &KeyBindingConfig, plat
   "chatUi": {{
     // Launch supported agents in Soprano's native Chat UI by default.
     // Off by default; override per-agent launch modes (chat or cli) here.
-    "enabled": {chat_ui_enabled}
+    "enabled": {chat_ui_enabled},
+    // Chat content width: "default" (centered column) or "full" (full window width).
+    "width": {chat_ui_width}
   }},
 
   "mobile": {{
@@ -317,6 +319,7 @@ pub fn template_for(settings: &AppSettings, keybindings: &KeyBindingConfig, plat
         sound = settings.notification_sound,
         editor_vim_mode = settings.editor_vim_mode,
         chat_ui_enabled = settings.chat_ui.enabled,
+        chat_ui_width = json_string_literal(settings.chat_ui.width.raw_value()),
         mobile_enabled = settings.mobile.enabled,
         prefix_key = json_string_literal(&keybindings.prefix_key),
         prefix_timeout_ms = keybindings.prefix_timeout_ms,

@@ -36,6 +36,7 @@ pub struct SopranoTheme {
     tokens: Tokens,
     zoom: f32,
     chat_zoom: f32,
+    chat_full_width: bool,
     reduce_motion: bool,
 }
 
@@ -63,7 +64,7 @@ impl ActiveSopranoTheme for App {
 impl SopranoTheme {
     pub fn new(manager: ThemeManager) -> Self {
         let tokens = Tokens::new(manager.current());
-        Self { manager, tokens, zoom: 1.0, chat_zoom: 1.0, reduce_motion: false }
+        Self { manager, tokens, zoom: 1.0, chat_zoom: 1.0, chat_full_width: false, reduce_motion: false }
     }
 
     /// The installed theme. Panics only when [`crate::init`] was never called.
@@ -75,15 +76,16 @@ impl SopranoTheme {
     /// against the OS appearance, and themes gpui-component to match.
     pub fn install(theme_id: &str, appearance: AppearancePreference, cx: &mut App) {
         let system = Appearance::from_window(cx.window_appearance());
-        let (zoom, chat_zoom, reduce_motion) = cx
+        let (zoom, chat_zoom, chat_full_width, reduce_motion) = cx
             .try_global::<Self>()
-            .map(|theme| (theme.zoom, theme.chat_zoom, theme.reduce_motion))
-            .unwrap_or((1.0, 1.0, false));
+            .map(|theme| (theme.zoom, theme.chat_zoom, theme.chat_full_width, theme.reduce_motion))
+            .unwrap_or((1.0, 1.0, false, false));
         let mut manager = ThemeManager::new(theme_id, appearance, system);
         Self::drive_app_appearance(&mut manager, cx);
         let mut theme = Self::new(manager);
         theme.zoom = zoom;
         theme.chat_zoom = chat_zoom;
+        theme.chat_full_width = chat_full_width;
         theme.reduce_motion = reduce_motion;
         cx.set_global(theme);
         Self::did_change(cx);
@@ -127,6 +129,12 @@ impl SopranoTheme {
     /// The chat's independent zoom multiplier (1.0 at default).
     pub fn chat_zoom_factor(&self) -> f32 {
         self.chat_zoom
+    }
+
+    /// Whether chat conversations and composers span the full pane/window width instead of the
+    /// centered default column.
+    pub fn chat_full_width(&self) -> bool {
+        self.chat_full_width
     }
 
     /// A designed length at the current zoom (Herdr's `z()`).
@@ -230,6 +238,16 @@ impl SopranoTheme {
     /// Resets chat zoom back to 1.0 (⌘0).
     pub fn reset_chat_zoom(cx: &mut App) {
         Self::set_chat_zoom(1.0, cx);
+    }
+
+    /// Switches chat conversations and composers between full pane/window width (`true`) and the
+    /// centered default column (`false`).
+    pub fn set_chat_full_width(full_width: bool, cx: &mut App) {
+        if cx.soprano_theme().chat_full_width == full_width {
+            return;
+        }
+        cx.global_mut::<Self>().chat_full_width = full_width;
+        cx.refresh_windows();
     }
 
     /// Reduce Motion: no fades and no spinning (also sets GPUI's own flag, which stops

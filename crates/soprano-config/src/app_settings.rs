@@ -79,12 +79,45 @@ impl ChatLaunchMode {
     }
 }
 
-/// Chat UI launch preferences: a global master switch and optional per-agent overrides.
+/// How wide the chat conversation and composer grow inside a wide pane or window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatWidth {
+    /// Centered readable column (capped at 736 px).
+    #[default]
+    Default,
+    /// Fill the available pane or window width inside the page gutters.
+    Full,
+}
+
+impl ChatWidth {
+    pub const ALL: [Self; 2] = [Self::Default, Self::Full];
+
+    pub fn raw_value(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn from_raw(raw: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|w| w.raw_value().eq_ignore_ascii_case(raw.trim()))
+    }
+
+    pub fn is_full(self) -> bool {
+        matches!(self, Self::Full)
+    }
+}
+
+/// Chat UI preferences: master launch switch, layout width, and optional per-agent overrides.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ChatUiSettings {
     /// When on, supported agents launch in Chat UI by default (unless overridden to `cli` below).
     pub enabled: bool,
+    /// Whether the chat timeline and composer stay in a centered column (`default`) or span the
+    /// full pane/window width (`full`).
+    pub width: ChatWidth,
     /// Per-agent launch mode override (`profile_id` → `chat` or `cli`). Unset agents default to
     /// `chat` when `enabled` is true.
     pub agents: BTreeMap<String, ChatLaunchMode>,
