@@ -918,7 +918,7 @@ mod tests {
             keycaps_for(&default_binding("previous-tab"), "a", KeyPlatform::Other),
             ["Ctrl+Shift+Tab"]
         );
-        assert_eq!(keycaps_for(&default_binding("select-window-1"), "a", KeyPlatform::Other), ["Ctrl+1"]);
+        assert_eq!(keycaps_for(&default_binding("select-agent-1"), "a", KeyPlatform::Other), ["Ctrl+1"]);
     }
 
     // MARK: - SettingsKeycapTests

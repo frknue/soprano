@@ -168,7 +168,7 @@ Launch Soprano, then:
 | `⌃A` then `⇧C` | Create a named session for a separate project |
 | `⌃A` then `C` | Create a window inside the current session; `P` / `N` moves between its windows |
 | `⌃A` then `S` | Switch sessions while their terminals keep running |
-| *hold* `⌃` | The sidebar reveals its window and pane jump hints |
+| *hold* `⌃` | The sidebar reveals `⌃1`…`⌃9` jump hints on the Agents list |
 | *switch away, let an agent finish* | A desktop notification such as `Claude Code finished`, plus an attention outline on the pane |
 | `⌘P` | Command palette for everything above |
 
@@ -298,8 +298,7 @@ The tables use macOS keys. On Linux and Windows, `⌘` means `Ctrl+Shift` (the c
 terminal emulators use there, so plain `Ctrl` chords stay with the shell), `⇧⌘` means
 `Ctrl+Shift+Alt`, and `⌃⌘` means `Ctrl+Alt`; Settings, the command palette and the status
 bar show the real keys. `⌃` chords — the `⌃A` prefix, `⌃H/J/K/L`, `⌃1`…`⌃9`, `⌃Tab` — are
-`Ctrl` everywhere. Pane jump hints use `Alt+Shift` there, because `Ctrl+Shift`+letter is
-already every `⌘`+letter shortcut. Where two shortcuts land on the same keys, the first
+`Ctrl` everywhere. Where two shortcuts land on the same keys, the first
 one in **Settings → Keyboard Shortcuts** wins (`⌘L`, toggle right sidebar, has no default
 there; bind one in `settings.json`).
 
@@ -323,8 +322,7 @@ there; bind one in `settings.json`).
 | `⌃⇧H` / `⌃⇧L` | Previous / next logical window |
 | `⌃A` → `P` / `N` | Previous / next logical window |
 | `⌃A` → `⇧L` | Jump to the most recently active logical window; press again to toggle back |
-| `⌃1`…`⌃9` | Select logical window 1–9 |
-| `⌃⇧` + the letters shown in the sidebar | Select the matching pane across windows in the current session |
+| `⌃1`…`⌃9` | Focus agent 1–9 in the sidebar's Agents list |
 | `⌘N` | New logical window (asks for a directory) |
 | `⌃A` → `C` | New logical window in the active terminal's directory |
 | `⇧⌘R` / `⇧⌘W` | Rename / close the active logical window |
@@ -370,11 +368,9 @@ there; bind one in `settings.json`).
 | `⌃A` → `[` / `]` | Enter Vim-style terminal copy mode |
 | `⌃A` → `⌃A` | Send a literal `⌃A` to the terminal |
 
-Holding Control reveals the window and pane hints in the sidebar. Pane hints include `⇧`
-because they require Control+Shift; unmodified alphabetic Control chords remain available
-to the terminal. Every pane gets a hint: past 20 panes the last ones take two letters,
-like Vimium link hints. Type the first with Control+Shift (`⌃⇧Z`), then the second with or
-without the modifiers; the sidebar narrows to the panes still matching, and `esc` cancels.
+Holding Control reveals `⌃1`…`⌃9` jump hints on the first nine agents in the sidebar's
+**Agents** section (in display order across Needs you, Working, Ready, and Stopped). Press
+`⌃1`…`⌃9` (`select-agent-1`…`select-agent-9`) to jump straight to that agent.
 
 **In a terminal pane** (macOS, as in Ghostty)
 
@@ -401,7 +397,7 @@ one project.
 
 The session's windows can appear as numbered tabs across the top of the terminal area,
 such as `1  Editor`, `2  Server`, and `3  Logs`, the number muted. They are hidden by
-default: you switch windows from the sidebar, `⌃1`…`⌃9`, or `⇧⌘F`, and the
+default: you switch windows from the sidebar or `⇧⌘F`, and the
 [tab row](#tabs) sits on top. Turn off **Hide window tabs** in **Settings ▸ General**
 (`"hideWindowTabs": false`) to show them. The active tab is raised. Click a tab to switch
 windows or **+** to create one. The row scrolls when it fills up and keeps the active tab
@@ -418,7 +414,7 @@ Hover over the window tab for a breakdown by status.
 Press `Ctrl+A`, release it, then press `Shift+C` to create a session. `Ctrl+A` then
 lowercase `c` creates a window inside the current session, starting in the active
 terminal's directory. Move left or right through its windows with `Ctrl+Shift+H/L`
-or `Ctrl+A` then `p/n`. Window numbers (`Ctrl+1`…`9`), pane hints, and `Cmd+F`
+or `Ctrl+A` then `p/n`. Agent shortcuts (`Ctrl+1`…`9`) and `⇧⌘F`
 search stay within that session.
 
 Switch sessions with `Ctrl+A` then `s`, or the selector at the top of the sidebar.
@@ -1300,7 +1296,7 @@ soprano/
 │   ├── soprano/                  # the binary: CLI dispatch, then the GPUI app shell
 │   ├── soprano-model/            # Workspace (sessions, windows, tabs, SplitNode, pane tabs)
 │   ├── soprano-config/           # settings.json, default keybindings, KeyChord, cron
-│   ├── soprano-keys/             # keybinding resolver (prefix chords, pane hints)
+│   ├── soprano-keys/             # keybinding resolver (prefix chords, modifier hints)
 │   ├── soprano-term/             # libghostty-vt terminal + PTY + GPUI view
 │   ├── soprano-launch/           # agent/shell command lines, hooks, shell integration
 │   ├── soprano-ipc/              # CLI subcommands and the app's local socket

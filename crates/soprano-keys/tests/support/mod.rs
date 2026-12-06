@@ -34,14 +34,7 @@ pub fn default_config() -> KeyBindingConfig {
         binding("next-window-direct", D, "l", true, false, true),
     ];
     for number in 1..=9 {
-        bindings.push(binding(
-            &format!("select-window-{number}"),
-            D,
-            &number.to_string(),
-            true,
-            false,
-            false,
-        ));
+        bindings.push(binding(&format!("select-agent-{number}"), D, &number.to_string(), true, false, false));
     }
     bindings.extend([
         binding("resize-left", P, "h", false, false, false),

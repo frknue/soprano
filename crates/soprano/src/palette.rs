@@ -919,13 +919,11 @@ pub fn session_items(workspace: &WorkspaceHandle, cx: &App) -> Vec<PaletteEntry>
 
 /// "Find Window…": the active session's windows; a query that found a pane tab rather than
 /// the window's own title lands on that tab.
-pub fn window_items(workspace: &WorkspaceHandle, shell: &Entity<Shell>, cx: &App) -> Vec<PaletteEntry> {
+pub fn window_items(workspace: &WorkspaceHandle, cx: &App) -> Vec<PaletteEntry> {
     let ws = workspace.read(cx);
-    let shell = shell.read(cx);
     ws.active_session_windows()
         .into_iter()
-        .enumerate()
-        .map(|(index, window)| {
+        .map(|window| {
             let panes = ws.ordered_panes(&window.id);
             let active_title = ws
                 .pane(window.active_pane_id())
@@ -943,11 +941,6 @@ pub fn window_items(workspace: &WorkspaceHandle, shell: &Entity<Shell>, cx: &App
                 .flat_map(|pane| pane.tabs.iter().flat_map(|tab| tab.search_terms()))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let shortcut = if index < 9 {
-                shell.shortcut(&[&format!("select-window-{}", index + 1)])
-            } else {
-                Vec::new()
-            };
             let window_id = window.id.clone();
             let title = window.title.clone();
             let handle = workspace.clone();
@@ -955,7 +948,6 @@ pub fn window_items(workspace: &WorkspaceHandle, shell: &Entity<Shell>, cx: &App
                 item: PickerItem::new(format!("activate-{}", window.id), window.title.clone())
                     .icon(IconName::AppWindow)
                     .description(description)
-                    .keycaps(shortcut)
                     .search_text(search),
                 action: Rc::new(move |query, _, cx| {
                     handle.update(cx, |ws| {

@@ -8,8 +8,8 @@ use crate::event::Modifiers;
 /// The command a binding id runs.
 #[derive(Clone, Debug, PartialEq)]
 pub enum BindingCommand {
-    /// `select-window-<n>`: activate logical window `n` (1-based).
-    SelectWindow(i64),
+    /// `select-agent-<n>`: focus agent `n` (1-based) in the sidebar's Agents section.
+    SelectAgent(i64),
     /// `launch-<agent>`: spawn this agent (resolved against the live catalog).
     LaunchAgent(String),
     /// `split-horizontal` / `split-vertical`: split the active pane.
@@ -76,8 +76,8 @@ impl BindingCommand {
     /// The command `binding_id` runs, or `None` for an id that runs nothing (an unknown id, or a
     /// `launch-<agent>` whose agent is no longer configured).
     pub fn from_binding_id(binding_id: &str, catalog: &AgentCatalog) -> Option<Self> {
-        if let Some(number) = binding_id.strip_prefix("select-window-").and_then(|raw| raw.parse().ok()) {
-            return Some(Self::SelectWindow(number));
+        if let Some(number) = binding_id.strip_prefix("select-agent-").and_then(|raw| raw.parse().ok()) {
+            return Some(Self::SelectAgent(number));
         }
         // Agent launchers are addressed by id (`launch-<agent>`) so an agent defined in
         // settings.json gets a working shortcut without a new case here.
@@ -272,8 +272,9 @@ mod tests {
     fn binding_ids_map_to_the_commands_the_swift_manager_ran() {
         let catalog = AgentCatalog::new(DefaultAgents::all());
         let command = |id: &str| BindingCommand::from_binding_id(id, &catalog);
-        assert_eq!(command("select-window-3"), Some(BindingCommand::SelectWindow(3)));
-        assert_eq!(command("select-window-x"), None);
+        assert_eq!(command("select-agent-3"), Some(BindingCommand::SelectAgent(3)));
+        assert_eq!(command("select-agent-x"), None);
+        assert_eq!(command("select-window-3"), None);
         assert_eq!(command("launch-codex"), Some(BindingCommand::LaunchAgent("codex".into())));
         assert_eq!(command("split-vertical"), Some(BindingCommand::Split(SplitDirection::Horizontal)));
         assert_eq!(command("kill-pane"), Some(BindingCommand::CloseActivePaneTab));

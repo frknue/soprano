@@ -143,10 +143,8 @@ pub struct Shell {
     /// The resize handle is hovered or dragged: the sidebar edge shows it.
     pub sidebar_resize_highlighted: bool,
     pub keybinding_mode: KeybindingState,
-    /// Control (Alt+Shift off macOS) is held: pane hints and window numbers show.
+    /// Control is held: agent jump numbers show in the sidebar's Agents section.
     pub control_held: bool,
-    /// The pane hint letters typed so far.
-    pub typed_pane_hint: String,
     pub page: Option<Page>,
     /// When the app started (the status bar's uptime).
     pub launched_at: SystemTime,
@@ -186,7 +184,6 @@ impl Shell {
             sidebar_resize_highlighted: false,
             keybinding_mode: KeybindingState::Normal,
             control_held: false,
-            typed_pane_hint: String::new(),
             page: None,
             launched_at: SystemTime::now(),
             popup: None,

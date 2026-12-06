@@ -75,26 +75,6 @@ impl Platform {
             && !is_shifted_symbol(&binding.key)
     }
 
-    /// Whether `modifiers` are the pane-hint chord: ⌃⇧ on macOS. On Linux/Windows ⌃⇧ is how
-    /// `cmd` bindings are pressed (⌘D = Ctrl+Shift+D), so pane hints use Alt+Shift there.
-    pub fn is_pane_shortcut_chord(self, modifiers: Modifiers) -> bool {
-        match self {
-            Platform::MacOs => modifiers.ctrl && modifiers.shift && !modifiers.alt && !modifiers.cmd,
-            Platform::Linux | Platform::Windows => {
-                modifiers.alt && modifiers.shift && !modifiers.ctrl && !modifiers.cmd
-            }
-        }
-    }
-
-    /// Whether a key may continue a started pane hint: typed with or without the hint chord's
-    /// modifiers, but without any other (⌘/⌥ on macOS, Ctrl/Super elsewhere).
-    pub(crate) fn may_continue_pane_hint(self, modifiers: Modifiers) -> bool {
-        match self {
-            Platform::MacOs => !modifiers.cmd && !modifiers.alt,
-            Platform::Linux | Platform::Windows => !modifiers.ctrl && !modifiers.cmd,
-        }
-    }
-
     /// Whether `modifiers` are Ctrl alone, the way the prefix key is pressed. macOS ignores
     /// Option (as the Swift app did); elsewhere Alt is part of the `cmd` encodings, so it counts.
     pub(crate) fn is_ctrl_only(self, modifiers: Modifiers) -> bool {
@@ -104,13 +84,9 @@ impl Platform {
         }
     }
 
-    /// Whether the sidebar reveals its window-number and pane hints for these held modifiers:
-    /// Control, plus on Linux/Windows the Alt+Shift pane-hint chord.
+    /// Whether the sidebar reveals its agent shortcut hints for these held modifiers: Control.
     pub(crate) fn reveals_hints(self, modifiers: Modifiers) -> bool {
-        match self {
-            Platform::MacOs => modifiers.ctrl,
-            Platform::Linux | Platform::Windows => modifiers.ctrl || (modifiers.alt && modifiers.shift),
-        }
+        modifiers.ctrl
     }
 
     /// Whether the event's modifiers equal `required`, ignoring the modifier this platform never
@@ -290,24 +266,14 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_control_keys_never_activate_pane_hints() {
-        let mac = Platform::MacOs;
+    fn holding_control_reveals_hints_on_every_platform() {
         let m = |ctrl, shift, alt, cmd| Modifiers { ctrl, alt, shift, cmd };
-        assert!(!mac.is_pane_shortcut_chord(m(false, false, false, false)));
-        assert!(!mac.is_pane_shortcut_chord(m(true, false, false, false)));
-        assert!(!mac.is_pane_shortcut_chord(m(false, true, false, false)));
-        assert!(mac.is_pane_shortcut_chord(m(true, true, false, false)));
-        assert!(!mac.is_pane_shortcut_chord(m(true, true, true, false)));
-        assert!(!mac.is_pane_shortcut_chord(m(true, true, false, true)));
-    }
-
-    #[test]
-    fn linux_pane_hints_use_alt_shift_because_control_shift_is_command() {
-        let linux = Platform::Linux;
-        let m = |ctrl, shift, alt, cmd| Modifiers { ctrl, alt, shift, cmd };
-        assert!(linux.is_pane_shortcut_chord(m(false, true, true, false)));
-        assert!(!linux.is_pane_shortcut_chord(m(true, true, false, false)));
-        assert!(!linux.is_pane_shortcut_chord(m(true, true, true, false)));
+        for platform in [Platform::MacOs, Platform::Linux, Platform::Windows] {
+            assert!(platform.reveals_hints(m(true, false, false, false)));
+            assert!(platform.reveals_hints(m(true, true, false, false)));
+            assert!(!platform.reveals_hints(m(false, false, false, false)));
+            assert!(!platform.reveals_hints(m(false, true, true, false)));
+        }
     }
 
     #[test]

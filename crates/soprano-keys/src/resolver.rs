@@ -7,8 +7,7 @@ use soprano_types::{KeyBinding, KeyBindingConfig, KeyBindingMode, KeybindingStat
 
 use crate::claims::PassthroughClaims;
 use crate::command::{FocusedContent, dispatches_through_main_menu};
-use crate::event::{ESCAPE, KeyEvent, Modifiers, Platform};
-use crate::hints::{PaneHintAssignment, PaneHintStep, pane_hint_step};
+use crate::event::{KeyEvent, Modifiers, Platform};
 use soprano_types::TerminalTarget;
 
 /// Ctrl+H/J/K/L: the bindings a terminal program may claim through navigation passthrough.
@@ -19,8 +18,7 @@ pub const PANE_NAVIGATION_BINDING_IDS: [&str; 4] = ["nav-left", "nav-down", "nav
 pub enum KeyOutcome {
     /// Deliver the event on, to the focused terminal or view.
     PassThrough,
-    /// Swallowed with nothing to run: a key after the prefix that matches no binding, or Esc
-    /// dropping a started pane hint.
+    /// Swallowed with nothing to run: a key after the prefix that matches no binding.
     Consumed,
     /// Swallowed; the prefix key started prefix mode (the next key picks a prefix binding).
     EnterPrefix,
@@ -33,23 +31,16 @@ pub enum KeyOutcome {
     /// ([`crate::dispatches_through_main_menu`]): on macOS deliver the event on so the native
     /// menu's key equivalent runs it; a host without that menu equivalent runs the action.
     MenuAction(String),
-    /// Swallowed; focus this pane (its hint was typed).
-    FocusPaneHint(String),
-    /// Swallowed; these letters of a longer pane hint are typed so far.
-    PaneHintPending(String),
 }
 
-/// A change the UI shows, in the order it happened (the Swift manager's three change handlers).
+/// A change the UI shows, in the order it happened.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolverChange {
     /// The status-bar mode. Sent on every prefix start and clear (also normal → normal, as the
     /// Swift `notifyStateChange` did) and for every [`KeybindingResolver::copy_mode_changed`].
     State(KeybindingState),
-    /// Whether the hint-reveal modifier is held (window numbers and pane hints in the sidebar).
-    /// Sent only on change.
+    /// Whether Control is held (agent shortcut numbers in the sidebar). Sent only on change.
     ControlKeyHeld(bool),
-    /// The letters of a longer pane hint typed so far (`""` when none). Sent only on change.
-    TypedPaneHint(String),
 }
 
 /// Everything about the app the resolver needs for one key event.
@@ -64,21 +55,18 @@ pub struct KeyContext<'a> {
     pub active_target: Option<TerminalTarget>,
     /// Navigation passthrough claims.
     pub claims: &'a dyn PassthroughClaims,
-    /// Every pane hint of the session's windows.
-    pub pane_hints: &'a [PaneHintAssignment],
-    /// The time of the event, for the prefix and pane-hint timeouts.
+    /// The time of the event, for the prefix timeout.
     pub now: Instant,
 }
 
 impl KeyContext<'static> {
-    /// A context with nothing focused, no target, no claims and no hints.
+    /// A context with nothing focused, no target and no claims.
     pub fn new(now: Instant) -> Self {
         KeyContext {
             focused_content: FocusedContent::Other,
             keys_captured: false,
             active_target: None,
             claims: &(),
-            pane_hints: &[],
             now,
         }
     }
@@ -103,10 +91,6 @@ pub struct KeybindingResolver {
     display_state: KeybindingState,
     prefix_deadline: Option<Instant>,
     is_control_key_held: bool,
-    /// Letters of a longer pane hint typed so far. After its first hint-chord letter the rest
-    /// may be typed with or without the chord, within the prefix timeout.
-    typed_pane_hint: String,
-    pane_hint_deadline: Option<Instant>,
     changes: Vec<ResolverChange>,
 }
 
@@ -121,8 +105,6 @@ impl KeybindingResolver {
             display_state: KeybindingState::Normal,
             prefix_deadline: None,
             is_control_key_held: false,
-            typed_pane_hint: String::new(),
-            pane_hint_deadline: None,
             changes: Vec::new(),
         }
     }
@@ -151,10 +133,6 @@ impl KeybindingResolver {
         self.is_control_key_held
     }
 
-    pub fn typed_pane_hint(&self) -> &str {
-        &self.typed_pane_hint
-    }
-
     /// Adopts a new keybinding configuration in place.
     ///
     /// Deliberately not "throw the resolver away and build a new one": the host keeps its
@@ -180,33 +158,24 @@ impl KeybindingResolver {
         self.set_control_key_held(self.platform.reveals_hints(modifiers));
     }
 
-    /// The app stopped being active: nothing is held any more and a started hint is dropped.
+    /// The app stopped being active: nothing is held any more.
     pub fn app_resigned_active(&mut self) {
         self.set_control_key_held(false);
-        self.set_typed_pane_hint(String::new(), None);
     }
 
-    /// The earliest moment [`KeybindingResolver::tick`] has work: the prefix or pane-hint timeout.
+    /// The earliest moment [`KeybindingResolver::tick`] has work: the prefix timeout.
     pub fn next_deadline(&self) -> Option<Instant> {
-        match (self.prefix_deadline, self.pane_hint_deadline) {
-            (Some(prefix), Some(hint)) => Some(prefix.min(hint)),
-            (prefix, hint) => prefix.or(hint),
-        }
+        self.prefix_deadline
     }
 
-    /// Expires the prefix mode and the typed pane hint whose timeout has passed by `now`.
+    /// Expires prefix mode if its timeout has passed by `now`.
     /// Returns whether anything expired.
     pub fn tick(&mut self, now: Instant) -> bool {
-        let mut expired = false;
         if self.prefix_deadline.is_some_and(|deadline| deadline <= now) {
             self.clear_prefix_mode();
-            expired = true;
+            return true;
         }
-        if self.pane_hint_deadline.is_some_and(|deadline| deadline <= now) {
-            self.set_typed_pane_hint(String::new(), None);
-            expired = true;
-        }
-        expired
+        false
     }
 
     /// Changes for the UI since the last drain, oldest first.
@@ -224,22 +193,6 @@ impl KeybindingResolver {
 
         let key = event.binding_key();
         let modifiers = event.modifiers();
-
-        // A started pane hint takes its next letter with or without the hint chord. Esc drops
-        // it; any other key drops it and then does what it always does.
-        if !self.typed_pane_hint.is_empty() {
-            let typed = self.typed_pane_hint.clone();
-            self.set_typed_pane_hint(String::new(), None);
-            if key == ESCAPE {
-                return KeyOutcome::Consumed;
-            }
-            if self.platform.may_continue_pane_hint(modifiers)
-                && let Some(outcome) = self
-                    .perform_pane_hint_step(pane_hint_step(&typed, &key, false, context.pane_hints), context)
-            {
-                return outcome;
-            }
-        }
 
         if self.platform.is_ctrl_only(modifiers) && key == self.config.prefix_key.to_lowercase() {
             if should_forward_prefix_key(self.state) {
@@ -276,13 +229,6 @@ impl KeybindingResolver {
                 return KeyOutcome::PassThrough;
             }
             return KeyOutcome::Action(binding.id.clone());
-        }
-
-        if self.platform.is_pane_shortcut_chord(modifiers) {
-            let step = pane_hint_step("", &key, context.terminal_claims_control_keys(), context.pane_hints);
-            if let Some(outcome) = self.perform_pane_hint_step(step, context) {
-                return outcome;
-            }
         }
 
         KeyOutcome::PassThrough
@@ -322,33 +268,8 @@ impl KeybindingResolver {
         }
     }
 
-    /// The outcome of a step that used the key, or `None` when the key is not the hint's.
-    fn perform_pane_hint_step(&mut self, step: PaneHintStep, context: &KeyContext<'_>) -> Option<KeyOutcome> {
-        match step {
-            PaneHintStep::PassThrough => None,
-            PaneHintStep::Pending(typed) => {
-                self.set_typed_pane_hint(typed.clone(), Some(context.now));
-                Some(KeyOutcome::PaneHintPending(typed))
-            }
-            PaneHintStep::Focus(pane_id) => Some(KeyOutcome::FocusPaneHint(pane_id)),
-        }
-    }
-
     fn timeout(&self) -> Duration {
         Duration::from_millis(u64::try_from(self.config.prefix_timeout_ms).unwrap_or(0))
-    }
-
-    /// Sets the typed hint; a non-empty one (re)starts its timeout from `now`.
-    fn set_typed_pane_hint(&mut self, typed: String, now: Option<Instant>) {
-        self.pane_hint_deadline = match now {
-            Some(now) if !typed.is_empty() => Some(now + self.timeout()),
-            _ => None,
-        };
-        if self.typed_pane_hint == typed {
-            return;
-        }
-        self.typed_pane_hint.clone_from(&typed);
-        self.changes.push(ResolverChange::TypedPaneHint(typed));
     }
 
     fn start_prefix_mode(&mut self, now: Instant) {

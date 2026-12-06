@@ -22,8 +22,8 @@ use soprano_explorer::{RightSidebar, SidebarEvent};
 use soprano_ipc::transport::{Incoming, IpcServer};
 use soprano_ipc::{PassthroughMode, Request, Response};
 use soprano_keys::{
-    BindingCommand, FocusedContent, KeyContext, KeyOutcome, KeybindingResolver, PaneHintAssignment,
-    PaneNavigationClaimRegistry, Platform, ResolverChange,
+    BindingCommand, FocusedContent, KeyContext, KeyOutcome, KeybindingResolver, PaneNavigationClaimRegistry,
+    Platform, ResolverChange,
 };
 use soprano_model::{CloseOutcome, CloseRequest, WorkspaceChange};
 use soprano_notify::{Authorization, BannerClick, NotificationManager, TerminalNotification};
@@ -480,7 +480,7 @@ impl MainView {
             Command::RunBinding(id) => self.run_binding(&id, window, cx),
             Command::OpenCommandPalette => self.open_command_palette(window, cx),
             Command::FindWindow => {
-                let items = palette::window_items(&self.workspace, &self.shell, cx);
+                let items = palette::window_items(&self.workspace, cx);
                 self.show_picker(items, Some("Search windows and panes..."), Vec::new(), window, cx);
             }
             Command::FindSession => {
@@ -699,8 +699,14 @@ impl MainView {
         let tick = self.shell.read(cx).keybindings.resize_tick_percent;
         let ws = self.workspace.clone();
         match command {
-            BindingCommand::SelectWindow(number) => {
-                ws.update(cx, |ws| ws.activate_window_number(number.max(0) as usize))
+            BindingCommand::SelectAgent(number) => {
+                let target = usize::try_from(number)
+                    .ok()
+                    .and_then(|n| crate::views::sidebar::agent_target(ws.read(cx), n));
+                if let Some(target) = target {
+                    ws.update(cx, |ws| ws.focus_tab(&target.pane_id, &target.tab_id, true));
+                    self.close_page(true, window, cx);
+                }
             }
             BindingCommand::LaunchAgent(id) => {
                 let as_chat = self.shell.read(cx).launches_as_chat(&id);
@@ -2165,36 +2171,20 @@ impl MainView {
                 .and_then(|p| p.active_tab())
                 .map(|tab| soprano_types::TerminalTarget::new(pane, &tab.id))
         };
-        let hints: Vec<PaneHintAssignment> = self
-            .workspace
-            .read(cx)
-            .pane_shortcut_assignments()
-            .into_iter()
-            .map(|shortcut| PaneHintAssignment::new(shortcut.key, shortcut.pane_id))
-            .collect();
         let context = KeyContext {
             focused_content: self.focused_content(window, cx),
             keys_captured: self.keys_captured(window, cx),
             active_target,
             claims: &self.claims,
-            pane_hints: &hints,
             now: Instant::now(),
         };
         let outcome = self.resolver.handle(&key, &context);
         match outcome {
             KeyOutcome::PassThrough | KeyOutcome::LiteralPrefix => {}
-            KeyOutcome::Consumed | KeyOutcome::EnterPrefix | KeyOutcome::PaneHintPending(_) => {
-                cx.stop_propagation()
-            }
+            KeyOutcome::Consumed | KeyOutcome::EnterPrefix => cx.stop_propagation(),
             KeyOutcome::Action(id) | KeyOutcome::MenuAction(id) => {
                 cx.stop_propagation();
                 self.run_binding(&id, window, cx);
-            }
-            KeyOutcome::FocusPaneHint(pane_id) => {
-                cx.stop_propagation();
-                self.workspace.update(cx, |ws| ws.focus_pane(&pane_id));
-                self.close_page(false, window, cx);
-                self.sync_keyboard_focus(window, cx);
             }
         }
         self.apply_resolver_changes(window, cx);
@@ -2220,7 +2210,6 @@ impl MainView {
                     match change {
                         ResolverChange::State(_) => shell.keybinding_mode = mode,
                         ResolverChange::ControlKeyHeld(held) => shell.control_held = held,
-                        ResolverChange::TypedPaneHint(typed) => shell.typed_pane_hint = typed,
                     }
                 }
                 cx.notify();

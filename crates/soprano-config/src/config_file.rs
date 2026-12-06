@@ -151,9 +151,9 @@ pub fn template_for(settings: &AppSettings, keybindings: &KeyBindingConfig, plat
     let binding_overrides = seeded_binding_overrides(keybindings);
     let chord =
         |text: &str| KeyChord::parse(text).map(|c| c.display_string_for(platform)).unwrap_or_default();
-    let (window_switch, find_window, open_project) = match platform {
-        KeyPlatform::Mac => ("⌃1…⌃9".to_owned(), "⇧⌘F".to_owned(), "⇧⌘P".to_owned()),
-        KeyPlatform::Other => ("Ctrl+1…Ctrl+9".to_owned(), chord("cmd+shift+f"), chord("cmd+shift+p")),
+    let (find_window, open_project) = match platform {
+        KeyPlatform::Mac => ("⇧⌘F".to_owned(), "⇧⌘P".to_owned()),
+        KeyPlatform::Other => (chord("cmd+shift+f"), chord("cmd+shift+p")),
     };
     let (os_name, notifications_note, cmd_note) = match platform {
         KeyPlatform::Mac => (
@@ -194,7 +194,7 @@ pub fn template_for(settings: &AppSettings, keybindings: &KeyBindingConfig, plat
   "hideWindowBar": {hide_window_bar},
 
   // Hide the numbered window tabs; the tab row moves up into their
-  // place. Switch windows from the sidebar, {window_switch}, or {find_window}. On by default;
+  // place. Switch windows from the sidebar or {find_window}. On by default;
   // set false to show the window tabs above the tab row.
   "hideWindowTabs": {hide_window_tabs},
 

@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use soprano_keys::{
     BindingCommand, FocusedContent, KeyContext, KeyEvent, KeyOutcome, KeybindingResolver, Modifiers,
-    PaneHintAssignment, PaneNavigationClaimRegistry, Platform, ResolverChange, should_forward_prefix_key,
+    PaneNavigationClaimRegistry, Platform, ResolverChange, should_forward_prefix_key,
 };
 use soprano_types::TerminalTarget;
 use soprano_types::{AgentCatalog, DefaultAgents, KeyBindingMode, KeybindingState};
@@ -251,7 +251,7 @@ fn a_claimed_tab_gets_control_hjkl_and_every_other_tab_navigates() {
         assert_eq!(keys.handle(&key(letter).with_ctrl(), &in_claimed), KeyOutcome::PassThrough);
     }
     // Other bindings still work in the claimed tab.
-    assert_eq!(keys.handle(&key("1").with_ctrl(), &in_claimed), action("select-window-1"));
+    assert_eq!(keys.handle(&key("1").with_ctrl(), &in_claimed), action("select-agent-1"));
 
     let other_tab = KeyContext {
         active_target: Some(TerminalTarget::new("pane-1", "tab-2")),
@@ -259,121 +259,6 @@ fn a_claimed_tab_gets_control_hjkl_and_every_other_tab_navigates() {
         ..KeyContext::new(now)
     };
     assert_eq!(keys.handle(&key("h").with_ctrl(), &other_tab), action("nav-left"));
-}
-
-// MARK: - Pane hints
-
-fn hints() -> Vec<PaneHintAssignment> {
-    vec![
-        PaneHintAssignment::new("b", "pane-1"),
-        PaneHintAssignment::new("zb", "pane-2"),
-        PaneHintAssignment::new("zd", "pane-3"),
-        PaneHintAssignment::new("g", "pane-4"),
-    ]
-}
-
-#[test]
-fn control_shift_and_a_hint_letter_focuses_its_pane() {
-    let mut keys = resolver(Platform::MacOs);
-    let hints = hints();
-    let context = KeyContext { pane_hints: &hints, ..KeyContext::new(Instant::now()) };
-    assert_eq!(
-        keys.handle(&key("g").with_ctrl().with_shift(), &context),
-        KeyOutcome::FocusPaneHint("pane-4".into())
-    );
-    // An unassigned letter is the terminal's.
-    assert_eq!(keys.handle(&key("x").with_ctrl().with_shift(), &context), KeyOutcome::PassThrough);
-    // A binding on the chord wins over a hint.
-    let hints = [PaneHintAssignment::new("h", "pane-9")];
-    let context = KeyContext { pane_hints: &hints, ..KeyContext::new(Instant::now()) };
-    assert_eq!(keys.handle(&key("h").with_ctrl().with_shift(), &context), action("previous-window-direct"));
-}
-
-#[test]
-fn a_claimed_terminal_keeps_control_shift_letters_from_pane_hints() {
-    let mut keys = resolver(Platform::MacOs);
-    let hints = hints();
-    let target = TerminalTarget::new("pane-1", "tab-1");
-    let mut claims = PaneNavigationClaimRegistry::new();
-    claims.enable("nvim", &target);
-    let context = KeyContext {
-        active_target: Some(target),
-        claims: &claims,
-        pane_hints: &hints,
-        ..KeyContext::new(Instant::now())
-    };
-    assert_eq!(keys.handle(&key("g").with_ctrl().with_shift(), &context), KeyOutcome::PassThrough);
-}
-
-#[test]
-fn a_longer_hint_takes_its_next_letter_with_or_without_control_shift() {
-    let mut keys = resolver(Platform::MacOs);
-    let hints = hints();
-    let now = Instant::now();
-    let context = KeyContext { pane_hints: &hints, ..KeyContext::new(now) };
-
-    assert_eq!(
-        keys.handle(&key("z").with_ctrl().with_shift(), &context),
-        KeyOutcome::PaneHintPending("z".into())
-    );
-    assert_eq!(keys.typed_pane_hint(), "z");
-    assert_eq!(keys.handle(&key("d"), &context), KeyOutcome::FocusPaneHint("pane-3".into()));
-    assert_eq!(keys.typed_pane_hint(), "");
-
-    keys.handle(&key("z").with_ctrl().with_shift(), &context);
-    assert_eq!(
-        keys.handle(&key("b").with_ctrl().with_shift(), &context),
-        KeyOutcome::FocusPaneHint("pane-2".into())
-    );
-    assert_eq!(
-        keys.drain_changes(),
-        vec![
-            ResolverChange::TypedPaneHint("z".into()),
-            ResolverChange::TypedPaneHint(String::new()),
-            ResolverChange::TypedPaneHint("z".into()),
-            ResolverChange::TypedPaneHint(String::new()),
-        ]
-    );
-}
-
-#[test]
-fn escape_drops_a_started_hint_and_any_other_key_drops_it_and_does_what_it_always_does() {
-    let mut keys = resolver(Platform::MacOs);
-    let hints = hints();
-    let context = KeyContext { pane_hints: &hints, ..KeyContext::new(Instant::now()) };
-
-    keys.handle(&key("z").with_ctrl().with_shift(), &context);
-    assert_eq!(keys.handle(&key("escape"), &context), KeyOutcome::Consumed);
-    assert_eq!(keys.typed_pane_hint(), "");
-
-    keys.handle(&key("z").with_ctrl().with_shift(), &context);
-    assert_eq!(keys.handle(&key("x"), &context), KeyOutcome::PassThrough);
-    assert_eq!(keys.typed_pane_hint(), "");
-
-    // ⌘ never continues a hint: ⌘B after ⌃⇧Z is New Browser, not pane-2.
-    keys.handle(&key("z").with_ctrl().with_shift(), &context);
-    assert_eq!(keys.handle(&key("b").with_cmd(), &context), action("new-browser"));
-}
-
-#[test]
-fn a_started_hint_times_out_after_prefix_timeout_ms() {
-    let mut keys = resolver(Platform::MacOs);
-    let hints = hints();
-    let start = Instant::now();
-    let context = KeyContext { pane_hints: &hints, ..KeyContext::new(start) };
-    keys.handle(&key("z").with_ctrl().with_shift(), &context);
-    keys.drain_changes();
-
-    let deadline = start + Duration::from_millis(1500);
-    assert_eq!(keys.next_deadline(), Some(deadline));
-    assert!(keys.tick(deadline));
-    assert_eq!(keys.typed_pane_hint(), "");
-    assert_eq!(keys.drain_changes(), vec![ResolverChange::TypedPaneHint(String::new())]);
-
-    // A late letter no longer completes the hint.
-    keys.handle(&key("z").with_ctrl().with_shift(), &context);
-    let late = KeyContext { pane_hints: &hints, ..KeyContext::new(start + Duration::from_secs(2)) };
-    assert_eq!(keys.handle(&key("d"), &late), KeyOutcome::PassThrough);
 }
 
 // MARK: - Held control, copy mode
@@ -415,14 +300,14 @@ fn copy_mode_shows_in_the_status_mode_without_touching_prefix_handling() {
 // MARK: - DefaultKeybindingsTests (resolver parts)
 
 #[test]
-fn numbered_window_bindings_remain_control_number() {
+fn numbered_agent_bindings_use_control_number() {
     let mut keys = resolver(Platform::MacOs);
     for number in 1..=9 {
         assert_eq!(
             press(&mut keys, key(&number.to_string()).with_ctrl()),
-            action(&format!("select-window-{number}"))
+            action(&format!("select-agent-{number}"))
         );
-        assert_eq!(command(&format!("select-window-{number}")), Some(BindingCommand::SelectWindow(number)));
+        assert_eq!(command(&format!("select-agent-{number}")), Some(BindingCommand::SelectAgent(number)));
     }
 }
 
@@ -504,7 +389,7 @@ fn command_bindings_are_control_shift_on_linux_and_windows() {
         assert_eq!(press(&mut keys, key("right").with_ctrl().with_alt()), action("next-pane-tab-direct"));
         // Plain Ctrl chords stay Ctrl.
         assert_eq!(press(&mut keys, key("h").with_ctrl()), action("nav-left"));
-        assert_eq!(press(&mut keys, key("3").with_ctrl()), action("select-window-3"));
+        assert_eq!(press(&mut keys, key("3").with_ctrl()), action("select-agent-3"));
         assert_eq!(press(&mut keys, key("tab").with_ctrl()), action("next-tab"));
         // Ctrl+Shift+L is both ⌃⇧L and ⌘L; the first binding in the table wins.
         assert_eq!(press(&mut keys, key("l").with_ctrl().with_shift()), action("next-window-direct"));
@@ -530,25 +415,13 @@ fn the_prefix_is_control_a_everywhere_but_control_alt_a_is_not_the_prefix_on_lin
 }
 
 #[test]
-fn pane_hints_are_alt_shift_on_linux_and_windows() {
+fn only_control_reveals_hints_on_linux_and_windows() {
     let mut keys = resolver(Platform::Windows);
-    let hints = hints();
-    let context = KeyContext { pane_hints: &hints, ..KeyContext::new(Instant::now()) };
-    assert_eq!(
-        keys.handle(&key("g").with_alt().with_shift(), &context),
-        KeyOutcome::FocusPaneHint("pane-4".into())
-    );
-    assert_eq!(
-        keys.handle(&key("z").with_alt().with_shift(), &context),
-        KeyOutcome::PaneHintPending("z".into())
-    );
-    assert_eq!(keys.handle(&key("d"), &context), KeyOutcome::FocusPaneHint("pane-3".into()));
-    // Ctrl+Shift+B is ⌘B here.
-    assert_eq!(keys.handle(&key("b").with_ctrl().with_shift(), &context), action("new-browser"));
-
     keys.modifiers_changed(Modifiers { alt: true, shift: true, ..Modifiers::default() });
+    assert!(!keys.is_control_key_held());
+    keys.modifiers_changed(Modifiers { ctrl: true, ..Modifiers::default() });
     assert!(keys.is_control_key_held());
-    keys.modifiers_changed(Modifiers { alt: true, ..Modifiers::default() });
+    keys.modifiers_changed(Modifiers::default());
     assert!(!keys.is_control_key_held());
 }
 

@@ -1,7 +1,6 @@
 //! What the sidebar shows, worked out from the workspace without GPUI: the window list (window
 //! rows, then each expanded window's panes tab by tab with the gaps between them), the agents
-//! grouped by what they need, the pane-hint caps and the trailing slot each row shows
-//! (`SidebarView.rebuildRows`, `paneHintCaps`, the rows' `hoverStateDidChange`).
+//! grouped by what they need, and their `⌃1`–`⌃9` jump caps.
 
 use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
@@ -13,7 +12,7 @@ use soprano_model::{
 };
 use soprano_platform::StateStore;
 use soprano_text::context_line::ContextLine;
-use soprano_types::{AgentCatalog, AgentStatus, SubagentState};
+use soprano_types::{AgentCatalog, AgentStatus, SubagentState, TerminalTarget};
 use soprano_ui::keycaps::{KeyPlatform, chord_cap};
 use soprano_ui::status::{StatusClock, StatusPillSpec, TabBadge};
 
@@ -24,71 +23,9 @@ pub const ROW_GAP: f32 = 1.0;
 pub const TAB_GAP: f32 = 5.0;
 pub const WINDOW_GAP: f32 = 10.0;
 
-/// Which hints the held keys reveal (`isControlKeyHeld`, `typedPaneHint`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Hints {
-    pub control_held: bool,
-    /// The letters of a longer pane hint typed so far.
-    pub typed: String,
-}
-
-impl Hints {
-    /// Holding Control shows the pane hints; a started hint keeps them up.
-    pub fn shows_pane_hints(&self) -> bool {
-        self.control_held || !self.typed.is_empty()
-    }
-
-    /// Window numbers show while Control is held and no pane hint is started.
-    pub fn shows_window_numbers(&self) -> bool {
-        self.control_held && self.typed.is_empty()
-    }
-}
-
-/// The caps for what is left of a pane hint after `typed`, or `None` when the hint does not go
-/// on from it: `⌃⇧B`, or `⌃⇧Z` `B`, which reads `B` once `Z` is typed. Off macOS the hint chord
-/// is Alt+Shift (Control+Shift is how `cmd` bindings are pressed there).
-pub fn pane_hint_caps(hint: &str, typed: &str, platform: KeyPlatform) -> Option<Vec<String>> {
-    if hint.chars().count() <= typed.chars().count() || !hint.starts_with(typed) {
-        return None;
-    }
-    let letters: Vec<String> = hint[typed.len()..].chars().map(|c| c.to_uppercase().collect()).collect();
-    if !typed.is_empty() {
-        return Some(letters);
-    }
-    let first = match platform {
-        KeyPlatform::Mac => format!("⌃⇧{}", letters[0]),
-        KeyPlatform::Other => format!("Alt+Shift+{}", letters[0]),
-    };
-    Some(std::iter::once(first).chain(letters[1..].iter().cloned()).collect())
-}
-
-/// A pane hint's tooltip: `Ctrl+Shift+Z, then B`.
-pub fn pane_hint_tooltip(caps: &[String]) -> String {
-    caps.iter().map(|cap| cap.replace("⌃⇧", "Ctrl+Shift+")).collect::<Vec<_>>().join(", then ")
-}
-
-/// A window's jump cap (`⌃3`, `Ctrl+3`).
-pub fn window_number_cap(number: usize, platform: KeyPlatform) -> String {
+/// An agent's jump cap (`⌃3`, `Ctrl+3`).
+pub fn agent_number_cap(number: usize, platform: KeyPlatform) -> String {
     chord_cap(true, false, false, &number.to_string(), platform)
-}
-
-/// What sits at a row's right end: the jump hint while hints show, else the close button under
-/// the pointer, else the row's status (pill or badges).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TrailingSlot {
-    Hint,
-    Close,
-    Status,
-}
-
-pub fn trailing_slot(shows_hint: bool, hovered: bool) -> TrailingSlot {
-    if shows_hint {
-        TrailingSlot::Hint
-    } else if hovered {
-        TrailingSlot::Close
-    } else {
-        TrailingSlot::Status
-    }
 }
 
 /// What a pane row shows as its icon.
@@ -193,7 +130,7 @@ fn agent_pill(
 pub struct WindowRow {
     pub id: String,
     pub title: String,
-    /// 1-9: its avatar number and `⌃N` jump.
+    /// 1-9: its avatar number.
     pub number: Option<usize>,
     pub pane_count: usize,
     /// Agent tabs asking for attention.
@@ -203,7 +140,6 @@ pub struct WindowRow {
     pub expanded: bool,
     pub active: bool,
     pub is_title_custom: bool,
-    pub shows_number_hint: bool,
 }
 
 impl WindowRow {
@@ -233,8 +169,6 @@ pub struct PaneRow {
     /// An agent that needs nothing from you (running, starting, idle, stopped) recedes unless
     /// its row is focused; waiting and failed agents stand out.
     pub recedes: bool,
-    pub hint_caps: Option<Vec<String>>,
-    pub shows_hint: bool,
     /// The focused pane of the active window.
     pub focused: bool,
     pub in_active_window: bool,
@@ -284,8 +218,6 @@ pub struct ListRow {
 
 /// The inputs the list reads besides the workspace.
 pub struct ListInput<'a> {
-    pub hints: &'a Hints,
-    pub platform: KeyPlatform,
     pub now: SystemTime,
     pub home: &'a str,
     /// The branch monitor's notable branch for a working directory.
@@ -341,13 +273,10 @@ pub fn subagent_rows(
 
 /// The active session's windows, each expanded one followed by its panes tab by tab.
 pub fn window_list(ws: &Workspace, input: &ListInput<'_>, clock: &mut StatusClock) -> Vec<ListRow> {
-    let shortcut_by_pane: std::collections::HashMap<String, String> =
-        ws.pane_shortcut_assignments().into_iter().map(|s| (s.pane_id, s.key)).collect();
-    let shows_hints = input.hints.shows_pane_hints();
     let mut rows: Vec<ListRow> = Vec::new();
     for (index, window) in ws.active_session_windows().into_iter().enumerate() {
         let active = window.id == ws.active_window_id();
-        let expanded = shows_hints || !window.is_sidebar_collapsed;
+        let expanded = !window.is_sidebar_collapsed;
         let pane_ids = window.pane_ids();
         let activity = ws.window_activity(&window.id);
         let attention_count = pane_ids
@@ -370,7 +299,6 @@ pub fn window_list(ws: &Workspace, input: &ListInput<'_>, clock: &mut StatusCloc
                 expanded,
                 active,
                 is_title_custom: window.is_title_custom,
-                shows_number_hint: input.hints.shows_window_numbers() && index < 9,
             }),
         });
         if !expanded {
@@ -385,7 +313,7 @@ pub fn window_list(ws: &Workspace, input: &ListInput<'_>, clock: &mut StatusCloc
                     matches!(rows.last().map(|r| &r.row), Some(RowModel::Pane(_) | RowModel::Subagent(_)));
                 let gap = if first_in_tab && after_pane { TAB_GAP } else { ROW_GAP };
                 first_in_tab = false;
-                let mut row = pane_row(ws, pane, active, &shortcut_by_pane, input, clock);
+                let mut row = pane_row(ws, pane, active, input, clock);
                 let children = match (&row.tab_id, &row.kind) {
                     (Some(tab_id), PaneKind::Agent(_) | PaneKind::Chat(_)) => input
                         .subagents
@@ -426,7 +354,6 @@ fn pane_row(
     ws: &Workspace,
     pane: &PaneState,
     in_active_window: bool,
-    shortcut_by_pane: &std::collections::HashMap<String, String>,
     input: &ListInput<'_>,
     clock: &mut StatusClock,
 ) -> PaneRow {
@@ -444,9 +371,6 @@ fn pane_row(
             (runs.then_some(StatusPillSpec::RUNNING), None)
         }
     };
-    let hint_caps = shortcut_by_pane
-        .get(&pane.id)
-        .and_then(|key| pane_hint_caps(key, &input.hints.typed, input.platform));
     PaneRow {
         pane_id: pane.id.clone(),
         tab_id: tab.map(|tab| tab.id.clone()),
@@ -456,8 +380,6 @@ fn pane_row(
         pill,
         since,
         recedes: agent.is_some_and(|a| agent_recedes(a.status)),
-        shows_hint: input.hints.shows_pane_hints() && hint_caps.is_some(),
-        hint_caps,
         focused: in_active_window && pane.id == ws.active_pane_id(),
         in_active_window,
         first_in_window: false,
@@ -528,6 +450,10 @@ pub struct AgentRow {
     pub since: Option<SystemTime>,
     pub idle: bool,
     pub focused: bool,
+    /// 1-9: its `⌃N` jump shortcut in Agents list order.
+    pub number: Option<usize>,
+    /// Whether the `⌃N` jump hint replaces the status pill right now.
+    pub shows_number_hint: bool,
     /// `session ▸ window ▸ title`.
     pub location: String,
     /// Its subagents the list shows under it.
@@ -547,15 +473,7 @@ impl DashboardEntryStatus for Entry {
     }
 }
 
-/// Every agent across the active session's windows, most urgent first, under Needs you /
-/// Working / Ready / Stopped (the Agent Dashboard's grouping).
-pub fn agent_groups(
-    ws: &Workspace,
-    clock: &mut StatusClock,
-    now: SystemTime,
-    home: &str,
-    subagents: &HashMap<String, Vec<SubagentSnapshot>>,
-) -> Vec<(AgentDashboardSection, Vec<AgentRow>)> {
+fn session_agent_groups(ws: &Workspace) -> Vec<(AgentDashboardSection, Vec<AgentDashboardEntry>)> {
     let session = ws.active_session_id();
     let entries: Vec<Entry> = ws
         .agent_dashboard_entries()
@@ -564,13 +482,42 @@ pub fn agent_groups(
         .map(Entry)
         .collect();
     let snapshot = AgentDashboardSnapshot::new(entries);
-    let active_window = ws.active_window();
     AgentDashboardSection::group(&snapshot.entries)
+        .into_iter()
+        .map(|(section, entries)| (section, entries.into_iter().map(|Entry(entry)| entry).collect()))
+        .collect()
+}
+
+/// The active session's `number`-th agent (1-based) in sidebar Agents list order, for `⌃1`–`⌃9`.
+pub fn agent_target(ws: &Workspace, number: usize) -> Option<TerminalTarget> {
+    let index = number.checked_sub(1)?;
+    session_agent_groups(ws)
+        .into_iter()
+        .flat_map(|(_, entries)| entries)
+        .nth(index)
+        .map(|entry| TerminalTarget::new(entry.pane_id, entry.tab_id))
+}
+
+/// Every agent across the active session's windows, most urgent first, under Needs you /
+/// Working / Ready / Stopped (the Agent Dashboard's grouping).
+pub fn agent_groups(
+    ws: &Workspace,
+    clock: &mut StatusClock,
+    now: SystemTime,
+    home: &str,
+    subagents: &HashMap<String, Vec<SubagentSnapshot>>,
+    control_held: bool,
+) -> Vec<(AgentDashboardSection, Vec<AgentRow>)> {
+    let active_window = ws.active_window();
+    let mut index = 0usize;
+    session_agent_groups(ws)
         .into_iter()
         .map(|(section, entries)| {
             let rows = entries
                 .into_iter()
-                .map(|Entry(entry)| {
+                .map(|entry| {
+                    let number = (index < 9).then_some(index + 1);
+                    index += 1;
                     let tab = ws.tab(&entry.pane_id, &entry.tab_id);
                     let (pill, since) = match tab.and_then(|tab| tab.agent.as_ref()) {
                         Some(agent) => {
@@ -593,6 +540,8 @@ pub fn agent_groups(
                         since,
                         idle: matches!(entry.status, AgentStatus::Idle | AgentStatus::Stopped),
                         focused,
+                        number,
+                        shows_number_hint: control_held && number.is_some(),
                         location: entry.location(),
                         subagents: subagents
                             .get(&entry.tab_id)
@@ -660,31 +609,18 @@ mod tests {
         None
     }
 
-    fn rows_with(ws: &Workspace, hints: &Hints) -> Vec<ListRow> {
-        list(ws, hints, &HashMap::new(), &HashSet::new(), SystemTime::now())
-    }
-
     fn list(
         ws: &Workspace,
-        hints: &Hints,
         subagents: &HashMap<String, Vec<SubagentSnapshot>>,
         folded: &HashSet<String>,
         now: SystemTime,
     ) -> Vec<ListRow> {
-        let input = ListInput {
-            hints,
-            platform: KeyPlatform::Mac,
-            now,
-            home: HOME,
-            branch: &no_branch,
-            subagents,
-            folded,
-        };
+        let input = ListInput { now, home: HOME, branch: &no_branch, subagents, folded };
         window_list(ws, &input, &mut StatusClock::default())
     }
 
     fn rows(ws: &Workspace) -> Vec<ListRow> {
-        rows_with(ws, &Hints::default())
+        list(ws, &HashMap::new(), &HashSet::new(), SystemTime::now())
     }
 
     fn pane_rows(rows: &[ListRow]) -> Vec<&PaneRow> {
@@ -800,68 +736,51 @@ mod tests {
         assert!(matches!(&rows(&restored)[header].row, RowModel::Window(w) if !w.expanded));
     }
 
+    // Agent shortcut hints
+
     #[test]
-    fn holding_control_expands_collapsed_windows_to_show_their_hints() {
+    fn agent_number_caps_match_each_platform() {
+        assert_eq!(agent_number_cap(3, KeyPlatform::Mac), "⌃3");
+        assert_eq!(agent_number_cap(3, KeyPlatform::Other), "Ctrl+3");
+    }
+
+    #[test]
+    fn holding_control_numbers_the_first_nine_agents_and_matches_agent_target() {
         let mut ws = Workspace::new();
-        let window = ws.active_window_id().to_owned();
-        ws.toggle_sidebar_window_collapsed(&window);
-        let held = Hints { control_held: true, typed: String::new() };
-        let rows = rows_with(&ws, &held);
-        let panes = pane_rows(&rows);
-        assert_eq!(panes.len(), 1);
-        assert!(panes[0].shows_hint);
-        assert_eq!(panes[0].hint_caps.as_deref(), Some(&["⌃⇧B".to_owned()][..]));
-        assert!(matches!(&rows[0].row, RowModel::Window(w) if w.shows_number_hint && w.number == Some(1)));
-    }
-
-    // Pane hints (`paneHintCaps`)
-
-    #[test]
-    fn a_pane_hint_reads_the_chord_then_the_letters_left_after_what_was_typed() {
-        assert_eq!(pane_hint_caps("b", "", KeyPlatform::Mac), Some(vec!["⌃⇧B".to_owned()]));
-        assert_eq!(pane_hint_caps("zb", "", KeyPlatform::Mac), Some(vec!["⌃⇧Z".to_owned(), "B".to_owned()]));
-        assert_eq!(pane_hint_caps("zb", "z", KeyPlatform::Mac), Some(vec!["B".to_owned()]));
-        assert_eq!(pane_hint_caps("zb", "y", KeyPlatform::Mac), None);
-        assert_eq!(pane_hint_caps("b", "b", KeyPlatform::Mac), None);
-        assert_eq!(pane_hint_caps("b", "", KeyPlatform::Other), Some(vec!["Alt+Shift+B".to_owned()]));
-        assert_eq!(pane_hint_tooltip(&["⌃⇧Z".to_owned(), "B".to_owned()]), "Ctrl+Shift+Z, then B");
-        assert_eq!(window_number_cap(3, KeyPlatform::Mac), "⌃3");
-        assert_eq!(window_number_cap(3, KeyPlatform::Other), "Ctrl+3");
-    }
-
-    #[test]
-    fn a_started_hint_keeps_the_hints_up_and_hides_window_numbers() {
-        let typed = Hints { control_held: false, typed: "z".into() };
-        assert!(typed.shows_pane_hints());
-        assert!(!typed.shows_window_numbers());
-        let held = Hints { control_held: true, typed: String::new() };
-        assert!(held.shows_pane_hints() && held.shows_window_numbers());
-        assert!(!Hints::default().shows_pane_hints());
-    }
-
-    #[test]
-    fn panes_whose_hint_does_not_go_on_from_the_typed_letters_show_their_status_instead() {
-        let mut ws = Workspace::new();
-        for _ in 0..21 {
-            ws.spawn_terminal(Some("/tmp")).or_else(|| ws.create_window(Some("/tmp"), None));
+        let mut targets = Vec::new();
+        for index in 0..10 {
+            let pane = ws.spawn_agent("codex", Some(&format!("/tmp/agent-{index}")), false).expect("agent");
+            let tab = ws.pane(&pane).and_then(|p| p.active_tab()).expect("tab").id.clone();
+            if index == 5 {
+                ws.update_agent_status(&pane, &tab, AgentStatus::Waiting, Some(true), None);
+            } else {
+                ws.update_agent_status(&pane, &tab, AgentStatus::Running, None, None);
+            }
+            targets.push(TerminalTarget::new(pane, tab));
         }
-        let typed = Hints { control_held: false, typed: "z".into() };
-        let rows = rows_with(&ws, &typed);
-        let shown: Vec<_> = pane_rows(&rows).into_iter().filter(|row| row.shows_hint).collect();
-        assert!(!shown.is_empty());
-        assert!(shown.iter().all(|row| row.hint_caps.as_ref().is_some_and(|caps| caps.len() == 1)));
-        assert!(pane_rows(&rows).iter().any(|row| !row.shows_hint));
-    }
 
-    // SidebarHoverTests / ChromeHoverTests: the row under the pointer swaps its status for the
-    // close button; hints outrank both.
+        let groups =
+            agent_groups(&ws, &mut StatusClock::default(), SystemTime::now(), HOME, &HashMap::new(), true);
+        let flat: Vec<&AgentRow> = groups.iter().flat_map(|(_, rows)| rows).collect();
+        assert_eq!(flat.len(), 10);
+        // The waiting agent sorts into Needs you as #1.
+        assert_eq!(flat[0].pane_id, targets[5].pane_id);
+        for (idx, row) in flat.iter().enumerate() {
+            if idx < 9 {
+                assert_eq!(row.number, Some(idx + 1));
+                assert!(row.shows_number_hint);
+                assert_eq!(agent_target(&ws, idx + 1), Some(TerminalTarget::new(&row.pane_id, &row.tab_id)));
+            } else {
+                assert_eq!(row.number, None);
+                assert!(!row.shows_number_hint);
+            }
+        }
+        assert_eq!(agent_target(&ws, 0), None);
 
-    #[test]
-    fn only_a_hovered_row_shows_its_close_button_and_hints_outrank_it() {
-        assert_eq!(trailing_slot(false, false), TrailingSlot::Status);
-        assert_eq!(trailing_slot(false, true), TrailingSlot::Close);
-        assert_eq!(trailing_slot(true, true), TrailingSlot::Hint);
-        assert_eq!(trailing_slot(true, false), TrailingSlot::Hint);
+        // Releasing Control keeps the numbers assigned but hides the hints.
+        let idle =
+            agent_groups(&ws, &mut StatusClock::default(), SystemTime::now(), HOME, &HashMap::new(), false);
+        assert!(idle.iter().flat_map(|(_, rows)| rows).all(|row| !row.shows_number_hint));
     }
 
     // SidebarSelectionScrollTests (decision part)
@@ -946,10 +865,7 @@ mod tests {
         let mut ws = Workspace::new();
         let pane = ws.spawn_terminal(Some("/tmp/shop")).expect("pane");
         let feature = |_: &str| Some("feat/x".to_owned());
-        let hints = Hints::default();
         let input = ListInput {
-            hints: &hints,
-            platform: KeyPlatform::Mac,
             now: SystemTime::now(),
             home: HOME,
             branch: &feature,
@@ -959,7 +875,7 @@ mod tests {
         let rows = window_list(&ws, &input, &mut StatusClock::default());
         let row = pane_rows(&rows).into_iter().find(|r| r.pane_id == pane).expect("row").clone();
         assert_eq!(row.meta.branch.as_deref(), Some("feat/x"));
-        assert!(rows_with(&ws, &hints).iter().all(|r| match &r.row {
+        assert!(self::rows(&ws).iter().all(|r| match &r.row {
             RowModel::Pane(p) => p.pane_id != pane || p.meta.is_empty(),
             RowModel::Window(_) | RowModel::Subagent(_) => true,
         }));
@@ -978,7 +894,6 @@ mod tests {
             expanded: true,
             active: true,
             is_title_custom: false,
-            shows_number_hint: false,
         };
         assert_eq!(row.counts_tooltip(), "1 pane");
         row.pane_count = 3;
@@ -1017,7 +932,8 @@ mod tests {
         let waiting = ws.spawn_agent("claude-code", Some("/tmp/shop"), false).expect("claude");
         let waiting_tab = ws.pane(&waiting).and_then(|p| p.active_tab()).expect("tab").id.clone();
         ws.update_agent_status(&waiting, &waiting_tab, AgentStatus::Waiting, Some(true), None);
-        let groups = agent_groups(&ws, &mut StatusClock::default(), SystemTime::now(), HOME, &HashMap::new());
+        let groups =
+            agent_groups(&ws, &mut StatusClock::default(), SystemTime::now(), HOME, &HashMap::new(), false);
         let titles: Vec<&str> = groups.iter().map(|(section, _)| section.title()).collect();
         assert_eq!(titles, ["Needs you", "Working"]);
         assert_eq!(groups[0].1[0].pane_id, waiting);
@@ -1027,7 +943,7 @@ mod tests {
 
         ws.create_session("Other", None).expect("session");
         assert!(
-            agent_groups(&ws, &mut StatusClock::default(), SystemTime::now(), HOME, &HashMap::new())
+            agent_groups(&ws, &mut StatusClock::default(), SystemTime::now(), HOME, &HashMap::new(), false)
                 .is_empty()
         );
     }
@@ -1088,7 +1004,7 @@ mod tests {
                 subagent("b", SubagentState::Failed, Some(MINUTE), now),
             ],
         )]);
-        let rows = list(&ws, &Hints::default(), &subagents, &HashSet::new(), now);
+        let rows = list(&ws, &subagents, &HashSet::new(), now);
         let parent = rows
             .iter()
             .position(|row| matches!(&row.row, RowModel::Pane(p) if p.pane_id == pane))
@@ -1116,7 +1032,7 @@ mod tests {
             )
         );
 
-        let groups = agent_groups(&ws, &mut StatusClock::default(), now, HOME, &subagents);
+        let groups = agent_groups(&ws, &mut StatusClock::default(), now, HOME, &subagents, false);
         let agent = groups.iter().flat_map(|(_, rows)| rows).find(|row| row.tab_id == tab).expect("agent");
         assert_eq!(agent.subagents, children.into_iter().cloned().collect::<Vec<_>>());
     }
@@ -1136,7 +1052,7 @@ mod tests {
                 undated,
             ],
         )]);
-        let rows = list(&ws, &Hints::default(), &subagents, &HashSet::new(), now);
+        let rows = list(&ws, &subagents, &HashSet::new(), now);
         assert_eq!(subagent_ids(&rows), ["running", "recent"]);
         let recent = rows.iter().find_map(|row| match &row.row {
             RowModel::Subagent(child) if child.id == "recent" => Some(child),
@@ -1151,7 +1067,7 @@ mod tests {
         let (ws, pane, tab) = agent_workspace();
         let subagents = HashMap::from([(tab, vec![subagent("a", SubagentState::Running, None, now)])]);
         let folded = HashSet::from([pane.clone()]);
-        let rows = list(&ws, &Hints::default(), &subagents, &folded, now);
+        let rows = list(&ws, &subagents, &folded, now);
         assert!(subagent_ids(&rows).is_empty());
         let row = pane_rows(&rows).into_iter().find(|r| r.pane_id == pane).expect("row");
         assert_eq!((row.subagent_count, row.subagents_folded), (1, true));
@@ -1169,7 +1085,7 @@ mod tests {
                 subagent("b", SubagentState::Running, None, now),
             ],
         )]);
-        let rows = list(&ws, &Hints::default(), &subagents, &HashSet::new(), now);
+        let rows = list(&ws, &subagents, &HashSet::new(), now);
         let RowModel::Subagent(last) = &rows.last().expect("row").row else {
             panic!("a subagent ends the list")
         };

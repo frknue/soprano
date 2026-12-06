@@ -266,6 +266,11 @@ the single source of truth for the version shown in **Settings ▸ About**.
   the command palette. Terminals and agents keep running while they move.
 
 ### Changed
+- **Control-hold shortcut hints moved from Windows to Agents**: holding `⌃` now reveals
+  `⌃1`…`⌃9` jump hints on the first nine agents in the sidebar's **Agents** section instead
+  of showing hints on windows/panes or expanding collapsed windows, and `Ctrl+1`…`Ctrl+9`
+  (`select-agent-1`…`select-agent-9`) now jumps directly to the matching agent (replacing
+  `select-window-1`…`select-window-9` and `⌃⇧` pane jump hints).
 - **Compact work log by default in Chat UI**: tool groups, live running steps, file diffs, and
   finished turns (**Worked for …**) now start collapsed in Chat UI instead of expanding every
   command inline; click any summary, live work line, diff, or fold to expand its details.

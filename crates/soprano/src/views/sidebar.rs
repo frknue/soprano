@@ -6,7 +6,7 @@
 
 mod model;
 
-pub use model::watched_cwds;
+pub use model::{agent_target, watched_cwds};
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -36,8 +36,8 @@ use soprano_ui::{
 };
 
 use self::model::{
-    AgentRow, AgentsSplit, Hints, ListInput, ListRow, PaneKind, PaneRow, RevealTracker, RowModel,
-    SubagentRow, TrailingSlot, WindowRow,
+    AgentRow, AgentsSplit, ListInput, ListRow, PaneKind, PaneRow, RevealTracker, RowModel, SubagentRow,
+    WindowRow,
 };
 use crate::services::Services;
 use crate::shell::{self, CloseTarget, Command, MarkdownTarget, Page, Shell};
@@ -393,7 +393,7 @@ impl Sidebar {
             .child(header)
     }
 
-    fn window_row(&self, row: &WindowRow, gap: f32, platform: KeyPlatform, cx: &App) -> AnyElement {
+    fn window_row(&self, row: &WindowRow, gap: f32, cx: &App) -> AnyElement {
         let theme = cx.soprano_theme();
         let z = |v: f32| theme.z(v);
         let group: SharedString = format!("sidebar-window-{}", row.id).into();
@@ -431,15 +431,6 @@ impl Sidebar {
             .child(row.title.clone());
         let trailing = self.trailing(
             &group,
-            row.shows_number_hint,
-            || {
-                let number = row.number.unwrap_or_default();
-                div()
-                    .id(ElementId::Name(format!("sidebar-jump-window-{}", row.id).into()))
-                    .tooltip(tooltip(format!("Ctrl+{number}")))
-                    .child(Keycaps::new([model::window_number_cap(number, platform)]).small())
-                    .into_any_element()
-            },
             || {
                 div()
                     .id(ElementId::Name(format!("sidebar-window-counts-{}", row.id).into()))
@@ -501,24 +492,17 @@ impl Sidebar {
             .into_any_element()
     }
 
-    /// The row's right end: its hint while hints show, else its status that the close button
-    /// replaces under the pointer. The swap changes visibility only (the close button overlays
-    /// the status): GPUI re-reads hover between layout passes, so a hover-driven display change
-    /// could paint an element it never prepainted.
+    /// The row's right end: its status, which the close button replaces under the pointer. The
+    /// swap changes visibility only (the close button overlays the status): GPUI re-reads hover
+    /// between layout passes, so a hover-driven display change could paint an element it never
+    /// prepainted.
     fn trailing(
         &self,
         group: &SharedString,
-        shows_hint: bool,
-        hint: impl FnOnce() -> AnyElement,
         status: impl FnOnce() -> AnyElement,
         close: AnyElement,
         cx: &App,
     ) -> AnyElement {
-        let slot = |hovered| model::trailing_slot(shows_hint, hovered);
-        if slot(false) == TrailingSlot::Hint {
-            return div().flex_none().child(hint()).into_any_element();
-        }
-        debug_assert_eq!((slot(false), slot(true)), (TrailingSlot::Status, TrailingSlot::Close));
         div()
             .relative()
             .flex()
@@ -593,15 +577,6 @@ impl Sidebar {
         let since = if is_agent { row.since } else { None };
         let trailing = self.trailing(
             &group,
-            row.shows_hint,
-            || {
-                let caps = row.hint_caps.clone().unwrap_or_default();
-                div()
-                    .id(ElementId::Name(format!("sidebar-jump-pane-{}", row.pane_id).into()))
-                    .tooltip(tooltip(model::pane_hint_tooltip(&caps)))
-                    .child(Keycaps::new(caps).small())
-                    .into_any_element()
-            },
             || {
                 if pill.is_none() && since.is_none() {
                     return div().into_any_element();
@@ -850,6 +825,7 @@ impl Sidebar {
     fn agents_block(
         &self,
         groups: &[(AgentDashboardSection, Vec<AgentRow>)],
+        platform: KeyPlatform,
         now: SystemTime,
         cx: &App,
     ) -> AnyElement {
@@ -898,7 +874,7 @@ impl Sidebar {
                         .into_any_element(),
                 );
                 for row in rows {
-                    children.push(self.agent_row(row, now, cx));
+                    children.push(self.agent_row(row, platform, now, cx));
                     children.extend(row.subagents.iter().map(|child| {
                         self.subagent_row(child, model::ROW_GAP, SubagentParent::Agent, now, cx)
                     }));
@@ -1010,12 +986,24 @@ impl Sidebar {
         }
     }
 
-    fn agent_row(&self, row: &AgentRow, now: SystemTime, cx: &App) -> AnyElement {
+    fn agent_row(&self, row: &AgentRow, platform: KeyPlatform, now: SystemTime, cx: &App) -> AnyElement {
         let theme = cx.soprano_theme();
         let z = |v: f32| theme.z(v);
         let workspace = self.workspace.clone();
         let shell = self.shell.clone();
         let (pane_id, tab_id) = (row.pane_id.clone(), row.tab_id.clone());
+        let trailing = if row.shows_number_hint {
+            let number = row.number.unwrap_or_default();
+            div()
+                .id(ElementId::Name(format!("sidebar-jump-agent-{}:{}", row.pane_id, row.tab_id).into()))
+                .debug_selector(move || format!("sidebar-jump-agent-{number}"))
+                .flex_none()
+                .tooltip(tooltip(format!("Ctrl+{number}")))
+                .child(Keycaps::new([model::agent_number_cap(number, platform)]).small())
+                .into_any_element()
+        } else {
+            StatusPill::new(row.pill).relative_to(row.since).now(now).into_any_element()
+        };
         SidebarRow::new(ElementId::Name(format!("sidebar-agent-{}:{}", row.pane_id, row.tab_id).into()))
             .selected(row.focused)
             .tooltip(row.location.clone())
@@ -1036,7 +1024,7 @@ impl Sidebar {
                     .text_color(theme.dim)
                     .when_some(row.detail.clone(), |d, detail| d.child(format!("· {detail}"))),
             )
-            .child(StatusPill::new(row.pill).relative_to(row.since).now(now))
+            .child(trailing)
             .on_click(move |_, _, cx| {
                 shell::dispatch(&shell, Command::LeavePage, cx);
                 workspace.update(cx, |ws| ws.focus_tab(&pane_id, &tab_id, true));
@@ -1100,7 +1088,7 @@ impl Sidebar {
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shell = self.shell.read(cx);
-        let hints = Hints { control_held: shell.control_held, typed: shell.typed_pane_hint.clone() };
+        let control_held = shell.control_held;
         let page = shell.page;
         let resize_highlighted = shell.sidebar_resize_highlighted;
         let hide_window_bar = shell.settings.hide_window_bar;
@@ -1119,8 +1107,6 @@ impl Render for Sidebar {
         let branch = move |cwd: &str| branches.notable_branch(cwd);
         let subagents: HashMap<String, Vec<SubagentSnapshot>> = self.services.subagents.read(cx).by_tab(now);
         let input = ListInput {
-            hints: &hints,
-            platform,
             now,
             home: &self.home,
             branch: &branch,
@@ -1128,7 +1114,7 @@ impl Render for Sidebar {
             folded: &self.folded_subagents,
         };
         let rows = model::window_list(ws, &input, &mut clock);
-        let groups = model::agent_groups(ws, &mut clock, now, &self.home, &subagents);
+        let groups = model::agent_groups(ws, &mut clock, now, &self.home, &subagents, control_held);
         let session_name: SharedString =
             ws.active_session().map_or("Session".into(), |s| s.name.clone().into());
         let can_collapse = model::can_collapse_all(ws);
@@ -1161,7 +1147,7 @@ impl Render for Sidebar {
         let list: Vec<AnyElement> = rows
             .iter()
             .map(|ListRow { gap, row }| match row {
-                RowModel::Window(window_row) => self.window_row(window_row, *gap, platform, cx),
+                RowModel::Window(window_row) => self.window_row(window_row, *gap, cx),
                 RowModel::Pane(pane_row) => self.pane_row(pane_row, *gap, now, cx),
                 RowModel::Subagent(subagent_row) => {
                     self.subagent_row(subagent_row, *gap, SubagentParent::Pane, now, cx)
@@ -1204,7 +1190,7 @@ impl Render for Sidebar {
                     )
                     .child(
                         grow(div().relative().flex().flex_col().flex_1().min_h(z(SECTION_MIN_HEIGHT)), split)
-                            .child(self.agents_block(&groups, now, cx))
+                            .child(self.agents_block(&groups, platform, now, cx))
                             .child(divider),
                     ),
             )
@@ -1294,13 +1280,10 @@ mod tests {
     }
 
     impl Harness<'_> {
-        /// The list rows as the sidebar draws them (no keys held).
+        /// The list rows as the sidebar draws them.
         fn rows(&mut self) -> Vec<ListRow> {
-            let hints = Hints::default();
             let no_branch = |_: &str| -> Option<String> { None };
             let input = ListInput {
-                hints: &hints,
-                platform: KeyPlatform::Mac,
                 now: SystemTime::now(),
                 home: "/",
                 branch: &no_branch,
@@ -1586,12 +1569,14 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_collapsed_window_shows_no_pane_rows_until_control_is_held(cx: &mut TestAppContext) {
+    fn holding_control_leaves_collapsed_windows_collapsed_and_reveals_agent_hints(cx: &mut TestAppContext) {
         let mut h = harness(cx, 600., |ws| {
+            ws.spawn_agent("codex", Some("/tmp/shop"), false).expect("agent");
             let window = ws.active_window_id().to_owned();
             ws.toggle_sidebar_window_collapsed(&window);
         });
         assert_eq!(h.pane_row_count(), 0);
+        assert!(h.cx.debug_bounds("sidebar-jump-agent-1").is_none());
         let shell = h.view.read_with(h.cx, |sidebar, _| sidebar.shell.clone());
         h.cx.update(|_, cx| {
             shell.update(cx, |shell, cx| {
@@ -1600,7 +1585,16 @@ mod tests {
             })
         });
         h.redraw();
-        assert_eq!(h.pane_row_count(), 1);
+        assert_eq!(h.pane_row_count(), 0);
+        assert!(h.cx.debug_bounds("sidebar-jump-agent-1").is_some());
+        h.cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.control_held = false;
+                cx.notify();
+            })
+        });
+        h.redraw();
+        assert!(h.cx.debug_bounds("sidebar-jump-agent-1").is_none());
     }
 
     #[gpui::test]

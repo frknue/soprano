@@ -43,15 +43,15 @@ const TABLE: &[Row] = &[
     ("last-window", "Last Window", "Switch to the most recently active logical window", Navigation, "Prefix → Shift+L", Prefix, "l", SHIFT),
     ("previous-window-direct", "Previous Window (Direct)", "Switch to the previous logical window without the prefix", Navigation, "Ctrl+Shift+H", Direct, "h", CTRL_SHIFT),
     ("next-window-direct", "Next Window (Direct)", "Switch to the next logical window without the prefix", Navigation, "Ctrl+Shift+L", Direct, "l", CTRL_SHIFT),
-    ("select-window-1", "Select Window 1", "Switch to logical window 1", Navigation, "Ctrl+1", Direct, "1", CTRL),
-    ("select-window-2", "Select Window 2", "Switch to logical window 2", Navigation, "Ctrl+2", Direct, "2", CTRL),
-    ("select-window-3", "Select Window 3", "Switch to logical window 3", Navigation, "Ctrl+3", Direct, "3", CTRL),
-    ("select-window-4", "Select Window 4", "Switch to logical window 4", Navigation, "Ctrl+4", Direct, "4", CTRL),
-    ("select-window-5", "Select Window 5", "Switch to logical window 5", Navigation, "Ctrl+5", Direct, "5", CTRL),
-    ("select-window-6", "Select Window 6", "Switch to logical window 6", Navigation, "Ctrl+6", Direct, "6", CTRL),
-    ("select-window-7", "Select Window 7", "Switch to logical window 7", Navigation, "Ctrl+7", Direct, "7", CTRL),
-    ("select-window-8", "Select Window 8", "Switch to logical window 8", Navigation, "Ctrl+8", Direct, "8", CTRL),
-    ("select-window-9", "Select Window 9", "Switch to logical window 9", Navigation, "Ctrl+9", Direct, "9", CTRL),
+    ("select-agent-1", "Select Agent 1", "Switch to agent 1 in the sidebar", Navigation, "Ctrl+1", Direct, "1", CTRL),
+    ("select-agent-2", "Select Agent 2", "Switch to agent 2 in the sidebar", Navigation, "Ctrl+2", Direct, "2", CTRL),
+    ("select-agent-3", "Select Agent 3", "Switch to agent 3 in the sidebar", Navigation, "Ctrl+3", Direct, "3", CTRL),
+    ("select-agent-4", "Select Agent 4", "Switch to agent 4 in the sidebar", Navigation, "Ctrl+4", Direct, "4", CTRL),
+    ("select-agent-5", "Select Agent 5", "Switch to agent 5 in the sidebar", Navigation, "Ctrl+5", Direct, "5", CTRL),
+    ("select-agent-6", "Select Agent 6", "Switch to agent 6 in the sidebar", Navigation, "Ctrl+6", Direct, "6", CTRL),
+    ("select-agent-7", "Select Agent 7", "Switch to agent 7 in the sidebar", Navigation, "Ctrl+7", Direct, "7", CTRL),
+    ("select-agent-8", "Select Agent 8", "Switch to agent 8 in the sidebar", Navigation, "Ctrl+8", Direct, "8", CTRL),
+    ("select-agent-9", "Select Agent 9", "Switch to agent 9 in the sidebar", Navigation, "Ctrl+9", Direct, "9", CTRL),
 
     // Resize (prefix: Ctrl+A → H/J/K/L)
     ("resize-left", "Shrink Left", "Shrink the active pane to the left", Layout, "Prefix → H", Prefix, "h", NONE),
@@ -218,17 +218,6 @@ fn is(flag: Option<bool>) -> bool {
 }
 
 fn migrate_legacy_binding(saved: &KeyBinding, default_binding: KeyBinding) -> KeyBinding {
-    if saved.id.starts_with("select-window-")
-        && saved.mode == Direct
-        && saved.id.ends_with(saved.key.as_str())
-        && saved.key.chars().count() == 1
-        && is(saved.ctrl)
-        && !is(saved.meta)
-        && is(saved.shift)
-    {
-        return default_binding;
-    }
-
     let plain_prefix = saved.mode == Prefix && !is(saved.ctrl) && !is(saved.meta);
     let uses_legacy_window_tab_or_resize_default = match saved.id.as_str() {
         "previous-window" => {
@@ -335,13 +324,13 @@ mod tests {
     }
 
     #[test]
-    fn numbered_window_bindings_remain_control_number() {
+    fn numbered_agent_bindings_use_control_number() {
         for number in 1..=9 {
-            let window = binding(&format!("select-window-{number}"));
-            assert_eq!(window.key, number.to_string());
-            assert_eq!(window.ctrl, Some(true));
-            assert_ne!(window.shift, Some(true));
-            assert_eq!(window.default_keys, format!("Ctrl+{number}"));
+            let agent = binding(&format!("select-agent-{number}"));
+            assert_eq!(agent.key, number.to_string());
+            assert_eq!(agent.ctrl, Some(true));
+            assert_ne!(agent.shift, Some(true));
+            assert_eq!(agent.default_keys, format!("Ctrl+{number}"));
         }
     }
 
@@ -398,33 +387,6 @@ mod tests {
             for id in added {
                 assert!(merged.bindings.iter().any(|b| b.id == id), "{id}");
             }
-        }
-    }
-
-    #[test]
-    fn temporary_shifted_window_bindings_migrate_back_to_control_number() {
-        let mut saved = DefaultKeybindings::config();
-        saved.bindings = saved
-            .bindings
-            .into_iter()
-            .map(|b| {
-                if !b.id.starts_with("select-window-") {
-                    return b;
-                }
-                let number = b.id[b.id.len() - 1..].to_string();
-                legacy_binding(&b, &format!("Ctrl+Shift+{number}"), Direct, &number, C_S)
-            })
-            .collect();
-        let merged = DefaultKeybindings::merged_config(&saved);
-        for number in 1..=9 {
-            let window =
-                merged.bindings.iter().find(|b| b.id == format!("select-window-{number}")).expect("window");
-            assert_eq!(window.ctrl, Some(true));
-            assert_ne!(window.shift, Some(true));
-            assert_eq!(
-                KeyChord::from_binding(window),
-                KeyChord::new(Direct, &number.to_string(), true, false, false)
-            );
         }
     }
 
