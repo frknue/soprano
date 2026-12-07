@@ -100,6 +100,7 @@ pub struct LaunchContext {
     /// The environment panes inherit (the app's own).
     pub base_env: BTreeMap<String, String>,
     pub home: PathBuf,
+    pub agent_setup: Option<crate::setup::AgentSetup>,
     pub platform: Platform,
     /// `shell-integration`, `shell-integration-features` and `cursor-style-blink` from the
     /// terminal settings.
@@ -125,9 +126,28 @@ impl LaunchContext {
             resources: Resources::locate(),
             base_env: lossy_environment(std::env::vars_os()),
             home: soprano_platform::paths::home_dir(),
+            agent_setup: None,
             platform: Platform::current(),
             shell_integration,
         }
+    }
+
+    pub(crate) fn agent_command(&self, profile: &AgentProfile, chat: bool) -> Vec<String> {
+        let mut command = Vec::new();
+        if let Some(library) = &self.agent_setup
+            && crate::setup::PROFILES.contains(&profile.id.as_str())
+        {
+            command.extend([
+                self.soprano_bin.clone(),
+                "agent-setup".into(),
+                "run".into(),
+                path_string(&library.root),
+                profile.id.clone(),
+                if chat { "chat".into() } else { "cli".into() },
+            ]);
+        }
+        command.push(profile.command.clone());
+        command
     }
 
     fn flavor(&self) -> ShellFlavor {
@@ -305,7 +325,7 @@ impl LaunchSpec {
         match profile.launch_script.as_deref().filter(|s| !s.is_empty()) {
             Some(script) => raw.initial_input = Some(format!("{script}\n")),
             None => {
-                let mut command = vec![profile.command.clone()];
+                let mut command = ctx.agent_command(profile, false);
                 command.extend(arguments);
                 raw.argv = Some(agent_argv(ctx, &command, accounts));
             }
@@ -513,6 +533,33 @@ impl RawConfig {
             // Keep the spelling the environment already uses (`Path` on Windows).
             let key = own.or(base).unwrap_or_else(|| "PATH".into());
             ctx.platform.insert(&mut self.env, key, path);
+        }
+
+        if self.argv.is_none()
+            && !self.env.contains_key("SOPRANO_AGENT_PROFILE")
+            && let Some(library) = &ctx.agent_setup
+        {
+            match library.shell_bin() {
+                Ok(bin) => {
+                    self.protect_zsh_startup = true;
+                    let key = ctx
+                        .platform
+                        .existing_key(&self.env, "PATH")
+                        .or_else(|| ctx.platform.existing_key(&ctx.base_env, "PATH"))
+                        .unwrap_or_else(|| "PATH".into());
+                    let prior = self
+                        .env
+                        .get(&key)
+                        .or_else(|| ctx.base_env.get(&key))
+                        .map(String::as_str)
+                        .unwrap_or_default();
+                    let separator = ctx.platform.list_separator();
+                    let path = format!("{}{separator}{prior}", bin.display());
+                    ctx.platform.insert(&mut self.env, key, path);
+                    self.env.insert("SOPRANO_AGENT_LIBRARY".into(), path_string(&library.root));
+                }
+                Err(error) => eprintln!("Soprano agent setup: {error:#}"),
+            }
         }
 
         // Ghostty's order: the inherited environment, its own variables and shell

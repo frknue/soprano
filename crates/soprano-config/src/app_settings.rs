@@ -186,6 +186,9 @@ pub struct AppSettings {
     pub notification_sound: bool,
     /// Use Vim motions and modal editing in the built-in file editor. On by default.
     pub editor_vim_mode: bool,
+    /// Load the agent library beside settings.json for local launches.
+    #[serde(default)]
+    pub shared_agent_setup: bool,
     /// Native Chat UI master toggle and per-agent default launch mode (`chat` vs `cli`).
     pub chat_ui: ChatUiSettings,
     /// Mobile PWA access over Tailscale.
@@ -204,6 +207,7 @@ impl Default for AppSettings {
             project_directories: Vec::new(),
             notification_sound: false,
             editor_vim_mode: true,
+            shared_agent_setup: false,
             chat_ui: ChatUiSettings::default(),
             mobile: MobileSettings::default(),
         }

@@ -1,5 +1,5 @@
-# Soprano starts the shell a pane falls back to after its agent exits with
-# ZDOTDIR pointing here. Agents are quit with Ctrl+C, often pressed more than
+# Soprano uses this ZDOTDIR for shells with a shared agent library and for the
+# shell a pane falls back to after its agent exits. Agents are quit with Ctrl+C, often pressed more than
 # once, and a SIGINT that lands while zsh sources its startup files aborts
 # them: no theme, no plugins, no aliases. Ignore SIGINT until the first
 # prompt, then hand over to the user's own startup files.
@@ -25,6 +25,10 @@ if [[ -o 'interactive' ]]; then
         precmd_functions=(${precmd_functions:#_soprano_startup_finished})
         'builtin' 'unfunction' _soprano_startup_finished
         'builtin' 'unset' __p9k_trapped
+        # Put the shared launchers ahead of directories added by the user's .zprofile or .zshrc.
+        if [[ -n ${SOPRANO_AGENT_LIBRARY:-} && -d "$SOPRANO_AGENT_LIBRARY/.runtime/bin" && "$path[1]" != "$SOPRANO_AGENT_LIBRARY/.runtime/bin" ]]; then
+            path=("$SOPRANO_AGENT_LIBRARY/.runtime/bin" "${path[@]}")
+        fi
         # Hand Ctrl+C back unless a startup file set its own INT trap. `trap`
         # lists nothing inside $(...), so its output goes through a file.
         'builtin' 'local' traps_file="${TMPDIR:-/tmp}/soprano-traps.$$"

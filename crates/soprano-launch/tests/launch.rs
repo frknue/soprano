@@ -27,6 +27,7 @@ fn bundle() -> String {
 /// `TerminalConfig` before Ghostty spawned it.
 fn context(login_shell: &str) -> LaunchContext {
     LaunchContext {
+        agent_setup: None,
         soprano_bin: BIN.into(),
         app_pid: 4242,
         socket: Some("/tmp/soprano-dev.sock".into()),
@@ -44,6 +45,35 @@ fn agent(profile: &AgentProfile, conversation: Option<&AgentConversation>) -> La
     let mut request = AgentRequest::new(profile, "pane-1", "tab-2");
     request.conversation = conversation;
     LaunchSpec::for_agent(&context("/bin/zsh"), &request)
+}
+
+#[test]
+fn opting_in_applies_the_same_library_to_terminal_chat_resume_and_plain_shells() {
+    let dir = tempfile::tempdir().unwrap();
+    let library = soprano_launch::setup::AgentSetup::beside(&dir.path().join("settings.json"));
+    library.create(None).unwrap();
+    let mut ctx = context("/bin/zsh");
+    ctx.agent_setup = Some(library.clone());
+    let codex = DefaultAgents::codex();
+    let mut req = AgentRequest::new(&codex, "pane", "tab");
+    let conversation = AgentConversation {
+        cwd: Some("/project".into()),
+        ..AgentConversation::new("12345678-1234-1234-1234-123456789abc")
+    };
+    req.conversation = Some(&conversation);
+    let terminal = LaunchSpec::for_agent(&ctx, &req);
+    assert!(command(&terminal).contains("'agent-setup' 'run'"));
+    assert!(command(&terminal).contains("'cli' 'codex' 'resume'"));
+    let chat = soprano_launch::ChatLaunch::in_context(&codex, Some("/project"), req.accounts, &ctx).unwrap();
+    assert!(chat.arguments.last().unwrap().contains("'chat' 'codex' 'app-server'"));
+    let shell = LaunchSpec::default_shell(&ctx, None, "pane", "tab");
+    assert_eq!(shell.env["SOPRANO_AGENT_LIBRARY"], library.root.to_string_lossy());
+    assert!(shell.env["PATH"].starts_with(&library.root.join(".runtime/bin").to_string_lossy().to_string()));
+    assert!(
+        !LaunchSpec::default_shell(&context("/bin/zsh"), None, "pane", "tab")
+            .env
+            .contains_key("SOPRANO_AGENT_LIBRARY")
+    );
 }
 
 fn command(spec: &LaunchSpec) -> String {

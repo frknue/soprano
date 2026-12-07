@@ -56,6 +56,9 @@ pub struct SopranoConfig {
     /// Remote machines reached over SSH whose sessions share the sidebar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machines: Option<Vec<Machine>>,
+    /// Use the shared local tool, skill and instruction library for Soprano launches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_agent_setup: Option<bool>,
     /// Native Chat UI toggle and per-agent default launch mode (`"chat"` | `"cli"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_ui: Option<ChatUiConfig>,
@@ -362,6 +365,9 @@ impl SopranoConfig {
         }
         if let Some(vim_mode) = self.editor.as_ref().and_then(|e| e.vim_mode) {
             settings.editor_vim_mode = vim_mode;
+        }
+        if let Some(enabled) = self.shared_agent_setup {
+            settings.shared_agent_setup = enabled;
         }
         if let Some(chat_ui) = &self.chat_ui {
             if let Some(enabled) = chat_ui.enabled {

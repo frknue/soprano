@@ -514,6 +514,11 @@ impl ContentHost {
         }
     }
 
+    /// Future agent launches use the active shared library.
+    pub fn set_agent_setup(&mut self, setup: Option<soprano_launch::setup::AgentSetup>) {
+        self.launch_context.agent_setup = setup;
+    }
+
     /// Updates Vim mode on every open file editor immediately when settings change.
     pub fn set_editor_vim_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
         for content in self.contents.values() {
@@ -979,14 +984,7 @@ impl ContentHost {
         let accounts =
             AccountAdjustments { environment: adjustments.environment, arguments: adjustments.arguments };
         let ctx = &self.launch_context;
-        let launch = soprano_launch::ChatLaunch::for_profile(
-            profile,
-            cwd,
-            &ctx.login_shell,
-            &accounts,
-            &ctx.base_env,
-            &ctx.home,
-        )?;
+        let launch = soprano_launch::ChatLaunch::in_context(profile, cwd, &accounts, ctx)?;
         let mut argv = vec![launch.shell.clone()];
         argv.extend(launch.arguments.iter().cloned());
         let spec = soprano_chat::session::LaunchSpec {
@@ -994,7 +992,16 @@ impl ContentHost {
             cwd: PathBuf::from(&launch.working_directory),
             env: launch.environment.clone().into_iter().collect(),
         };
-        soprano_chat::session::AgentChatLaunch::new(profile, spec)
+        let mut chat = soprano_chat::session::AgentChatLaunch::new(profile, spec)?;
+        if profile.id == "agy"
+            && let Some(library) = &ctx.agent_setup
+        {
+            // The child validates the same library and reports any error on startup.
+            chat.mcp_servers = library
+                .acp_servers(std::path::Path::new(&ctx.soprano_bin), &chat.spec.cwd)
+                .unwrap_or_default();
+        }
+        Some(chat)
     }
 
     /// What a new thread of `profile_id` would offer (its models, its thinking levels) once
@@ -1302,9 +1309,14 @@ impl ContentHost {
                 else {
                     return;
                 };
-                if let Some(profile_id) = soprano_term::os::process_arguments(pid)
-                    .and_then(|argv| soprano_launch::typed_chat_agent(&argv))
-                {
+                if let Some(profile_id) = soprano_term::os::process_arguments(pid).and_then(|argv| {
+                    soprano_launch::typed_chat_agent(&argv).or_else(|| {
+                        let env = soprano_term::os::process_environment(pid)?;
+                        let marker = format!("SOPRANO_TYPED_CHAT={pid}:");
+                        let name = env.iter().find_map(|v| v.strip_prefix(&marker))?;
+                        soprano_launch::setup::PROFILES.iter().copied().find(|p| *p == name)
+                    })
+                }) {
                     let _ = this.update(cx, |this, cx| this.open_typed_agent(&target, profile_id, pid, cx));
                     return;
                 }
@@ -1756,6 +1768,7 @@ pub(crate) mod tests {
 
     pub(crate) fn context() -> LaunchContext {
         LaunchContext {
+            agent_setup: None,
             soprano_bin: "/Applications/Soprano.app/Contents/MacOS/Soprano".into(),
             app_pid: 42,
             socket: Some("/tmp/soprano-test.sock".into()),
@@ -1907,6 +1920,7 @@ pub(crate) mod tests {
                     env: Vec::new(),
                 },
                 tool_style: soprano_chat::AcpToolStyle::Omp,
+                mcp_servers: Vec::new(),
             };
             let session = soprano_chat::AgentChatSession::with_peer_factory(
                 launch,

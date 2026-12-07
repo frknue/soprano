@@ -16,6 +16,7 @@ use soprano_types::{DefaultAgents, Machine};
 fn context() -> LaunchContext {
     let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources");
     LaunchContext {
+        agent_setup: None,
         soprano_bin: "/opt/soprano/bin/soprano".into(),
         app_pid: 4242,
         socket: None,

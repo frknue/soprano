@@ -10,6 +10,7 @@ the single source of truth for the version shown in **Settings ▸ About**.
 ## [Unreleased]
 
 ### Added
+- Manage shared instructions, skills and MCP servers for local agents in **Settings ▸ Agent Setup**, including a one-time import from your existing setup.
 - **Native iPhone app**: a SwiftUI app in `ios/` for Soprano's mobile access (pair by
   scanning the code from **Settings ▸ Mobile** in the app, follow agents live, approve,
   answer, reply, steer, stop and start threads); build and install it with a free Apple ID

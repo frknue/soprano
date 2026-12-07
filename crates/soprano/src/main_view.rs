@@ -1418,6 +1418,11 @@ impl MainView {
                     window,
                     |this, _, event: &SettingsEvent, window, cx| match event {
                         SettingsEvent::Close => this.close_settings(window, cx),
+                        SettingsEvent::EditLibraryFile(path) => {
+                            this.close_settings(window, cx);
+                            let opened = this.workspace.update(cx, |ws| ws.open_editor(path, false, None));
+                            this.file_opened(opened.is_some(), true, window, cx);
+                        }
                         SettingsEvent::OpenSettingsFile { error } => {
                             if let Some(error) = error {
                                 this.toast(ToastLevel::Error, error.clone(), cx);
@@ -1989,6 +1994,10 @@ impl MainView {
         self.workspace.update(cx, |ws| ws.reload_agent_profiles());
         let is_dev = soprano_platform::AppIdentity::current().is_dev();
         self.services.mobile.apply_config(settings.mobile.enabled, settings.mobile.effective_port(is_dev));
+        let setup = settings
+            .shared_agent_setup
+            .then(|| soprano_launch::setup::AgentSetup::beside(self.services.config.file_path()));
+        self.content.update(cx, |host, _| host.set_agent_setup(setup));
         let editor_vim_mode = settings.editor_vim_mode;
         self.content.update(cx, |host, cx| host.set_editor_vim_mode(editor_vim_mode, cx));
         self.shell.update(cx, |shell, cx| {

@@ -57,6 +57,7 @@ pub struct AgentChatLaunch {
     pub agent_name: String,
     pub spec: LaunchSpec,
     pub tool_style: AcpToolStyle,
+    pub mcp_servers: Vec<Value>,
 }
 
 impl AgentChatLaunch {
@@ -69,6 +70,7 @@ impl AgentChatLaunch {
             profile_id: profile.id.clone(),
             agent_name: profile.name.clone(),
             spec,
+            mcp_servers: Vec::new(),
             tool_style: if profile.id == "omp" { AcpToolStyle::Omp } else { AcpToolStyle::Generic },
         })
     }
@@ -993,7 +995,7 @@ impl AgentChatSession {
                     match resuming.filter(|_| can_load) {
                         Some(conversation_id) => {
                             self.builder.set_replaying(true);
-                            let params = json!({"sessionId": conversation_id, "cwd": self.launch.working_directory(), "mcpServers": []});
+                            let params = json!({"sessionId": conversation_id, "cwd": self.launch.working_directory(), "mcpServers": self.launch.mcp_servers});
                             self.send_request("session/load", params, Pending::Load { conversation_id });
                         }
                         None => self.request_new_session(),
@@ -1091,7 +1093,7 @@ impl AgentChatSession {
     }
 
     fn request_new_session(&mut self) {
-        let params = json!({"cwd": self.launch.working_directory(), "mcpServers": []});
+        let params = json!({"cwd": self.launch.working_directory(), "mcpServers": self.launch.mcp_servers});
         self.send_request("session/new", params, Pending::New);
     }
 

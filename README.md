@@ -630,6 +630,52 @@ Pane to New Tab**, **Move Pane to New Window** and **Move Tab to New Window**. M
 inside a session, and a tab of a pane (one of several in one pane header) moves with its
 pane.
 
+## Shared agent setup
+
+Open **Settings ▸ Agent Setup ▸ Import setup** to bring your local agent instructions,
+skills and MCP server definitions into Soprano. **Start empty** creates a fresh library.
+Edit a skill or the shared instructions directly in Soprano. Each new or resumed local
+agent loads the current files, including when you switch between Chat UI and a terminal.
+
+The library is the `agent-setup/` folder beside `settings.json`. Its editable files are
+`AGENTS.md`, `skills/<name>/SKILL.md` and `mcp.json`. Skill folders can contain scripts
+and references. An MCP command starts in the session’s project directory, even when the
+agent runs a separate background server. For example, this definition starts Aside
+through an installed project-aware launcher:
+
+```json
+{
+  "mcpServers": {
+    "aside": { "command": "aside-repo", "args": ["mcp"] }
+  }
+}
+```
+
+Stdio definitions accept `args`, `env` and an optional `cwd` relative to the project.
+HTTP definitions accept `url`, optional `headers` and a transport of `http` or `sse`.
+A server’s **Stop sharing** button removes it from Soprano’s launch configuration.
+Each provider can also load its own project tools. Repository instructions apply in
+their usual directory scope.
+
+| Agent | How it loads Soprano’s library |
+| --- | --- |
+| Claude Code, Codex, omp | Native plugin skills and MCP tools. Claude and Codex can show a plugin prefix on skill names. Codex uses the selected account’s plugin cache. |
+| Antigravity (`agy`) | An additional workspace for skills and instructions, workspace MCP in the terminal, and ACP-provided MCP connections in Chat UI. Legacy global skills with the same name can take precedence in agy. |
+| OpenCode | Its native skills, instructions and MCP configuration. OpenCode 2 starts a project-local server for terminal launches. |
+| Hermes | Local managed configuration for MCP and file references to the shared skills. Administratively managed profiles keep their existing configuration. |
+
+Import reads the OMP sources first and keeps one copy of each skill name. Soprano records
+conflicts, skipped definitions and conditional rules in `import-notes.txt`. Provider hooks,
+model-routing extensions such as `/review-with`, and account sign-in stay in their native
+runtimes. Existing global setups can still supply capabilities separately. Keep the existing
+sync if you use it outside Soprano or for those extensions.
+
+The CLI supports `soprano agent-setup import` (optionally repeat `--skip-skill NAME`),
+`soprano agent-setup init` and `soprano agent-setup status`. Import and init enable
+`sharedAgentSetup` and preserve an existing library. Turn sharing off again in Settings.
+New local Soprano shells also put agent launchers on their PATH. Shell aliases that bypass
+PATH, custom launch scripts and SSH machines use the setup of the executable they start.
+
 ## Agent chat
 
 A chat runs an agent without a terminal, like Orca's Chat UI: Soprano drives **omp**

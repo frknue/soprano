@@ -227,6 +227,7 @@ fn main() {
                 });
                 cx.subscribe(&view, |_, event: &SettingsEvent, cx| match event {
                     SettingsEvent::Close => cx.quit(),
+                    SettingsEvent::EditLibraryFile(path) => println!("Open in editor: {}", path.display()),
                     SettingsEvent::OpenSettingsFile { error } => {
                         if let Some(error) = error {
                             eprintln!("could not open settings.json: {error}");

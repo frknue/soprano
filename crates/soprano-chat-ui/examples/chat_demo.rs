@@ -402,6 +402,7 @@ fn main() {
                             cwd: PathBuf::from("/work/shop"),
                             env: Vec::new(),
                         },
+                        mcp_servers: Vec::new(),
                         tool_style: AcpToolStyle::Omp,
                     };
                     let session = AgentChatSession::with_peer_factory(

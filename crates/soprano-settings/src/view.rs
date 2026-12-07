@@ -59,7 +59,10 @@ pub enum SettingsEvent {
     Close,
     /// "Open settings.json" was used; the view already asked the OS to open the file.
     /// `error` says why that failed, for the host to show.
-    OpenSettingsFile { error: Option<String> },
+    OpenSettingsFile {
+        error: Option<String>,
+    },
+    EditLibraryFile(std::path::PathBuf),
 }
 
 /// Logs in to a machine and reports what it found; blocks (runs `ssh`), so it runs on the
@@ -120,6 +123,8 @@ pub struct SettingsView {
     dialog: Option<Entity<Dialog>>,
     /// The Agent Profiles row that is open for editing.
     pub(crate) expanded_agent: Option<String>,
+    pub(crate) library_page: crate::agent_setup::LibraryPage,
+    pub(crate) skill_name_input: Entity<InputState>,
     pub(crate) scroll: ScrollHandle,
     subscriptions: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
@@ -345,6 +350,8 @@ impl SettingsView {
             new_agent_error: None,
             dialog: None,
             expanded_agent: None,
+            library_page: Default::default(),
+            skill_name_input: new_input("Skill name", String::new(), window, cx),
             scroll: ScrollHandle::new(),
             subscriptions,
             _tasks: vec![config_task, accounts_task, mobile_task],
@@ -363,6 +370,9 @@ impl SettingsView {
     pub fn switch_tab(&mut self, tab: SettingsTab, window: &mut Window, cx: &mut Context<Self>) {
         let changed = tab != self.tab;
         self.tab = tab;
+        if tab == SettingsTab::AgentSetup {
+            self.read_library();
+        }
         self.recording = None;
         if changed {
             self.scroll.set_offset(point(px(0.), px(0.)));
@@ -956,6 +966,7 @@ impl SettingsView {
             SettingsTab::Mobile => self.mobile_page(t, cx),
             SettingsTab::KeyboardShortcuts => self.shortcuts_page(t, window, cx),
             SettingsTab::AgentProfiles => self.agents_page(t, window, cx),
+            SettingsTab::AgentSetup => self.agent_setup_page(t, cx),
             SettingsTab::Accounts => self.accounts_page(t, cx),
             SettingsTab::About => self.about_page(t, cx),
         }
