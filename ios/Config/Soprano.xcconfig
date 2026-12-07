@@ -1,0 +1,13 @@
+// Build settings shared by Debug and Release. Personal values (signing team, a bundle id of
+// your own) go in Local.xcconfig next to this file, which git ignores; see
+// Local.xcconfig.example.
+
+SOPRANO_BUNDLE_ID = com.soprano.mobile
+SOPRANO_DEVELOPMENT_TEAM =
+
+// Written by `scripts/ios.sh generate` from the workspace version in Cargo.toml.
+MARKETING_VERSION = 0.0.0
+CURRENT_PROJECT_VERSION = 1
+
+#include? "Version.xcconfig"
+#include? "Local.xcconfig"

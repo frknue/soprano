@@ -1,0 +1,43 @@
+{
+    "rev": "470fdebb06ad2151",
+    "thread": {
+        "summary": {
+            "id": "pane-5:tab-1",
+            "title": "codex",
+            "project": "dotfiles",
+            "profile_id": "codex",
+            "profile_name": "Codex",
+            "status": "stopped",
+            "section": "stopped",
+            "needs_attention": false,
+            "is_chat": false,
+            "accepts_replies": false,
+            "can_stop": false,
+            "can_restart": true,
+            "since_ms": 1796512063100
+        },
+        "loading": false,
+        "preamble": [],
+        "earlier_turns": 0,
+        "turns": [
+            {
+                "id": "terminal-preview",
+                "user_text": "",
+                "status": "completed",
+                "stopping": false,
+                "items": [
+                    {
+                        "kind": "command",
+                        "id": "terminal-screen",
+                        "status": "completed",
+                        "command": "Codex (terminal)",
+                        "output": "$ codex\n\n  Session ended.\n",
+                        "exit_code": null
+                    }
+                ]
+            }
+        ],
+        "options": [],
+        "queued_prompts": []
+    }
+}

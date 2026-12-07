@@ -18,6 +18,7 @@ cargo fmt --all
 ./scripts/dev.sh [--build-only]                 # macOS: package + launch Soprano Dev.app (user-driven only)
 ./scripts/install.sh                            # macOS: release build → /Applications/Soprano.app
 ./scripts/install-linux.sh                      # Linux: release build → ~/.local
+./scripts/ios.sh test|build|sim|device          # iPhone app in ios/ (needs Xcode + xcodegen)
 ```
 
 Zig 0.16 is required (`brew install zig@0.16`; `ghostty-sys` finds the keg-only formula, or
@@ -108,6 +109,12 @@ an app:
 `resources/` ships inside every package (agent hook templates, OpenCode/omp plugins, zsh
 integration, `bin/omp` launchers, fonts, icons). `docs/rust-rewrite/` holds the Herdr look
 spec (`HERDR-UI.md`), the screen map and per-crate API reports.
+
+`ios/` is the native iPhone app, a client of `soprano-mobile`'s API like the PWA in
+`crates/soprano-mobile/pwa`: SwiftUI screens over the `SopranoKit` package (wire format,
+client, live connection, app model; `swift test`), an XcodeGen `project.yml` (the
+`.xcodeproj` is generated) and `ios/README.md` for signing with a free Apple ID. A change
+to the mobile protocol updates both clients and the fixtures in `SopranoKit/Tests`.
 
 ## Adding a user-facing setting
 

@@ -10,6 +10,10 @@ the single source of truth for the version shown in **Settings ▸ About**.
 ## [Unreleased]
 
 ### Added
+- **Native iPhone app**: a SwiftUI app in `ios/` for Soprano's mobile access (pair by
+  scanning the code from **Settings ▸ Mobile** in the app, follow agents live, approve,
+  answer, reply, steer, stop and start threads); build and install it with a free Apple ID
+  through `scripts/ios.sh device`, or run it in the Simulator with `scripts/ios.sh sim`.
 - **Full-width Chat UI layout option**: choose **Default** (centered column) or **Full width** (full pane/window width) in **Settings ▸ Chat UI ▸ Layout** (`chatUi.width`: `"default"` or `"full"` in `settings.json`); applies live to Chat UI tabs and the Agent Dashboard.
 - **T3 Code Dark theme**: added T3 Code's default dark theme (`t3-code-dark`) to **Settings ▸ General ▸ Theme** and the `"theme"` setting.
 - **Return from Chat UI to a terminal with double `Ctrl+C`**: pressing `Ctrl+C` twice within

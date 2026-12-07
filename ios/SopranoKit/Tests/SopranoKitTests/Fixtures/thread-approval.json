@@ -1,0 +1,114 @@
+{
+    "rev": "6912a7d0f057b3f7",
+    "thread": {
+        "summary": {
+            "id": "pane-2:tab-1",
+            "title": "Release notes for 0.9",
+            "project": "soprano",
+            "profile_id": "omp",
+            "profile_name": "omp",
+            "status": "waiting",
+            "section": "needs_you",
+            "waiting_reason": "approval",
+            "needs_attention": true,
+            "is_chat": true,
+            "accepts_replies": true,
+            "can_stop": true,
+            "can_restart": true,
+            "branch": "feat/mobile-pwa",
+            "since_ms": 1796598463100
+        },
+        "loading": false,
+        "preamble": [],
+        "earlier_turns": 0,
+        "turns": [
+            {
+                "id": "t1",
+                "user_text": "Write the release notes for 0.9 and tag it",
+                "status": "running",
+                "stopping": false,
+                "items": [
+                    {
+                        "kind": "assistant_message",
+                        "id": "a1",
+                        "status": "completed",
+                        "text": "I'll collect the changes since the last tag first.",
+                        "is_final": false
+                    },
+                    {
+                        "kind": "command",
+                        "id": "c1",
+                        "status": "completed",
+                        "command": "git log --oneline v0.8.0..HEAD",
+                        "output": "4f586c8 feat: mobile PWA\n595faed fix: pairing",
+                        "exit_code": 0
+                    }
+                ]
+            }
+        ],
+        "options": [
+            {
+                "id": "model",
+                "name": "Model",
+                "current_value": "claude-sonnet-4.5",
+                "values": [
+                    {
+                        "value": "claude-sonnet-4.5",
+                        "name": "claude-sonnet-4.5"
+                    },
+                    {
+                        "value": "gpt-5.1-codex",
+                        "name": "gpt-5.1-codex"
+                    },
+                    {
+                        "value": "gemini-3-pro",
+                        "name": "gemini-3-pro"
+                    }
+                ]
+            },
+            {
+                "id": "thinking",
+                "name": "Thinking",
+                "current_value": "high",
+                "values": [
+                    {
+                        "value": "low",
+                        "name": "low"
+                    },
+                    {
+                        "value": "medium",
+                        "name": "medium"
+                    },
+                    {
+                        "value": "high",
+                        "name": "high"
+                    }
+                ]
+            }
+        ],
+        "pending_approval": {
+            "title": "Command approval",
+            "detail": "git tag -a v0.9.0 -m \"Soprano 0.9.0\" && git push origin v0.9.0",
+            "is_command": true,
+            "reason": "Tag and publish the release",
+            "options": [
+                {
+                    "id": "allow",
+                    "label": "Allow once",
+                    "kind": "allow_once"
+                },
+                {
+                    "id": "always",
+                    "label": "Always allow",
+                    "kind": "allow_always"
+                },
+                {
+                    "id": "reject",
+                    "label": "Reject",
+                    "kind": "reject_once"
+                }
+            ]
+        },
+        "queued_prompts": []
+    }
+}

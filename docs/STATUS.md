@@ -175,9 +175,20 @@ Herdr (GPUI), alles andere wie die Swift-App: Funktionen, Tastenkürzel, CLI, Um
   erfasst: von Hand getippte Agenten, eigene Agenten, `launchScript`. Geprüft: Tests, und
   Codex, omp und OpenCode 2.2.6 starten im PTY mit ihrem Schalter (ohne Prompt); OpenCode 1.x
   mit `--auto` ungeprüft. Auf `main`, installiert.
+- 2026-12-07 native iPhone-App (auf `main`): SwiftUI in `ios/`
+  (`SopranoKit` als Swift-Paket, XcodeGen, `scripts/ios.sh`, Anleitung `ios/README.md`),
+  spricht dieselbe API wie die PWA, Desktop unverändert. Koppeln per QR-Scan in der App,
+  Inbox in den Desktop-Sektionen, Thread live mit Markdown/Diffs/Tool-Zeilen, Freigaben,
+  Fragen, Antworten, Steer, Stop/Restart, Modell/Thinking, neuer Thread. Geprüft: 37
+  `swift test`, Live-Test gegen `pwa_demo` (alle Aktionen), Simulator-Screenshots,
+  unsignierter Release-Build fürs Gerät.
 
 ## Offen
 
+- iPhone-App: `scripts/ios.sh device` (signiert, freie Apple-ID) und `teams` mit echtem
+  Zertifikat ungetestet, auf dem Mac fehlt noch das Apple-Development-Zertifikat. Keine
+  Push-Benachrichtigungen (braucht bezahlten Account), kein iPad-Layout (nur iPhone). Offen:
+  PWA behalten oder entfernen.
 - Furkan arbeitet ab jetzt mit der Rust-App und meldet Fehler von dort.
 - Prompt-Reste beim Verschmälern, wenn die erste Prompt-Zeile (ohne OSC-133-Marke, rechter
   Prompt füllt die Zeile) umbricht; Ghostty löscht nur ab der markierten Zeile (nur im Code

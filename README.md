@@ -112,6 +112,13 @@ Download `soprano-<version>-windows-x64.zip` from
 and run `soprano.exe`. Windows 10 1809 or newer; the browser pane uses the WebView2
 runtime that ships with Windows 11 and current Windows 10.
 
+### iPhone
+
+With **Settings ▸ Mobile** on, Soprano serves its mobile access over your tailnet. Open
+that URL in Safari for the web app, or build the native iOS app from source and install it
+with a free Apple ID: `scripts/ios.sh device` (setup, the 7-day re-signing and the limits
+are in [`ios/README.md`](ios/README.md)).
+
 Every release contains Soprano, libghostty-vt, and Ghostty's shell integration and
 terminfo; installing it does not require Rust, Zig, Ghostty, or a source checkout.
 

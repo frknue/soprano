@@ -1,0 +1,10 @@
+// Copy to Local.xcconfig (git ignores it) to install Soprano on your own iPhone.
+//
+// SOPRANO_DEVELOPMENT_TEAM: your team id. With a free Apple ID that is your Personal Team:
+// add the Apple ID in Xcode ▸ Settings ▸ Accounts, then read the id there or run
+// `scripts/ios.sh teams`.
+// SOPRANO_BUNDLE_ID: must be unique to your team; a free team cannot use an id another team
+// already registered.
+
+SOPRANO_DEVELOPMENT_TEAM = ABCDE12345
+SOPRANO_BUNDLE_ID = com.example.soprano
