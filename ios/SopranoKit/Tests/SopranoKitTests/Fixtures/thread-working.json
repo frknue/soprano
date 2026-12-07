@@ -1,0 +1,133 @@
+{
+    "rev": "3de6dd2a804b4019",
+    "thread": {
+        "summary": {
+            "id": "pane-1:tab-1",
+            "title": "Fix the request storm",
+            "project": "soprano",
+            "profile_id": "omp",
+            "profile_name": "omp",
+            "status": "running",
+            "section": "working",
+            "needs_attention": false,
+            "is_chat": true,
+            "accepts_replies": true,
+            "can_stop": true,
+            "can_restart": true,
+            "branch": "feat/mobile-pwa",
+            "since_ms": 1796598368100
+        },
+        "loading": false,
+        "preamble": [],
+        "earlier_turns": 0,
+        "turns": [
+            {
+                "id": "t1",
+                "user_text": "The phone says the request failed as soon as I scroll. Find out why.",
+                "status": "running",
+                "started_at_ms": 1796598368100,
+                "stopping": false,
+                "items": [
+                    {
+                        "kind": "reasoning",
+                        "id": "r1",
+                        "status": "completed",
+                        "text": "Every thread fetch publishes a snapshot, and every snapshot makes the phone fetch the thread again."
+                    },
+                    {
+                        "kind": "assistant_message",
+                        "id": "a1",
+                        "status": "completed",
+                        "text": "The phone and the app keep each other busy:\n\n1. `GET /api/threads/{id}` publishes a snapshot\n2. the snapshot makes the phone fetch the thread **again**\n\n```rust\nif changed {\n    this.publish_mobile_snapshot(cx);\n}\n```\n\n| Before | After |\n|---|---|\n| a fetch per snapshot | a fetch per change |\n\nSee <https://example.com/issue/12> for the report.",
+                        "is_final": false
+                    },
+                    {
+                        "kind": "tool_call",
+                        "id": "tool1",
+                        "status": "completed",
+                        "name": "read",
+                        "category": "read",
+                        "title": "Read crates/soprano/src/main_view.rs",
+                        "input": "{\n  \"path\": \"crates/soprano/src/main_view.rs:315-355\"\n}",
+                        "output": "tasks.push(cx.spawn_in(window, async move |this, cx| {\n    \u2026\n}));"
+                    },
+                    {
+                        "kind": "web_search",
+                        "id": "web1",
+                        "status": "completed",
+                        "query": "tokio broadcast lagged receiver"
+                    },
+                    {
+                        "kind": "file_change",
+                        "id": "edit1",
+                        "status": "completed",
+                        "files": [
+                            {
+                                "path": "crates/soprano-mobile/src/controller.rs",
+                                "kind": "update",
+                                "diff": "@@ -183,8 +183,11 @@\n     pub fn publish_snapshot(&self, snapshot: MobileSnapshot) {\n         {\n             let mut guard = self.inner.data_snapshot.write().unwrap_or_else(|e| e.into_inner());\n-            *guard = snapshot.clone();\n+            if *guard == snapshot {\n+                return;\n+            }\n+            *guard = snapshot.clone();\n         }\n",
+                                "is_full_content": false
+                            }
+                        ]
+                    },
+                    {
+                        "kind": "steer",
+                        "id": "steer1",
+                        "text": "Keep the old endpoints working"
+                    },
+                    {
+                        "kind": "command",
+                        "id": "c1",
+                        "status": "running",
+                        "command": "cargo test -p soprano-mobile",
+                        "output": "test server::tests::case_000 ... ok\ntest server::tests::case_001 ... ok\ntest server::tests::case_002 ... ok\ntest server::tests::case_003 ... ok\ntest server::tests::case_004 ... ok\ntest server::tests::case_005 ... ok\ntest server::tests::case_006 ... ok\n",
+                        "exit_code": null
+                    }
+                ]
+            }
+        ],
+        "options": [
+            {
+                "id": "model",
+                "name": "Model",
+                "current_value": "claude-sonnet-4.5",
+                "values": [
+                    {
+                        "value": "claude-sonnet-4.5",
+                        "name": "claude-sonnet-4.5"
+                    },
+                    {
+                        "value": "gpt-5.1-codex",
+                        "name": "gpt-5.1-codex"
+                    },
+                    {
+                        "value": "gemini-3-pro",
+                        "name": "gemini-3-pro"
+                    }
+                ]
+            },
+            {
+                "id": "thinking",
+                "name": "Thinking",
+                "current_value": "high",
+                "values": [
+                    {
+                        "value": "low",
+                        "name": "low"
+                    },
+                    {
+                        "value": "medium",
+                        "name": "medium"
+                    },
+                    {
+                        "value": "high",
+                        "name": "high"
+                    }
+                ]
+            }
+        ],
+        "queued_prompts": [
+            "Also add a changelog line when you are done"
+        ]
+    }
+}
