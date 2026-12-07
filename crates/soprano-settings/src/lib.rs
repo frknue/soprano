@@ -8,6 +8,7 @@
 //!   Rust over the store, testable without a window.
 
 pub mod about;
+mod agent_setup;
 pub mod agents;
 pub mod chat_ui;
 mod form;

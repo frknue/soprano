@@ -595,6 +595,26 @@ fn a_click_that_cancels_the_remove_dialog_keeps_settings_open(cx: &mut TestAppCo
 /// The page scrolls under an overlay that draws the scrollbar; a tile under it still takes
 /// its click.
 #[gpui::test]
+fn the_agent_setup_page_creates_a_library_toggles_it_and_opens_its_instructions(cx: &mut TestAppContext) {
+    let (h, cx) = open(cx);
+    h.view.update_in(cx, |v, w, cx| v.switch_tab(SettingsTab::AgentSetup, w, cx));
+    cx.run_until_parked();
+    let click = |cx: &mut VisualTestContext, id: &'static str| {
+        let bounds = cx.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    };
+    click(cx, "shared-setup-empty");
+    assert!(h.store.settings().shared_agent_setup);
+    let library = soprano_launch::setup::AgentSetup::beside(h.store.file_path());
+    assert!(library.inventory().unwrap().skills.is_empty());
+    click(cx, "shared-setup-toggle");
+    assert!(!h.store.settings().shared_agent_setup);
+    click(cx, "setup-edit-instructions");
+    assert!(h.events.borrow().contains(&SettingsEvent::EditLibraryFile(library.instructions())));
+}
+
+#[gpui::test]
 fn clicking_a_theme_tile_writes_the_theme(cx: &mut TestAppContext) {
     let (h, cx) = open(cx);
     let tile = cx.debug_bounds("settings-theme-nord").expect("the Nord tile is drawn");

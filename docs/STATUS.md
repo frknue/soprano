@@ -2,6 +2,12 @@
 
 Auf `main` in `~/git/private/soprano` (der Rewrite-Branch `feat/rust-rewrite` ist gemergt und gelöscht).
 
+## Gemeinsames Agenten-Setup
+
+Auf `feat/shared-agent-setup` verwaltet Settings ▸ Agent Setup die Anweisungen, Skills und MCP-Verbindungen für lokale Terminals und Chat UI. Die aktivierte Bibliothek enthält auf Furkans Mac 87 Skills und zehn MCP-Verbindungen. Neun sind freigegeben. Importdetails liegen in `agent-setup/import-notes.txt` neben `settings.json`. [Bedienung](../README.md#shared-agent-setup)
+
+Claude Code, Codex, omp und OpenCode haben den Test-Skill in isolierten Profilen geladen. Codex hat Aside aufgerufen. Die erzeugte Antigravity-Verbindung hat denselben Aufruf beantwortet. Für die vollständige Prüfung einer Antigravity-Chat-Sitzung fehlt dem Testprofil die Anmeldung. Der bestehende Sync versorgt weiterhin eigenständige CLIs und native Hooks.
+
 ## Ziel
 
 Soprano komplett in Rust neu, lauffähig auf macOS, Linux und Windows, Oberfläche im Stil von

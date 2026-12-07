@@ -274,6 +274,20 @@ fn reopening_a_conversation_loads_it_and_falls_back_to_a_new_one_when_it_is_gone
 }
 
 #[test]
+fn shared_acp_servers_are_sent_on_both_resume_and_a_fresh_session() {
+    let server = json!({"name":"project", "command":"soprano", "args":["agent-setup"], "env":[]});
+    let (mut session, agent, _) = make_session();
+    session.launch.mcp_servers = vec![server.clone()];
+    agent.state().load_error = Some(JsonRpcError::new(-32_002, "Resource not found"));
+    session.start(Some("old"));
+    settle(&mut session);
+    for (_, params) in &agent.requests()[1..] {
+        assert_eq!(params["mcpServers"], json!([server]));
+    }
+    assert_eq!(agent.methods(), ["initialize", "session/load", "session/new"]);
+}
+
+#[test]
 fn prompts_sent_during_a_turn_wait_and_go_out_when_it_ends() {
     let (mut session, agent, events) = started();
 

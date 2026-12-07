@@ -33,6 +33,7 @@
 //!   palette's items and pickers, the macOS menu bar, the CLI requests' model logic, key event
 //!   conversion, window geometry, and the per-OS window frame.
 
+mod agent_setup;
 mod agents_window;
 mod app;
 mod automations;
@@ -62,6 +63,14 @@ mod workspace;
 use soprano_ipc::CliOutcome;
 
 fn main() {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|arg| arg == "agent-setup") {
+        let code = agent_setup::run(&args.collect::<Vec<_>>()).unwrap_or_else(|error| {
+            eprintln!("Soprano agent setup: {error:#}");
+            1
+        });
+        std::process::exit(code);
+    }
     match soprano_ipc::cli::run_cli_from_process() {
         CliOutcome::Exit(code) => std::process::exit(code),
         CliOutcome::StartApp => app::run(),

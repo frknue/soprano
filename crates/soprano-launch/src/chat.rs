@@ -62,6 +62,35 @@ impl ChatLaunch {
         environment: &BTreeMap<String, String>,
         home: &Path,
     ) -> Option<Self> {
+        Self::build(profile, cwd, login_shell, accounts, environment, home, vec![profile.command.clone()])
+    }
+
+    pub fn in_context(
+        profile: &AgentProfile,
+        cwd: Option<&str>,
+        accounts: &AccountAdjustments,
+        ctx: &crate::LaunchContext,
+    ) -> Option<Self> {
+        Self::build(
+            profile,
+            cwd,
+            &ctx.login_shell,
+            accounts,
+            &ctx.base_env,
+            &ctx.home,
+            ctx.agent_command(profile, true),
+        )
+    }
+
+    fn build(
+        profile: &AgentProfile,
+        cwd: Option<&str>,
+        login_shell: &str,
+        accounts: &AccountAdjustments,
+        environment: &BTreeMap<String, String>,
+        home: &Path,
+        command: Vec<String>,
+    ) -> Option<Self> {
         if !Self::supports(&profile.id) {
             return None;
         }
@@ -124,6 +153,8 @@ impl ChatLaunch {
 
         // Account variables go after the rc files, as in an agent pane.
         let is_claude = profile.id == "claude-code";
+        let (executable, prefix) = command.split_first()?;
+        let arguments: Vec<_> = prefix.iter().cloned().chain(arguments).collect();
         let arguments = match ShellFlavor::of(login_shell) {
             ShellFlavor::Posix => {
                 let mut script: Vec<String> = accounts
@@ -131,7 +162,7 @@ impl ChatLaunch {
                     .iter()
                     .map(|(k, v)| format!("export {k}={}", shell_quoted(v)))
                     .collect();
-                let quoted: Vec<String> = std::iter::once(profile.command.as_str())
+                let quoted: Vec<String> = std::iter::once(executable.as_str())
                     .chain(arguments.iter().map(String::as_str))
                     .map(shell_quoted)
                     .collect();
@@ -177,9 +208,9 @@ impl ChatLaunch {
                         "if ($env:SOPRANO_CLAUDE_MODEL) { $sopranoArgs += @('--model', $env:SOPRANO_CLAUDE_MODEL) }"
                             .into(),
                     );
-                    script.push(format!("& {} @sopranoArgs", powershell_quoted(&profile.command)));
+                    script.push(format!("& {} @sopranoArgs", powershell_quoted(executable)));
                 } else {
-                    script.push(format!("& {} {}", powershell_quoted(&profile.command), quoted.join(" ")));
+                    script.push(format!("& {} {}", powershell_quoted(executable), quoted.join(" ")));
                 }
                 script.push("exit $LASTEXITCODE".into());
                 vec!["-NoLogo".into(), "-Command".into(), script.join("; ")]

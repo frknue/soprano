@@ -223,6 +223,9 @@ pub fn template_for(settings: &AppSettings, keybindings: &KeyBindingConfig, plat
     "vimMode": {editor_vim_mode}
   }},
 
+  // Load tools, skills and instructions from the agent-setup folder beside this file.
+  "sharedAgentSetup": {shared_agent_setup},
+
   "chatUi": {{
     // Launch supported agents in Soprano's native Chat UI by default.
     // Off by default; override per-agent launch modes (chat or cli) here.
@@ -318,6 +321,7 @@ pub fn template_for(settings: &AppSettings, keybindings: &KeyBindingConfig, plat
         restore_last_session = settings.restore_last_session,
         sound = settings.notification_sound,
         editor_vim_mode = settings.editor_vim_mode,
+        shared_agent_setup = settings.shared_agent_setup,
         chat_ui_enabled = settings.chat_ui.enabled,
         chat_ui_width = json_string_literal(settings.chat_ui.width.raw_value()),
         mobile_enabled = settings.mobile.enabled,

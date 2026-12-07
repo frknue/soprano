@@ -148,7 +148,10 @@ pub fn run() {
             .unwrap_or_else(|| sizing::initial_frame(window_chrome::main_visible_frame(cx)));
         let startup = Startup { ipc, banner_clicks, config_changes, mobile_commands };
         let ghostty = soprano_term::GhosttyConfig::load_default_files();
-        let launch_context = LaunchContext::current(socket.clone(), shell_integration(&ghostty));
+        let mut launch_context = LaunchContext::current(socket.clone(), shell_integration(&ghostty));
+        launch_context.agent_setup = settings
+            .shared_agent_setup
+            .then(|| soprano_launch::setup::AgentSetup::beside(config.file_path()));
         let opened = cx.open_window(window_chrome::main_window_options(frame), move |window, cx| {
             let theme = terminal_theme(soprano_ui::SopranoTheme::global(cx).theme());
             let mut terminal_settings = TerminalSettings { theme, ..TerminalSettings::default() };

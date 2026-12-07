@@ -18,11 +18,12 @@ pub const USAGE: &str = "Usage:
   soprano browser [--pane pane-id] <command> ...   (soprano browser --help)
   soprano navigate-pane left|right|up|down
   soprano navigation-passthrough enable|disable <source>
+  soprano agent-setup init|import|status    manage the local shared agent library
   soprano agent-event <state> [options]
   soprano ssh <machine>                continue this terminal on a machine (or soprano <machine>)
   soprano machine add|list|remove ...    (soprano machine --help)
 
-Subcommands drive the Soprano instance that owns the calling terminal.
+Window commands drive the Soprano instance that owns the calling terminal.
 Start the app itself from Finder, Spotlight, or `open -a Soprano`.";
 
 impl LaunchDispatch {

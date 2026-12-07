@@ -157,6 +157,7 @@ pub(crate) fn session(agent: &FakeAgent) -> AgentChatSession {
             cwd: PathBuf::from("/work/repo"),
             env: Vec::new(),
         },
+        mcp_servers: Vec::new(),
         tool_style: AcpToolStyle::Omp,
     };
     let agent = agent.clone();

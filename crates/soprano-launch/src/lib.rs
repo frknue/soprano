@@ -14,6 +14,7 @@ pub mod integrations;
 pub mod quote;
 pub mod remote;
 pub mod resources;
+pub mod setup;
 pub mod shell_integration;
 pub mod spec;
 pub mod typed;
