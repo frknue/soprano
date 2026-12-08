@@ -7,10 +7,6 @@ use gpui::{
     size as gpui_size,
 };
 use gpui_component::input::InputState;
-use soprano_accounts::presentation::{
-    AccountsPage, Button as AccountButton, ButtonVariant as AccountButtonVariant, EntryRow, SectionBody,
-    SectionFooter,
-};
 use soprano_config::{
     AppSettings, AppearancePreference, ChatLaunchMode, ChatWidth, ConfigIssue, DefaultKeybindings, Limits,
     Severity, prefix_legend_for,
@@ -1407,177 +1403,6 @@ impl SettingsView {
         self.reload(window, cx);
     }
 
-    // MARK: - Accounts
-
-    pub(crate) fn accounts_page(&mut self, t: &SopranoTheme, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let form = Form::new(t);
-        let now = soprano_accounts::chrono::Utc::now();
-        let page = AccountsPage::build(&self.accounts_snapshot, &now);
-        let refresh = form.controls(vec![
-            form.small(page.updated.clone(), t.dim).into_any_element(),
-            self.account_button(&page.refresh, "refresh", cx).size(ButtonSize::Sm).into_any_element(),
-        ]);
-        let mut sections = vec![self.lead(&form, page.intro, refresh)];
-        for (section_index, section) in page.sections.iter().enumerate() {
-            let mut rows = Vec::new();
-            if let Some(error) = &section.error {
-                rows.push(
-                    form.row(error.title)
-                        .leading(icon(IconName::CircleAlert).size(15.).color(t.failed))
-                        .description(error.message.clone())
-                        .description_color(t.failed)
-                        .control(self.account_button(&error.dismiss, &format!("dismiss-{section_index}"), cx))
-                        .render(t),
-                );
-            }
-            match &section.body {
-                SectionBody::Unavailable(reason) => {
-                    rows.push(form.placeholder("Unavailable", reason.clone()))
-                }
-                SectionBody::Placeholder(text) => rows.push(form.row(*text).title_color(t.muted).render(t)),
-                SectionBody::Rows(entries) => {
-                    for (row_index, entry) in entries.iter().enumerate() {
-                        rows.push(self.account_entry_row(
-                            entry,
-                            &format!("{section_index}-{row_index}"),
-                            &form,
-                            cx,
-                        ));
-                    }
-                }
-            }
-            rows.push(match &section.footer {
-                SectionFooter::Pending { text, description, buttons } => form
-                    .row(text.clone())
-                    .description(*description)
-                    .control(
-                        form.controls(
-                            buttons
-                                .iter()
-                                .enumerate()
-                                .map(|(i, b)| {
-                                    self.account_button(b, &format!("pending-{section_index}-{i}"), cx)
-                                        .into_any_element()
-                                })
-                                .collect(),
-                        ),
-                    )
-                    .render(t),
-                SectionFooter::Add(button) => form
-                    .bar(vec![
-                        self.account_button(button, &format!("add-{section_index}"), cx).into_any_element(),
-                    ])
-                    .into_any_element(),
-            });
-            sections.push(form.section(section.title.clone()).note(section.note).rows(rows));
-        }
-        sections
-    }
-
-    fn account_button(&self, button: &AccountButton, key: &str, cx: &mut Context<Self>) -> Button {
-        let variant = match button.variant {
-            AccountButtonVariant::Default => ButtonVariant::Secondary,
-            AccountButtonVariant::Primary => ButtonVariant::Primary,
-            AccountButtonVariant::Ghost => ButtonVariant::Ghost,
-            AccountButtonVariant::DestructiveOutline => ButtonVariant::DestructiveOutline,
-        };
-        let action = button.action.clone();
-        Button::new(id(&format!("account-{}", button.title), key), button.title)
-            .variant(variant)
-            .size(ButtonSize::Xs)
-            .disabled(!button.is_enabled)
-            .when_icon(button.symbol.map(|_| IconName::Plus))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.perform_account_action(action.clone(), window, cx)
-            }))
-    }
-
-    /// A login: mark, title with its badge, the detail line, the problem, the buttons. The
-    /// chosen login sits on a faint fill with a filled mark.
-    fn account_entry_row(
-        &self,
-        entry: &EntryRow,
-        key: &str,
-        form: &Form,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let t = form.t;
-        let has_problem = entry.problem.as_deref().is_some_and(|p| !p.is_empty());
-        let buttons: Vec<AnyElement> = entry
-            .buttons
-            .iter()
-            .enumerate()
-            .map(|(i, b)| self.account_button(b, &format!("{key}-{i}"), cx).into_any_element())
-            .collect();
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(t.z(16.))
-            .min_h(t.z(52.))
-            .px(t.z(INSET))
-            .py(t.z(9.))
-            .when(entry.is_selected, |row| {
-                row.bg(t.foreground.opacity(if t.is_dark() { 0.05 } else { 0.03 }))
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(t.z(10.))
-                    .child(div().pt(t.z(6.)).child(account_mark(entry.is_selected, has_problem, t)))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .gap(t.z(1.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(t.z(8.))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(t.z(size::UI))
-                                            .line_height(t.z(19.))
-                                            .when(entry.is_selected, |title| {
-                                                title.font_weight(FontWeight::MEDIUM)
-                                            })
-                                            .child(entry.title.clone()),
-                                    )
-                                    .when_some(entry.badge, |row, badge| {
-                                        row.child(form.badge(badge, t.muted))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(t.z(size::META))
-                                    .line_height(t.z(17.))
-                                    .text_color(t.muted)
-                                    .child(entry.detail.clone()),
-                            )
-                            .when_some(entry.problem.clone().filter(|_| has_problem), |col, problem| {
-                                col.child(
-                                    div()
-                                        .text_size(t.z(size::META))
-                                        .line_height(t.z(17.))
-                                        .text_color(t.failed)
-                                        .child(problem),
-                                )
-                            }),
-                    ),
-            )
-            .when(!buttons.is_empty(), |row| {
-                row.child(div().flex().flex_row().flex_none().gap(t.z(6.)).children(buttons))
-            })
-            .into_any_element()
-    }
-
     // MARK: - About
 
     pub(crate) fn about_page(&mut self, t: &SopranoTheme, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1765,24 +1590,6 @@ fn theme_swatch(palette: &AppTheme, t: &SopranoTheme) -> gpui::Div {
         .child(line().child(bar(32., foreground.opacity(0.4))))
 }
 
-/// The 8 px mark before a login: a filled dot for the chosen one, a ring for the others, an
-/// error diamond for a login with a problem.
-pub(crate) fn account_mark(is_selected: bool, has_problem: bool, t: &SopranoTheme) -> AnyElement {
-    let side = t.z(8.);
-    if has_problem {
-        return icon(IconName::Square)
-            .size(7.)
-            .color(t.failed)
-            .rotate(gpui::radians(std::f32::consts::FRAC_PI_4))
-            .into_any_element();
-    }
-    if is_selected {
-        div().size(side).rounded_full().bg(t.foreground).into_any_element()
-    } else {
-        div().size(side).rounded_full().border_1().border_color(t.muted).into_any_element()
-    }
-}
-
 /// Paints a crisp high-contrast QR code onto a white quiet-zone card so phone cameras lock on
 /// cleanly in both light and dark themes.
 fn qr_code_element(qr: QrMatrix, t: &SopranoTheme) -> AnyElement {
@@ -1840,19 +1647,6 @@ impl WhenSome for crate::form::Row {
     fn when_some_control(self, control: Option<impl IntoElement>) -> Self {
         match control {
             Some(control) => self.control(control),
-            None => self,
-        }
-    }
-}
-
-trait WhenIcon: Sized {
-    fn when_icon(self, icon: Option<IconName>) -> Self;
-}
-
-impl WhenIcon for Button {
-    fn when_icon(self, icon: Option<IconName>) -> Self {
-        match icon {
-            Some(icon) => self.icon(icon),
             None => self,
         }
     }

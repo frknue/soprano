@@ -94,7 +94,8 @@ an app:
   (CLI subcommands, `machine`/`remote-attach`, and the app's local socket), `soprano-notify`
   (agent lifecycle → status, banners per OS).
 - `soprano-agents` (transcripts, timelines, dashboard grouping, omp's usage history in
-  `usage`), `soprano-chat` (ACP client for `omp acp`), `soprano-accounts`,
+  `usage`), `soprano-chat` (ACP client for `omp acp`), `soprano-accounts` (read-only usage
+  tracking for default Claude Code, Codex CLI and Antigravity logins),
   `soprano-automations`, `soprano-git`, `soprano-files`, `soprano-text` (highlighter, editor
   documents, diff and Markdown models).
 - UI crates over those: `soprano-ui` (design system: tokens derived from Soprano's themes

@@ -90,7 +90,6 @@ pub enum Command {
     ToggleSourceControl,
     ToggleSessionHistory,
     OpenSettings,
-    OpenAccountsSettings,
     OpenSettingsFile,
     /// Open the Agents window, bring it forward, or close it while it is in front.
     ToggleDashboard,

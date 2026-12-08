@@ -76,11 +76,9 @@ impl<'a> Form<'a> {
         Row {
             leading: None,
             title: title.into(),
-            title_color: None,
             mono_title: false,
             badge: None,
             description: None,
-            description_color: None,
             status: None,
             mono_description: false,
             reset: None,
@@ -308,11 +306,9 @@ impl Section<'_> {
 pub(crate) struct Row {
     leading: Option<AnyElement>,
     title: SharedString,
-    title_color: Option<Hsla>,
     mono_title: bool,
     badge: Option<AnyElement>,
     description: Option<SharedString>,
-    description_color: Option<Hsla>,
     status: Option<(SharedString, Hsla)>,
     mono_description: bool,
     reset: Option<(ElementId, ResetHandler)>,
@@ -333,11 +329,6 @@ impl Row {
         self
     }
 
-    pub fn description_color(mut self, color: Hsla) -> Self {
-        self.description_color = Some(color);
-        self
-    }
-
     /// A line with a dot in `color` under the description (a machine's connection check).
     pub fn status(mut self, text: impl Into<SharedString>, color: Hsla) -> Self {
         self.status = Some((text.into(), color));
@@ -346,11 +337,6 @@ impl Row {
 
     pub fn mono_description(mut self) -> Self {
         self.mono_description = true;
-        self
-    }
-
-    pub fn title_color(mut self, color: Hsla) -> Self {
-        self.title_color = Some(color);
         self
     }
 
@@ -403,7 +389,7 @@ impl Row {
             .truncate()
             .text_size(t.z(if self.mono_title { size::ROW } else { size::UI }))
             .line_height(t.z(19.))
-            .text_color(self.title_color.unwrap_or(t.foreground))
+            .text_color(t.foreground)
             .when(self.mono_title, mono)
             .child(self.title);
         let title_row = div()
@@ -427,7 +413,7 @@ impl Row {
                     div()
                         .text_size(t.z(size::META))
                         .line_height(t.z(17.))
-                        .text_color(self.description_color.unwrap_or(t.muted))
+                        .text_color(t.muted)
                         .when(self.mono_description, mono)
                         .child(description),
                 )

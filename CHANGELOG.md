@@ -433,6 +433,11 @@ the single source of truth for the version shown in **Settings ▸ About**.
   shape, rim, and shadow like those of its own icons.
 
 ### Removed
+- **Multi-account management (`Settings ▸ Accounts` and `⌘P` → *Accounts*)**: removed
+  multi-account sign-in, switching, `omp` `--config` account overlays (`omp-accounts.yml`),
+  managed `CODEX_HOME` directories, managed Claude Code / Antigravity Keychain storage, and
+  automatic launch-time Claude Code account selection. The status bar and usage popover
+  continue to display read-only rate-limit usage for each tool's default login.
 - The Agent Dashboard's live terminal view and its **Timeline** / **Terminal** switch
   (`T`): a thread is its conversation. An agent without a readable transcript says so;
   **Open** shows its pane.

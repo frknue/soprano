@@ -16,7 +16,6 @@ use gpui::{
     AnyView, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, SharedString,
     Subscription, Task, Window,
 };
-use soprano_accounts::AccountLaunchState;
 use soprano_browser::{BrowserEvent, BrowserView};
 use soprano_chat::session::{AgentChatConfigOption, AgentChatEvent};
 use soprano_chat_ui::{ChatView, ChatViewEvent};
@@ -26,8 +25,8 @@ use soprano_editor::{
 };
 use soprano_ipc::AgentEventState;
 use soprano_launch::{
-    AccountAdjustments, AgentRequest, LaunchContext, LaunchSpec, RemoteProgram, RemoteTarget,
-    remote_kill_command, remote_session_name, ssh_arguments,
+    AgentRequest, LaunchContext, LaunchSpec, RemoteProgram, RemoteTarget, remote_kill_command,
+    remote_session_name, ssh_arguments,
 };
 use soprano_model::file_url;
 use soprano_model::{PaneTab, PaneType, TerminalLifecycleAction, WorkspaceChange, WorkspaceEvent};
@@ -940,7 +939,7 @@ impl ContentHost {
         let agent = tab.agent.as_ref()?;
         let profile = AgentCatalog::shared().profile(&agent.profile_id)?;
         let cwd = agent.conversation.as_ref().and_then(|c| c.cwd.clone()).or_else(|| tab.cwd.clone());
-        let chat_launch = self.chat_launch(&profile, cwd.as_deref(), true)?;
+        let chat_launch = self.chat_launch(&profile, cwd.as_deref())?;
         let session = soprano_chat::session::AgentChatSession::new(chat_launch);
         let agent_name = profile.name.clone();
         let attachments = soprano_platform::paths::data_dir(&soprano_platform::AppIdentity::current())
@@ -974,17 +973,9 @@ impl ContentHost {
         &self,
         profile: &soprano_types::AgentProfile,
         cwd: Option<&str>,
-        prepare_accounts: bool,
     ) -> Option<soprano_chat::session::AgentChatLaunch> {
-        let adjustments = if prepare_accounts {
-            AccountLaunchState::shared().adjustments(&profile.id)
-        } else {
-            AccountLaunchState::shared().adjustments_for_probe(&profile.id)
-        };
-        let accounts =
-            AccountAdjustments { environment: adjustments.environment, arguments: adjustments.arguments };
         let ctx = &self.launch_context;
-        let launch = soprano_launch::ChatLaunch::in_context(profile, cwd, &accounts, ctx)?;
+        let launch = soprano_launch::ChatLaunch::in_context(profile, cwd, ctx)?;
         let mut argv = vec![launch.shell.clone()];
         argv.extend(launch.arguments.iter().cloned());
         let spec = soprano_chat::session::LaunchSpec {
@@ -1022,7 +1013,7 @@ impl ContentHost {
         ));
         let launch = AgentCatalog::shared().profile(profile_id).and_then(|mut profile| {
             profile.args.extend(soprano_launch::ChatLaunch::throwaway_arguments_for(profile_id, &folder));
-            self.chat_launch(&profile, Some(&folder.to_string_lossy()), false)
+            self.chat_launch(&profile, Some(&folder.to_string_lossy()))
         });
         let Some(launch) = launch else { return Task::ready(Vec::new()) };
         cx.background_executor().spawn(async move {
@@ -1584,14 +1575,10 @@ pub fn launch_spec(ctx: &LaunchContext, tab: &PaneTab, pane_id: &str) -> LaunchS
         && let Some(agent) = &tab.agent
         && let Some(profile) = AgentCatalog::shared().profile(&agent.profile_id)
     {
-        let adjustments = AccountLaunchState::shared().adjustments(&profile.id);
-        let accounts =
-            AccountAdjustments { environment: adjustments.environment, arguments: adjustments.arguments };
         let mut request = AgentRequest::new(&profile, pane_id, &tab.id);
         request.cwd = cwd;
         request.conversation = agent.conversation.as_ref();
         request.launch = agent.launch.as_ref();
-        request.accounts = &accounts;
         return LaunchSpec::for_agent(ctx, &request);
     }
     LaunchSpec::default_shell(ctx, cwd, pane_id, &tab.id)

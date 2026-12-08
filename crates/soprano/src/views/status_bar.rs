@@ -22,7 +22,7 @@ use soprano_accounts::presentation::{
     STATUS_USAGE_SEPARATOR, STATUS_USAGE_TOOLTIP, StatusUsageSegment, status_usage,
 };
 use soprano_model::{ActiveLocation, Workspace};
-use soprano_settings::{AccountUsagePopover, UsagePopoverEvent};
+use soprano_settings::AccountUsagePopover;
 use soprano_types::KeybindingState;
 use soprano_ui::keycaps::{KeyPlatform, chord_cap};
 use soprano_ui::theme::Tokens;
@@ -269,8 +269,7 @@ impl StatusBar {
         let bounds = self.usage_bounds.get();
         let anchor = point(bounds.right(), bounds.top() - cx.soprano_theme().z(6.));
         let accounts: Rc<dyn AccountsSource> = Rc::new(self.services.accounts.clone());
-        let shell = self.shell.clone();
-        let card = cx.new(|cx| UsagePopup::new(accounts, anchor, shell, window, cx));
+        let card = cx.new(|cx| UsagePopup::new(accounts, anchor, window, cx));
         cx.subscribe(&card, |bar, _, _: &DismissEvent, _| {
             bar.usage_card = None;
             bar.usage_card_closed_at = Some(Instant::now());
@@ -409,8 +408,7 @@ impl Render for StatusBar {
 }
 
 /// The usage card (`AccountUsagePopover`) placed above the usage segment, trailing-aligned; it
-/// closes on Escape, a click outside and a second click on the segment, and its Manage
-/// Accounts… opens Settings ▸ Accounts.
+/// closes on Escape, a click outside and a second click on the segment.
 pub struct UsagePopup {
     card: Entity<AccountUsagePopover>,
     anchor: Point<Pixels>,
@@ -429,20 +427,11 @@ impl UsagePopup {
     fn new(
         accounts: Rc<dyn AccountsSource>,
         anchor: Point<Pixels>,
-        shell: Entity<Shell>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let card = cx.new(|cx| AccountUsagePopover::new(accounts, window, cx));
-        let subscriptions = vec![
-            cx.subscribe(&card, |_, _, _: &DismissEvent, cx| cx.emit(DismissEvent)),
-            cx.subscribe(&card, move |_, _, event: &UsagePopoverEvent, cx| match event {
-                UsagePopoverEvent::ManageAccounts => {
-                    cx.emit(DismissEvent);
-                    dispatch(&shell, Command::OpenAccountsSettings, cx);
-                }
-            }),
-        ];
+        let subscriptions = vec![cx.subscribe(&card, |_, _, _: &DismissEvent, cx| cx.emit(DismissEvent))];
         Self { card, anchor, _subscriptions: subscriptions }
     }
 }

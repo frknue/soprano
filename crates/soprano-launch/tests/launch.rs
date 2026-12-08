@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use soprano_launch::integrations::{opencode_cli_config_content, opencode_config_content};
 use soprano_launch::{
-    AccountAdjustments, AgentRequest, LaunchContext, LaunchSpec, Platform, Resources, ShellFeatures,
-    ShellIntegrationConfig, ShellIntegrationMode, launch_arguments,
+    AgentRequest, LaunchContext, LaunchSpec, Platform, Resources, ShellFeatures, ShellIntegrationConfig,
+    ShellIntegrationMode, launch_arguments,
 };
 use soprano_types::{AgentConversation, AgentLaunch, AgentProfile, DefaultAgents};
 
@@ -64,7 +64,7 @@ fn opting_in_applies_the_same_library_to_terminal_chat_resume_and_plain_shells()
     let terminal = LaunchSpec::for_agent(&ctx, &req);
     assert!(command(&terminal).contains("'agent-setup' 'run'"));
     assert!(command(&terminal).contains("'cli' 'codex' 'resume'"));
-    let chat = soprano_launch::ChatLaunch::in_context(&codex, Some("/project"), req.accounts, &ctx).unwrap();
+    let chat = soprano_launch::ChatLaunch::in_context(&codex, Some("/project"), &ctx).unwrap();
     assert!(chat.arguments.last().unwrap().contains("'chat' 'codex' 'app-server'"));
     let shell = LaunchSpec::default_shell(&ctx, None, "pane", "tab");
     assert_eq!(shell.env["SOPRANO_AGENT_LIBRARY"], library.root.to_string_lossy());
@@ -173,22 +173,19 @@ fn codex_starts_through_the_login_shell_with_its_notify_and_approval_hooks() {
 }
 
 #[test]
-fn a_resumed_codex_automation_in_a_chosen_account_keeps_its_autonomy_but_not_its_prompt() {
+fn a_resumed_codex_automation_keeps_its_autonomy_but_not_its_prompt() {
     let profile = DefaultAgents::codex();
     let conversation =
         AgentConversation { cwd: Some("/tmp/repo".into()), ..AgentConversation::new("saved-chat") };
     let launch = AgentLaunch { prompt: "Audit".into(), model: Some("gpt-5".into()), ..Default::default() };
-    let accounts =
-        AccountAdjustments { environment: env_of(&[("CODEX_HOME", "/acc/codex")]), arguments: vec![] };
     let mut request = AgentRequest::new(&profile, "pane-1", "tab-2");
     request.conversation = Some(&conversation);
     request.launch = Some(&launch);
-    request.accounts = &accounts;
     let spec = LaunchSpec::for_agent(&context("/bin/zsh"), &request);
     assert_eq!(
         spec.argv[2],
         format!(
-            "trap true INT; export CODEX_HOME='/acc/codex'; 'codex' 'resume' 'saved-chat' {CODEX_HOOKS} \
+            "trap true INT; 'codex' 'resume' 'saved-chat' {CODEX_HOOKS} \
              {CODEX_BYPASS} '--model' 'gpt-5'; {}",
             tail()
         )
@@ -199,7 +196,6 @@ fn a_resumed_codex_automation_in_a_chosen_account_keeps_its_autonomy_but_not_its
             ("SOPRANO_AGENT_PROFILE", "codex"),
             ("SOPRANO_AGENT_NAME", "Codex"),
             ("SOPRANO_RESUME_SESSION_ID", "saved-chat"),
-            ("CODEX_HOME", "/acc/codex"),
             ("PWD", "/tmp/repo"),
         ])
     );
@@ -280,24 +276,19 @@ fn opencode_loads_both_plugins_from_its_environment_and_takes_the_run_model_inli
 }
 
 #[test]
-fn omp_gets_its_extension_and_the_accounts_preference_overlay() {
+fn omp_gets_its_extension_when_launched() {
     let profile = DefaultAgents::omp();
     let conversation = AgentConversation::new("saved-chat");
     let launch = AgentLaunch { prompt: "Go".into(), model: Some("x".into()), ..Default::default() };
-    let accounts = AccountAdjustments {
-        environment: BTreeMap::new(),
-        arguments: vec!["--config".into(), "/acc/omp.yml".into()],
-    };
     let mut request = AgentRequest::new(&profile, "pane-1", "tab-2");
     request.conversation = Some(&conversation);
     request.launch = Some(&launch);
-    request.accounts = &accounts;
     let spec = LaunchSpec::for_agent(&context("/bin/zsh"), &request);
     assert_eq!(
         spec.argv[2],
         format!(
             "trap true INT; 'omp' '--resume' 'saved-chat' '--extension' '{}/SopranoOmpExtension.js' \
-             '--config' '/acc/omp.yml' '--auto-approve' '--model=x'; {}",
+             '--auto-approve' '--model=x'; {}",
             bundle(),
             tail()
         )
@@ -414,10 +405,7 @@ fn a_bash_login_shell_falls_back_without_the_zsh_startup_files() {
 #[test]
 fn powershell_runs_the_agent_and_stays_open_afterwards() {
     let profile = DefaultAgents::codex();
-    let accounts =
-        AccountAdjustments { environment: env_of(&[("CODEX_HOME", r"C:\acc\it's")]), arguments: vec![] };
-    let mut request = AgentRequest::new(&profile, "pane-1", "tab-2");
-    request.accounts = &accounts;
+    let request = AgentRequest::new(&profile, "pane-1", "tab-2");
     let spec = LaunchSpec::for_agent(&context("pwsh.exe"), &request);
     let hooks = CODEX_HOOKS.to_owned();
     assert_eq!(
@@ -428,7 +416,7 @@ fn powershell_runs_the_agent_and_stays_open_afterwards() {
             "-NoExit".into(),
             "-Command".into(),
             format!(
-                "$env:CODEX_HOME = 'C:\\acc\\it''s'; & 'codex' {hooks} {CODEX_BYPASS}; \
+                "& 'codex' {hooks} {CODEX_BYPASS}; \
                  if ($env:SOPRANO_BIN) {{ & $env:SOPRANO_BIN agent-event stopped }}; \
                  Remove-Item -ErrorAction SilentlyContinue Env:SOPRANO_AGENT_PROFILE, Env:SOPRANO_AGENT_NAME, \
                  Env:SOPRANO_RESUME_SESSION_ID"
@@ -760,7 +748,6 @@ fn a_prompt_that_starts_like_an_option_is_passed_after_the_end_of_options() {
 #[test]
 fn a_first_message_reaches_exactly_the_agents_that_say_they_take_one() {
     let launch = AgentLaunch { prompt: "Fix the totals".into(), ..Default::default() };
-    let none = AccountAdjustments::default();
     let custom = AgentProfile { id: "aider".into(), command: "aider".into(), ..DefaultAgents::codex() };
     let scripted =
         AgentProfile { launch_script: Some("./start-claude.sh".into()), ..DefaultAgents::claude_code() };
@@ -769,7 +756,6 @@ fn a_first_message_reaches_exactly_the_agents_that_say_they_take_one() {
     for profile in profiles.iter().filter(|profile| profile.id != "terminal") {
         let mut request = AgentRequest::new(profile, "pane-1", "tab-2");
         request.launch = Some(&launch);
-        request.accounts = &none;
         let spec = LaunchSpec::for_agent(&context("/bin/zsh"), &request);
         let started_with = [spec.argv.join(" "), spec.initial_input.clone().unwrap_or_default()].concat();
         assert_eq!(
@@ -832,41 +818,13 @@ fn a_malformed_inherited_opencode_config_is_left_alone() {
 }
 
 #[test]
-fn a_codex_pane_starts_in_the_chosen_accounts_home_even_if_the_shell_profile_sets_another() {
-    let profile = DefaultAgents::codex();
-    let accounts =
-        AccountAdjustments { environment: env_of(&[("CODEX_HOME", "/acc/home")]), arguments: vec![] };
-    let mut request = AgentRequest::new(&profile, "p", "t");
-    request.accounts = &accounts;
-    let spec = LaunchSpec::for_agent(&context("/bin/zsh"), &request);
-    assert_eq!(spec.env["CODEX_HOME"], "/acc/home");
-    // Exported again inside the -lic script, after the rc files ran.
-    assert!(command(&spec).contains("export CODEX_HOME="));
-}
-
-#[test]
-fn an_omp_pane_loads_the_preference_overlay_it_is_given() {
-    let profile = DefaultAgents::omp();
-    let before = LaunchSpec::for_agent(&context("/bin/zsh"), &AgentRequest::new(&profile, "p", "t"));
-    assert!(!command(&before).contains("--config"));
-
-    let accounts = AccountAdjustments {
-        environment: BTreeMap::new(),
-        arguments: vec!["--config".into(), "/acc/omp.yml".into()],
-    };
-    let mut request = AgentRequest::new(&profile, "p", "t");
-    request.accounts = &accounts;
-    let after = command(&LaunchSpec::for_agent(&context("/bin/zsh"), &request));
-    assert!(after.contains("--config"));
-    assert!(after.contains("/acc/omp.yml"));
-}
-
-#[test]
-fn other_agents_start_untouched_by_account_choices() {
-    let spec = agent(&DefaultAgents::claude_code(), None);
-    assert!(!command(&spec).contains("--config"));
-    assert!(!command(&spec).contains("CODEX_HOME"));
-    assert!(!spec.env.contains_key("CODEX_HOME"));
+fn agents_launch_without_account_overrides() {
+    for profile in [DefaultAgents::claude_code(), DefaultAgents::codex(), DefaultAgents::omp()] {
+        let spec = agent(&profile, None);
+        assert!(!command(&spec).contains("--config"));
+        assert!(!command(&spec).contains("CODEX_HOME"));
+        assert!(!spec.env.contains_key("CODEX_HOME"));
+    }
 }
 
 #[test]

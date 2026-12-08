@@ -813,19 +813,6 @@ pub fn command_items(
         entry(
             searchable(
                 spec(
-                    "open-accounts",
-                    IconName::User,
-                    "Accounts",
-                    "Claude and Codex logins and their usage",
-                    Vec::new(),
-                ),
-                "account login usage claude codex omp switch",
-            ),
-            command(shell, Command::OpenAccountsSettings),
-        ),
-        entry(
-            searchable(
-                spec(
                     "open-settings-json",
                     IconName::Braces,
                     "Open settings.json",

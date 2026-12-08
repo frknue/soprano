@@ -40,9 +40,7 @@ pub fn run() {
     // Load settings.json (creating it on first run) before anything reads a setting.
     let config = ConfigStore::for_app();
     config.start_with_state(true, &state);
-    // Before any pane starts: omp panes load the account overlay, codex panes need the chosen
-    // CODEX_HOME.
-    let accounts = AccountsController::new(state.clone());
+    let accounts = AccountsController::new();
     accounts.start();
 
     let ipc = ipc::start_server();

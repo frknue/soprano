@@ -4,31 +4,26 @@
 //! `background` cards. Each page has its title and the close button above a scrolling column.
 //!
 //! The view keeps no settings state of its own: every control writes one key into
-//! `settings.json` through [`ConfigStore`], and the page re-renders when the store (or the
-//! accounts) publish a change. Store observers run on whichever thread changed the file; they
-//! only wake a task on the window's executor, which re-reads the store on the main thread.
+//! `settings.json` through [`ConfigStore`], and the page re-renders when the store publishes
+//! a change. Store observers run on whichever thread changed the file; they only wake a task
+//! on the window's executor, which re-reads the store on the main thread.
 
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, DismissEvent, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    PathPromptOptions, Render, ScrollHandle, SharedString, Styled, Subscription, Task, Window, div, point,
-    prelude::*, px,
+    AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle,
+    Focusable, FontWeight, IntoElement, KeyDownEvent, MouseButton, ParentElement, PathPromptOptions, Render,
+    ScrollHandle, SharedString, Styled, Subscription, Task, Window, div, point, prelude::*, px,
 };
 use gpui_component::input::{self as component_input, InputEvent, InputState};
-use soprano_accounts::AccountsSource;
-use soprano_accounts::models::AccountsSnapshot;
-use soprano_accounts::presentation::{Confirmation, PageAction};
 use soprano_config::{ConfigSnapshot, ConfigStore, KeyPlatform, Limits, MachineEdit};
 use soprano_launch::MachineCheck;
 use soprano_mobile::{MobileSource, MobileStateSnapshot};
 use soprano_platform::AppIdentity;
 use soprano_types::Machine;
 use soprano_ui::button::{IconButton, IconButtonSize};
-use soprano_ui::dialog::{Dialog, DialogContent};
 use soprano_ui::fonts::{self, size};
 use soprano_ui::keycaps::Keycaps;
 use soprano_ui::{ActiveSopranoTheme, IconName, ScrollList, SopranoTheme, icon};
@@ -94,11 +89,9 @@ pub(crate) enum Recording {
 
 pub struct SettingsView {
     pub(crate) store: ConfigStore,
-    pub(crate) accounts: Rc<dyn AccountsSource>,
     pub(crate) mobile: Rc<dyn MobileSource>,
     notifications: Rc<dyn NotificationStatusProvider>,
     pub(crate) snapshot: ConfigSnapshot,
-    pub(crate) accounts_snapshot: AccountsSnapshot,
     pub(crate) mobile_snapshot: MobileStateSnapshot,
     pub(crate) authorization: Option<NotificationAuthorization>,
     pub(crate) tab: SettingsTab,
@@ -120,7 +113,6 @@ pub struct SettingsView {
     pub(crate) agent_inputs: HashMap<(String, AgentField), Entity<InputState>>,
     pub(crate) new_agent_inputs: [Entity<InputState>; 3],
     pub(crate) new_agent_error: Option<&'static str>,
-    dialog: Option<Entity<Dialog>>,
     /// The Agent Profiles row that is open for editing.
     pub(crate) expanded_agent: Option<String>,
     pub(crate) library_page: crate::agent_setup::LibraryPage,
@@ -139,22 +131,19 @@ impl Focusable for SettingsView {
 }
 
 impl SettingsView {
-    /// The screen over `store`, the accounts `accounts` lists and acts on (the app's
-    /// `AccountsController`), and the notification permission `notifications` reports. It
+    /// The screen over `store` and the notification permission `notifications` reports. It
     /// opens on General and takes the keyboard.
     pub fn new(
         store: ConfigStore,
-        accounts: Rc<dyn AccountsSource>,
         notifications: Rc<dyn NotificationStatusProvider>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_mobile(store, accounts, Rc::new(DisabledMobileSource), notifications, window, cx)
+        Self::with_mobile(store, Rc::new(DisabledMobileSource), notifications, window, cx)
     }
 
     pub fn with_mobile(
         store: ConfigStore,
-        accounts: Rc<dyn AccountsSource>,
         mobile: Rc<dyn MobileSource>,
         notifications: Rc<dyn NotificationStatusProvider>,
         window: &mut Window,
@@ -263,28 +252,6 @@ impl SettingsView {
             }
         });
 
-        // A snapshot can change from inside a button's own action; the task lets that event
-        // finish before the page re-renders.
-        let (accounts_tx, accounts_rx) = async_channel::unbounded::<()>();
-        accounts.add_observer(
-            &observer_id,
-            std::sync::Arc::new(move |_: &AccountsSnapshot| {
-                let _ = accounts_tx.try_send(());
-            }),
-        );
-        let accounts_task = cx.spawn_in(window, async move |this, cx| {
-            while accounts_rx.recv().await.is_ok() {
-                while accounts_rx.try_recv().is_ok() {}
-                let updated = this.update(cx, |this, cx| {
-                    this.accounts_snapshot = this.accounts.snapshot();
-                    cx.notify();
-                });
-                if updated.is_err() {
-                    break;
-                }
-            }
-        });
-
         let (mobile_tx, mobile_rx) = async_channel::unbounded::<()>();
         mobile.add_observer(
             &observer_id,
@@ -306,27 +273,22 @@ impl SettingsView {
         });
 
         let release_store = store.clone();
-        let release_accounts = accounts.clone();
         let release_mobile = mobile.clone();
         let release_id = observer_id.clone();
         subscriptions.push(cx.on_release(move |_, _| {
             release_store.remove_observer(&release_id);
-            release_accounts.remove_observer(&release_id);
             release_mobile.remove_observer(&release_id);
         }));
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
-        let accounts_snapshot = accounts.snapshot();
         let mobile_snapshot = mobile.snapshot();
         let authorization = notifications.authorization();
         Self {
             store,
-            accounts,
             mobile,
             notifications,
             snapshot,
-            accounts_snapshot,
             mobile_snapshot,
             authorization,
             tab: SettingsTab::General,
@@ -348,13 +310,12 @@ impl SettingsView {
             agent_inputs: HashMap::new(),
             new_agent_inputs,
             new_agent_error: None,
-            dialog: None,
             expanded_agent: None,
             library_page: Default::default(),
             skill_name_input: new_input("Skill name", String::new(), window, cx),
             scroll: ScrollHandle::new(),
             subscriptions,
-            _tasks: vec![config_task, accounts_task, mobile_task],
+            _tasks: vec![config_task, mobile_task],
         }
     }
 
@@ -365,8 +326,7 @@ impl SettingsView {
         self.tab
     }
 
-    /// Opens `tab` (the Accounts page from the status bar's usage readout, the General page
-    /// from `⌘,`). Opening Accounts refreshes them, throttled by the controller.
+    /// Opens `tab` (the General page from `⌘,`).
     pub fn switch_tab(&mut self, tab: SettingsTab, window: &mut Window, cx: &mut Context<Self>) {
         let changed = tab != self.tab;
         self.tab = tab;
@@ -383,10 +343,6 @@ impl SettingsView {
         }
         if tab == SettingsTab::Mobile {
             self.mobile_snapshot = self.mobile.snapshot();
-        }
-        if tab == SettingsTab::Accounts {
-            soprano_accounts::presentation::AccountsPage::on_open(&*self.accounts);
-            self.accounts_snapshot = self.accounts.snapshot();
         }
         cx.notify();
     }
@@ -758,54 +714,8 @@ impl SettingsView {
         }
     }
 
-    // MARK: - Accounts
-
-    pub(crate) fn perform_account_action(
-        &mut self,
-        action: PageAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(confirmation) = action.perform(&*self.accounts) {
-            self.confirm(confirmation, window, cx);
-        }
-        self.accounts_snapshot = self.accounts.snapshot();
-        cx.notify();
-    }
-
-    fn confirm(&mut self, confirmation: Confirmation, window: &mut Window, cx: &mut Context<Self>) {
-        let content = DialogContent::confirm(
-            confirmation.title.clone(),
-            confirmation.message,
-            confirmation.confirm_title,
-            confirmation.is_destructive,
-        );
-        let dialog = Dialog::new(content, window, cx);
-        let accounts = self.accounts.clone();
-        let action = confirmation.action;
-        dialog.update(cx, |dialog, _| {
-            dialog.on_finish(move |result, _, _| {
-                if result.index == Some(1) {
-                    action.perform(&*accounts);
-                }
-            });
-        });
-        self.subscriptions.push(cx.subscribe_in(&dialog, window, |this, _, _: &DismissEvent, window, cx| {
-            this.dialog = None;
-            this.focus_handle.focus(window, cx);
-            cx.notify();
-        }));
-        self.dialog = Some(dialog);
-        cx.notify();
-    }
-
     pub(crate) fn push_subscription(&mut self, subscription: Subscription) {
         self.subscriptions.push(subscription);
-    }
-
-    /// The account-removal confirmation on screen, if any.
-    pub fn is_confirming(&self) -> bool {
-        self.dialog.is_some()
     }
 
     // MARK: - Theme and agent rows
@@ -967,7 +877,6 @@ impl SettingsView {
             SettingsTab::KeyboardShortcuts => self.shortcuts_page(t, window, cx),
             SettingsTab::AgentProfiles => self.agents_page(t, window, cx),
             SettingsTab::AgentSetup => self.agent_setup_page(t, cx),
-            SettingsTab::Accounts => self.accounts_page(t, cx),
             SettingsTab::About => self.about_page(t, cx),
         }
     }
@@ -1047,19 +956,9 @@ impl Render for SettingsView {
                     this.escape(window, cx);
                 }
             }))
-            // A click that cancels the dialog stops there; only a click on the bare backdrop
-            // closes Settings.
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    if this.dialog.is_none() {
-                        this.close(cx);
-                    }
-                }),
-            )
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close(cx)))
             // The workspace underneath must not take scroll.
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(card)
-            .children(self.dialog.clone())
     }
 }

@@ -1,16 +1,14 @@
-//! The status bar's usage popover (`AccountUsagePopover.swift`): per provider a header, each
-//! list's caption ("omp · automatic") and its logins with one bar per usage window, then
-//! Refresh and Manage Accounts…. It follows the accounts while it is open, so a refresh or a
-//! selection made elsewhere shows up live.
+//! The status bar's usage popover: per signed-in provider a header, its default login with
+//! one bar per usage window, and a Refresh button. It follows the accounts source while open,
+//! so a refresh updates it live.
 //!
 //! ```text
 //! Claude
-//! omp · automatic
-//! ○ ada@example.com
+//! ● ada@example.com
 //!   5h      ▬▭▭▭▭    9%  3h 54m
 //!   7d      ▬▭▭▭▭    6%  5d 17h
 //! ──────────────────────────────
-//! [Refresh]  [Manage Accounts…]
+//! [Refresh]         Updated 2m ago
 //! ```
 
 use std::rc::Rc;
@@ -21,14 +19,10 @@ use gpui::{
 };
 use soprano_accounts::AccountsSource;
 use soprano_accounts::models::{AccountsSnapshot, UsageSeverity};
-use soprano_accounts::presentation::{
-    PageAction, USAGE_CARD_NO_USAGE, USAGE_CARD_SYSTEM_DEFAULT_PREFIX, UsageCard, UsageCardLine, UsageCardRow,
-};
+use soprano_accounts::presentation::{USAGE_CARD_NO_USAGE, UsageCard, UsageCardLine, UsageCardRow};
 use soprano_ui::button::{Button, ButtonSize};
 use soprano_ui::fonts::{self, size};
-use soprano_ui::{ActiveSopranoTheme, SopranoTheme};
-
-use crate::pages::account_mark;
+use soprano_ui::{ActiveSopranoTheme, IconName, SopranoTheme, icon};
 
 /// The card's width.
 pub const USAGE_POPOVER_WIDTH: f32 = 340.0;
@@ -38,15 +32,8 @@ const WIDE_WINDOW_LABEL_WIDTH: f32 = 84.0;
 const PERCENT_WIDTH: f32 = 36.0;
 const BAR_WIDTH: f32 = 64.0;
 
-/// What the host does for the popover.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UsagePopoverEvent {
-    /// "Manage Accounts…": close the popover and open Settings ▸ Accounts.
-    ManageAccounts,
-}
-
 /// A usage figure's color in the card: muted while there is room, warning from 70 %, error
-/// from 90 % (`UsageSeverity.percentColor`).
+/// from 90 %.
 pub fn usage_percent_color(severity: UsageSeverity, t: &SopranoTheme) -> Hsla {
     match severity {
         UsageSeverity::Normal => t.muted,
@@ -55,7 +42,7 @@ pub fn usage_percent_color(severity: UsageSeverity, t: &SopranoTheme) -> Hsla {
     }
 }
 
-/// The fill of a usage bar (`UsageSeverity.barColor`).
+/// The fill of a usage bar.
 pub fn usage_bar_color(severity: UsageSeverity, t: &SopranoTheme) -> Hsla {
     usage_percent_color(severity, t)
 }
@@ -68,7 +55,6 @@ pub struct AccountUsagePopover {
     _task: Task<()>,
 }
 
-impl EventEmitter<UsagePopoverEvent> for AccountUsagePopover {}
 impl EventEmitter<DismissEvent> for AccountUsagePopover {}
 
 impl Focusable for AccountUsagePopover {
@@ -119,12 +105,8 @@ impl AccountUsagePopover {
         &self.observer_id
     }
 
-    pub(crate) fn perform(&mut self, action: PageAction, cx: &mut Context<Self>) {
-        if action == PageAction::ManageAccounts {
-            cx.emit(UsagePopoverEvent::ManageAccounts);
-            return;
-        }
-        action.perform(&*self.accounts);
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.accounts.refresh(true);
         self.snapshot = self.accounts.snapshot();
         cx.notify();
     }
@@ -159,29 +141,21 @@ impl AccountUsagePopover {
                     .items_center()
                     .gap(t.z(8.))
                     .min_w_0()
-                    .child(account_mark(row.is_selected, row.has_problem, t))
+                    .child(account_mark(row.has_problem, t))
                     .child(
-                        // The tooltip sits on the name only (Swift's `nameLabel.toolTip`): on the
-                        // whole row it covered the usage lines below while reading them.
                         div()
-                            .id(gpui::SharedString::from(format!(
-                                "usage-row-{}-{}",
-                                row.name, row.is_system_default
-                            )))
+                            .id(gpui::SharedString::from(format!("usage-row-{}", row.name)))
                             .flex()
                             .flex_row()
                             .min_w_0()
                             .truncate()
                             .text_size(t.z(size::ROW))
                             .tooltip(soprano_ui::tooltip::tooltip(row.tooltip.clone()))
-                            .when(row.is_system_default, |d| {
-                                d.child(div().text_color(t.muted).child(USAGE_CARD_SYSTEM_DEFAULT_PREFIX))
-                            })
                             .child(
                                 div()
                                     .truncate()
                                     .text_color(t.foreground)
-                                    .when(row.is_selected, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .child(row.name.clone()),
                             ),
                     ),
@@ -238,45 +212,29 @@ impl AccountUsagePopover {
     }
 }
 
+fn account_mark(has_problem: bool, t: &SopranoTheme) -> AnyElement {
+    let side = t.z(8.);
+    if has_problem {
+        return icon(IconName::Square)
+            .size(7.)
+            .color(t.failed)
+            .rotate(gpui::radians(std::f32::consts::FRAC_PI_4))
+            .into_any_element();
+    }
+    div().size(side).rounded_full().bg(t.foreground).into_any_element()
+}
+
 impl Render for AccountUsagePopover {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.soprano_theme().clone();
         let now = soprano_accounts::chrono::Utc::now();
         let card = UsageCard::build(&self.snapshot, &now);
 
-        // Swift's spacing: provider title → caption 8, caption → login 6, login → login 8,
-        // list → list 12, and 12 on both sides of the rule between providers.
         let mut content: Vec<AnyElement> = Vec::new();
         for (index, provider) in card.providers.iter().enumerate() {
             if index > 0 {
                 content.push(div().h(t.z(1.)).w_full().my(t.z(12.)).bg(t.border).into_any_element());
             }
-            let lists: Vec<AnyElement> = provider
-                .lists
-                .iter()
-                .map(|list| {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .mb(t.z(6.))
-                                .text_size(t.z(size::META))
-                                .text_color(t.muted)
-                                .child(list.caption.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(t.z(8.))
-                                .children(list.rows.iter().map(|row| Self::row(row, &t))),
-                        )
-                        .into_any_element()
-                })
-                .collect();
-            // Soprano shows no uppercase eyebrows: the provider is a title ("Claude"), above
-            // its lists' muted captions.
             content.push(
                 div()
                     .flex()
@@ -289,7 +247,7 @@ impl Render for AccountUsagePopover {
                             .text_color(t.foreground)
                             .child(provider.provider.display_name()),
                     )
-                    .child(div().flex().flex_col().gap(t.z(12.)).children(lists))
+                    .child(Self::row(&provider.row, &t))
                     .into_any_element(),
             );
         }
@@ -297,10 +255,6 @@ impl Render for AccountUsagePopover {
             content.push(div().text_size(t.z(size::ROW)).text_color(t.muted).child(empty).into_any_element());
         }
 
-        let refresh_action = card.refresh.action.clone();
-        let manage_action = card.manage_accounts.action.clone();
-        // Never taller than the window: with many logins the body scrolls and Refresh /
-        // Manage Accounts… stay in view (the status bar and the 8 px margins stay clear).
         let max_height = (window.viewport_size().height - t.z(64.)).max(t.z(160.));
         div()
             .id("account-usage-popover")
@@ -344,26 +298,19 @@ impl Render for AccountUsagePopover {
                     .flex()
                     .flex_none()
                     .flex_row()
+                    .items_center()
+                    .justify_between()
                     .gap(t.z(8.))
                     .px(t.z(INSET))
                     .pt(t.z(10.))
                     .pb(t.z(10.))
                     .child(
-                        Button::new("usage-refresh", card.refresh.title)
+                        Button::new("usage-refresh", card.refresh_title)
                             .size(ButtonSize::Xs)
-                            .disabled(!card.refresh.is_enabled)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.perform(refresh_action.clone(), cx)
-                            })),
+                            .disabled(!card.refresh_enabled)
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx))),
                     )
-                    .child(
-                        Button::new("usage-manage", card.manage_accounts.title)
-                            .primary()
-                            .size(ButtonSize::Xs)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.perform(manage_action.clone(), cx)
-                            })),
-                    ),
+                    .child(div().text_size(t.z(size::META)).text_color(t.dim).child(card.updated)),
             )
     }
 }

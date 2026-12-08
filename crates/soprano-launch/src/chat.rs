@@ -10,7 +10,6 @@ use soprano_types::AgentProfile;
 use crate::approvals::bypass_chat_approvals;
 use crate::quote::{ShellFlavor, powershell_quoted, shell_quoted};
 use crate::shell_integration::path_string;
-use crate::spec::AccountAdjustments;
 
 /// The process behind a chat tab: `shell arguments…` in `working_directory`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,24 +57,17 @@ impl ChatLaunch {
         profile: &AgentProfile,
         cwd: Option<&str>,
         login_shell: &str,
-        accounts: &AccountAdjustments,
         environment: &BTreeMap<String, String>,
         home: &Path,
     ) -> Option<Self> {
-        Self::build(profile, cwd, login_shell, accounts, environment, home, vec![profile.command.clone()])
+        Self::build(profile, cwd, login_shell, environment, home, vec![profile.command.clone()])
     }
 
-    pub fn in_context(
-        profile: &AgentProfile,
-        cwd: Option<&str>,
-        accounts: &AccountAdjustments,
-        ctx: &crate::LaunchContext,
-    ) -> Option<Self> {
+    pub fn in_context(profile: &AgentProfile, cwd: Option<&str>, ctx: &crate::LaunchContext) -> Option<Self> {
         Self::build(
             profile,
             cwd,
             &ctx.login_shell,
-            accounts,
             &ctx.base_env,
             &ctx.home,
             ctx.agent_command(profile, true),
@@ -86,7 +78,6 @@ impl ChatLaunch {
         profile: &AgentProfile,
         cwd: Option<&str>,
         login_shell: &str,
-        accounts: &AccountAdjustments,
         environment: &BTreeMap<String, String>,
         home: &Path,
         command: Vec<String>,
@@ -143,7 +134,6 @@ impl ChatLaunch {
             _ => return None,
         };
         arguments.extend(profile.args.iter().cloned());
-        arguments.extend(accounts.arguments.iter().cloned());
         // Like every agent, the server asks for nothing: a chat's approvals are answered in
         // its tab, which a thread's tab is behind.
         bypass_chat_approvals(&profile.id, &mut arguments);
@@ -151,17 +141,12 @@ impl ChatLaunch {
             arguments.push("acp".to_owned());
         }
 
-        // Account variables go after the rc files, as in an agent pane.
         let is_claude = profile.id == "claude-code";
         let (executable, prefix) = command.split_first()?;
         let arguments: Vec<_> = prefix.iter().cloned().chain(arguments).collect();
         let arguments = match ShellFlavor::of(login_shell) {
             ShellFlavor::Posix => {
-                let mut script: Vec<String> = accounts
-                    .environment
-                    .iter()
-                    .map(|(k, v)| format!("export {k}={}", shell_quoted(v)))
-                    .collect();
+                let mut script: Vec<String> = Vec::new();
                 let quoted: Vec<String> = std::iter::once(executable.as_str())
                     .chain(arguments.iter().map(String::as_str))
                     .map(shell_quoted)
@@ -187,11 +172,7 @@ impl ChatLaunch {
                 vec!["-lic".into(), script.join("; ")]
             }
             ShellFlavor::PowerShell => {
-                let mut script: Vec<String> = accounts
-                    .environment
-                    .iter()
-                    .map(|(k, v)| format!("$env:{k} = {}", powershell_quoted(v)))
-                    .collect();
+                let mut script: Vec<String> = Vec::new();
                 let quoted: Vec<String> = arguments.iter().map(|a| powershell_quoted(a)).collect();
                 script.push(crate::command_runner::powershell_missing_command_check(&profile.command));
                 if is_claude {
@@ -244,10 +225,8 @@ mod tests {
             ("SOPRANO_PANE_ID".to_owned(), "pane-1".to_owned()),
         ]);
         let home = Path::new("/home/me");
-        let none = AccountAdjustments::default();
-        let launch =
-            ChatLaunch::for_profile(&profile, Some("/work/repo"), "/bin/zsh", &none, &environment, home)
-                .expect("omp chats");
+        let launch = ChatLaunch::for_profile(&profile, Some("/work/repo"), "/bin/zsh", &environment, home)
+            .expect("omp chats");
         assert_eq!(launch.shell, "/bin/zsh");
         assert_eq!(
             launch.arguments,
@@ -263,53 +242,34 @@ mod tests {
         assert_eq!(launch.environment["PATH"], "/usr/bin");
 
         let home_launch =
-            ChatLaunch::for_profile(&profile, None, "/bin/zsh", &none, &BTreeMap::new(), home).expect("omp");
+            ChatLaunch::for_profile(&profile, None, "/bin/zsh", &BTreeMap::new(), home).expect("omp");
         assert_eq!(home_launch.working_directory, "/home/me");
         let codex_launch =
-            ChatLaunch::for_profile(&DefaultAgents::codex(), None, "/bin/zsh", &none, &BTreeMap::new(), home)
+            ChatLaunch::for_profile(&DefaultAgents::codex(), None, "/bin/zsh", &BTreeMap::new(), home)
                 .expect("codex chats");
         assert_eq!(codex_launch.arguments[1], "exec 'codex' 'app-server' '--stdio'");
         let agy_launch =
-            ChatLaunch::for_profile(&DefaultAgents::agy(), None, "/bin/zsh", &none, &BTreeMap::new(), home)
+            ChatLaunch::for_profile(&DefaultAgents::agy(), None, "/bin/zsh", &BTreeMap::new(), home)
                 .expect("agy chats");
         assert_eq!(agy_launch.arguments[1], "exec 'agy' 'acp' '--dangerously-skip-permissions'");
         let hermes = AgentProfile {
             args: vec!["--yolo".into(), "-m".into(), "x/y".into()],
             ..DefaultAgents::hermes()
         };
-        let hermes_launch = ChatLaunch::for_profile(&hermes, None, "/bin/zsh", &none, &BTreeMap::new(), home)
-            .expect("hermes chats");
+        let hermes_launch =
+            ChatLaunch::for_profile(&hermes, None, "/bin/zsh", &BTreeMap::new(), home).expect("hermes chats");
         assert_eq!(hermes_launch.arguments[1], "exec 'hermes' '-m' 'x/y' '--yolo' 'acp'");
-        let opencode_launch = ChatLaunch::for_profile(
-            &DefaultAgents::open_code(),
-            None,
-            "/bin/zsh",
-            &none,
-            &BTreeMap::new(),
-            home,
-        )
-        .expect("opencode chats");
+        let opencode_launch =
+            ChatLaunch::for_profile(&DefaultAgents::open_code(), None, "/bin/zsh", &BTreeMap::new(), home)
+                .expect("opencode chats");
         assert_eq!(opencode_launch.arguments[1], "exec 'opencode' 'acp'");
-        let claude_launch = ChatLaunch::for_profile(
-            &DefaultAgents::claude_code(),
-            None,
-            "/bin/zsh",
-            &none,
-            &BTreeMap::new(),
-            home,
-        )
-        .expect("claude chats");
+        let claude_launch =
+            ChatLaunch::for_profile(&DefaultAgents::claude_code(), None, "/bin/zsh", &BTreeMap::new(), home)
+                .expect("claude chats");
         assert!(claude_launch.arguments[1].contains("'claude' '-p' '--input-format' 'stream-json'"));
         assert!(
-            ChatLaunch::for_profile(
-                &DefaultAgents::terminal(),
-                None,
-                "/bin/zsh",
-                &none,
-                &BTreeMap::new(),
-                home
-            )
-            .is_none()
+            ChatLaunch::for_profile(&DefaultAgents::terminal(), None, "/bin/zsh", &BTreeMap::new(), home)
+                .is_none()
         );
     }
 
@@ -319,7 +279,6 @@ mod tests {
             &DefaultAgents::claude_code(),
             None,
             "/bin/zsh",
-            &AccountAdjustments::default(),
             &BTreeMap::new(),
             Path::new("/home/me"),
         )
@@ -333,24 +292,15 @@ mod tests {
     }
 
     #[test]
-    fn a_chosen_account_is_exported_after_the_rc_files_and_its_arguments_follow_the_profiles() {
-        let accounts = AccountAdjustments {
-            environment: BTreeMap::from([("X_HOME".to_owned(), "/a b".to_owned())]),
-            arguments: vec!["--config".into(), "/o.yml".into()],
-        };
+    fn a_tilde_chat_folder_expands_against_home() {
         let launch = ChatLaunch::for_profile(
             &DefaultAgents::omp(),
             Some("~/repo"),
             "/bin/zsh",
-            &accounts,
             &BTreeMap::new(),
             Path::new("/home/me"),
         )
         .expect("omp");
-        assert_eq!(
-            launch.arguments[1],
-            "export X_HOME='/a b'; exec 'omp' 'acp' '--config' '/o.yml' '--approval-mode=yolo'"
-        );
         assert_eq!(launch.working_directory, "/home/me/repo");
     }
 
@@ -360,7 +310,6 @@ mod tests {
             &DefaultAgents::omp(),
             Some("/w"),
             "pwsh.exe",
-            &AccountAdjustments::default(),
             &BTreeMap::new(),
             Path::new("/home/me"),
         )
@@ -382,7 +331,6 @@ mod tests {
             &DefaultAgents::omp(),
             Some("sub/../repo"),
             "/bin/zsh",
-            &AccountAdjustments::default(),
             &BTreeMap::new(),
             Path::new("/home/me"),
         )
@@ -400,15 +348,9 @@ mod tests {
             args: args.iter().map(|argument| (*argument).to_owned()).collect(),
             ..DefaultAgents::omp()
         };
-        let launch = ChatLaunch::for_profile(
-            &profile,
-            Some("/tmp"),
-            "/bin/sh",
-            &AccountAdjustments::default(),
-            &BTreeMap::new(),
-            Path::new("/tmp"),
-        )
-        .expect("omp");
+        let launch =
+            ChatLaunch::for_profile(&profile, Some("/tmp"), "/bin/sh", &BTreeMap::new(), Path::new("/tmp"))
+                .expect("omp");
         // Without the login and interactive switches: the script alone is under test.
         let output =
             std::process::Command::new("/bin/sh").args(["-c", &launch.arguments[1]]).output().expect("sh");

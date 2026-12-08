@@ -554,7 +554,6 @@ impl MainView {
                 self.after_right_sidebar_toggle(window, cx);
             }
             Command::OpenSettings => self.show_settings(None, window, cx),
-            Command::OpenAccountsSettings => self.show_settings(Some(SettingsTab::Accounts), window, cx),
             Command::OpenSettingsFile => {
                 if let Err(message) = self.services.config.open_in_editor() {
                     self.toast(ToastLevel::Error, message, cx);
@@ -1406,13 +1405,10 @@ impl MainView {
             }
             None => {
                 let store = self.services.config.clone();
-                let accounts: Rc<dyn soprano_accounts::AccountsSource> =
-                    Rc::new(self.services.accounts.clone());
                 let mobile: Rc<dyn soprano_mobile::MobileSource> = Rc::new(self.services.mobile.clone());
                 let status: Rc<dyn NotificationStatusProvider> =
                     Rc::new(NotificationStatus(self.notifications.clone()));
-                let view =
-                    cx.new(|cx| SettingsView::with_mobile(store, accounts, mobile, status, window, cx));
+                let view = cx.new(|cx| SettingsView::with_mobile(store, mobile, status, window, cx));
                 let subscription = cx.subscribe_in(
                     &view,
                     window,
@@ -2120,10 +2116,7 @@ impl MainView {
     fn keys_captured(&self, window: &Window, cx: &App) -> bool {
         self.picker.is_some()
             || self.dialog.is_some()
-            || self
-                .settings
-                .as_ref()
-                .is_some_and(|view| view.read(cx).captures_keys() || view.read(cx).is_confirming())
+            || self.settings.as_ref().is_some_and(|view| view.read(cx).captures_keys())
             // A chat's model picker and menus keep their keys (⌘1–⌘9 pick a model there).
             || self.content.read(cx).active_chat(cx).is_some_and(|chat| {
                 let chat = chat.read(cx);

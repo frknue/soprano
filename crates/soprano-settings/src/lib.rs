@@ -1,9 +1,9 @@
 //! soprano-settings: the Settings card (General, Machines, Keyboard Shortcuts, Agent Profiles,
-//! Accounts, About) shown over the window, and the status bar's account usage popover.
+//! About) shown over the window, and the status bar's usage popover.
 //!
-//! - [`SettingsView`]: the card; construct it with a [`soprano_config::ConfigStore`], the
-//!   accounts source and a [`NotificationStatusProvider`]; it emits [`SettingsEvent`]s.
-//! - [`AccountUsagePopover`]: every account's usage windows; emits [`UsagePopoverEvent`]s.
+//! - [`SettingsView`]: the card; construct it with a [`soprano_config::ConfigStore`] and a
+//!   [`NotificationStatusProvider`]; it emits [`SettingsEvent`]s.
+//! - [`AccountUsagePopover`]: each signed-in provider's usage windows.
 //! - The page logic (`general`, `shortcuts`, `agents`, `about`, `notifications`) is plain
 //!   Rust over the store, testable without a window.
 
@@ -27,7 +27,7 @@ pub use notifications::{
 };
 pub use os_notifications::{NotificationPlatform, open_notification_settings};
 pub use tab::SettingsTab;
-pub use usage_popover::{AccountUsagePopover, UsagePopoverEvent, usage_bar_color, usage_percent_color};
+pub use usage_popover::{AccountUsagePopover, usage_bar_color, usage_percent_color};
 pub use view::{
     CARD_MARGIN, CARD_MAX_HEIGHT, CARD_MAX_WIDTH, NAV_WIDTH, PAGE_MAX_WIDTH, SettingsEvent, SettingsView,
 };
