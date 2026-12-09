@@ -27,7 +27,7 @@ pub use agy::{
     MANAGED_SERVICE as AGY_MANAGED_SERVICE,
 };
 pub use claude::{LIVE_SERVICE, MANAGED_SERVICE, keychain_user, scoped_service};
-pub use codex::{CodexAuth, CodexHomeLinker};
+pub use codex::{CODEX_HOME_ROW_ID, CodexAuth, CodexHomeLinker};
 pub use controller::{
     AccountsController, MINIMUM_REFRESH_INTERVAL_SECONDS, POLL_INTERVAL_SECONDS, SnapshotObserver,
 };
@@ -36,7 +36,7 @@ pub use files::AccountFileError;
 pub use launch::{AccountLaunchState, Adjustments};
 pub use models::{
     AccountIdentity, AccountList, AccountProvider, AccountRow, AccountUsage, AccountsSnapshot, PendingLogin,
-    SYSTEM_DEFAULT_ROW_ID, Timestamp, UsageSeverity, UsageWindow, usage_format,
+    Timestamp, UsageSeverity, UsageWindow, usage_format,
 };
 pub use presentation::AccountsSource;
 #[cfg(not(target_os = "macos"))]

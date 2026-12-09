@@ -21,8 +21,7 @@ use crate::codex::{CodexAccountManager, CodexTokenRefresher};
 use crate::error::AccountResult;
 use crate::launch::AccountLaunchState;
 use crate::models::{
-    AccountList, AccountProvider, AccountRow, AccountUsage, AccountsSnapshot, PendingLogin, Timestamp,
-    seconds_between,
+    AccountList, AccountProvider, AccountUsage, AccountsSnapshot, PendingLogin, Timestamp, seconds_between,
 };
 use crate::secrets::{SecretStore, platform_stores};
 use crate::state::{AccountPaths, AccountStateStore};
@@ -281,21 +280,21 @@ impl AccountsController {
 
     // MARK: - Selection and removal
 
-    /// Switches `provider` to `account_id` (`None` = System default). Updates
-    /// the snapshot immediately so one-click switching feels instantaneous,
-    /// then runs the real switch on the serial action queue.
-    pub fn select(&self, provider: AccountProvider, account_id: Option<&str>) {
+    /// Switches `provider` to `account_id`. Updates the snapshot immediately so
+    /// one-click switching feels instantaneous, then runs the real switch on
+    /// the serial action queue.
+    pub fn select(&self, provider: AccountProvider, account_id: &str) {
         self.inner.mutate(|snapshot| {
             if let Some(entry) = snapshot.lists.get_mut(&provider) {
-                entry.selected_account_id = account_id.map(str::to_owned);
+                entry.selected_account_id = Some(account_id.to_owned());
             }
             snapshot.errors.remove(&provider);
         });
-        let account_id = account_id.map(str::to_owned);
+        let account_id = account_id.to_owned();
         Inner::perform(&self.inner, provider, move |inner| match provider {
-            AccountProvider::Claude => inner.claude.select(account_id.as_deref()),
-            AccountProvider::Codex => inner.codex.select(account_id.as_deref()),
-            AccountProvider::Antigravity => inner.agy.select(account_id.as_deref()),
+            AccountProvider::Claude => inner.claude.select(&account_id),
+            AccountProvider::Codex => inner.codex.select(&account_id),
+            AccountProvider::Antigravity => inner.agy.select(&account_id),
         });
     }
 
@@ -534,8 +533,7 @@ impl Inner {
         let mut resolved: HashMap<(AccountProvider, String), AccountUsage> = HashMap::new();
 
         for (&provider, list) in lists.iter() {
-            let rows = list.system_default.iter().chain(list.accounts.iter());
-            for row in rows {
+            for row in &list.accounts {
                 if row.identity.email.is_empty() {
                     continue;
                 }
@@ -585,14 +583,8 @@ impl Inner {
         }
 
         for (&provider, list) in lists.iter_mut() {
-            let apply = |row: &mut AccountRow| {
-                row.usage = resolved.get(&(provider, row.id.clone())).cloned();
-            };
-            if let Some(default_row) = list.system_default.as_mut() {
-                apply(default_row);
-            }
             for row in &mut list.accounts {
-                apply(row);
+                row.usage = resolved.get(&(provider, row.id.clone())).cloned();
             }
         }
     }
@@ -704,7 +696,8 @@ mod tests {
 
     use super::*;
     use crate::claude::LIVE_SERVICE as CLAUDE_LIVE_SERVICE;
-    use crate::models::{AccountIdentity, SYSTEM_DEFAULT_ROW_ID, UsageWindow};
+    use crate::codex::CODEX_HOME_ROW_ID;
+    use crate::models::{AccountIdentity, UsageWindow};
     use crate::secrets::MemorySecretStore;
     use crate::state::ManagedAccountRecord;
 
@@ -773,7 +766,7 @@ mod tests {
                 calls_ref.fetch_add(1, Ordering::SeqCst);
                 let frac = match (provider, cred.row_id.as_str()) {
                     (AccountProvider::Claude, _) => 0.25,
-                    (AccountProvider::Codex, SYSTEM_DEFAULT_ROW_ID) => 0.80,
+                    (AccountProvider::Codex, CODEX_HOME_ROW_ID) => 0.80,
                     (AccountProvider::Codex, "codex-2") => 0.15,
                     _ => 0.1,
                 };
@@ -795,15 +788,15 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 3);
 
         // One-click switch Codex to the second account updates headline and launch state.
-        controller.select(AccountProvider::Codex, Some("codex-2"));
+        controller.select(AccountProvider::Codex, "codex-2");
         assert!(controller.wait_until_idle(Duration::from_secs(5)));
         let snap = controller.snapshot();
         assert_eq!(snap.headline(AccountProvider::Codex).unwrap().0.identity.email, "second@example.com");
         assert_eq!(snap.headline(AccountProvider::Codex).unwrap().1.tightest().unwrap().used_fraction, 0.15);
         assert!(launch_state.adjustments("codex").environment.contains_key("CODEX_HOME"));
 
-        // Switch back to System default clears CODEX_HOME.
-        controller.select(AccountProvider::Codex, None);
+        // Switch back to ~/.codex account clears CODEX_HOME.
+        controller.select(AccountProvider::Codex, CODEX_HOME_ROW_ID);
         assert!(controller.wait_until_idle(Duration::from_secs(5)));
         assert!(!launch_state.adjustments("codex").environment.contains_key("CODEX_HOME"));
     }
@@ -919,7 +912,7 @@ mod tests {
         controller.start();
         assert!(controller.wait_until_idle(Duration::from_secs(5)));
 
-        controller.select(AccountProvider::Claude, Some("c2"));
+        controller.select(AccountProvider::Claude, "c2");
         assert!(controller.wait_until_idle(Duration::from_secs(5)));
 
         let live = secrets.read(CLAUDE_LIVE_SERVICE, &user).unwrap().unwrap();
@@ -1077,9 +1070,9 @@ mod tests {
         assert!(snap.pending_login.is_none());
         assert!(snap.errors.is_empty(), "unexpected errors: {:?}", snap.errors);
         let agy = snap.list(AccountProvider::Antigravity);
-        assert_eq!(agy.system_default.as_ref().unwrap().identity.email, "default@gmail.com");
-        assert_eq!(agy.accounts.len(), 1);
-        assert_eq!(agy.accounts[0].identity.email, "second@gmail.com");
-        assert_eq!(agy.selected_account_id.as_deref(), Some(agy.accounts[0].id.as_str()));
+        let emails: Vec<&str> = agy.accounts.iter().map(|r| r.identity.email.as_str()).collect();
+        assert_eq!(emails, ["default@gmail.com", "second@gmail.com"]);
+        let second = agy.accounts.iter().find(|r| r.identity.email == "second@gmail.com").unwrap();
+        assert_eq!(agy.selected_account_id.as_deref(), Some(second.id.as_str()));
     }
 }

@@ -81,7 +81,8 @@ pub(crate) struct CodexAccountManager {
 }
 
 pub(crate) const MARKER_FILE: &str = ".soprano-managed-home";
-pub(crate) const SYSTEM_DEFAULT_ROW_ID: &str = "system-default";
+/// Row id for Codex's `~/.codex` login (never shown as "System default" in the UI).
+pub const CODEX_HOME_ROW_ID: &str = "codex-default";
 
 impl CodexAccountManager {
     pub fn new(store: AccountStateStore, runner: CommandRunner, paths: AccountPaths) -> Self {
@@ -114,43 +115,44 @@ impl CodexAccountManager {
 
     pub fn list(&self) -> AccountList {
         let mut list = AccountList::new(AccountProvider::Codex);
-        list.system_default = Some(match CodexAuth::read(&self.paths.codex_default_home()) {
-            Some(auth) => AccountRow {
-                id: SYSTEM_DEFAULT_ROW_ID.into(),
+        let state = self.state();
+        let default_auth = CodexAuth::read(&self.paths.codex_default_home());
+        let has_default = default_auth
+            .as_ref()
+            .is_some_and(|auth| !state.accounts.iter().any(|record| record.identity.matches(&auth.identity)));
+        if has_default && let Some(auth) = default_auth {
+            list.accounts.push(AccountRow {
+                id: CODEX_HOME_ROW_ID.into(),
                 identity: auth.identity,
                 plan: auth.plan,
+                removable: false,
                 ..AccountRow::default()
-            },
-            None => AccountRow {
-                id: SYSTEM_DEFAULT_ROW_ID.into(),
-                problem: Some("Not signed in".into()),
-                ..AccountRow::default()
-            },
-        });
-        let state = self.state();
-        list.accounts = state
-            .accounts
-            .iter()
-            .map(|record| {
-                let auth = CodexAuth::read(&self.home(&record.id));
-                AccountRow {
-                    id: record.id.clone(),
-                    identity: record.identity.clone(),
-                    organization_name: record.organization_name.clone(),
-                    plan: auth.as_ref().and_then(|auth| auth.plan.clone()).or_else(|| record.plan.clone()),
-                    added_at: Some(record.created_at),
-                    usage: None,
-                    problem: auth.is_none().then(|| "Signed out; re-authenticate".to_owned()),
-                }
-            })
-            .collect();
-        list.selected_account_id = state.active_account_id;
+            });
+        }
+        list.accounts.extend(state.accounts.iter().map(|record| {
+            let auth = CodexAuth::read(&self.home(&record.id));
+            AccountRow {
+                id: record.id.clone(),
+                identity: record.identity.clone(),
+                organization_name: record.organization_name.clone(),
+                plan: auth.as_ref().and_then(|auth| auth.plan.clone()).or_else(|| record.plan.clone()),
+                added_at: Some(record.created_at),
+                usage: None,
+                problem: auth.is_none().then(|| "Signed out; re-authenticate".to_owned()),
+                removable: true,
+            }
+        }));
+        list.selected_account_id = match state.active_account_id {
+            Some(id) if list.accounts.iter().any(|row| row.id == id) => Some(id),
+            _ if has_default => Some(CODEX_HOME_ROW_ID.into()),
+            _ => list.accounts.first().map(|row| row.id.clone()),
+        };
         list
     }
 
     pub fn usage_credentials(&self) -> Vec<UsageCredential> {
         let _serial = self.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut homes = vec![(SYSTEM_DEFAULT_ROW_ID.to_owned(), self.paths.codex_default_home())];
+        let mut homes = vec![(CODEX_HOME_ROW_ID.to_owned(), self.paths.codex_default_home())];
         homes.extend(self.state().accounts.iter().map(|record| (record.id.clone(), self.home(&record.id))));
         homes
             .into_iter()
@@ -279,13 +281,15 @@ impl CodexAccountManager {
         Ok(())
     }
 
-    pub fn select(&self, account_id: Option<&str>) -> AccountResult<()> {
-        if let Some(account_id) = account_id
-            && !self.state().accounts.iter().any(|record| record.id == account_id)
-        {
+    pub fn select(&self, account_id: &str) -> AccountResult<()> {
+        if account_id == CODEX_HOME_ROW_ID {
+            self.update(|state| state.active_account_id = None);
+            return Ok(());
+        }
+        if !self.state().accounts.iter().any(|record| record.id == account_id) {
             return Err(CodexAccountError::UnknownAccount.into());
         }
-        self.update(|state| state.active_account_id = account_id.map(str::to_owned));
+        self.update(|state| state.active_account_id = Some(account_id.to_owned()));
         Ok(())
     }
 

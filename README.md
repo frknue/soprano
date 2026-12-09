@@ -1140,9 +1140,9 @@ every five minutes while Soprano is in front.
 
 | Provider | Where added logins live | Switching |
 |----------|-------------------------|-----------|
-| **Claude** | Soprano's OS secret store item (`Soprano Claude Code Accounts`) | Updates Claude Code's live login (`Claude Code-credentials` Keychain / `~/.claude/.credentials.json` + `~/.claude.json`) after saving rotated tokens back to the previous account. **System default** restores Claude Code's own login. |
+| **Claude** | Soprano's OS secret store item (`Soprano Claude Code Accounts`) | Updates Claude Code's live login (`Claude Code-credentials` Keychain / `~/.claude/.credentials.json` + `~/.claude.json`) after saving rotated tokens back to the previous account. |
 | **Codex** | Per-account `CODEX_HOME` under Soprano's data directory (`codex-accounts/`) | New Codex panes and Chat UI tabs start in the chosen `CODEX_HOME`; everything except `auth.json` links back to `~/.codex` so config, skills, and sessions stay shared. |
-| **Antigravity** | Soprano's OS secret store item (`Soprano Antigravity Accounts`) | Updates `agy`'s live OS keyring entry (`gemini` / `antigravity`) after saving rotated tokens back to the previous account. **System default** restores `agy`'s own login. |
+| **Antigravity** | Soprano's OS secret store item (`Soprano Antigravity Accounts`) | Updates `agy`'s live OS keyring entry (`gemini` / `antigravity`) after saving rotated tokens back to the previous account. |
 
 ## Statistics
 

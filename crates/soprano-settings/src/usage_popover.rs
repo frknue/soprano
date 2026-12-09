@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! Claude
-//! ● Default · ada@example.com
+//! ● ada@example.com
 //!   5h      ▬▭▭▭▭    9%  3h 54m
 //!   7d      ▬▭▭▭▭    6%  5d 17h
 //! ○ work@example.com              (one click to switch)
@@ -23,7 +23,7 @@ use gpui::{
 use soprano_accounts::AccountsSource;
 use soprano_accounts::models::{AccountsSnapshot, UsageSeverity};
 use soprano_accounts::presentation::{
-    PageAction, USAGE_CARD_NO_USAGE, USAGE_CARD_SYSTEM_DEFAULT_PREFIX, UsageCard, UsageCardLine, UsageCardRow,
+    PageAction, USAGE_CARD_NO_USAGE, UsageCard, UsageCardLine, UsageCardRow,
 };
 use soprano_ui::button::{Button, ButtonSize};
 use soprano_ui::fonts::{self, size};
@@ -194,9 +194,6 @@ impl AccountUsagePopover {
                             .truncate()
                             .text_size(t.z(size::ROW))
                             .tooltip(soprano_ui::tooltip::tooltip(row.tooltip.clone()))
-                            .when(row.show_default_prefix, |d| {
-                                d.child(div().text_color(t.muted).child(USAGE_CARD_SYSTEM_DEFAULT_PREFIX))
-                            })
                             .child(
                                 div()
                                     .truncate()

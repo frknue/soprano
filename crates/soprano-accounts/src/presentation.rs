@@ -18,7 +18,7 @@ pub trait AccountsSource {
     fn reauthenticate(&self, provider: AccountProvider, account_id: &str);
     fn cancel_login(&self);
     fn submit_login_code(&self, code: &str);
-    fn select(&self, provider: AccountProvider, account_id: Option<&str>);
+    fn select(&self, provider: AccountProvider, account_id: &str);
     fn remove(&self, provider: AccountProvider, account_id: &str);
     fn dismiss_error(&self, provider: AccountProvider);
 }
@@ -48,7 +48,7 @@ impl AccountsSource for AccountsController {
     fn submit_login_code(&self, code: &str) {
         AccountsController::submit_login_code(self, code);
     }
-    fn select(&self, provider: AccountProvider, account_id: Option<&str>) {
+    fn select(&self, provider: AccountProvider, account_id: &str) {
         AccountsController::select(self, provider, account_id);
     }
     fn remove(&self, provider: AccountProvider, account_id: &str) {
@@ -68,8 +68,7 @@ pub enum PageAction {
     CancelLogin,
     SubmitLoginCode(String),
     OpenSignInUrl(String),
-    /// `None` switches back to System default; `Some(id)` switches to that added account.
-    Select(AccountProvider, Option<String>),
+    Select(AccountProvider, String),
     Remove(AccountProvider, String),
     DismissError(AccountProvider),
     ManageAccounts,
@@ -85,7 +84,7 @@ impl PageAction {
             Self::Reauthenticate(provider, id) => accounts.reauthenticate(*provider, id),
             Self::CancelLogin => accounts.cancel_login(),
             Self::SubmitLoginCode(code) => accounts.submit_login_code(code),
-            Self::Select(provider, id) => accounts.select(*provider, id.as_deref()),
+            Self::Select(provider, id) => accounts.select(*provider, id),
             Self::Remove(provider, id) => accounts.remove(*provider, id),
             Self::DismissError(provider) => accounts.dismiss_error(*provider),
             Self::OpenSignInUrl(_) | Self::ManageAccounts => {}
@@ -207,7 +206,7 @@ pub const STATUS_USAGE_TOOLTIP: &str = "Accounts & usage — click to switch";
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageCard {
     pub providers: Vec<UsageCardProvider>,
-    /// Shown when no provider has a signed-in default or added account.
+    /// Shown when no provider has a signed-in account.
     pub empty_text: Option<&'static str>,
     pub updated: String,
     pub refresh: AccountButton,
@@ -225,8 +224,6 @@ pub struct UsageCardProvider {
 pub struct UsageCardRow {
     pub id: String,
     pub name: String,
-    pub is_system_default: bool,
-    pub show_default_prefix: bool,
     pub is_selected: bool,
     pub has_problem: bool,
     pub tooltip: String,
@@ -237,7 +234,6 @@ pub struct UsageCardRow {
 }
 
 pub const USAGE_CARD_NO_USAGE: &str = "no usage data";
-pub const USAGE_CARD_SYSTEM_DEFAULT_PREFIX: &str = "Default · ";
 
 /// One window: its label, a bar filled to `fraction`, the percentage in the
 /// severity color, and the time until it resets.
@@ -280,46 +276,22 @@ impl UsageCard {
 }
 
 fn card_rows(list: &AccountList, now: &Timestamp) -> Vec<UsageCardRow> {
-    let mut raw: Vec<(bool, &AccountRow)> = Vec::new();
-    if let Some(default_row) = list.system_default.as_ref()
-        && (default_row.is_signed_in() || (!list.accounts.is_empty() && list.selected_account_id.is_none()))
-    {
-        raw.push((true, default_row));
-    }
-    for row in &list.accounts {
-        raw.push((false, row));
-    }
-    let multi = raw.len() > 1;
-    raw.into_iter()
-        .map(|(is_system_default, row)| {
-            let is_selected = if is_system_default {
-                list.selected_account_id.is_none()
-            } else {
-                list.selected_account_id.as_deref() == Some(row.id.as_str())
-            };
-            card_row(list.provider, row, is_system_default, multi, is_selected, now)
+    let selected_id = list.selected_row().map(|row| row.id.as_str());
+    list.accounts
+        .iter()
+        .map(|row| {
+            let is_selected = selected_id == Some(row.id.as_str());
+            card_row(list.provider, row, is_selected, now)
         })
         .collect()
 }
 
-fn card_row(
-    provider: AccountProvider,
-    row: &AccountRow,
-    is_system_default: bool,
-    multi: bool,
-    is_selected: bool,
-    now: &Timestamp,
-) -> UsageCardRow {
+fn card_row(provider: AccountProvider, row: &AccountRow, is_selected: bool, now: &Timestamp) -> UsageCardRow {
     let problem = row.problem.clone().filter(|problem| !problem.is_empty());
     let email = &row.identity.email;
-    let name = if email.is_empty() {
-        if is_system_default { "System default".to_owned() } else { problem.clone().unwrap_or_default() }
-    } else {
-        email.clone()
-    };
+    let name = if email.is_empty() { problem.clone().unwrap_or_default() } else { email.clone() };
     let can_select = !is_selected && problem.is_none();
-    let select_action =
-        can_select.then(|| PageAction::Select(provider, (!is_system_default).then(|| row.id.clone())));
+    let select_action = can_select.then(|| PageAction::Select(provider, row.id.clone()));
     let tooltip = match (&problem, can_select, &row.organization_name) {
         (Some(problem), _, _) => problem.clone(),
         (None, true, Some(org)) => format!("Switch to {name} · {org}"),
@@ -330,8 +302,6 @@ fn card_row(
     UsageCardRow {
         id: row.id.clone(),
         name,
-        is_system_default,
-        show_default_prefix: is_system_default && multi && !email.is_empty(),
         is_selected,
         has_problem: problem.is_some(),
         tooltip,
@@ -439,14 +409,12 @@ impl AccountsPage {
 
 fn provider_note(provider: AccountProvider) -> &'static str {
     match provider {
-        AccountProvider::Claude => {
-            "Switching updates Claude Code's login for this computer. Your original login is kept as System default."
-        }
+        AccountProvider::Claude => "Switching updates Claude Code's active login for this computer.",
         AccountProvider::Codex => {
             "Added accounts use isolated CODEX_HOME folders for new Codex panes and chats while sharing config, skills, and sessions with ~/.codex."
         }
         AccountProvider::Antigravity => {
-            "Switching updates the Antigravity CLI (agy) login in your OS keyring. Your original login is kept as System default."
+            "Switching updates the Antigravity CLI (agy) login in your OS keyring."
         }
     }
 }
@@ -460,23 +428,21 @@ fn build_section(snapshot: &AccountsSnapshot, provider: AccountProvider) -> Acco
         dismiss: AccountButton::plain("Dismiss", PageAction::DismissError(provider)),
     });
 
+    let selected_id = list.selected_row().map(|row| row.id.as_str());
     let body = if let Some(reason) = &list.unavailable_reason {
         SectionBody::Unavailable(reason.clone())
+    } else if list.accounts.is_empty() {
+        SectionBody::Placeholder("No accounts yet.")
     } else {
-        let mut entries = Vec::new();
-        if let Some(default_row) = &list.system_default {
-            let is_selected = list.selected_account_id.is_none();
-            entries.push(build_entry(provider, default_row, true, is_selected, any_pending));
-        }
-        for row in &list.accounts {
-            let is_selected = list.selected_account_id.as_deref() == Some(row.id.as_str());
-            entries.push(build_entry(provider, row, false, is_selected, any_pending));
-        }
-        if entries.is_empty() {
-            SectionBody::Placeholder("No accounts yet.")
-        } else {
-            SectionBody::Rows(entries)
-        }
+        SectionBody::Rows(
+            list.accounts
+                .iter()
+                .map(|row| {
+                    let is_selected = selected_id == Some(row.id.as_str());
+                    build_entry(provider, row, is_selected, any_pending)
+                })
+                .collect(),
+        )
     };
 
     let footer = match &snapshot.pending_login {
@@ -524,13 +490,10 @@ fn build_section(snapshot: &AccountsSnapshot, provider: AccountProvider) -> Acco
 fn build_entry(
     provider: AccountProvider,
     row: &AccountRow,
-    is_system_default: bool,
     is_selected: bool,
     any_pending: bool,
 ) -> AccountEntry {
-    let email = &row.identity.email;
-    let title = if email.is_empty() { "System default".to_owned() } else { email.clone() };
-    let badge = (is_system_default && !email.is_empty()).then_some("System default");
+    let title = row.identity.email.clone();
     let problem = row.problem.clone().filter(|p| !p.is_empty());
 
     let mut meta = Vec::new();
@@ -548,12 +511,11 @@ fn build_entry(
     }
     let subtitle = (!meta.is_empty()).then(|| meta.join(" · "));
 
-    let can_select = !is_selected && !any_pending && (is_system_default || problem.is_none());
-    let select_action =
-        can_select.then(|| PageAction::Select(provider, (!is_system_default).then(|| row.id.clone())));
+    let can_select = !is_selected && !any_pending && problem.is_none();
+    let select_action = can_select.then(|| PageAction::Select(provider, row.id.clone()));
 
     let mut buttons = Vec::new();
-    if !is_system_default {
+    if row.removable {
         buttons.push(AccountButton {
             is_enabled: !any_pending,
             ..AccountButton::plain("Re-authenticate", PageAction::Reauthenticate(provider, row.id.clone()))
@@ -564,9 +526,8 @@ fn build_entry(
             confirmation: Some(RemovalConfirmation {
                 title: format!("Remove {title}?"),
                 message: format!(
-                    "Soprano will remove its saved {} login for {title}.{}",
+                    "Soprano will remove its saved {} login for {title}.",
                     provider.display_name(),
-                    if is_selected { " Your System default login will become active." } else { "" }
                 ),
                 confirm_title: "Remove",
                 action: PageAction::Remove(provider, row.id.clone()),
@@ -578,7 +539,7 @@ fn build_entry(
     AccountEntry {
         id: row.id.clone(),
         title,
-        badge,
+        badge: None,
         subtitle,
         has_problem: problem.is_some(),
         problem,
@@ -593,15 +554,15 @@ mod tests {
     use chrono::Duration;
 
     use super::*;
-    use crate::models::{AccountIdentity, AccountUsage, SYSTEM_DEFAULT_ROW_ID, timestamp_from_seconds};
+    use crate::models::{AccountIdentity, AccountUsage, timestamp_from_seconds};
 
     #[test]
     fn status_usage_formats_each_providers_active_account() {
         let now = timestamp_from_seconds(1_000.0).unwrap();
         let mut snapshot = AccountsSnapshot::default();
         let mut claude = AccountList::new(AccountProvider::Claude);
-        claude.system_default = Some(AccountRow {
-            id: SYSTEM_DEFAULT_ROW_ID.into(),
+        claude.accounts.push(AccountRow {
+            id: "c1".into(),
             identity: AccountIdentity::new("ada@example.com", None),
             usage: Some(AccountUsage {
                 windows: vec![
@@ -614,8 +575,10 @@ mod tests {
                 ],
                 fetched_at: now,
             }),
+            removable: true,
             ..AccountRow::default()
         });
+        claude.selected_account_id = Some("c1".into());
         snapshot.lists.insert(AccountProvider::Claude, claude);
 
         let mut codex = AccountList::new(AccountProvider::Codex);
@@ -630,6 +593,7 @@ mod tests {
                 }],
                 fetched_at: now,
             }),
+            removable: true,
             ..AccountRow::default()
         });
         codex.selected_account_id = Some("c2".into());
@@ -646,16 +610,19 @@ mod tests {
         let now = timestamp_from_seconds(1_000.0).unwrap();
         let mut snapshot = AccountsSnapshot::default();
         let mut claude = AccountList::new(AccountProvider::Claude);
-        claude.system_default = Some(AccountRow {
-            id: SYSTEM_DEFAULT_ROW_ID.into(),
+        claude.accounts.push(AccountRow {
+            id: "c1".into(),
             identity: AccountIdentity::new("first@example.com", None),
+            removable: true,
             ..AccountRow::default()
         });
         claude.accounts.push(AccountRow {
             id: "c2".into(),
             identity: AccountIdentity::new("second@example.com", None),
+            removable: true,
             ..AccountRow::default()
         });
+        claude.selected_account_id = Some("c1".into());
         snapshot.lists.insert(AccountProvider::Claude, claude);
 
         let card = UsageCard::build(&snapshot, &now);
@@ -663,14 +630,10 @@ mod tests {
         let rows = &card.providers[0].rows;
         assert_eq!(rows.len(), 2);
         assert!(rows[0].is_selected);
-        assert!(rows[0].show_default_prefix);
         assert_eq!(rows[0].select_action, None);
 
         assert!(!rows[1].is_selected);
-        assert_eq!(
-            rows[1].select_action,
-            Some(PageAction::Select(AccountProvider::Claude, Some("c2".into())))
-        );
+        assert_eq!(rows[1].select_action, Some(PageAction::Select(AccountProvider::Claude, "c2".into())));
     }
 
     #[test]

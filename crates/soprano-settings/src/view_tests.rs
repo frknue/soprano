@@ -9,8 +9,7 @@ use std::sync::Arc;
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 use soprano_accounts::chrono::{Duration, Utc};
 use soprano_accounts::models::{
-    AccountIdentity, AccountList, AccountProvider, AccountRow, AccountUsage, AccountsSnapshot,
-    SYSTEM_DEFAULT_ROW_ID, UsageWindow,
+    AccountIdentity, AccountList, AccountProvider, AccountRow, AccountUsage, AccountsSnapshot, UsageWindow,
 };
 use soprano_accounts::presentation::PageAction;
 use soprano_accounts::{AccountsSource, SnapshotObserver};
@@ -80,10 +79,10 @@ impl AccountsSource for FakeAccounts {
             pending.code_submitted = true;
         }
     }
-    fn select(&self, provider: AccountProvider, account_id: Option<&str>) {
-        self.record(format!("select {} {:?}", provider.raw_value(), account_id));
+    fn select(&self, provider: AccountProvider, account_id: &str) {
+        self.record(format!("select {} {account_id}", provider.raw_value()));
         if let Some(list) = self.snapshot.borrow_mut().lists.get_mut(&provider) {
-            list.selected_account_id = account_id.map(str::to_owned);
+            list.selected_account_id = Some(account_id.to_owned());
         }
     }
     fn remove(&self, provider: AccountProvider, account_id: &str) {
@@ -115,18 +114,15 @@ fn demo_snapshot() -> AccountsSnapshot {
     };
     let mut lists = BTreeMap::new();
     let mut claude = AccountList::new(AccountProvider::Claude);
-    claude.system_default = Some(row(
-        SYSTEM_DEFAULT_ROW_ID,
-        "ada@example.com",
-        "max",
-        &[("5h", 0.09, 14_040), ("7d", 0.06, 494_400)],
-    ));
+    claude.selected_account_id = Some("c1".into());
+    claude.accounts.push(row("c1", "ada@example.com", "max", &[("5h", 0.09, 14_040), ("7d", 0.06, 494_400)]));
     claude.accounts.push(row("c2", "work@example.com", "pro", &[("5h", 0.02, 14_040)]));
     lists.insert(AccountProvider::Claude, claude);
 
     let mut codex = AccountList::new(AccountProvider::Codex);
-    codex.system_default = Some(row(
-        SYSTEM_DEFAULT_ROW_ID,
+    codex.selected_account_id = Some("codex-default".into());
+    codex.accounts.push(row(
+        "codex-default",
         "grace@example.com",
         "team",
         &[("5h", 0.72, 2_820), ("7d", 0.93, 187_200)],
@@ -404,11 +400,11 @@ fn the_usage_popover_follows_the_accounts_switches_in_one_click_and_opens_manage
 
     popover.update(cx, |popover, cx| popover.perform(PageAction::Refresh, cx));
     popover.update(cx, |popover, cx| {
-        popover.perform(PageAction::Select(AccountProvider::Claude, Some("c2".into())), cx)
+        popover.perform(PageAction::Select(AccountProvider::Claude, "c2".into()), cx)
     });
     popover.update(cx, |popover, cx| popover.perform(PageAction::ManageAccounts, cx));
 
-    assert_eq!(accounts.calls(), vec!["refresh force=true", "select claude Some(\"c2\")"]);
+    assert_eq!(accounts.calls(), vec!["refresh force=true", "select claude c2"]);
     assert_eq!(*events.borrow(), vec![UsagePopoverEvent::ManageAccounts]);
     assert_eq!(
         popover.read_with(cx, |p, _| p.snapshot().list(AccountProvider::Claude).selected_account_id),
@@ -431,13 +427,13 @@ fn opening_accounts_settings_refreshes_and_supports_switching(cx: &mut TestAppCo
 
     h.view.update_in(cx, |view, window, cx| {
         view.perform_account_action(
-            PageAction::Select(AccountProvider::Claude, Some("c2".into())),
+            PageAction::Select(AccountProvider::Claude, "c2".into()),
             None,
             window,
             cx,
         );
     });
-    assert_eq!(h.accounts.calls(), vec!["refresh force=false", "select claude Some(\"c2\")"]);
+    assert_eq!(h.accounts.calls(), vec!["refresh force=false", "select claude c2"]);
 }
 
 #[gpui::test]
@@ -473,7 +469,7 @@ fn a_usage_card_with_many_windows_stays_inside_a_short_window_with_its_footer_in
     let row = snapshot
         .lists
         .get_mut(&AccountProvider::Claude)
-        .and_then(|list| list.system_default.as_mut())
+        .and_then(|list| list.accounts.first_mut())
         .expect("claude row");
     row.usage = Some(AccountUsage {
         windows: (0..30)

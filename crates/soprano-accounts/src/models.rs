@@ -121,10 +121,7 @@ impl AccountUsage {
     }
 }
 
-/// Row id used by each provider for the CLI's own pre-existing login ("System default").
-pub const SYSTEM_DEFAULT_ROW_ID: &str = "system-default";
-
-/// One account row for a provider (either System default or a Soprano-managed login).
+/// One account row for a provider.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AccountRow {
     pub id: String,
@@ -134,8 +131,11 @@ pub struct AccountRow {
     pub plan: Option<String>,
     pub added_at: Option<Timestamp>,
     pub usage: Option<AccountUsage>,
-    /// Something the user has to act on, such as "Not signed in" or "Signed out; re-authenticate".
+    /// Something the user has to act on, such as "Signed out; re-authenticate".
     pub problem: Option<String>,
+    /// Whether this account can be re-authenticated and removed from Soprano's list
+    /// (`false` for Codex's `~/.codex` login, which lives in the user's home folder).
+    pub removable: bool,
 }
 
 impl AccountRow {
@@ -159,13 +159,12 @@ pub struct PendingLogin {
     pub code_submitted: bool,
 }
 
-/// One provider's accounts (its System default login plus every account added in Soprano).
+/// One provider's flat list of accounts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccountList {
     pub provider: AccountProvider,
-    pub system_default: Option<AccountRow>,
     pub accounts: Vec<AccountRow>,
-    /// `None`: System default is active. `Some(id)`: that managed account is active.
+    /// The active account's `id`.
     pub selected_account_id: Option<String>,
     /// Set when the underlying credential store cannot be read.
     pub unavailable_reason: Option<String>,
@@ -173,28 +172,22 @@ pub struct AccountList {
 
 impl AccountList {
     pub fn new(provider: AccountProvider) -> Self {
-        Self {
-            provider,
-            system_default: None,
-            accounts: Vec::new(),
-            selected_account_id: None,
-            unavailable_reason: None,
-        }
+        Self { provider, accounts: Vec::new(), selected_account_id: None, unavailable_reason: None }
     }
 
-    /// The currently active row (the selected managed account, else System default).
+    /// The currently active row (the selected account, else the first row).
     pub fn selected_row(&self) -> Option<&AccountRow> {
         if let Some(id) = self.selected_account_id.as_deref()
             && let Some(row) = self.accounts.iter().find(|row| row.id == id)
         {
             return Some(row);
         }
-        self.system_default.as_ref()
+        self.accounts.first()
     }
 
-    /// True when the provider has a signed-in System default or at least one added account.
+    /// True when the provider has at least one signed-in account.
     pub fn has_signed_in_account(&self) -> bool {
-        self.system_default.as_ref().is_some_and(AccountRow::is_signed_in) || !self.accounts.is_empty()
+        self.accounts.iter().any(AccountRow::is_signed_in)
     }
 }
 
@@ -220,7 +213,7 @@ impl AccountsSnapshot {
         Some((row, row.usage.as_ref()?))
     }
 
-    /// True when any provider has a signed-in default or an added account.
+    /// True when any provider has at least one signed-in account.
     pub fn has_any_account(&self) -> bool {
         self.lists.values().any(AccountList::has_signed_in_account)
     }
@@ -336,13 +329,14 @@ mod tests {
     fn headline_returns_the_selected_account_when_usage_is_present() {
         let mut snapshot = AccountsSnapshot::default();
         let mut claude = AccountList::new(AccountProvider::Claude);
-        claude.system_default = Some(AccountRow {
-            id: SYSTEM_DEFAULT_ROW_ID.into(),
-            identity: AccountIdentity::new("default@x", None),
+        claude.accounts.push(AccountRow {
+            id: "a1".into(),
+            identity: AccountIdentity::new("first@x", None),
             usage: Some(AccountUsage {
                 windows: vec![UsageWindow { label: "5h".into(), used_fraction: 0.9, resets_at: None }],
                 fetched_at: at(0.0),
             }),
+            removable: true,
             ..AccountRow::default()
         });
         claude.accounts.push(AccountRow {
@@ -352,6 +346,7 @@ mod tests {
                 windows: vec![UsageWindow { label: "5h".into(), used_fraction: 0.2, resets_at: None }],
                 fetched_at: at(0.0),
             }),
+            removable: true,
             ..AccountRow::default()
         });
         claude.selected_account_id = Some("a2".into());

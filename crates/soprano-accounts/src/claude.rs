@@ -42,12 +42,11 @@ use crate::state::{AccountPaths, AccountStateStore, ManagedAccountRecord, Manage
 use crate::usage_api::{RefreshedToken, UsageCredential, number};
 use soprano_launch::command_runner::{CancelToken, CommandRunner, LineHandler, RunOptions, first_url};
 
-/// Soprano's secret-store service: one item per managed account, plus the System default.
+/// Soprano's secret-store service: one item per saved Claude account.
 pub const MANAGED_SERVICE: &str = "Soprano Claude Code Accounts";
 /// Claude Code's own Keychain item (macOS).
 pub const LIVE_SERVICE: &str = "Claude Code-credentials";
-pub const SYSTEM_DEFAULT_SLOT: &str = "system-default";
-pub const SYSTEM_DEFAULT_ROW_ID: &str = "system-default";
+const LEGACY_DEFAULT_SLOT: &str = "system-default";
 
 /// Asks Anthropic who an access token belongs to.
 pub(crate) type ProfileLookup = Arc<dyn Fn(&str) -> Option<AccountIdentity> + Send + Sync>;
@@ -199,49 +198,59 @@ impl ClaudeCodeAccountManager {
     pub fn list(&self) -> AccountList {
         let _serial = self.serial();
         let mut list = AccountList::new(AccountProvider::Claude);
-        let live = self.read_live().and_then(|live| {
-            self.reconcile(&live)?;
-            Ok(live)
-        });
-        match live {
-            Ok(live) => list.system_default = Some(self.system_default_row(&live)),
-            Err(error) => list.unavailable_reason = Some(error.to_string()),
+        let _ = self.migrate_legacy_default_and_dedupe();
+        match self.read_live() {
+            Ok(live) => {
+                let _ = self.sync_live(&live);
+            }
+            Err(error) => {
+                list.unavailable_reason = Some(error.to_string());
+            }
         }
         let state = self.state();
-        list.accounts = state.accounts.iter().map(row).collect();
+        list.accounts = state
+            .accounts
+            .iter()
+            .map(|record| {
+                let has_stored = self.read_stored(&record.id).ok().flatten().and_then(|s| s.oauth).is_some();
+                AccountRow {
+                    id: record.id.clone(),
+                    identity: record.identity.clone(),
+                    organization_name: record.organization_name.clone(),
+                    plan: record.plan.clone(),
+                    added_at: Some(record.created_at),
+                    usage: None,
+                    problem: (!has_stored).then(|| "Signed out; re-authenticate".to_owned()),
+                    removable: true,
+                }
+            })
+            .collect();
         list.selected_account_id = state.active_account_id;
         list
     }
 
-    /// Valid access tokens for usage lookups across EVERY Claude account: the
-    /// live login, the saved System default when a managed login is active, and
-    /// each inactive managed login. Refreshes expired access tokens in place
-    /// when a refresh token is present so inactive accounts still report usage.
+    /// Valid access tokens for usage lookups across EVERY Claude account.
+    /// Refreshes expired access tokens in place when a refresh token is present
+    /// so inactive accounts still report usage.
     pub fn usage_credentials(&self) -> Vec<UsageCredential> {
         let _serial = self.serial();
+        let _ = self.migrate_legacy_default_and_dedupe();
         let mut credentials = Vec::new();
         let now = Utc::now();
+
+        let live = self.read_live().ok();
+        if let Some(live) = live.as_ref() {
+            let _ = self.sync_live(live);
+        }
         let state = self.state();
-        if let Ok(live) = self.read_live()
+        if let Some(active_id) = state.active_account_id.as_deref()
+            && let Some(live) = live.as_ref()
             && let Some(identity) = identity(live.oauth_account.as_ref())
         {
-            let token = valid_access_token(live.oauth(), &now).or_else(|| self.refresh_live_oauth(&live));
-            if let Some(token) = token {
-                let row_id = state.active_account_id.clone().unwrap_or_else(|| SYSTEM_DEFAULT_ROW_ID.into());
-                credentials.push(UsageCredential { row_id, identity, access_token: token, account_id: None });
-            }
-        }
-        if state.active_account_id.is_some()
-            && let Ok(Some(stored)) = self.read_stored(SYSTEM_DEFAULT_SLOT)
-            && let Some(identity) = identity(stored.oauth_account.as_ref())
-                .or_else(|| state.system_default.as_ref().map(|record| record.identity.clone()))
-        {
-            let now = Utc::now();
-            let token = valid_access_token(stored.oauth.as_ref(), &now)
-                .or_else(|| self.refresh_stored_oauth(SYSTEM_DEFAULT_SLOT, &stored));
+            let token = valid_access_token(live.oauth(), &now).or_else(|| self.refresh_live_oauth(live));
             if let Some(token) = token {
                 credentials.push(UsageCredential {
-                    row_id: SYSTEM_DEFAULT_ROW_ID.into(),
+                    row_id: active_id.to_owned(),
                     identity,
                     access_token: token,
                     account_id: None,
@@ -249,7 +258,7 @@ impl ClaudeCodeAccountManager {
             }
         }
         for record in &state.accounts {
-            if state.active_account_id.as_deref() == Some(record.id.as_str()) {
+            if credentials.iter().any(|c| c.row_id == record.id) {
                 continue;
             }
             let Ok(Some(stored)) = self.read_stored(&record.id) else { continue };
@@ -276,7 +285,7 @@ impl ClaudeCodeAccountManager {
         if self.write_live(Some(&updated), live.oauth_account.as_ref(), live).is_ok()
             && let Ok(reloaded) = self.read_live()
         {
-            let _ = self.reconcile(&reloaded);
+            let _ = self.sync_live(&reloaded);
         }
         Some(token)
     }
@@ -331,16 +340,30 @@ impl ClaudeCodeAccountManager {
         self.commit_reauthentication(account_id, login)
     }
 
-    /// Signs Claude Code in with `account_id`, or puts its own login back (`None`).
-    pub fn select(&self, account_id: Option<&str>) -> AccountResult<()> {
+    /// Signs Claude Code in with `account_id`.
+    pub fn select(&self, account_id: &str) -> AccountResult<()> {
         let _serial = self.serial();
         self.select_now(account_id)
     }
 
     pub fn remove(&self, account_id: &str) -> AccountResult<()> {
         let _serial = self.serial();
-        if self.state().active_account_id.as_deref() == Some(account_id) {
-            self.select_now(None)?;
+        if let Ok(live) = self.read_live() {
+            let _ = self.sync_live(&live);
+        }
+        let was_active = self.state().active_account_id.as_deref() == Some(account_id);
+        let next_id = self
+            .state()
+            .accounts
+            .iter()
+            .find(|record| record.id != account_id)
+            .map(|record| record.id.clone());
+        if was_active {
+            if let Some(next_id) = next_id.as_deref() {
+                let _ = self.select_now(next_id);
+            } else {
+                self.update(|state| state.active_account_id = None);
+            }
         }
         self.managed.delete(MANAGED_SERVICE, account_id)?;
         self.update(|state| state.accounts.retain(|record| record.id != account_id));
@@ -348,16 +371,11 @@ impl ClaudeCodeAccountManager {
     }
 
     fn commit_new_account(&self, login: CapturedLogin) -> AccountResult<ManagedAccountRecord> {
-        let state = self.state();
-        let matches_default = if state.active_account_id.is_none() {
-            self.read_live()
-                .ok()
-                .and_then(|live| identity(live.oauth_account.as_ref()))
-                .is_some_and(|default| default.matches(&login.identity))
-        } else {
-            state.system_default.as_ref().is_some_and(|default| default.identity.matches(&login.identity))
-        };
-        if matches_default || state.accounts.iter().any(|record| record.identity.matches(&login.identity)) {
+        let _ = self.migrate_legacy_default_and_dedupe();
+        if let Ok(live) = self.read_live() {
+            let _ = self.sync_live(&live);
+        }
+        if self.state().accounts.iter().any(|record| record.identity.matches(&login.identity)) {
             return Err(ClaudeAccountError::Duplicate(login.identity.email).into());
         }
         let now = Utc::now();
@@ -371,7 +389,7 @@ impl ClaudeCodeAccountManager {
         };
         self.write_stored(&record.id, Some(&login.oauth), Some(&login.oauth_account))?;
         self.update(|state| state.accounts.push(record.clone()));
-        self.select_now(Some(&record.id))?;
+        self.select_now(&record.id)?;
         Ok(record)
     }
 
@@ -405,36 +423,24 @@ impl ClaudeCodeAccountManager {
         Ok(())
     }
 
-    fn select_now(&self, account_id: Option<&str>) -> AccountResult<()> {
+    fn select_now(&self, account_id: &str) -> AccountResult<()> {
+        let _ = self.migrate_legacy_default_and_dedupe();
         let live = self.read_live()?;
-        self.reconcile(&live)?;
+        self.sync_live(&live)?;
         let state = self.state();
-        if account_id == state.active_account_id.as_deref() {
+        let Some(record) = state.accounts.iter().find(|record| record.id == account_id) else {
+            return Err(ClaudeAccountError::UnknownAccount.into());
+        };
+        if state.active_account_id.as_deref() == Some(account_id)
+            && identity(live.oauth_account.as_ref()).is_some_and(|id| id.matches(&record.identity))
+        {
             return Ok(());
         }
-        match account_id {
-            Some(account_id) => {
-                let Some(record) = state.accounts.iter().find(|record| record.id == account_id) else {
-                    return Err(ClaudeAccountError::UnknownAccount.into());
-                };
-                let Some(stored) = self.read_stored(account_id)? else {
-                    return Err(ClaudeAccountError::MissingCredentials(record.identity.email.clone()).into());
-                };
-                if state.active_account_id.is_none() {
-                    self.save_system_default(&live)?;
-                }
-                self.write_live(stored.oauth.as_ref(), stored.oauth_account.as_ref(), &live)?;
-                self.update(|state| state.active_account_id = Some(account_id.to_owned()));
-            }
-            None => {
-                // Without a saved System default there is nothing to put back;
-                // leave Claude Code signed in rather than signing it out.
-                if let Some(snapshot) = self.read_stored(SYSTEM_DEFAULT_SLOT)? {
-                    self.write_live(snapshot.oauth.as_ref(), snapshot.oauth_account.as_ref(), &live)?;
-                }
-                self.update(|state| state.active_account_id = None);
-            }
-        }
+        let Some(stored) = self.read_stored(account_id)? else {
+            return Err(ClaudeAccountError::MissingCredentials(record.identity.email.clone()).into());
+        };
+        self.write_live(stored.oauth.as_ref(), stored.oauth_account.as_ref(), &live)?;
+        self.update(|state| state.active_account_id = Some(account_id.to_owned()));
         Ok(())
     }
 
@@ -549,54 +555,170 @@ impl ClaudeCodeAccountManager {
         Ok(())
     }
 
-    // MARK: - Reconciliation
+    // MARK: - Migration & Reconciliation
 
-    /// Keeps Soprano's copy of the active login in step with Claude Code.
-    ///
-    /// When the live tokens differ from the stored ones, Claude Code either
-    /// refreshed them — they are the active account's newest tokens and must
-    /// be kept, since the stored refresh token is now spent — or someone signed
-    /// Claude Code in to another account, which then becomes the System default.
-    fn reconcile(&self, live: &LiveLogin) -> AccountResult<()> {
-        let Some(active) = self.state().active_account().cloned() else { return Ok(()) };
-        let stored = self.read_stored(&active.id)?;
-
-        let Some(live_oauth) = live.oauth() else {
-            // Signed out under us (`claude auth logout`): that is Claude Code's own state now.
-            self.save_system_default(live)?;
-            self.update(|state| state.active_account_id = None);
-            return Ok(());
-        };
-        if same_tokens(Some(live_oauth), stored.as_ref().and_then(|stored| stored.oauth.as_ref())) {
-            return Ok(());
-        }
-
-        if identity(live.oauth_account.as_ref()).is_some_and(|claimed| claimed.matches(&active.identity)) {
-            return self.write_stored(&active.id, Some(live_oauth), live.oauth_account.as_ref());
-        }
-        // `oauthAccount` names someone else; only the token itself can say who it is.
-        let Some(token) = valid_access_token(Some(live_oauth), &Utc::now()) else { return Ok(()) };
-        let Some(owner) = (self.profile)(&token) else { return Ok(()) };
-        if owner.matches(&active.identity) {
-            let stored_account = stored.as_ref().and_then(|stored| stored.oauth_account.as_ref());
-            self.write_stored(&active.id, Some(live_oauth), stored_account.or(live.oauth_account.as_ref()))?;
-            if let Some(oauth_account) = stored_account {
-                self.write_oauth_account(Some(oauth_account))?;
+    /// Migrates any legacy `system-default` Keychain slot into the flat `accounts`
+    /// list and removes duplicate records for the same identity.
+    fn migrate_legacy_default_and_dedupe(&self) -> AccountResult<()> {
+        if let Ok(Some(legacy)) = self.read_stored(LEGACY_DEFAULT_SLOT) {
+            if let Some(legacy_oauth) = legacy.oauth.as_ref()
+                && let Some(legacy_id) = identity(legacy.oauth_account.as_ref())
+                    .or_else(|| self.state().system_default.map(|r| r.identity))
+            {
+                let state = self.state();
+                if let Some(existing) = state.accounts.iter().find(|r| r.identity.matches(&legacy_id)) {
+                    let has_stored =
+                        self.read_stored(&existing.id).ok().flatten().and_then(|s| s.oauth).is_some();
+                    if !has_stored {
+                        let _ = self.write_stored(
+                            &existing.id,
+                            Some(legacy_oauth),
+                            legacy.oauth_account.as_ref(),
+                        );
+                    }
+                } else {
+                    let now = Utc::now();
+                    let record = ManagedAccountRecord {
+                        id: uuid::Uuid::new_v4().to_string().to_uppercase(),
+                        identity: legacy_id,
+                        organization_name: files::string(legacy.oauth_account.as_ref(), "organizationName")
+                            .map(str::to_owned),
+                        plan: files::string(Some(legacy_oauth), "subscriptionType").map(str::to_owned),
+                        created_at: now,
+                        last_authenticated_at: now,
+                    };
+                    if self
+                        .write_stored(&record.id, Some(legacy_oauth), legacy.oauth_account.as_ref())
+                        .is_ok()
+                    {
+                        self.update(|state| state.accounts.insert(0, record));
+                    }
+                }
             }
-        } else {
-            self.save_system_default(live)?;
-            self.update(|state| state.active_account_id = None);
+            let _ = self.managed.delete(MANAGED_SERVICE, LEGACY_DEFAULT_SLOT);
+        }
+        if self.state().system_default.is_some() {
+            self.update(|state| state.system_default = None);
+        }
+
+        // Deduplicate any repeated identities, keeping the entry with stored oauth tokens.
+        let state = self.state();
+        let mut kept: Vec<ManagedAccountRecord> = Vec::with_capacity(state.accounts.len());
+        let mut drop_ids: Vec<String> = Vec::new();
+        for record in state.accounts {
+            if let Some(pos) = kept.iter().position(|existing| existing.identity.matches(&record.identity)) {
+                let existing_ok =
+                    self.read_stored(&kept[pos].id).ok().flatten().and_then(|s| s.oauth).is_some();
+                let candidate_ok =
+                    self.read_stored(&record.id).ok().flatten().and_then(|s| s.oauth).is_some();
+                if !existing_ok && candidate_ok {
+                    drop_ids.push(kept[pos].id.clone());
+                    kept[pos] = record;
+                } else {
+                    drop_ids.push(record.id);
+                }
+            } else {
+                kept.push(record);
+            }
+        }
+        if !drop_ids.is_empty() {
+            for id in &drop_ids {
+                let _ = self.managed.delete(MANAGED_SERVICE, id);
+            }
+            self.update(|state| {
+                state.accounts = kept;
+                if let Some(active) = state.active_account_id.as_deref()
+                    && !state.accounts.iter().any(|r| r.id == active)
+                {
+                    state.active_account_id = state.accounts.first().map(|r| r.id.clone());
+                }
+            });
         }
         Ok(())
     }
 
-    // MARK: - Soprano's stored logins
+    /// Keeps Soprano's flat accounts list in step with Claude Code's live login:
+    /// updates rotated tokens for known accounts, or auto-imports a new login.
+    fn sync_live(&self, live: &LiveLogin) -> AccountResult<()> {
+        let Some(live_oauth) = live.oauth() else {
+            return Ok(());
+        };
+        let state = self.state();
+        let active = state.active_account().cloned();
 
-    /// Saves Claude Code's own login, to put back when System default is chosen.
-    fn save_system_default(&self, live: &LiveLogin) -> AccountResult<()> {
-        self.write_stored(SYSTEM_DEFAULT_SLOT, live.oauth(), live.oauth_account.as_ref())?;
-        let record = record(live.oauth_account.as_ref(), live.oauth());
-        self.update(|state| state.system_default = record);
+        // Fast path: live tokens already match the active account's stored tokens.
+        if let Some(active) = active.as_ref() {
+            let stored = self.read_stored(&active.id)?;
+            if same_tokens(Some(live_oauth), stored.as_ref().and_then(|s| s.oauth.as_ref())) {
+                return Ok(());
+            }
+        }
+
+        // Determine who owns the live token. If `oauthAccount` disagrees with `active`,
+        // ask Anthropic's profile endpoint when a valid token is available so a rotated
+        // token is never filed under the wrong account.
+        let mut owner = identity(live.oauth_account.as_ref());
+        if let Some(active) = active.as_ref()
+            && !owner.as_ref().is_some_and(|claimed| claimed.matches(&active.identity))
+            && let Some(token) = valid_access_token(Some(live_oauth), &Utc::now())
+            && let Some(verified) = (self.profile)(&token)
+        {
+            if verified.matches(&active.identity) {
+                let stored = self.read_stored(&active.id)?;
+                let stored_account = stored.as_ref().and_then(|s| s.oauth_account.as_ref());
+                self.write_stored(
+                    &active.id,
+                    Some(live_oauth),
+                    stored_account.or(live.oauth_account.as_ref()),
+                )?;
+                if let Some(oauth_account) = stored_account {
+                    self.write_oauth_account(Some(oauth_account))?;
+                }
+                return Ok(());
+            }
+            owner = Some(verified);
+        }
+
+        let Some(owner) = owner else {
+            return Ok(());
+        };
+
+        if let Some(existing) = state.accounts.iter().find(|r| r.identity.matches(&owner)) {
+            let stored = self.read_stored(&existing.id)?;
+            if !same_tokens(Some(live_oauth), stored.as_ref().and_then(|s| s.oauth.as_ref())) {
+                self.write_stored(&existing.id, Some(live_oauth), live.oauth_account.as_ref())?;
+            }
+            let existing_id = existing.id.clone();
+            let org_name = files::string(live.oauth_account.as_ref(), "organizationName").map(str::to_owned);
+            let plan = files::string(Some(live_oauth), "subscriptionType").map(str::to_owned);
+            self.update(|state| {
+                state.active_account_id = Some(existing_id.clone());
+                if let Some(record) = state.accounts.iter_mut().find(|r| r.id == existing_id) {
+                    if org_name.is_some() {
+                        record.organization_name = org_name;
+                    }
+                    if plan.is_some() {
+                        record.plan = plan;
+                    }
+                }
+            });
+        } else {
+            let now = Utc::now();
+            let record = ManagedAccountRecord {
+                id: uuid::Uuid::new_v4().to_string().to_uppercase(),
+                identity: owner,
+                organization_name: files::string(live.oauth_account.as_ref(), "organizationName")
+                    .map(str::to_owned),
+                plan: files::string(Some(live_oauth), "subscriptionType").map(str::to_owned),
+                created_at: now,
+                last_authenticated_at: now,
+            };
+            self.write_stored(&record.id, Some(live_oauth), live.oauth_account.as_ref())?;
+            self.update(|state| {
+                state.accounts.push(record.clone());
+                state.active_account_id = Some(record.id.clone());
+            });
+        }
         Ok(())
     }
 
@@ -738,23 +860,6 @@ impl ClaudeCodeAccountManager {
         }
         Ok(Some(account))
     }
-
-    fn system_default_row(&self, live: &LiveLogin) -> AccountRow {
-        let state = self.state();
-        let record = if state.active_account_id.is_none() {
-            record(live.oauth_account.as_ref(), live.oauth())
-        } else {
-            state.system_default
-        };
-        match record {
-            Some(record) => row(&record),
-            None => AccountRow {
-                id: SYSTEM_DEFAULT_ROW_ID.into(),
-                problem: Some("Not signed in".into()),
-                ..AccountRow::default()
-            },
-        }
-    }
 }
 
 // MARK: - Helpers
@@ -799,31 +904,6 @@ pub(crate) fn valid_access_token(oauth: Option<&JsonObject>, now: &Timestamp) ->
         return None;
     }
     Some(token.to_owned())
-}
-
-fn record(oauth_account: Option<&JsonObject>, oauth: Option<&JsonObject>) -> Option<ManagedAccountRecord> {
-    let identity = identity(oauth_account)?;
-    let now = Utc::now();
-    Some(ManagedAccountRecord {
-        id: SYSTEM_DEFAULT_ROW_ID.into(),
-        identity,
-        organization_name: files::string(oauth_account, "organizationName").map(str::to_owned),
-        plan: files::string(oauth, "subscriptionType").map(str::to_owned),
-        created_at: now,
-        last_authenticated_at: now,
-    })
-}
-
-fn row(record: &ManagedAccountRecord) -> AccountRow {
-    AccountRow {
-        id: record.id.clone(),
-        identity: record.identity.clone(),
-        organization_name: record.organization_name.clone(),
-        plan: record.plan.clone(),
-        added_at: (record.id != SYSTEM_DEFAULT_ROW_ID).then_some(record.created_at),
-        usage: None,
-        problem: None,
-    }
 }
 
 #[cfg(test)]
@@ -954,7 +1034,7 @@ mod tests {
         let plaintext = fixture.paths.claude_credentials_file();
         fs::write(&plaintext, r#"{"claudeAiOauth":{"accessToken":"own-a"}}"#).unwrap();
 
-        fixture.manager.select(Some("x")).unwrap();
+        fixture.manager.select("x").unwrap();
 
         let live = live_blob(&fixture);
         assert_eq!(access_token(Some(&live)).as_deref(), Some("x-a"));
@@ -965,29 +1045,49 @@ mod tests {
         assert!(config.contains_key("projects"));
         let state = fixture.store.state().claude_code;
         assert_eq!(state.active_account_id.as_deref(), Some("x"));
-        assert_eq!(state.system_default.map(|record| record.identity.email).as_deref(), Some("me@own.dev"));
+        assert!(state.accounts.iter().any(|r| r.identity.email == "me@own.dev"));
     }
 
     #[test]
-    fn choosing_system_default_puts_claude_codes_own_login_back() {
+    fn switching_back_to_the_imported_account_puts_its_login_back() {
         let fixture = make_fixture();
         seed(&fixture);
 
-        fixture.manager.select(Some("x")).unwrap();
-        fixture.manager.select(None).unwrap();
+        fixture.manager.select("x").unwrap();
+        let own_id = fixture
+            .store
+            .state()
+            .claude_code
+            .accounts
+            .iter()
+            .find(|r| r.identity.email == "me@own.dev")
+            .unwrap()
+            .id
+            .clone();
+        fixture.manager.select(&own_id).unwrap();
 
         let live = live_blob(&fixture);
         assert_eq!(access_token(Some(&live)).as_deref(), Some("own-a"));
         assert_eq!(mcp_token(&live).as_deref(), Some("mcp-token"));
         assert_eq!(live_email(&fixture).as_deref(), Some("me@own.dev"));
-        assert_eq!(fixture.store.state().claude_code.active_account_id, None);
+        assert_eq!(fixture.store.state().claude_code.active_account_id.as_deref(), Some(own_id.as_str()));
     }
 
     #[test]
     fn tokens_claude_code_refreshed_under_an_account_stay_with_that_account() {
         let fixture = make_fixture();
         seed(&fixture);
-        fixture.manager.select(Some("x")).unwrap();
+        fixture.manager.select("x").unwrap();
+        let own_id = fixture
+            .store
+            .state()
+            .claude_code
+            .accounts
+            .iter()
+            .find(|r| r.identity.email == "me@own.dev")
+            .unwrap()
+            .id
+            .clone();
 
         // Claude Code refreshes: the stored refresh token "x-r" is now spent.
         let mut live = live_blob(&fixture);
@@ -996,19 +1096,19 @@ mod tests {
             serde_json::json!({"accessToken": "x-a2", "refreshToken": "x-r2"}),
         );
         write_live_secret(&fixture, &json_string(&live));
-        fixture.manager.select(None).unwrap();
-        fixture.manager.select(Some("x")).unwrap();
+        fixture.manager.select(&own_id).unwrap();
+        fixture.manager.select("x").unwrap();
 
         assert_eq!(access_token(Some(&live_blob(&fixture))).as_deref(), Some("x-a2"));
     }
 
     #[test]
-    fn a_sign_in_made_outside_soprano_becomes_the_system_default() {
+    fn a_sign_in_made_outside_soprano_is_imported_as_a_normal_account() {
         let profiles =
             HashMap::from([("z-a".to_owned(), AccountIdentity::new("z@else.dev", Some("org-z".into())))]);
         let fixture = make_fixture_with(profiles, CommandRunner::default(), true);
         seed(&fixture);
-        fixture.manager.select(Some("x")).unwrap();
+        fixture.manager.select("x").unwrap();
 
         // `claude auth login` with another account, in a terminal.
         write_live_secret(&fixture, r#"{"claudeAiOauth":{"accessToken":"z-a","refreshToken":"z-r"}}"#);
@@ -1019,23 +1119,23 @@ mod tests {
         .unwrap();
 
         let list = fixture.manager.list();
-
-        assert_eq!(list.selected_account_id, None);
-        assert_eq!(list.system_default.map(|row| row.identity.email).as_deref(), Some("z@else.dev"));
-        // The managed account keeps its own tokens, not the stranger's.
+        let z = list.accounts.iter().find(|row| row.identity.email == "z@else.dev").expect("imported");
+        assert_eq!(list.selected_account_id.as_deref(), Some(z.id.as_str()));
+        // The previously managed account keeps its own tokens, not the stranger's.
         assert_eq!(access_token(stored(&fixture, "x").as_ref()).as_deref(), Some("x-a"));
     }
 
     #[test]
-    fn removing_the_active_account_puts_the_system_default_back_and_forgets_the_login() {
+    fn removing_the_active_account_switches_to_a_remaining_account_and_forgets_the_login() {
         let fixture = make_fixture();
         seed(&fixture);
-        fixture.manager.select(Some("x")).unwrap();
+        fixture.manager.select("x").unwrap();
 
         fixture.manager.remove("x").unwrap();
 
         assert_eq!(access_token(Some(&live_blob(&fixture))).as_deref(), Some("own-a"));
-        assert!(fixture.store.state().claude_code.accounts.is_empty());
+        assert_eq!(fixture.store.state().claude_code.accounts.len(), 1);
+        assert_eq!(fixture.store.state().claude_code.accounts[0].identity.email, "me@own.dev");
         assert_eq!(stored(&fixture, "x"), None);
     }
 
@@ -1057,12 +1157,12 @@ mod tests {
         fixture
             .store
             .update(|state| state.claude_code.accounts.push(managed_record("y", "y@team.dev", "org-y")));
-        fixture.manager.select(Some("x")).unwrap();
+        fixture.manager.select("x").unwrap();
 
         // ~/.claude.json cannot be replaced, so the switch to y fails after
         // the credential store already took y's tokens.
         fs::set_permissions(&home, fs::Permissions::from_mode(0o500)).unwrap();
-        let result = fixture.manager.select(Some("y"));
+        let result = fixture.manager.select("y");
         fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(result.is_err());
 
@@ -1079,13 +1179,23 @@ mod tests {
         let fixture = make_fixture_with(HashMap::new(), CommandRunner::default(), false);
         seed(&fixture);
 
-        fixture.manager.select(Some("x")).unwrap();
+        fixture.manager.select("x").unwrap();
         let live = live_blob(&fixture);
         assert_eq!(access_token(Some(&live)).as_deref(), Some("x-a"));
         assert_eq!(mcp_token(&live).as_deref(), Some("mcp-token"));
         assert_eq!(live_email(&fixture).as_deref(), Some("x@team.dev"));
 
-        fixture.manager.select(None).unwrap();
+        let own_id = fixture
+            .store
+            .state()
+            .claude_code
+            .accounts
+            .iter()
+            .find(|r| r.identity.email == "me@own.dev")
+            .unwrap()
+            .id
+            .clone();
+        fixture.manager.select(&own_id).unwrap();
         assert_eq!(access_token(Some(&live_blob(&fixture))).as_deref(), Some("own-a"));
         assert_eq!(live_email(&fixture).as_deref(), Some("me@own.dev"));
         assert!(fixture.keychain.items.lock().unwrap().is_empty());
@@ -1189,16 +1299,16 @@ mod tests {
     }
 
     #[test]
-    fn usage_credentials_include_the_saved_system_default_while_a_managed_account_is_active() {
+    fn usage_credentials_include_every_account_active_and_inactive() {
         let fixture = make_fixture();
         seed(&fixture);
-        fixture.manager.select(Some("x")).unwrap();
+        fixture.manager.select("x").unwrap();
 
         let credentials = fixture.manager.usage_credentials();
-        let rows: Vec<(&str, &str)> =
-            credentials.iter().map(|c| (c.row_id.as_str(), c.access_token.as_str())).collect();
-        assert!(rows.contains(&("x", "x-a")), "missing active managed account: {rows:?}");
-        assert!(rows.contains(&(SYSTEM_DEFAULT_ROW_ID, "own-a")), "missing saved system default: {rows:?}");
+        let emails: Vec<(&str, &str)> =
+            credentials.iter().map(|c| (c.identity.email.as_str(), c.access_token.as_str())).collect();
+        assert!(emails.contains(&("x@team.dev", "x-a")), "missing active account: {emails:?}");
+        assert!(emails.contains(&("me@own.dev", "own-a")), "missing inactive account: {emails:?}");
     }
 
     #[test]
@@ -1261,12 +1371,52 @@ mod tests {
 
         let creds = manager.usage_credentials();
         let rows: Vec<(&str, &str)> =
-            creds.iter().map(|c| (c.row_id.as_str(), c.access_token.as_str())).collect();
-        assert!(rows.contains(&(SYSTEM_DEFAULT_ROW_ID, "live-tok")));
-        assert!(rows.contains(&("inactive", "fresh-tok")));
+            creds.iter().map(|c| (c.identity.email.as_str(), c.access_token.as_str())).collect();
+        assert!(rows.contains(&("live@example.com", "live-tok")));
+        assert!(rows.contains(&("inactive@example.com", "fresh-tok")));
 
         let persisted = managed.read(MANAGED_SERVICE, "inactive").unwrap().unwrap();
         assert!(persisted.contains("fresh-tok"));
         assert!(persisted.contains("new-ref"));
+    }
+
+    #[test]
+    fn migrates_legacy_system_default_into_missing_duplicate_slot() {
+        let fixture = make_fixture();
+        write_live_secret(&fixture, r#"{"claudeAiOauth":{"accessToken":"b-a","refreshToken":"b-r"}}"#);
+        fs::write(
+            fixture.paths.claude_global_config_file(),
+            r#"{"oauthAccount":{"emailAddress":"b@team.dev","organizationUuid":"org-b"}}"#,
+        )
+        .unwrap();
+        fixture
+            .managed
+            .write(
+                MANAGED_SERVICE,
+                LEGACY_DEFAULT_SLOT,
+                r#"{"claudeAiOauth":{"accessToken":"a-a","refreshToken":"a-r"},"oauthAccount":{"emailAddress":"a@team.dev","organizationUuid":"org-a"}}"#,
+            )
+            .unwrap();
+        fixture
+            .managed
+            .write(
+                MANAGED_SERVICE,
+                "b-id",
+                r#"{"claudeAiOauth":{"accessToken":"b-a","refreshToken":"b-r"},"oauthAccount":{"emailAddress":"b@team.dev","organizationUuid":"org-b"}}"#,
+            )
+            .unwrap();
+        fixture.store.update(|state| {
+            state.claude_code.accounts = vec![
+                managed_record("b-id", "b@team.dev", "org-b"),
+                managed_record("a-stale", "a@team.dev", "org-a"),
+            ];
+        });
+
+        let list = fixture.manager.list();
+        let emails: Vec<&str> = list.accounts.iter().map(|r| r.identity.email.as_str()).collect();
+        assert_eq!(emails, ["b@team.dev", "a@team.dev"]);
+        assert!(list.accounts.iter().all(|r| r.problem.is_none()));
+        assert_eq!(stored(&fixture, LEGACY_DEFAULT_SLOT), None);
+        assert_eq!(access_token(stored(&fixture, "a-stale").as_ref()).as_deref(), Some("a-a"));
     }
 }

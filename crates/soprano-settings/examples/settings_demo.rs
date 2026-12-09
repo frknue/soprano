@@ -16,8 +16,7 @@ use gpui::{
 };
 use gpui_component::Root;
 use soprano_accounts::models::{
-    AccountIdentity, AccountList, AccountProvider, AccountRow, AccountUsage, AccountsSnapshot,
-    SYSTEM_DEFAULT_ROW_ID, UsageWindow,
+    AccountIdentity, AccountList, AccountProvider, AccountRow, AccountUsage, AccountsSnapshot, UsageWindow,
 };
 use soprano_accounts::{AccountsSource, SnapshotObserver};
 use soprano_config::{AppSettings, ConfigStore, DefaultKeybindings};
@@ -141,7 +140,7 @@ impl AccountsSource for DemoAccounts {
     fn reauthenticate(&self, _: AccountProvider, _: &str) {}
     fn cancel_login(&self) {}
     fn submit_login_code(&self, _: &str) {}
-    fn select(&self, _: AccountProvider, _: Option<&str>) {}
+    fn select(&self, _: AccountProvider, _: &str) {}
     fn remove(&self, _: AccountProvider, _: &str) {}
     fn dismiss_error(&self, _: AccountProvider) {}
 }
@@ -150,8 +149,9 @@ fn demo_accounts() -> Rc<dyn AccountsSource> {
     let now = soprano_accounts::chrono::Utc::now();
     let mut snapshot = AccountsSnapshot { last_refresh: Some(now), ..AccountsSnapshot::default() };
     let mut claude = AccountList::new(AccountProvider::Claude);
-    claude.system_default = Some(AccountRow {
-        id: SYSTEM_DEFAULT_ROW_ID.into(),
+    claude.selected_account_id = Some("claude-1".into());
+    claude.accounts.push(AccountRow {
+        id: "claude-1".into(),
         identity: AccountIdentity::new("ada@example.com", None),
         plan: Some("max".into()),
         usage: Some(AccountUsage {
