@@ -21,8 +21,16 @@ type ChangeHandler = Arc<dyn Fn() + Send + Sync>;
 #[derive(Default)]
 pub struct GitBranchMonitor {
     inner: Arc<Mutex<Inner>>,
-    /// HEAD path -> active file watcher.
-    watchers: Mutex<HashMap<PathBuf, RecommendedWatcher>>,
+    /// Single shared file watcher across every watched `.git` directory, kept outside
+    /// `inner` so dropping it never deadlocks against a callback waiting on `inner`.
+    watchers: Mutex<WatchState>,
+}
+
+#[derive(Default)]
+struct WatchState {
+    watcher: Option<RecommendedWatcher>,
+    /// Watched `.git` directory -> watched HEAD file paths inside it.
+    watched_dirs: HashMap<PathBuf, HashSet<PathBuf>>,
 }
 
 #[derive(Default)]
@@ -34,6 +42,8 @@ struct Inner {
     branch_by_head_path: HashMap<PathBuf, String>,
     /// HEAD path -> the repository's default branch (`origin/HEAD`), `None` without one.
     default_branch_by_head_path: HashMap<PathBuf, Option<String>>,
+    /// Event path (raw and canonicalized) -> canonical `head_path` key in the maps above.
+    head_key_by_event_path: HashMap<PathBuf, PathBuf>,
 }
 
 /// A repository without `origin/HEAD` counts these as its default branch.
@@ -82,9 +92,9 @@ impl GitBranchMonitor {
     pub fn set_watched_paths(&self, paths: &[String]) {
         // Held for the whole reconciliation so concurrent calls don't interleave; watcher
         // callbacks never take this lock.
-        let mut watchers = self.watchers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = self.watchers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut needed = HashSet::new();
-        let stale: Vec<RecommendedWatcher> = {
+        {
             let mut inner = lock(&self.inner);
             let mut new_head_path_by_cwd = HashMap::new();
             for cwd in paths.iter().collect::<HashSet<_>>() {
@@ -98,33 +108,78 @@ impl GitBranchMonitor {
                 new_head_path_by_cwd.insert(cwd.clone(), head_path);
             }
             inner.head_path_by_cwd = new_head_path_by_cwd;
+            inner.branch_by_head_path.retain(|path, _| needed.contains(path));
+            inner.default_branch_by_head_path.retain(|path, _| needed.contains(path));
+        }
 
-            let stale_paths: Vec<PathBuf> =
-                watchers.keys().filter(|path| !needed.contains(*path)).cloned().collect();
-            stale_paths
-                .into_iter()
-                .filter_map(|head_path| {
-                    inner.branch_by_head_path.remove(&head_path);
-                    inner.default_branch_by_head_path.remove(&head_path);
-                    watchers.remove(&head_path)
-                })
-                .collect()
-        };
+        let mut needed_dirs: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
         let mut failed = Vec::new();
-        for head_path in needed {
-            if watchers.contains_key(&head_path) {
+        for head_path in &needed {
+            if !head_path.exists() {
+                failed.push(head_path.clone());
                 continue;
             }
-            match make_watcher(&head_path, Arc::downgrade(&self.inner)) {
-                Some(watcher) => {
-                    watchers.insert(head_path, watcher);
+            let Some(dir) = head_path.parent() else {
+                failed.push(head_path.clone());
+                continue;
+            };
+            needed_dirs.entry(dir.to_path_buf()).or_default().insert(head_path.clone());
+        }
+
+        let mut dropped_watcher: Option<RecommendedWatcher> = None;
+        {
+            let WatchState { watcher: watcher_slot, watched_dirs } = &mut *state;
+            if needed_dirs.is_empty() {
+                watched_dirs.clear();
+                dropped_watcher = watcher_slot.take();
+            } else {
+                if watcher_slot.is_none() {
+                    *watcher_slot = make_shared_watcher(Arc::downgrade(&self.inner));
                 }
-                None => failed.push(head_path),
+                if let Some(watcher) = watcher_slot.as_mut() {
+                    let stale_dirs: Vec<PathBuf> =
+                        watched_dirs.keys().filter(|dir| !needed_dirs.contains_key(*dir)).cloned().collect();
+                    for dir in stale_dirs {
+                        let _ = watcher.unwatch(&dir);
+                        watched_dirs.remove(&dir);
+                    }
+                    for (dir, heads) in needed_dirs {
+                        match watched_dirs.entry(dir) {
+                            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                                entry.insert(heads);
+                            }
+                            std::collections::hash_map::Entry::Vacant(entry) => {
+                                if watcher.watch(entry.key(), RecursiveMode::NonRecursive).is_ok() {
+                                    entry.insert(heads);
+                                } else {
+                                    failed.extend(heads);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    watched_dirs.clear();
+                    failed.extend(needed_dirs.into_values().flatten());
+                }
             }
         }
-        drop(watchers);
-        if !failed.is_empty() {
+
+        let mut event_map = HashMap::new();
+        for heads in state.watched_dirs.values() {
+            for head_path in heads {
+                event_map.insert(head_path.clone(), head_path.clone());
+                if let (Some(parent), Some(name)) = (head_path.parent(), head_path.file_name())
+                    && let Ok(canonical_parent) = parent.canonicalize()
+                {
+                    event_map.insert(canonical_parent.join(name), head_path.clone());
+                }
+            }
+        }
+        drop(state);
+
+        {
             let mut inner = lock(&self.inner);
+            inner.head_key_by_event_path = event_map;
             for head_path in failed {
                 // Watcher couldn't be established (unreadable HEAD, exhausted
                 // fds): drop the cache so each rebuild re-reads instead of
@@ -133,7 +188,7 @@ impl GitBranchMonitor {
             }
         }
         // Dropped with no lock held (see the type's doc comment).
-        drop(stale);
+        drop(dropped_watcher);
     }
 }
 
@@ -160,39 +215,40 @@ fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Watches HEAD's directory rather than the file: git updates HEAD via atomic rename,
-/// which would orphan a watch on the file itself.
-fn make_watcher(head_path: &Path, inner: Weak<Mutex<Inner>>) -> Option<RecommendedWatcher> {
-    if !head_path.exists() {
-        return None;
-    }
-    let directory = head_path.parent()?.to_path_buf();
-    let file_name = head_path.file_name()?.to_os_string();
-    let key = head_path.to_path_buf();
-    let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+/// Single shared watcher for all watched `.git` directories (watching each directory rather
+/// than its HEAD file because git updates HEAD via atomic rename).
+fn make_shared_watcher(inner: Weak<Mutex<Inner>>) -> Option<RecommendedWatcher> {
+    notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
         let Ok(event) = result else { return };
         if matches!(event.kind, EventKind::Access(_)) {
             return;
         }
-        if !event.paths.iter().any(|path| path.file_name() == Some(file_name.as_os_str())) {
+        if !event.paths.iter().any(|path| path.file_name().is_some_and(|name| name == "HEAD")) {
             return;
         }
         let Some(inner) = inner.upgrade() else { return };
         let handler = {
             let mut inner = lock(&inner);
-            inner.branch_by_head_path.remove(&key);
-            // A checkout or `git remote set-head` comes with a HEAD change often
-            // enough; re-reading origin/HEAD then is cheap.
-            inner.default_branch_by_head_path.remove(&key);
-            inner.on_change.clone()
+            let mut changed = false;
+            let matched: Vec<PathBuf> = event
+                .paths
+                .iter()
+                .filter_map(|path| inner.head_key_by_event_path.get(path).cloned())
+                .collect();
+            for key in matched {
+                inner.branch_by_head_path.remove(&key);
+                // A checkout or `git remote set-head` comes with a HEAD change often
+                // enough; re-reading origin/HEAD then is cheap.
+                inner.default_branch_by_head_path.remove(&key);
+                changed = true;
+            }
+            if changed { inner.on_change.clone() } else { None }
         };
         if let Some(handler) = handler {
             handler();
         }
     })
-    .ok()?;
-    watcher.watch(&directory, RecursiveMode::NonRecursive).ok()?;
-    Some(watcher)
+    .ok()
 }
 
 /// `main` from `<common git dir>/refs/remotes/origin/HEAD`, which a clone
@@ -469,5 +525,42 @@ mod tests {
 
         assert!(done.recv_timeout(Duration::from_secs(60)).is_ok(), "the branch monitor hung");
         let _ = worker.join();
+    }
+
+    #[test]
+    fn multiple_repositories_share_a_single_watcher_and_invalidate_independently() {
+        let first = make_repository("main", None);
+        let second = make_repository("main", None);
+        let monitor = GitBranchMonitor::new();
+        let fired = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = fired.clone();
+        monitor.set_on_change(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        monitor.set_watched_paths(&[path(&first), path(&second)]);
+        assert_eq!(monitor.branch(&path(&first)).as_deref(), Some("main"));
+        assert_eq!(monitor.branch(&path(&second)).as_deref(), Some("main"));
+        {
+            let state = monitor.watchers.lock().unwrap();
+            assert!(state.watcher.is_some());
+            assert_eq!(state.watched_dirs.len(), 2);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+
+        let git = second.path().join(".git");
+        std::fs::write(git.join("HEAD.lock"), "ref: refs/heads/topic\n").expect("lock");
+        std::fs::rename(git.join("HEAD.lock"), git.join("HEAD")).expect("rename");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fired.load(std::sync::atomic::Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        assert_eq!(monitor.branch(&path(&first)).as_deref(), Some("main"));
+        assert_eq!(monitor.branch(&path(&second)).as_deref(), Some("topic"));
+
+        // Clearing watched paths tears down the shared watcher completely.
+        monitor.set_watched_paths(&[]);
+        assert!(monitor.watchers.lock().unwrap().watcher.is_none());
     }
 }

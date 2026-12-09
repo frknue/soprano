@@ -66,13 +66,15 @@ pub fn mono(text: impl Into<SharedString>, size: f32, color: Hsla, cx: &App) -> 
 }
 
 /// A label that shimmers while its step runs: `color` with a window of `highlight` sweeping
-/// across it every 2.2 s; under Reduce Motion it simply shows in `highlight`.
+/// across it every 2.2 s; under Reduce Motion or while the window is inactive it simply shows
+/// in `highlight` so background windows don't animate at display refresh rate.
 pub fn shimmer_label(
     id: impl Into<gpui::ElementId>,
     text: impl Into<SharedString>,
     color: Hsla,
     highlight: Hsla,
     shimmering: bool,
+    window: &Window,
     cx: &App,
 ) -> AnyElement {
     let t = cx.soprano_theme();
@@ -86,7 +88,7 @@ pub fn shimmer_label(
             .child(text)
             .into_any_element();
     }
-    if cx.reduce_motion() {
+    if cx.reduce_motion() || !window.is_window_active() {
         return div()
             .font_family(UI_FONT_FAMILY)
             .text_size(t.cz(text_size::BODY))
@@ -230,7 +232,7 @@ fn chevron_icon(open: bool, size: f32, color: Hsla) -> impl IntoElement {
 }
 
 impl RenderOnce for WorkLogLine {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.soprano_theme().clone();
         let muted = t.muted;
         let label_color = self.label_color.unwrap_or(muted);
@@ -250,6 +252,7 @@ impl RenderOnce for WorkLogLine {
                 label_color,
                 self.highlight.unwrap_or(label_color),
                 self.shimmering,
+                window,
                 cx,
             ),
         };

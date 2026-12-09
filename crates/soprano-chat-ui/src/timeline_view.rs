@@ -107,6 +107,9 @@ pub struct TimelineView {
     last_chat_zoom: f32,
     /// Last full-width layout mode used to measure list rows; changes invalidate cached heights.
     last_chat_full_width: bool,
+    running: bool,
+    window_active: bool,
+    _activation: Subscription,
 }
 
 impl EventEmitter<TimelineEvent> for TimelineView {}
@@ -121,7 +124,7 @@ impl TimelineView {
     pub fn new(
         source: Rc<dyn TimelineSource>,
         agent_name: impl Into<String>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let list = ListState::new(0, ListAlignment::Top, px(320.0));
@@ -133,6 +136,12 @@ impl TimelineView {
             if let Some(view) = entity.upgrade() {
                 view.update(cx, |view, cx| view.set_following(following, cx));
             }
+        });
+        let window_active = window.is_window_active();
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            this.window_active = window.is_window_active();
+            this.sync_clock(cx);
+            cx.notify();
         });
         let mut view = Self {
             source,
@@ -158,6 +167,9 @@ impl TimelineView {
             find_marks: HashMap::new(),
             last_chat_zoom: cx.soprano_theme().chat_zoom(),
             last_chat_full_width: cx.soprano_theme().chat_full_width(),
+            running: false,
+            window_active,
+            _activation: activation,
         };
         view.reload(true, cx);
         view
@@ -502,7 +514,13 @@ impl TimelineView {
     }
 
     fn update_clock(&mut self, running: bool, cx: &mut Context<Self>) {
-        if !running {
+        self.running = running;
+        self.sync_clock(cx);
+    }
+
+    /// Ticks the "Working for Ns" counter only while the turn runs in an active window.
+    fn sync_clock(&mut self, cx: &mut Context<Self>) {
+        if !self.running || !self.window_active {
             self.clock = None;
             return;
         }

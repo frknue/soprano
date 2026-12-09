@@ -177,6 +177,11 @@ fn minute_number(now: SystemTime) -> u64 {
     now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs() / 60
 }
 
+fn until_next_minute(now: SystemTime) -> Duration {
+    let secs = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+    Duration::from_secs(60 - (secs % 60))
+}
+
 pub struct StatusBar {
     workspace: WorkspaceHandle,
     shell: Entity<Shell>,
@@ -189,7 +194,7 @@ pub struct StatusBar {
     usage_card: Option<WeakEntity<UsagePopup>>,
     usage_card_closed_at: Option<Instant>,
     _accounts: Task<()>,
-    _clock: Task<()>,
+    clock: Option<(bool, Task<()>)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -218,21 +223,16 @@ impl StatusBar {
                 }
             }
         });
-        let clock = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update(cx, |bar, cx| bar.tick(cx)).is_err() {
-                    break;
-                }
-            }
-        });
         let subscriptions = vec![
             cx.observe(&workspace.model, |_, _, cx| cx.notify()),
-            cx.observe(&shell, |_, _, cx| cx.notify()),
+            cx.observe(&shell, |bar, _, cx| {
+                bar.schedule_clock(cx);
+                cx.notify();
+            }),
             cx.on_release(|bar, _| bar.services.accounts.remove_observer(&bar.observer_id)),
         ];
         services.accounts.refresh(false);
-        Self {
+        let mut bar = Self {
             workspace,
             shell,
             services,
@@ -242,12 +242,35 @@ impl StatusBar {
             usage_card: None,
             usage_card_closed_at: None,
             _accounts: accounts,
-            _clock: clock,
+            clock: None,
             _subscriptions: subscriptions,
-        }
+        };
+        bar.schedule_clock(cx);
+        bar
     }
 
-    /// Once a second: the uptime moves, and the usage countdowns (in minutes) on a new minute.
+    /// Schedules the next clock wake-up: every second while uptime is shown, otherwise aligned
+    /// to the next minute boundary for usage countdowns.
+    fn schedule_clock(&mut self, cx: &mut Context<Self>) {
+        let uptime = self.shell.read(cx).settings.status_bar_uptime;
+        if let Some((scheduled_uptime, _)) = &self.clock
+            && *scheduled_uptime == uptime
+        {
+            return;
+        }
+        let delay = if uptime { Duration::from_secs(1) } else { until_next_minute(SystemTime::now()) };
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |bar, cx| {
+                bar.clock = None;
+                bar.tick(cx);
+                bar.schedule_clock(cx);
+            });
+        });
+        self.clock = Some((uptime, task));
+    }
+
+    /// Fires when the uptime moves or when the minute rolls over for usage countdowns.
     fn tick(&mut self, cx: &mut Context<Self>) {
         if self.shell.read(cx).settings.status_bar_uptime
             || minute_number(SystemTime::now()) != self.usage_minute

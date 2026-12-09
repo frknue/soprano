@@ -25,6 +25,7 @@ use soprano_keys::{
     BindingCommand, FocusedContent, KeyContext, KeyOutcome, KeybindingResolver, PaneNavigationClaimRegistry,
     Platform, ResolverChange,
 };
+use soprano_mobile::MobileSource;
 use soprano_model::{CloseOutcome, CloseRequest, WorkspaceChange};
 use soprano_notify::{Authorization, BannerClick, NotificationManager, TerminalNotification};
 use soprano_settings::{
@@ -166,6 +167,9 @@ pub struct MainView {
     /// The pending frame save while the window moves or resizes.
     frame_save: Option<Task<()>>,
     mobile_bridge: crate::mobile::MobileBridge,
+    mobile_observer_id: String,
+    mobile_tick: Option<Task<()>>,
+    notification_tick: Option<Task<()>>,
     _ipc_server: Option<IpcServer>,
     _subscriptions: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
@@ -264,7 +268,16 @@ impl MainView {
             }),
             SopranoTheme::observe_system_appearance(window),
         ];
+        let mobile_observer_id = format!("MainView-{}", cx.entity_id());
+        let (mobile_clients_tx, mobile_clients_rx) = async_channel::unbounded::<()>();
+        services.mobile.add_observer(
+            &mobile_observer_id,
+            std::sync::Arc::new(move |_| {
+                let _ = mobile_clients_tx.try_send(());
+            }),
+        );
         subscriptions.push(cx.on_release(|this, _| {
+            this.services.mobile.remove_observer(&this.mobile_observer_id);
             this.notifications.borrow_mut().app_did_resign_active();
             this.services.mobile.shutdown_local_server();
         }));
@@ -347,22 +360,9 @@ impl MainView {
             }
         }));
         tasks.push(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let alive = this.update(cx, |this, cx| this.tick_mobile(cx));
-                if alive.is_err() {
-                    break;
-                }
-            }
-        }));
-        tasks.push(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(NOTIFICATION_TICK).await;
-                let alive = this.update(cx, |this, cx| {
-                    let notifications = this.notifications.clone();
-                    this.workspace.update(cx, |ws| notifications.borrow_mut().tick(Instant::now(), ws));
-                });
-                if alive.is_err() {
+            while mobile_clients_rx.recv().await.is_ok() {
+                while mobile_clients_rx.try_recv().is_ok() {}
+                if this.update(cx, |this, cx| this.sync_mobile_tick(cx)).is_err() {
                     break;
                 }
             }
@@ -462,12 +462,17 @@ impl MainView {
             sidebar_drag: None,
             frame_save: None,
             mobile_bridge: crate::mobile::MobileBridge::default(),
+            mobile_observer_id,
+            mobile_tick: None,
+            notification_tick: None,
             _ipc_server: ipc_server,
             _subscriptions: subscriptions,
             _tasks: tasks,
         };
         view.sync_right_sidebar(window, cx);
         view.theme_changed(cx);
+        view.sync_mobile_tick(cx);
+        view.sync_notification_tick(cx);
         window_chrome::apply_window_bar(window, view.shell.read(cx).settings.hide_window_bar);
         view.sync_keyboard_focus(window, cx);
         view
@@ -1845,6 +1850,7 @@ impl MainView {
         if changes.iter().any(|c| matches!(c, WorkspaceChange::Model | WorkspaceChange::Layout)) {
             self.workspace.update(cx, |ws| notifications.borrow_mut().workspace_did_change(ws, &changes));
         }
+        self.sync_notification_tick(cx);
         if self.services.sessions.update(cx, |sessions, _| sessions.take_changed()) {
             cx.notify();
         }
@@ -1888,12 +1894,14 @@ impl MainView {
                 self.workspace.update(cx, |ws| {
                     notifications.borrow_mut().handle_terminal_notification(ws, notification)
                 });
+                self.sync_notification_tick(cx);
             }
             ContentEvent::ProgramStatus { target, status } => {
                 let notifications = self.notifications.clone();
                 let (target, status) = (target.clone(), status.clone());
                 self.workspace
                     .update(cx, |ws| notifications.borrow_mut().handle_program_status(ws, target, status));
+                self.sync_notification_tick(cx);
             }
             ContentEvent::ProgramResume { target, resume } => {
                 let home = soprano_platform::paths::home_dir();
@@ -1906,6 +1914,7 @@ impl MainView {
                 let notifications = self.notifications.clone();
                 let event = event.clone();
                 self.workspace.update(cx, |ws| notifications.borrow_mut().handle_chat_event(ws, event));
+                self.sync_notification_tick(cx);
             }
             ContentEvent::SurfaceFocused(target) => {
                 let notifications = self.notifications.clone();
@@ -2027,6 +2036,65 @@ impl MainView {
             )
         });
         self.services.mobile.publish_snapshot(snapshot);
+    }
+
+    /// Runs the 1-second mobile refresh loop only while at least one phone is connected.
+    fn sync_mobile_tick(&mut self, cx: &mut Context<Self>) {
+        if self.services.mobile.connected_clients() == 0 {
+            self.mobile_tick = None;
+            self.mobile_bridge.release();
+            return;
+        }
+        if self.mobile_tick.is_some() {
+            return;
+        }
+        self.tick_mobile(cx);
+        self.mobile_tick = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let keep_going = this.update(cx, |this, cx| {
+                    if this.services.mobile.connected_clients() == 0 {
+                        this.mobile_tick = None;
+                        this.mobile_bridge.release();
+                        return false;
+                    }
+                    this.tick_mobile(cx);
+                    true
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Runs the notification upkeep timer only while duplicate fingerprints are expiring or a
+    /// terminal tab has a hook-owner process id to monitor.
+    fn sync_notification_tick(&mut self, cx: &mut Context<Self>) {
+        if !self.notifications.borrow().needs_tick(self.workspace.read(cx)) {
+            self.notification_tick = None;
+            return;
+        }
+        if self.notification_tick.is_some() {
+            return;
+        }
+        self.notification_tick = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(NOTIFICATION_TICK).await;
+                let keep_going = this.update(cx, |this, cx| {
+                    let notifications = this.notifications.clone();
+                    this.workspace.update(cx, |ws| notifications.borrow_mut().tick(Instant::now(), ws));
+                    let needed = this.notifications.borrow().needs_tick(this.workspace.read(cx));
+                    if !needed {
+                        this.notification_tick = None;
+                    }
+                    needed
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Every second: while a phone is connected, keeps its inbox and the threads it shows
@@ -2300,6 +2368,7 @@ impl MainView {
             Request::AgentEvent(event) => {
                 let notifications = self.notifications.clone();
                 self.workspace.update(cx, |ws| notifications.borrow_mut().handle_agent_event(ws, event));
+                self.sync_notification_tick(cx);
                 respond_none(respond);
             }
             Request::NavigatePane { pane_id, tab_id, direction } => {

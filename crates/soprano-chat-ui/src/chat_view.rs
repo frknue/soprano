@@ -257,7 +257,8 @@ impl ChatView {
                         open.timeline.update(cx, |timeline, cx| timeline.set_agent_name(name, cx));
                     }
                     if running && !was_running {
-                        open.clock = Some(spawn_subagent_clock(cx));
+                        open.clock =
+                            Some(spawn_subagent_clock(open.snapshot.started_at.map(SystemTime::from), cx));
                     } else if !running {
                         open.clock = None;
                     }
@@ -290,7 +291,10 @@ impl ChatView {
         let source = TranscriptSource::new();
         source.set(ChatThread::default(), subagent_empty_text(&snapshot, false));
         let timeline = cx.new(|cx| TimelineView::new(source.clone(), snapshot.name.clone(), window, cx));
-        let clock = snapshot.state.is_running().then(|| spawn_subagent_clock(cx));
+        let clock = snapshot
+            .state
+            .is_running()
+            .then(|| spawn_subagent_clock(snapshot.started_at.map(SystemTime::from), cx));
         let handle = timeline.focus_handle(cx);
         self.open_subagent = Some(OpenSubagent { snapshot, source, timeline, last_timeline: None, clock });
         window.focus(&handle, cx);
@@ -950,10 +954,14 @@ fn is_ctrl_c(event: &KeyDownEvent) -> bool {
     keystroke.key.eq_ignore_ascii_case("c") && m.control && !m.alt && !m.platform && !m.shift && !m.function
 }
 
-fn spawn_subagent_clock(cx: &mut Context<ChatView>) -> Task<()> {
+fn spawn_subagent_clock(started_at: Option<SystemTime>, cx: &mut Context<ChatView>) -> Task<()> {
     cx.spawn(async move |this, cx| {
+        let Some(since) = started_at else {
+            return;
+        };
         loop {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let delay = soprano_ui::status::next_duration_tick(since, SystemTime::now());
+            cx.background_executor().timer(delay).await;
             if this.update(cx, |_, cx| cx.notify()).is_err() {
                 break;
             }

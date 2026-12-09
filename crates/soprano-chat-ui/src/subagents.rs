@@ -182,19 +182,42 @@ impl SubagentsPanel {
         cx.emit(SubagentsPanelEvent::Open(id.to_owned()));
     }
 
+    fn next_clock_delay(&self, now: SystemTime) -> Option<Duration> {
+        let mut next: Option<Duration> = None;
+        for subagent in &self.subagents {
+            let started_at = subagent.started_at.map(SystemTime::from);
+            if let Some(since) = StatusPillSpec::for_subagent(subagent.state, started_at).since {
+                let delay = soprano_ui::status::next_duration_tick(since, now);
+                next = Some(next.map_or(delay, |current| current.min(delay)));
+            }
+        }
+        next
+    }
+
     fn update_clock(&mut self, running: bool, cx: &mut Context<Self>) {
         if !running {
             self.clock = None;
             return;
         }
-        if self.clock.is_some() {
+        let Some(delay) = self.next_clock_delay(SystemTime::now()) else {
+            self.clock = None;
             return;
-        }
+        };
         self.clock = Some(cx.spawn(async move |this, cx| {
+            let mut delay = delay;
             loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
-                    break;
+                cx.background_executor().timer(delay).await;
+                let next = this.update(cx, |this, cx| {
+                    cx.notify();
+                    let next = this.next_clock_delay(SystemTime::now());
+                    if next.is_none() {
+                        this.clock = None;
+                    }
+                    next
+                });
+                match next {
+                    Ok(Some(next_delay)) => delay = next_delay,
+                    _ => break,
                 }
             }
         }));

@@ -156,7 +156,7 @@ pub fn run() {
             terminal_settings.apply_ghostty_config(&ghostty);
             let content = cx.new(|cx| {
                 let documents = cx.new(|_| soprano_editor::EditorDocuments::new());
-                let mut host = ContentHost::new(
+                ContentHost::new(
                     workspace.clone(),
                     shell.clone(),
                     Rc::new(PtyTerminals),
@@ -166,9 +166,7 @@ pub fn run() {
                     state.clone(),
                     window,
                     cx,
-                );
-                host.start_sampling(cx);
-                host
+                )
             });
             let view: Entity<MainView> = cx.new(|cx| {
                 MainView::new(workspace, shell, services, content, notifications, startup, window, cx)

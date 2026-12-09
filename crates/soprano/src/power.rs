@@ -37,7 +37,7 @@ pub struct WakeDetector {
 /// How far past the sample interval the wall clock may move before it counts as a sleep.
 pub const WAKE_JUMP: std::time::Duration = std::time::Duration::from_secs(5);
 /// How often [`WakeDetector::observe`] is sampled.
-pub const WAKE_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+pub const WAKE_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl WakeDetector {
     pub fn new() -> Self {
@@ -64,8 +64,8 @@ mod tests {
         let mut detector = WakeDetector::new();
         assert!(!detector.observe(start));
         // Regular and slightly late samples.
-        assert!(!detector.observe(start + Duration::from_secs(1)));
-        assert!(!detector.observe(start + Duration::from_secs(6)));
+        assert!(!detector.observe(start + WAKE_SAMPLE_INTERVAL));
+        assert!(!detector.observe(start + WAKE_SAMPLE_INTERVAL + WAKE_SAMPLE_INTERVAL + WAKE_JUMP));
         // Slept for an hour.
         assert!(detector.observe(start + Duration::from_secs(3_606)));
         // The clock set backwards is not a wake.
