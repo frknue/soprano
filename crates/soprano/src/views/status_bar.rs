@@ -22,7 +22,7 @@ use soprano_accounts::presentation::{
     STATUS_USAGE_SEPARATOR, STATUS_USAGE_TOOLTIP, StatusUsageSegment, status_usage,
 };
 use soprano_model::{ActiveLocation, Workspace};
-use soprano_settings::AccountUsagePopover;
+use soprano_settings::{AccountUsagePopover, UsagePopoverEvent};
 use soprano_types::KeybindingState;
 use soprano_ui::keycaps::{KeyPlatform, chord_cap};
 use soprano_ui::theme::Tokens;
@@ -269,7 +269,8 @@ impl StatusBar {
         let bounds = self.usage_bounds.get();
         let anchor = point(bounds.right(), bounds.top() - cx.soprano_theme().z(6.));
         let accounts: Rc<dyn AccountsSource> = Rc::new(self.services.accounts.clone());
-        let card = cx.new(|cx| UsagePopup::new(accounts, anchor, window, cx));
+        let shell = self.shell.clone();
+        let card = cx.new(|cx| UsagePopup::new(accounts, shell, anchor, window, cx));
         cx.subscribe(&card, |bar, _, _: &DismissEvent, _| {
             bar.usage_card = None;
             bar.usage_card_closed_at = Some(Instant::now());
@@ -343,7 +344,11 @@ impl Render for StatusBar {
         let location = workspace.active_location().map(|location| styled(location_runs(&location), &theme));
         let counts = styled(counts_runs(&Counts::of(workspace)), &theme);
         let usage_now = soprano_accounts::chrono::Utc::now();
-        let usage = usage_runs(&status_usage(&self.services.accounts.snapshot(), &usage_now));
+        let accounts_snapshot = self.services.accounts.snapshot();
+        let mut usage = usage_runs(&status_usage(&accounts_snapshot, &usage_now));
+        if usage.is_empty() && accounts_snapshot.has_any_account() {
+            usage.push(("Accounts".to_owned(), Run::Muted));
+        }
 
         let usage_bounds = self.usage_bounds.clone();
         let usage_segment = (!usage.is_empty()).then(|| {
@@ -426,12 +431,21 @@ impl Focusable for UsagePopup {
 impl UsagePopup {
     fn new(
         accounts: Rc<dyn AccountsSource>,
+        shell: Entity<Shell>,
         anchor: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let card = cx.new(|cx| AccountUsagePopover::new(accounts, window, cx));
-        let subscriptions = vec![cx.subscribe(&card, |_, _, _: &DismissEvent, cx| cx.emit(DismissEvent))];
+        let subscriptions = vec![
+            cx.subscribe(&card, |_, _, _: &DismissEvent, cx| cx.emit(DismissEvent)),
+            cx.subscribe(&card, move |_, _, event: &UsagePopoverEvent, cx| match event {
+                UsagePopoverEvent::ManageAccounts => {
+                    cx.emit(DismissEvent);
+                    dispatch(&shell, Command::OpenAccountsSettings, cx);
+                }
+            }),
+        ];
         Self { card, anchor, _subscriptions: subscriptions }
     }
 }

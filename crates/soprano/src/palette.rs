@@ -813,6 +813,19 @@ pub fn command_items(
         entry(
             searchable(
                 spec(
+                    "open-accounts",
+                    IconName::ACCOUNT,
+                    "Accounts",
+                    "Claude, Codex, and Antigravity accounts and usage",
+                    Vec::new(),
+                ),
+                "account login usage claude codex antigravity agy switch",
+            ),
+            command(shell, Command::OpenAccountsSettings),
+        ),
+        entry(
+            searchable(
+                spec(
                     "open-settings-json",
                     IconName::Braces,
                     "Open settings.json",

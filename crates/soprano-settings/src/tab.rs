@@ -12,11 +12,12 @@ pub enum SettingsTab {
     KeyboardShortcuts,
     AgentProfiles,
     AgentSetup,
+    Accounts,
     About,
 }
 
 impl SettingsTab {
-    pub const ALL: [SettingsTab; 8] = [
+    pub const ALL: [SettingsTab; 9] = [
         SettingsTab::General,
         SettingsTab::ChatUi,
         SettingsTab::Machines,
@@ -24,6 +25,7 @@ impl SettingsTab {
         SettingsTab::KeyboardShortcuts,
         SettingsTab::AgentProfiles,
         SettingsTab::AgentSetup,
+        SettingsTab::Accounts,
         SettingsTab::About,
     ];
 
@@ -37,6 +39,7 @@ impl SettingsTab {
             Self::KeyboardShortcuts => "Keyboard Shortcuts",
             Self::AgentProfiles => "Agent Profiles",
             Self::AgentSetup => "Agent Setup",
+            Self::Accounts => "Accounts",
             Self::About => "About",
         }
     }
@@ -51,6 +54,7 @@ impl SettingsTab {
             Self::KeyboardShortcuts => IconName::Keyboard,
             Self::AgentProfiles => IconName::Cpu,
             Self::AgentSetup => IconName::Settings,
+            Self::Accounts => IconName::ACCOUNT,
             Self::About => IconName::Info,
         }
     }
@@ -73,6 +77,7 @@ mod tests {
                 "Keyboard Shortcuts",
                 "Agent Profiles",
                 "Agent Setup",
+                "Accounts",
                 "About"
             ]
         );

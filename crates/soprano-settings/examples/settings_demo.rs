@@ -15,6 +15,11 @@ use gpui::{
     Styled, Window, WindowBounds, WindowOptions, div, point, px, size,
 };
 use gpui_component::Root;
+use soprano_accounts::models::{
+    AccountIdentity, AccountList, AccountProvider, AccountRow, AccountUsage, AccountsSnapshot,
+    SYSTEM_DEFAULT_ROW_ID, UsageWindow,
+};
+use soprano_accounts::{AccountsSource, SnapshotObserver};
 use soprano_config::{AppSettings, ConfigStore, DefaultKeybindings};
 use soprano_launch::MachineCheck;
 use soprano_settings::{NotificationAuthorization, SettingsEvent, SettingsTab, SettingsView};
@@ -122,6 +127,48 @@ async fn write_snapshots(
     Ok(())
 }
 
+/// Demo accounts for the Accounts settings page.
+struct DemoAccounts(AccountsSnapshot);
+
+impl AccountsSource for DemoAccounts {
+    fn snapshot(&self) -> AccountsSnapshot {
+        self.0.clone()
+    }
+    fn add_observer(&self, _: &str, _: SnapshotObserver) {}
+    fn remove_observer(&self, _: &str) {}
+    fn refresh(&self, _: bool) {}
+    fn add_account(&self, _: AccountProvider) {}
+    fn reauthenticate(&self, _: AccountProvider, _: &str) {}
+    fn cancel_login(&self) {}
+    fn select(&self, _: AccountProvider, _: Option<&str>) {}
+    fn remove(&self, _: AccountProvider, _: &str) {}
+    fn dismiss_error(&self, _: AccountProvider) {}
+}
+
+fn demo_accounts() -> Rc<dyn AccountsSource> {
+    let now = soprano_accounts::chrono::Utc::now();
+    let mut snapshot = AccountsSnapshot { last_refresh: Some(now), ..AccountsSnapshot::default() };
+    let mut claude = AccountList::new(AccountProvider::Claude);
+    claude.system_default = Some(AccountRow {
+        id: SYSTEM_DEFAULT_ROW_ID.into(),
+        identity: AccountIdentity::new("ada@example.com", None),
+        plan: Some("max".into()),
+        usage: Some(AccountUsage {
+            windows: vec![UsageWindow { label: "5h".into(), used_fraction: 0.18, resets_at: None }],
+            fetched_at: now,
+        }),
+        ..AccountRow::default()
+    });
+    claude.accounts.push(AccountRow {
+        id: "claude-2".into(),
+        identity: AccountIdentity::new("work@example.com", None),
+        plan: Some("pro".into()),
+        ..AccountRow::default()
+    });
+    snapshot.lists.insert(AccountProvider::Claude, claude);
+    Rc::new(DemoAccounts(snapshot))
+}
+
 fn main() {
     let args = Args::parse(1280., 860.);
     let clicks = clicks(&args);
@@ -140,8 +187,9 @@ fn main() {
             WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..WindowOptions::default() },
             |window, cx| {
                 let notifications = Rc::new(Some(NotificationAuthorization::Authorized));
+                let accounts = demo_accounts();
                 let view = cx.new(|cx| {
-                    let mut view = SettingsView::new(store.clone(), notifications, window, cx);
+                    let mut view = SettingsView::new(store.clone(), accounts, notifications, window, cx);
                     view.set_machine_checker(Arc::new(demo_machine_check));
                     view
                 });

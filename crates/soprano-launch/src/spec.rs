@@ -161,6 +161,17 @@ pub struct LaunchSpec {
     pub wait_after_command: bool,
 }
 
+/// Environment variables and extra arguments the user's account selection adds to an agent
+/// launch (such as `CODEX_HOME` for a managed Codex account).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountAdjustments {
+    pub environment: BTreeMap<String, String>,
+    pub arguments: Vec<String>,
+}
+
+static NO_ACCOUNT_ADJUSTMENTS: AccountAdjustments =
+    AccountAdjustments { environment: BTreeMap::new(), arguments: Vec::new() };
+
 /// One agent pane to start (`TerminalConfig.forAgent`'s arguments).
 #[derive(Clone, Debug)]
 pub struct AgentRequest<'a> {
@@ -172,11 +183,21 @@ pub struct AgentRequest<'a> {
     pub conversation: Option<&'a AgentConversation>,
     /// An automation run's prompt, model and autonomy.
     pub launch: Option<&'a AgentLaunch>,
+    /// Account-derived environment and arguments (e.g. `CODEX_HOME`).
+    pub accounts: &'a AccountAdjustments,
 }
 
 impl<'a> AgentRequest<'a> {
     pub fn new(profile: &'a AgentProfile, pane_id: &'a str, tab_id: &'a str) -> Self {
-        Self { profile, cwd: None, pane_id, tab_id, conversation: None, launch: None }
+        Self {
+            profile,
+            cwd: None,
+            pane_id,
+            tab_id,
+            conversation: None,
+            launch: None,
+            accounts: &NO_ACCOUNT_ADJUSTMENTS,
+        }
     }
 }
 
@@ -297,6 +318,7 @@ impl LaunchSpec {
         }
 
         // Before the prompt, which follows the end of options.
+        arguments.extend(request.accounts.arguments.iter().cloned());
         bypass_approvals(&profile.id, &mut arguments);
 
         if let Some(launch) = request.launch {
@@ -304,13 +326,16 @@ impl LaunchSpec {
             arguments.extend(launch_arguments(&profile.id, launch, conversation.is_none()));
         }
 
+        for (key, value) in &request.accounts.environment {
+            ctx.platform.insert(&mut env, key.clone(), value.clone());
+        }
         let mut raw = RawConfig { cwd, env, ..RawConfig::default() };
         match profile.launch_script.as_deref().filter(|s| !s.is_empty()) {
             Some(script) => raw.initial_input = Some(format!("{script}\n")),
             None => {
                 let mut command = ctx.agent_command(profile, false);
                 command.extend(arguments);
-                raw.argv = Some(agent_argv(ctx, &command));
+                raw.argv = Some(agent_argv(ctx, &command, &request.accounts.environment));
             }
         }
         raw.finish(ctx, request.pane_id, request.tab_id)
@@ -400,28 +425,38 @@ pub fn fallback_shell(login_shell: &str, zsh_startup_dir: Option<&std::path::Pat
 /// from abandoning the rest of the line when Ctrl+C kills the agent; children still get
 /// default SIGINT, except the exit report, which a Ctrl+C pressed again must not kill: the
 /// tab would stay an agent at a shell's prompt.
-fn agent_argv(ctx: &LaunchContext, command: &[String]) -> Vec<String> {
+fn agent_argv(
+    ctx: &LaunchContext,
+    command: &[String],
+    account_env: &BTreeMap<String, String>,
+) -> Vec<String> {
     match ctx.flavor() {
         ShellFlavor::Posix => {
-            let script = [
-                "trap true INT".to_owned(),
-                join_quoted(command, shell_quoted),
+            let mut script = vec!["trap true INT".to_owned()];
+            // Export after login/rc files so a user's profile cannot override a managed CODEX_HOME.
+            for (k, v) in account_env {
+                script.push(format!("export {k}={}", shell_quoted(v)));
+            }
+            script.push(join_quoted(command, shell_quoted));
+            script.push(
                 "test -z \"$SOPRANO_BIN\" || (trap '' INT; \"$SOPRANO_BIN\" agent-event stopped)".into(),
-                "unset SOPRANO_AGENT_PROFILE SOPRANO_AGENT_NAME SOPRANO_RESUME_SESSION_ID".into(),
-                fallback_shell(&ctx.login_shell, ctx.resources.zsh_startup_dir().as_deref()),
-            ];
+            );
+            script.push("unset SOPRANO_AGENT_PROFILE SOPRANO_AGENT_NAME SOPRANO_RESUME_SESSION_ID".into());
+            script.push(fallback_shell(&ctx.login_shell, ctx.resources.zsh_startup_dir().as_deref()));
             vec![ctx.login_shell.clone(), "-lic".into(), script.join("; ")]
         }
         ShellFlavor::PowerShell => {
             // PowerShell has no SIGINT trap to set and stays open with -NoExit, so the pane
             // continues in the same shell after the agent exits.
-            let script = [
-                format!("& {}", join_quoted(command, powershell_quoted)),
-                "if ($env:SOPRANO_BIN) { & $env:SOPRANO_BIN agent-event stopped }".into(),
+            let mut script: Vec<String> =
+                account_env.iter().map(|(k, v)| format!("$env:{k} = {}", powershell_quoted(v))).collect();
+            script.push(format!("& {}", join_quoted(command, powershell_quoted)));
+            script.push("if ($env:SOPRANO_BIN) { & $env:SOPRANO_BIN agent-event stopped }".into());
+            script.push(
                 "Remove-Item -ErrorAction SilentlyContinue Env:SOPRANO_AGENT_PROFILE, \
                  Env:SOPRANO_AGENT_NAME, Env:SOPRANO_RESUME_SESSION_ID"
                     .into(),
-            ];
+            );
             powershell_argv(ctx, &script.join("; "))
         }
     }

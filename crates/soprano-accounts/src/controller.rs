@@ -1,23 +1,31 @@
-//! Read-only usage controller: reads each tool's default login (Claude Code,
-//! Codex CLI, Antigravity CLI), polls its provider rate-limit endpoint in the
-//! background, and publishes `AccountsSnapshot`s to observers.
+//! The one owner of account state the UI reads: it runs the Claude, Codex, and
+//! Antigravity managers, fetches rate-limit usage in parallel, runs sign-ins
+//! one at a time, and publishes Codex's active `CODEX_HOME` into
+//! `AccountLaunchState`.
+//!
+//! UI-independent: work runs on background threads and every change is
+//! published to observers as a whole `AccountsSnapshot`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use soprano_launch::command_runner::CommandRunner;
+use soprano_launch::command_runner::{CancelToken, CommandRunner, LineHandler};
+use soprano_platform::StateStore;
 
-use crate::agy::AgyReader;
-use crate::claude::ClaudeCodeReader;
-use crate::codex::CodexReader;
+use crate::agy::AgyAccountManager;
+use crate::claude::{ClaudeCodeAccountManager, ProfileLookup};
+use crate::codex::CodexAccountManager;
+use crate::error::AccountResult;
+use crate::launch::AccountLaunchState;
 use crate::models::{
-    AccountProvider, AccountRow, AccountUsage, AccountsSnapshot, Timestamp, seconds_between,
+    AccountList, AccountProvider, AccountRow, AccountUsage, AccountsSnapshot, PendingLogin, Timestamp,
+    seconds_between,
 };
-use crate::paths::AccountPaths;
 use crate::secrets::{SecretStore, platform_stores};
+use crate::state::{AccountPaths, AccountStateStore};
 use crate::usage_api::{self, UsageCredential};
 
 /// Background refresh cadence while Soprano is the active app (5 minutes).
@@ -33,7 +41,10 @@ pub type SnapshotObserver = Arc<dyn Fn(&AccountsSnapshot) + Send + Sync>;
 pub(crate) type UsageFetcher =
     Arc<dyn Fn(AccountProvider, &UsageCredential) -> Option<AccountUsage> + Send + Sync>;
 
-/// A cheap handle; clones observe and refresh the same usage controller.
+/// One user action (select, remove) run on the serial action queue.
+type Action = Box<dyn FnOnce(&Arc<Inner>) + Send>;
+
+/// A cheap handle; clones observe and control the same accounts.
 #[derive(Clone)]
 pub struct AccountsController {
     inner: Arc<Inner>,
@@ -43,9 +54,14 @@ struct Inner {
     shared: Mutex<Shared>,
     idle: Condvar,
     observers: Mutex<BTreeMap<String, SnapshotObserver>>,
-    claude: ClaudeCodeReader,
-    codex: CodexReader,
-    agy: AgyReader,
+    /// Runs actions one after another in the order requested, so rapid clicks
+    /// never apply out of order.
+    actions: Mutex<Option<mpsc::Sender<Action>>>,
+    paths: AccountPaths,
+    launch_state: Arc<AccountLaunchState>,
+    claude: ClaudeCodeAccountManager,
+    codex: CodexAccountManager,
+    agy: AgyAccountManager,
     usage: UsageFetcher,
 }
 
@@ -56,7 +72,8 @@ struct Shared {
     is_refreshing: bool,
     /// A forced refresh asked for while one ran.
     refresh_again: bool,
-    /// Usage fetched straight from a provider, keyed by "(provider, identity key)".
+    login_cancel: Option<CancelToken>,
+    /// Usage fetched straight from a provider, keyed by "(provider, row id)".
     direct_usage: HashMap<(AccountProvider, String), (Timestamp, Option<AccountUsage>)>,
     /// Snapshots changed since observers were last told.
     notify_pending: bool,
@@ -68,29 +85,31 @@ struct Shared {
 
 #[cfg(test)]
 pub(crate) struct ControllerParts {
+    pub store: AccountStateStore,
     pub paths: AccountPaths,
     pub runner: CommandRunner,
     pub claude_keychain: Option<Arc<dyn SecretStore>>,
-    pub agy_keyring: Arc<dyn SecretStore>,
+    pub secrets: Arc<dyn SecretStore>,
+    pub launch_state: Arc<AccountLaunchState>,
+    pub profile: ProfileLookup,
     pub usage: UsageFetcher,
 }
 
-impl Default for AccountsController {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl AccountsController {
-    /// The app's read-only usage controller: reads the user's real default logins
-    /// and polls each provider's rate-limit endpoint. Call `start()` once.
-    pub fn new() -> Self {
+    /// The app's accounts controller: persists managed account metadata in
+    /// `store` (key `soprano-accounts`), uses the user's real homes and secret
+    /// stores, and publishes Codex's active home into `AccountLaunchState::shared()`.
+    /// Call `start()` once.
+    pub fn new(store: StateStore) -> Self {
         let stores = platform_stores();
         Self::build(
+            AccountStateStore::new(store),
             AccountPaths::live(),
             CommandRunner::default(),
             stores.claude_keychain,
-            stores.agy_keyring,
+            stores.secrets,
+            AccountLaunchState::shared(),
+            Arc::new(|token: &str| usage_api::claude_profile(token).ok()),
             Arc::new(|provider: AccountProvider, credential: &UsageCredential| match provider {
                 AccountProvider::Claude => usage_api::claude_usage(&credential.access_token).ok(),
                 AccountProvider::Codex => {
@@ -103,23 +122,47 @@ impl AccountsController {
 
     #[cfg(test)]
     pub(crate) fn with_parts(parts: ControllerParts) -> Self {
-        Self::build(parts.paths, parts.runner, parts.claude_keychain, parts.agy_keyring, parts.usage)
+        Self::build(
+            parts.store,
+            parts.paths,
+            parts.runner,
+            parts.claude_keychain,
+            parts.secrets,
+            parts.launch_state,
+            parts.profile,
+            parts.usage,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
+        store: AccountStateStore,
         paths: AccountPaths,
         runner: CommandRunner,
         claude_keychain: Option<Arc<dyn SecretStore>>,
-        agy_keyring: Arc<dyn SecretStore>,
+        secrets: Arc<dyn SecretStore>,
+        launch_state: Arc<AccountLaunchState>,
+        profile: ProfileLookup,
         usage: UsageFetcher,
     ) -> Self {
-        let claude = ClaudeCodeReader::new(claude_keychain, paths.clone());
-        let codex = CodexReader::new(paths);
-        let agy = AgyReader::new(agy_keyring, runner);
+        let agy_keyring = claude_keychain.clone().unwrap_or_else(|| Arc::clone(&secrets));
+        let claude = ClaudeCodeAccountManager::new(
+            store.clone(),
+            claude_keychain,
+            Arc::clone(&secrets),
+            runner.clone(),
+            paths.clone(),
+            profile,
+        );
+        let codex = CodexAccountManager::new(store.clone(), runner.clone(), paths.clone());
+        let agy = AgyAccountManager::new(store, agy_keyring, secrets, runner);
         let inner = Arc::new(Inner {
             shared: Mutex::new(Shared::default()),
             idle: Condvar::new(),
             observers: Mutex::new(BTreeMap::new()),
+            actions: Mutex::new(None),
+            paths,
+            launch_state,
             claude,
             codex,
             agy,
@@ -128,7 +171,8 @@ impl AccountsController {
         Self { inner }
     }
 
-    /// Called once at launch to load default logins and their usage.
+    /// Called once at launch: publishes the active Codex home and loads all
+    /// providers' accounts and usage.
     pub fn start(&self) {
         {
             let mut shared = self.inner.lock();
@@ -137,6 +181,7 @@ impl AccountsController {
             }
             shared.is_started = true;
         }
+        self.inner.publish_launch_state();
         self.refresh(true);
     }
 
@@ -152,7 +197,9 @@ impl AccountsController {
         lock(&self.inner.observers).remove(id);
     }
 
-    /// Re-reads each tool's default login and usage in the background. Without
+    // MARK: - Refresh
+
+    /// Re-reads every provider's accounts and usage in the background. Without
     /// `force`, a refresh within 30 s of the last one is skipped.
     pub fn refresh(&self, force: bool) {
         Inner::refresh(&self.inner, force);
@@ -175,7 +222,58 @@ impl AccountsController {
         due
     }
 
-    /// Waits up to `timeout` for every background refresh to end.
+    // MARK: - Sign-in
+
+    pub fn add_account(&self, provider: AccountProvider) {
+        Inner::start_sign_in(&self.inner, provider, None);
+    }
+
+    pub fn reauthenticate(&self, provider: AccountProvider, account_id: &str) {
+        Inner::start_sign_in(&self.inner, provider, Some(account_id.to_owned()));
+    }
+
+    pub fn cancel_login(&self) {
+        if let Some(token) = &self.inner.lock().login_cancel {
+            token.cancel();
+        }
+    }
+
+    // MARK: - Selection and removal
+
+    /// Switches `provider` to `account_id` (`None` = System default). Updates
+    /// the snapshot immediately so one-click switching feels instantaneous,
+    /// then runs the real switch on the serial action queue.
+    pub fn select(&self, provider: AccountProvider, account_id: Option<&str>) {
+        self.inner.mutate(|snapshot| {
+            if let Some(entry) = snapshot.lists.get_mut(&provider) {
+                entry.selected_account_id = account_id.map(str::to_owned);
+            }
+            snapshot.errors.remove(&provider);
+        });
+        let account_id = account_id.map(str::to_owned);
+        Inner::perform(&self.inner, provider, move |inner| match provider {
+            AccountProvider::Claude => inner.claude.select(account_id.as_deref()),
+            AccountProvider::Codex => inner.codex.select(account_id.as_deref()),
+            AccountProvider::Antigravity => inner.agy.select(account_id.as_deref()),
+        });
+    }
+
+    pub fn remove(&self, provider: AccountProvider, account_id: &str) {
+        let account_id = account_id.to_owned();
+        Inner::perform(&self.inner, provider, move |inner| match provider {
+            AccountProvider::Claude => inner.claude.remove(&account_id),
+            AccountProvider::Codex => inner.codex.remove(&account_id),
+            AccountProvider::Antigravity => inner.agy.remove(&account_id),
+        });
+    }
+
+    pub fn dismiss_error(&self, provider: AccountProvider) {
+        self.inner.mutate(|snapshot| {
+            snapshot.errors.remove(&provider);
+        });
+    }
+
+    /// Waits up to `timeout` for every background refresh and action to end.
     pub fn wait_until_idle(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         let mut shared = self.inner.lock();
@@ -198,6 +296,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, Shared> {
         lock(&self.shared)
+    }
+
+    fn mutate(&self, change: impl FnOnce(&mut AccountsSnapshot)) {
+        self.mutate_shared(|shared| change(&mut shared.snapshot));
     }
 
     fn mutate_shared<T>(&self, change: impl FnOnce(&mut Shared) -> T) -> T {
@@ -250,10 +352,35 @@ impl Inner {
         });
     }
 
+    /// Queues `action` behind every earlier one.
+    fn enqueue(self: &Arc<Self>, action: Action) {
+        self.lock().jobs += 1;
+        let mut sender = lock(&self.actions);
+        let queue = sender.get_or_insert_with(|| {
+            let (send, receive) = mpsc::channel::<Action>();
+            let weak = Arc::downgrade(self);
+            thread::spawn(move || {
+                while let Ok(work) = receive.recv() {
+                    let Some(inner) = weak.upgrade() else { break };
+                    work(&inner);
+                    inner.job_finished();
+                }
+            });
+            send
+        });
+        if queue.send(action).is_err() {
+            self.job_finished();
+        }
+    }
+
     fn job_finished(&self) {
         let mut shared = self.lock();
         shared.jobs -= 1;
         self.idle.notify_all();
+    }
+
+    fn publish_launch_state(&self) {
+        self.launch_state.update(self.codex.active_home(), self.paths.codex_default_home());
     }
 
     fn refresh(self: &Arc<Self>, force: bool) {
@@ -280,64 +407,221 @@ impl Inner {
     }
 
     fn perform_refresh(self: &Arc<Self>, force: bool) {
-        let (claude, codex, agy) = thread::scope(|scope| {
-            let claude = scope.spawn(|| self.claude.read());
-            let codex = scope.spawn(|| self.codex.read());
-            let agy = scope.spawn(|| self.agy.read());
-            (claude.join().ok().flatten(), codex.join().ok().flatten(), agy.join().ok().flatten())
+        let (claude_list, codex_list, agy_list) = thread::scope(|scope| {
+            let claude = scope.spawn(|| self.claude.list());
+            let codex = scope.spawn(|| self.codex.list());
+            let agy = scope.spawn(|| self.agy.list());
+            (
+                claude.join().unwrap_or_else(|_| AccountList::new(AccountProvider::Claude)),
+                codex.join().unwrap_or_else(|_| AccountList::new(AccountProvider::Codex)),
+                agy.join().unwrap_or_else(|_| AccountList::new(AccountProvider::Antigravity)),
+            )
         });
 
-        let entries: Vec<(AccountProvider, AccountRow, Option<UsageCredential>)> = [
-            claude.map(|(row, cred)| (AccountProvider::Claude, row, cred)),
-            codex.map(|(row, cred)| (AccountProvider::Codex, row, cred)),
-            agy.map(|(row, cred)| (AccountProvider::Antigravity, row, cred)),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let mut lists = BTreeMap::from([
+            (AccountProvider::Claude, claude_list),
+            (AccountProvider::Codex, codex_list),
+            (AccountProvider::Antigravity, agy_list),
+        ]);
+        self.attach_usage(&mut lists, force);
+
+        let again = self.mutate_shared(|shared| {
+            shared.snapshot.lists = lists;
+            shared.snapshot.last_refresh = Some(Utc::now());
+            shared.snapshot.is_refreshing = false;
+            shared.is_refreshing = false;
+            std::mem::take(&mut shared.refresh_again)
+        });
+        self.publish_launch_state();
+        if again {
+            self.refresh(true);
+        }
+    }
+
+    /// Refreshes lists after an action (select/remove), reusing cached usage so
+    /// switching stays fast without waiting for provider HTTP calls.
+    fn refresh_lists_keeping_cached_usage(self: &Arc<Self>) {
+        let (claude_list, codex_list, agy_list) = thread::scope(|scope| {
+            let claude = scope.spawn(|| self.claude.list());
+            let codex = scope.spawn(|| self.codex.list());
+            let agy = scope.spawn(|| self.agy.list());
+            (
+                claude.join().unwrap_or_else(|_| AccountList::new(AccountProvider::Claude)),
+                codex.join().unwrap_or_else(|_| AccountList::new(AccountProvider::Codex)),
+                agy.join().unwrap_or_else(|_| AccountList::new(AccountProvider::Antigravity)),
+            )
+        });
+        let mut lists = BTreeMap::from([
+            (AccountProvider::Claude, claude_list),
+            (AccountProvider::Codex, codex_list),
+            (AccountProvider::Antigravity, agy_list),
+        ]);
+        self.attach_usage(&mut lists, false);
+        self.mutate(|snapshot| {
+            snapshot.lists = lists;
+        });
+        self.publish_launch_state();
+    }
+
+    /// Queries each provider's usage endpoint in parallel for every row with a
+    /// valid access token, reusing cached figures for 5 minutes unless `force`.
+    fn attach_usage(&self, lists: &mut BTreeMap<AccountProvider, AccountList>, force: bool) {
+        let (claude_creds, codex_creds, agy_creds) = thread::scope(|scope| {
+            let claude = scope.spawn(|| self.claude.usage_credentials());
+            let codex = scope.spawn(|| self.codex.usage_credentials());
+            let agy = scope.spawn(|| self.agy.usage_credentials());
+            (
+                claude.join().unwrap_or_default(),
+                codex.join().unwrap_or_default(),
+                agy.join().unwrap_or_default(),
+            )
+        });
+
+        let mut credentials: HashMap<(AccountProvider, String), UsageCredential> = HashMap::new();
+        for (provider, creds) in [
+            (AccountProvider::Claude, claude_creds),
+            (AccountProvider::Codex, codex_creds),
+            (AccountProvider::Antigravity, agy_creds),
+        ] {
+            for cred in creds {
+                credentials.insert((provider, cred.row_id.clone()), cred);
+            }
+        }
 
         let now = Utc::now();
-        let results: Vec<(AccountProvider, AccountRow)> = thread::scope(|scope| {
-            let handles: Vec<_> = entries
+        let mut to_fetch: Vec<(AccountProvider, String, UsageCredential)> = Vec::new();
+        let mut resolved: HashMap<(AccountProvider, String), Option<AccountUsage>> = HashMap::new();
+
+        for (&provider, list) in lists.iter() {
+            let rows = list.system_default.iter().chain(list.accounts.iter());
+            for row in rows {
+                if row.identity.email.is_empty() {
+                    continue;
+                }
+                let key = (provider, row.id.clone());
+                if !force
+                    && let Some((fetched_at, cached)) = self.lock().direct_usage.get(&key)
+                    && seconds_between(fetched_at, &now) < POLL_INTERVAL_SECONDS
+                {
+                    resolved.insert(key, cached.clone());
+                    continue;
+                }
+                if let Some(cred) = credentials.get(&key) {
+                    to_fetch.push((provider, row.id.clone(), cred.clone()));
+                }
+            }
+        }
+
+        let fetched: Vec<((AccountProvider, String), Option<AccountUsage>)> = thread::scope(|scope| {
+            let handles: Vec<_> = to_fetch
                 .into_iter()
-                .map(|(provider, mut row, credential)| {
+                .map(|(provider, row_id, cred)| {
                     scope.spawn(move || {
-                        if let Some(credential) = credential {
-                            let key = (provider, row.identity.key());
-                            let cached = (!force).then(|| {
-                                self.lock().direct_usage.get(&key).and_then(|(fetched_at, usage)| {
-                                    (seconds_between(fetched_at, &now) < POLL_INTERVAL_SECONDS)
-                                        .then(|| usage.clone())
-                                })
-                            });
-                            row.usage = match cached.flatten() {
-                                Some(usage) => usage,
-                                None => {
-                                    let fetched = (self.usage)(provider, &credential);
-                                    self.lock().direct_usage.insert(key, (Utc::now(), fetched.clone()));
-                                    fetched
-                                }
-                            };
-                        }
-                        (provider, row)
+                        let usage = (self.usage)(provider, &cred);
+                        ((provider, row_id), usage)
                     })
                 })
                 .collect();
             handles.into_iter().filter_map(|handle| handle.join().ok()).collect()
         });
 
-        let accounts: BTreeMap<AccountProvider, AccountRow> = results.into_iter().collect();
-
-        let again = self.mutate_shared(|shared| {
-            shared.snapshot.accounts = accounts;
-            shared.snapshot.last_refresh = Some(Utc::now());
-            shared.snapshot.is_refreshing = false;
-            shared.is_refreshing = false;
-            std::mem::take(&mut shared.refresh_again)
-        });
-        if again {
-            self.refresh(true);
+        let fetched_at = Utc::now();
+        {
+            let mut shared = self.lock();
+            for (key, usage) in &fetched {
+                shared.direct_usage.insert(key.clone(), (fetched_at, usage.clone()));
+            }
         }
+        for (key, usage) in fetched {
+            resolved.insert(key, usage);
+        }
+
+        for (&provider, list) in lists.iter_mut() {
+            let apply = |row: &mut AccountRow| {
+                if let Some(usage) = resolved.get(&(provider, row.id.clone())) {
+                    row.usage = usage.clone();
+                }
+            };
+            if let Some(default_row) = list.system_default.as_mut() {
+                apply(default_row);
+            }
+            for row in &mut list.accounts {
+                apply(row);
+            }
+        }
+    }
+
+    /// One sign-in at a time: the CLIs listen on fixed local callback ports for
+    /// the browser redirect.
+    fn start_sign_in(self: &Arc<Self>, provider: AccountProvider, account_id: Option<String>) {
+        let cancel = CancelToken::default();
+        let accepted = self.mutate_shared(|shared| {
+            if shared.snapshot.pending_login.is_some() {
+                return false;
+            }
+            shared.login_cancel = Some(cancel.clone());
+            shared.snapshot.errors.remove(&provider);
+            shared.snapshot.pending_login =
+                Some(PendingLogin { provider, account_id: account_id.clone(), sign_in_url: None });
+            true
+        });
+        if !accepted {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let on_url: LineHandler = Arc::new(move |url: &str| {
+            if let Some(inner) = weak.upgrade() {
+                let url = url.to_owned();
+                inner.mutate(|snapshot| {
+                    if let Some(pending) = snapshot.pending_login.as_mut() {
+                        pending.sign_in_url = Some(url);
+                    }
+                });
+            }
+        });
+
+        self.spawn(move |inner| {
+            let result = match (provider, account_id.as_deref()) {
+                (AccountProvider::Claude, None) => inner.claude.add_account(on_url, &cancel).map(|_| ()),
+                (AccountProvider::Claude, Some(id)) => inner.claude.reauthenticate(id, on_url, &cancel),
+                (AccountProvider::Codex, None) => inner.codex.add_account(on_url, &cancel).map(|_| ()),
+                (AccountProvider::Codex, Some(id)) => inner.codex.reauthenticate(id, on_url, &cancel),
+                (AccountProvider::Antigravity, None) => inner.agy.add_account(on_url, &cancel).map(|_| ()),
+                (AccountProvider::Antigravity, Some(id)) => inner.agy.reauthenticate(id, on_url, &cancel),
+            };
+            inner.mutate_shared(|shared| {
+                shared.login_cancel = None;
+                shared.snapshot.pending_login = None;
+                if let Err(error) = &result
+                    && !error.is_cancelled()
+                {
+                    shared.snapshot.errors.insert(provider, error.to_string());
+                }
+            });
+            inner.publish_launch_state();
+            if result.is_ok() {
+                inner.refresh(true);
+            }
+        });
+    }
+
+    fn perform(
+        self: &Arc<Self>,
+        provider: AccountProvider,
+        work: impl FnOnce(&Arc<Inner>) -> AccountResult<()> + Send + 'static,
+    ) {
+        self.enqueue(Box::new(move |inner| {
+            let result = work(inner);
+            inner.mutate(|snapshot| match &result {
+                Ok(()) => {
+                    snapshot.errors.remove(&provider);
+                }
+                Err(error) => {
+                    snapshot.errors.insert(provider, error.to_string());
+                }
+            });
+            inner.refresh_lists_keeping_cached_usage();
+        }));
     }
 }
 
@@ -349,18 +633,34 @@ mod tests {
     use base64::Engine;
 
     use super::*;
-    use crate::models::UsageWindow;
+    use crate::claude::LIVE_SERVICE as CLAUDE_LIVE_SERVICE;
+    use crate::models::{AccountIdentity, SYSTEM_DEFAULT_ROW_ID, UsageWindow};
     use crate::secrets::MemorySecretStore;
+    use crate::state::ManagedAccountRecord;
 
     fn jwt(claims: &str) -> String {
         let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.as_bytes());
         format!("eyJhbGciOiJub25lIn0.{payload}.sig")
     }
 
+    fn write_codex_auth(home: &std::path::Path, email: &str, acct: &str) {
+        fs::create_dir_all(home).unwrap();
+        let id = jwt(&format!(
+            r#"{{"email":"{email}","https://api.openai.com/auth":{{"chatgpt_account_id":"{acct}","chatgpt_plan_type":"plus"}}}}"#
+        ));
+        let access = jwt(r#"{"exp":4102444800}"#);
+        fs::write(
+            home.join("auth.json"),
+            serde_json::json!({ "tokens": { "id_token": id, "access_token": access, "account_id": acct } })
+                .to_string(),
+        )
+        .unwrap();
+    }
+
     #[test]
-    fn refresh_reads_default_logins_and_fetches_usage_per_provider() {
+    fn refresh_reads_default_and_managed_logins_and_fetches_usage_per_account() {
         let dir = tempfile::tempdir().unwrap();
-        let paths = AccountPaths { home: dir.path().to_path_buf() };
+        let paths = AccountPaths::new(dir.path().join("home"), dir.path().join("support"));
         fs::create_dir_all(paths.claude_credentials_file().parent().unwrap()).unwrap();
         fs::write(
             paths.claude_credentials_file(),
@@ -372,31 +672,40 @@ mod tests {
             r#"{"oauthAccount":{"emailAddress":"ada@example.com"}}"#,
         )
         .unwrap();
+        write_codex_auth(&paths.codex_default_home(), "eric@example.com", "a1");
 
-        fs::create_dir_all(paths.codex_default_home()).unwrap();
-        let id =
-            jwt(r#"{"email":"eric@example.com","https://api.openai.com/auth":{"chatgpt_account_id":"a1"}}"#);
-        let access = jwt(r#"{"exp":4102444800}"#);
-        fs::write(
-            paths.codex_default_home().join("auth.json"),
-            serde_json::json!({ "tokens": { "id_token": id, "access_token": access, "account_id": "a1" } })
-                .to_string(),
-        )
-        .unwrap();
+        let store = AccountStateStore::new(StateStore::in_memory());
+        let now = Utc::now();
+        store.update(|state| {
+            state.codex_cli.accounts.push(ManagedAccountRecord {
+                id: "codex-2".into(),
+                identity: AccountIdentity::new("second@example.com", Some("a2".into())),
+                organization_name: None,
+                plan: Some("plus".into()),
+                created_at: now,
+                last_authenticated_at: now,
+            });
+        });
+        write_codex_auth(&paths.codex_accounts_directory().join("codex-2/home"), "second@example.com", "a2");
 
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_ref = Arc::clone(&calls);
+        let launch_state = Arc::new(AccountLaunchState::new());
         let controller = AccountsController::with_parts(ControllerParts {
+            store,
             paths,
             runner: CommandRunner::default(),
             claude_keychain: None,
-            agy_keyring: Arc::new(MemorySecretStore::new()),
-            usage: Arc::new(move |provider, _| {
+            secrets: Arc::new(MemorySecretStore::default()),
+            launch_state: Arc::clone(&launch_state),
+            profile: Arc::new(|_| None),
+            usage: Arc::new(move |provider, cred| {
                 calls_ref.fetch_add(1, Ordering::SeqCst);
-                let frac = match provider {
-                    AccountProvider::Claude => 0.25,
-                    AccountProvider::Codex => 0.5,
-                    AccountProvider::Antigravity => 0.1,
+                let frac = match (provider, cred.row_id.as_str()) {
+                    (AccountProvider::Claude, _) => 0.25,
+                    (AccountProvider::Codex, SYSTEM_DEFAULT_ROW_ID) => 0.80,
+                    (AccountProvider::Codex, "codex-2") => 0.15,
+                    _ => 0.1,
                 };
                 Some(AccountUsage {
                     windows: vec![UsageWindow { label: "5h".into(), used_fraction: frac, resets_at: None }],
@@ -409,18 +718,29 @@ mod tests {
         assert!(controller.wait_until_idle(Duration::from_secs(5)));
 
         let snap = controller.snapshot();
-        assert_eq!(snap.accounts.len(), 2);
-        assert_eq!(snap.accounts[&AccountProvider::Claude].identity.email, "ada@example.com");
-        assert_eq!(snap.accounts[&AccountProvider::Codex].identity.email, "eric@example.com");
-        assert_eq!(snap.headline(AccountProvider::Claude).unwrap().1.tightest().unwrap().used_fraction, 0.25);
-        assert_eq!(snap.headline(AccountProvider::Codex).unwrap().1.tightest().unwrap().used_fraction, 0.5);
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(snap.headline(AccountProvider::Claude).unwrap().0.identity.email, "ada@example.com");
+        assert_eq!(snap.headline(AccountProvider::Codex).unwrap().0.identity.email, "eric@example.com");
+        assert_eq!(snap.headline(AccountProvider::Codex).unwrap().1.tightest().unwrap().used_fraction, 0.80);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // One-click switch Codex to the second account updates headline and launch state.
+        controller.select(AccountProvider::Codex, Some("codex-2"));
+        assert!(controller.wait_until_idle(Duration::from_secs(5)));
+        let snap = controller.snapshot();
+        assert_eq!(snap.headline(AccountProvider::Codex).unwrap().0.identity.email, "second@example.com");
+        assert_eq!(snap.headline(AccountProvider::Codex).unwrap().1.tightest().unwrap().used_fraction, 0.15);
+        assert!(launch_state.adjustments("codex").environment.contains_key("CODEX_HOME"));
+
+        // Switch back to System default clears CODEX_HOME.
+        controller.select(AccountProvider::Codex, None);
+        assert!(controller.wait_until_idle(Duration::from_secs(5)));
+        assert!(!launch_state.adjustments("codex").environment.contains_key("CODEX_HOME"));
     }
 
     #[test]
     fn forced_refresh_bypasses_usage_cache() {
         let dir = tempfile::tempdir().unwrap();
-        let paths = AccountPaths { home: dir.path().to_path_buf() };
+        let paths = AccountPaths::new(dir.path().join("home"), dir.path().join("support"));
         fs::create_dir_all(paths.claude_credentials_file().parent().unwrap()).unwrap();
         fs::write(
             paths.claude_credentials_file(),
@@ -436,10 +756,13 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_ref = Arc::clone(&calls);
         let controller = AccountsController::with_parts(ControllerParts {
+            store: AccountStateStore::new(StateStore::in_memory()),
             paths,
             runner: CommandRunner::default(),
             claude_keychain: None,
-            agy_keyring: Arc::new(MemorySecretStore::new()),
+            secrets: Arc::new(MemorySecretStore::default()),
+            launch_state: Arc::new(AccountLaunchState::new()),
+            profile: Arc::new(|_| None),
             usage: Arc::new(move |_, _| {
                 let n = calls_ref.fetch_add(1, Ordering::SeqCst) + 1;
                 Some(AccountUsage {
@@ -466,5 +789,71 @@ mod tests {
         controller.refresh(true);
         assert!(controller.wait_until_idle(Duration::from_secs(5)));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn switching_claude_accounts_swaps_live_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AccountPaths::new(dir.path().join("home"), dir.path().join("support"));
+        fs::create_dir_all(paths.claude_credentials_file().parent().unwrap()).unwrap();
+        fs::write(
+            paths.claude_global_config_file(),
+            r#"{"oauthAccount":{"emailAddress":"first@example.com"}}"#,
+        )
+        .unwrap();
+
+        let secrets = Arc::new(MemorySecretStore::default());
+        let user = crate::claude::keychain_user();
+        secrets
+            .write(
+                CLAUDE_LIVE_SERVICE,
+                &user,
+                r#"{"claudeAiOauth":{"accessToken":"tok-1","expiresAt":4102444800000}}"#,
+            )
+            .unwrap();
+        secrets
+            .write(
+                crate::claude::MANAGED_SERVICE,
+                "c2",
+                r#"{"claudeAiOauth":{"accessToken":"tok-2","expiresAt":4102444800000},"oauthAccount":{"emailAddress":"second@example.com"}}"#,
+            )
+            .unwrap();
+
+        let store = AccountStateStore::new(StateStore::in_memory());
+        let now = Utc::now();
+        store.update(|state| {
+            state.claude_code.accounts.push(ManagedAccountRecord {
+                id: "c2".into(),
+                identity: AccountIdentity::new("second@example.com", None),
+                organization_name: None,
+                plan: Some("max".into()),
+                created_at: now,
+                last_authenticated_at: now,
+            });
+        });
+
+        let controller = AccountsController::with_parts(ControllerParts {
+            store,
+            paths,
+            runner: CommandRunner::default(),
+            claude_keychain: Some(secrets.clone()),
+            secrets: secrets.clone(),
+            launch_state: Arc::new(AccountLaunchState::new()),
+            profile: Arc::new(|_| None),
+            usage: Arc::new(|_, _| None),
+        });
+
+        controller.start();
+        assert!(controller.wait_until_idle(Duration::from_secs(5)));
+
+        controller.select(AccountProvider::Claude, Some("c2"));
+        assert!(controller.wait_until_idle(Duration::from_secs(5)));
+
+        let live = secrets.read(CLAUDE_LIVE_SERVICE, &user).unwrap().unwrap();
+        assert!(live.contains("tok-2"), "expected tok-2 in live keychain: {live}");
+        assert_eq!(
+            controller.snapshot().list(AccountProvider::Claude).selected_account_id.as_deref(),
+            Some("c2")
+        );
     }
 }

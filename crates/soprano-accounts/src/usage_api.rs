@@ -12,10 +12,11 @@ use crate::models::{
     AccountIdentity, AccountUsage, Timestamp, UsageWindow, seconds_since_epoch, timestamp_from_seconds,
 };
 
-/// A valid access token for a tool's default login, used to query the provider's
+/// A valid access token for an account row, used to query the provider's
 /// rate-limit endpoint.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageCredential {
+    pub row_id: String,
     pub identity: AccountIdentity,
     pub access_token: String,
     /// Codex: the ChatGPT account id the request is made for.

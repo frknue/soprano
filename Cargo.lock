@@ -7913,16 +7913,20 @@ version = "0.6.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "junction",
  "keyring",
  "libc",
  "regex",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "soprano-launch",
  "soprano-platform",
  "tempfile",
  "thiserror 2.0.21",
+ "unicode-normalization",
  "ureq",
+ "uuid",
 ]
 
 [[package]]

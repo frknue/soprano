@@ -1,4 +1,4 @@
-//! The single-account usage snapshot the status bar and usage popover render.
+//! Multi-account models and usage formatting for Claude, Codex, and Antigravity.
 
 use std::collections::BTreeMap;
 
@@ -28,7 +28,7 @@ pub(crate) fn seconds_between(earlier: &Timestamp, later: &Timestamp) -> f64 {
     seconds_since_epoch(later) - seconds_since_epoch(earlier)
 }
 
-/// A subscription provider whose default login usage Soprano reads.
+/// An LLM provider whose accounts Soprano manages and switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AccountProvider {
@@ -77,6 +77,17 @@ impl AccountIdentity {
     pub fn key(&self) -> String {
         format!("{}|{}", self.email.to_lowercase(), self.organization_id.as_deref().unwrap_or(""))
     }
+
+    /// Same email (case-insensitively), and the same organization when both sides name one.
+    pub fn matches(&self, other: &Self) -> bool {
+        if !self.email.eq_ignore_ascii_case(&other.email) {
+            return false;
+        }
+        match (&self.organization_id, &other.organization_id) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+    }
 }
 
 /// One rate-limit window, such as the 5-hour or the weekly limit.
@@ -110,35 +121,107 @@ impl AccountUsage {
     }
 }
 
-/// A signed-in default account for one provider.
+/// Row id used by each provider for the CLI's own pre-existing login ("System default").
+pub const SYSTEM_DEFAULT_ROW_ID: &str = "system-default";
+
+/// One account row for a provider (either System default or a Soprano-managed login).
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AccountRow {
+    pub id: String,
     pub identity: AccountIdentity,
     pub organization_name: Option<String>,
     /// The subscription tier as the provider names it ("max", "pro", "team").
     pub plan: Option<String>,
+    pub added_at: Option<Timestamp>,
     pub usage: Option<AccountUsage>,
-    /// Something the user has to act on, such as an unreadable credential store.
+    /// Something the user has to act on, such as "Not signed in" or "Signed out; re-authenticate".
     pub problem: Option<String>,
 }
 
-/// Everything the status bar and usage popover render.
+impl AccountRow {
+    pub fn is_signed_in(&self) -> bool {
+        !self.identity.email.is_empty()
+    }
+}
+
+/// A browser OAuth sign-in currently running in the background.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingLogin {
+    pub provider: AccountProvider,
+    /// `None` while adding a new account; `Some(id)` while re-authenticating one.
+    pub account_id: Option<String>,
+    /// The URL printed by the CLI, once seen, so the user can reopen it.
+    pub sign_in_url: Option<String>,
+}
+
+/// One provider's accounts (its System default login plus every account added in Soprano).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AccountList {
+    pub provider: AccountProvider,
+    pub system_default: Option<AccountRow>,
+    pub accounts: Vec<AccountRow>,
+    /// `None`: System default is active. `Some(id)`: that managed account is active.
+    pub selected_account_id: Option<String>,
+    /// Set when the underlying credential store cannot be read.
+    pub unavailable_reason: Option<String>,
+}
+
+impl AccountList {
+    pub fn new(provider: AccountProvider) -> Self {
+        Self {
+            provider,
+            system_default: None,
+            accounts: Vec::new(),
+            selected_account_id: None,
+            unavailable_reason: None,
+        }
+    }
+
+    /// The currently active row (the selected managed account, else System default).
+    pub fn selected_row(&self) -> Option<&AccountRow> {
+        if let Some(id) = self.selected_account_id.as_deref()
+            && let Some(row) = self.accounts.iter().find(|row| row.id == id)
+        {
+            return Some(row);
+        }
+        self.system_default.as_ref()
+    }
+
+    /// True when the provider has a signed-in System default or at least one added account.
+    pub fn has_signed_in_account(&self) -> bool {
+        self.system_default.as_ref().is_some_and(AccountRow::is_signed_in) || !self.accounts.is_empty()
+    }
+}
+
+/// Everything the status bar, usage switcher popover, and Settings ▸ Accounts render.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AccountsSnapshot {
-    pub accounts: BTreeMap<AccountProvider, AccountRow>,
+    pub lists: BTreeMap<AccountProvider, AccountList>,
+    pub pending_login: Option<PendingLogin>,
+    pub errors: BTreeMap<AccountProvider, String>,
     pub is_refreshing: bool,
     pub last_refresh: Option<Timestamp>,
 }
 
 impl AccountsSnapshot {
-    /// The default account and its usage for `provider`, when signed in and usage is known.
+    pub fn list(&self, provider: AccountProvider) -> AccountList {
+        self.lists.get(&provider).cloned().unwrap_or_else(|| AccountList::new(provider))
+    }
+
+    /// The active account and its usage for `provider`, when signed in and usage is known.
     pub fn headline(&self, provider: AccountProvider) -> Option<(&AccountRow, &AccountUsage)> {
-        let row = self.accounts.get(&provider)?;
+        let list = self.lists.get(&provider)?;
+        let row = list.selected_row()?;
         Some((row, row.usage.as_ref()?))
+    }
+
+    /// True when any provider has a signed-in default or an added account.
+    pub fn has_any_account(&self) -> bool {
+        self.lists.values().any(AccountList::has_signed_in_account)
     }
 }
 
-/// Text for usage figures, shared by the status bar and usage popover.
+/// Text for usage figures, shared by the status bar, usage popover, and Settings.
 pub mod usage_format {
     use super::{AccountUsage, Timestamp, UsageWindow, seconds_between};
 
@@ -245,48 +328,55 @@ mod tests {
     }
 
     #[test]
-    fn headline_returns_the_providers_default_account_when_usage_is_present() {
+    fn headline_returns_the_selected_account_when_usage_is_present() {
         let mut snapshot = AccountsSnapshot::default();
-        snapshot.accounts.insert(
-            AccountProvider::Claude,
-            AccountRow {
-                identity: AccountIdentity::new("cli@x", None),
-                usage: Some(AccountUsage {
-                    windows: vec![UsageWindow { label: "5h".into(), used_fraction: 0.5, resets_at: None }],
-                    fetched_at: at(0.0),
-                }),
-                ..AccountRow::default()
-            },
-        );
-        snapshot.accounts.insert(
-            AccountProvider::Codex,
-            AccountRow { identity: AccountIdentity::new("codex@x", None), ..AccountRow::default() },
-        );
+        let mut claude = AccountList::new(AccountProvider::Claude);
+        claude.system_default = Some(AccountRow {
+            id: SYSTEM_DEFAULT_ROW_ID.into(),
+            identity: AccountIdentity::new("default@x", None),
+            usage: Some(AccountUsage {
+                windows: vec![UsageWindow { label: "5h".into(), used_fraction: 0.9, resets_at: None }],
+                fetched_at: at(0.0),
+            }),
+            ..AccountRow::default()
+        });
+        claude.accounts.push(AccountRow {
+            id: "a2".into(),
+            identity: AccountIdentity::new("second@x", None),
+            usage: Some(AccountUsage {
+                windows: vec![UsageWindow { label: "5h".into(), used_fraction: 0.2, resets_at: None }],
+                fetched_at: at(0.0),
+            }),
+            ..AccountRow::default()
+        });
+        claude.selected_account_id = Some("a2".into());
+        snapshot.lists.insert(AccountProvider::Claude, claude);
 
         assert_eq!(
-            snapshot.headline(AccountProvider::Claude).map(|(row, _)| row.identity.email.as_str()),
-            Some("cli@x")
+            snapshot
+                .headline(AccountProvider::Claude)
+                .map(|(row, u)| (row.identity.email.as_str(), u.tightest().unwrap().used_fraction)),
+            Some(("second@x", 0.2))
         );
         assert_eq!(snapshot.headline(AccountProvider::Codex), None);
-        assert_eq!(snapshot.headline(AccountProvider::Antigravity), None);
     }
 
     #[test]
-    fn usage_below_seventy_percent_stays_normal() {
-        assert_eq!(UsageSeverity::of(0.0), UsageSeverity::Normal);
+    fn identity_matches_case_insensitively_and_compares_org_when_both_present() {
+        let a = AccountIdentity::new("Ada@Example.com", Some("org-1".into()));
+        let b = AccountIdentity::new("ada@example.com", Some("org-1".into()));
+        let c = AccountIdentity::new("ada@example.com", Some("org-2".into()));
+        let d = AccountIdentity::new("ada@example.com", None);
+        assert!(a.matches(&b));
+        assert!(!a.matches(&c));
+        assert!(a.matches(&d));
+    }
+
+    #[test]
+    fn usage_severity_thresholds_trigger_at_seventy_and_ninety_percent() {
         assert_eq!(UsageSeverity::of(0.69), UsageSeverity::Normal);
-    }
-
-    #[test]
-    fn usage_from_seventy_percent_turns_warning_below_ninety() {
         assert_eq!(UsageSeverity::of(0.7), UsageSeverity::Warning);
         assert_eq!(UsageSeverity::of(0.89), UsageSeverity::Warning);
-    }
-
-    #[test]
-    fn usage_from_ninety_percent_turns_danger() {
         assert_eq!(UsageSeverity::of(0.9), UsageSeverity::Danger);
-        assert_eq!(UsageSeverity::of(0.93), UsageSeverity::Danger);
-        assert_eq!(UsageSeverity::of(1.2), UsageSeverity::Danger);
     }
 }

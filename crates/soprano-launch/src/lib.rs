@@ -29,5 +29,7 @@ pub use remote::{
 };
 pub use resources::Resources;
 pub use shell_integration::{ShellFeatures, ShellIntegrationConfig, ShellIntegrationMode};
-pub use spec::{AgentRequest, LaunchContext, LaunchSpec, Platform, fallback_shell, launch_arguments};
+pub use spec::{
+    AccountAdjustments, AgentRequest, LaunchContext, LaunchSpec, Platform, fallback_shell, launch_arguments,
+};
 pub use typed::{typed_account_differs, typed_chat_agent};
