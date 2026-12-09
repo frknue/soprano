@@ -40,7 +40,7 @@ pub fn run() {
     // Load settings.json (creating it on first run) before anything reads a setting.
     let config = ConfigStore::for_app();
     config.start_with_state(true, &state);
-    let accounts = AccountsController::new();
+    let accounts = AccountsController::new(state.clone());
     accounts.start();
 
     let ipc = ipc::start_server();

@@ -21,7 +21,9 @@ pub mod typed;
 
 pub use approvals::bypass_approvals;
 pub use chat::ChatLaunch;
-pub use command_runner::{CancelToken, CommandError, CommandResult, CommandRunner, LineHandler, RunOptions};
+pub use command_runner::{
+    CancelToken, CommandError, CommandResult, CommandRunner, LineHandler, RunOptions, StdinChannel,
+};
 pub use quote::{ShellFlavor, shell_quoted};
 pub use remote::{
     MachineCheck, RemoteProgram, RemoteTarget, check_machine, remote_kill_command, remote_session_name,
@@ -29,5 +31,7 @@ pub use remote::{
 };
 pub use resources::Resources;
 pub use shell_integration::{ShellFeatures, ShellIntegrationConfig, ShellIntegrationMode};
-pub use spec::{AgentRequest, LaunchContext, LaunchSpec, Platform, fallback_shell, launch_arguments};
+pub use spec::{
+    AccountAdjustments, AgentRequest, LaunchContext, LaunchSpec, Platform, fallback_shell, launch_arguments,
+};
 pub use typed::{typed_account_differs, typed_chat_agent};

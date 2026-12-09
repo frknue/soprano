@@ -1401,7 +1401,7 @@ mod tests {
             let services = Services {
                 state: state.clone(),
                 config: ConfigStore::new(std::env::temp_dir().join("soprano-sidebar-tests-settings.json")),
-                accounts: AccountsController::new(),
+                accounts: AccountsController::new(state.clone()),
                 mobile,
                 branches: Arc::new(GitBranchMonitor::new()),
                 sessions: cx.new(|_| SessionManager::new(state.clone())),

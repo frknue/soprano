@@ -1,14 +1,17 @@
-//! The status bar's usage popover: per signed-in provider a header, its default login with
-//! one bar per usage window, and a Refresh button. It follows the accounts source while open,
-//! so a refresh updates it live.
+//! The status bar's usage & account switcher popover: per provider (Claude, Codex,
+//! Antigravity), every account with its usage bars and one-click switching, plus
+//! Refresh and Manage Accounts…. It follows the accounts source while open, so
+//! switches and refreshes update live.
 //!
 //! ```text
 //! Claude
-//! ● ada@example.com
+//! ● Default · ada@example.com
 //!   5h      ▬▭▭▭▭    9%  3h 54m
 //!   7d      ▬▭▭▭▭    6%  5d 17h
+//! ○ work@example.com              (one click to switch)
+//!   5h      ▭▭▭▭▭    0%
 //! ──────────────────────────────
-//! [Refresh]         Updated 2m ago
+//! [Refresh]     [Manage Accounts…]
 //! ```
 
 use std::rc::Rc;
@@ -19,10 +22,14 @@ use gpui::{
 };
 use soprano_accounts::AccountsSource;
 use soprano_accounts::models::{AccountsSnapshot, UsageSeverity};
-use soprano_accounts::presentation::{USAGE_CARD_NO_USAGE, UsageCard, UsageCardLine, UsageCardRow};
+use soprano_accounts::presentation::{
+    PageAction, USAGE_CARD_NO_USAGE, USAGE_CARD_SYSTEM_DEFAULT_PREFIX, UsageCard, UsageCardLine, UsageCardRow,
+};
 use soprano_ui::button::{Button, ButtonSize};
 use soprano_ui::fonts::{self, size};
-use soprano_ui::{ActiveSopranoTheme, IconName, SopranoTheme, icon};
+use soprano_ui::{ActiveSopranoTheme, SopranoTheme};
+
+use crate::pages::account_mark;
 
 /// The card's width.
 pub const USAGE_POPOVER_WIDTH: f32 = 340.0;
@@ -31,6 +38,13 @@ const WINDOW_LABEL_WIDTH: f32 = 52.0;
 const WIDE_WINDOW_LABEL_WIDTH: f32 = 84.0;
 const PERCENT_WIDTH: f32 = 36.0;
 const BAR_WIDTH: f32 = 64.0;
+
+/// What the host does for the popover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsagePopoverEvent {
+    /// "Manage Accounts…": close the popover and open Settings ▸ Accounts.
+    ManageAccounts,
+}
 
 /// A usage figure's color in the card: muted while there is room, warning from 70 %, error
 /// from 90 %.
@@ -55,6 +69,7 @@ pub struct AccountUsagePopover {
     _task: Task<()>,
 }
 
+impl EventEmitter<UsagePopoverEvent> for AccountUsagePopover {}
 impl EventEmitter<DismissEvent> for AccountUsagePopover {}
 
 impl Focusable for AccountUsagePopover {
@@ -105,13 +120,24 @@ impl AccountUsagePopover {
         &self.observer_id
     }
 
-    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.accounts.refresh(true);
+    pub(crate) fn perform(&mut self, action: PageAction, cx: &mut Context<Self>) {
+        if action == PageAction::ManageAccounts {
+            cx.emit(UsagePopoverEvent::ManageAccounts);
+            return;
+        }
+        action.perform(&*self.accounts);
         self.snapshot = self.accounts.snapshot();
         cx.notify();
     }
 
-    fn row(row: &UsageCardRow, t: &SopranoTheme) -> AnyElement {
+    fn row(
+        &self,
+        provider_key: &str,
+        index: usize,
+        row: &UsageCardRow,
+        t: &SopranoTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let label_width = if row.windows.iter().any(|line| line.label.len() > 7) {
             WIDE_WINDOW_LABEL_WIDTH
         } else {
@@ -129,11 +155,27 @@ impl AccountUsagePopover {
             row.windows.iter().map(|line| Self::usage_line(line, label_width, t)).collect()
         };
         let mark_column = t.z(8. + 8.);
-        div()
+        let row_id = gpui::SharedString::from(format!("usage-row-{provider_key}-{index}-{}", row.id));
+        let name_id = gpui::SharedString::from(format!("usage-name-{provider_key}-{index}-{}", row.id));
+        let select_action = row.select_action.clone();
+        let can_switch = select_action.is_some();
+
+        let container = div()
+            .id(row_id)
             .flex()
             .flex_col()
             .w_full()
             .gap(t.z(4.))
+            .px(t.z(8.))
+            .py(t.z(6.))
+            .rounded(t.z(6.))
+            .when(row.is_selected, |d| d.bg(t.foreground.opacity(if t.is_dark() { 0.06 } else { 0.04 })))
+            .when(can_switch, |d| d.cursor_pointer().hover(|s| s.bg(t.hover)))
+            .when_some(select_action, |d, action| {
+                d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.perform(action.clone(), cx);
+                }))
+            })
             .child(
                 div()
                     .flex()
@@ -141,27 +183,32 @@ impl AccountUsagePopover {
                     .items_center()
                     .gap(t.z(8.))
                     .min_w_0()
-                    .child(account_mark(row.has_problem, t))
+                    .child(account_mark(row.is_selected, row.has_problem, t))
                     .child(
                         div()
-                            .id(gpui::SharedString::from(format!("usage-row-{}", row.name)))
+                            .id(name_id)
                             .flex()
                             .flex_row()
+                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_size(t.z(size::ROW))
                             .tooltip(soprano_ui::tooltip::tooltip(row.tooltip.clone()))
+                            .when(row.show_default_prefix, |d| {
+                                d.child(div().text_color(t.muted).child(USAGE_CARD_SYSTEM_DEFAULT_PREFIX))
+                            })
                             .child(
                                 div()
                                     .truncate()
                                     .text_color(t.foreground)
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .when(row.is_selected, |d| d.font_weight(FontWeight::SEMIBOLD))
                                     .child(row.name.clone()),
                             ),
                     ),
             )
-            .child(div().flex().flex_col().gap(t.z(3.)).pl(mark_column).children(windows))
-            .into_any_element()
+            .child(div().flex().flex_col().gap(t.z(3.)).pl(mark_column).children(windows));
+
+        container.into_any_element()
     }
 
     /// One window: its label, a bar filled to the share used, the percentage in the severity
@@ -212,18 +259,6 @@ impl AccountUsagePopover {
     }
 }
 
-fn account_mark(has_problem: bool, t: &SopranoTheme) -> AnyElement {
-    let side = t.z(8.);
-    if has_problem {
-        return icon(IconName::Square)
-            .size(7.)
-            .color(t.failed)
-            .rotate(gpui::radians(std::f32::consts::FRAC_PI_4))
-            .into_any_element();
-    }
-    div().size(side).rounded_full().bg(t.foreground).into_any_element()
-}
-
 impl Render for AccountUsagePopover {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.soprano_theme().clone();
@@ -233,28 +268,56 @@ impl Render for AccountUsagePopover {
         let mut content: Vec<AnyElement> = Vec::new();
         for (index, provider) in card.providers.iter().enumerate() {
             if index > 0 {
-                content.push(div().h(t.z(1.)).w_full().my(t.z(12.)).bg(t.border).into_any_element());
+                content.push(div().h(t.z(1.)).w_full().my(t.z(10.)).bg(t.border).into_any_element());
             }
+            let provider_key = provider.provider.raw_value();
+            let rows: Vec<AnyElement> = provider
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(row_index, row)| self.row(provider_key, row_index, row, &t, cx))
+                .collect();
             content.push(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(t.z(8.))
+                    .gap(t.z(4.))
                     .child(
                         div()
+                            .px(t.z(8.))
+                            .pb(t.z(2.))
                             .text_size(t.z(size::UI))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.foreground)
                             .child(provider.provider.display_name()),
                     )
-                    .child(Self::row(&provider.row, &t))
+                    .when_some(provider.error.clone(), |col, error| {
+                        col.child(
+                            div()
+                                .px(t.z(8.))
+                                .pb(t.z(2.))
+                                .text_size(t.z(size::META))
+                                .text_color(t.failed)
+                                .child(error),
+                        )
+                    })
+                    .child(div().flex().flex_col().gap(t.z(2.)).children(rows))
                     .into_any_element(),
             );
         }
         if let Some(empty) = card.empty_text {
-            content.push(div().text_size(t.z(size::ROW)).text_color(t.muted).child(empty).into_any_element());
+            content.push(
+                div()
+                    .px(t.z(8.))
+                    .text_size(t.z(size::ROW))
+                    .text_color(t.muted)
+                    .child(empty)
+                    .into_any_element(),
+            );
         }
 
+        let refresh_action = card.refresh.action.clone();
+        let manage_action = card.manage_accounts.action.clone();
         let max_height = (window.viewport_size().height - t.z(64.)).max(t.z(160.));
         div()
             .id("account-usage-popover")
@@ -288,7 +351,8 @@ impl Render for AccountUsagePopover {
                     .flex_shrink(1.)
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(t.z(INSET))
+                    .px(t.z(INSET - 8.))
+                    .py(t.z(INSET - 4.))
                     .children(content),
             )
             .child(div().h(t.z(1.)).w_full().bg(t.border))
@@ -305,12 +369,29 @@ impl Render for AccountUsagePopover {
                     .pt(t.z(10.))
                     .pb(t.z(10.))
                     .child(
-                        Button::new("usage-refresh", card.refresh_title)
-                            .size(ButtonSize::Xs)
-                            .disabled(!card.refresh_enabled)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.refresh(cx))),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(t.z(8.))
+                            .child(
+                                Button::new("usage-refresh", card.refresh.title)
+                                    .size(ButtonSize::Xs)
+                                    .disabled(!card.refresh.is_enabled)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.perform(refresh_action.clone(), cx);
+                                    })),
+                            )
+                            .child(div().text_size(t.z(size::META)).text_color(t.dim).child(card.updated)),
                     )
-                    .child(div().text_size(t.z(size::META)).text_color(t.dim).child(card.updated)),
+                    .child(
+                        Button::new("usage-manage", card.manage_accounts.title)
+                            .primary()
+                            .size(ButtonSize::Xs)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.perform(manage_action.clone(), cx);
+                            })),
+                    ),
             )
     }
 }

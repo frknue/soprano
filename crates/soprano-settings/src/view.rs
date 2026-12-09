@@ -13,17 +13,22 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity, EventEmitter, FocusHandle,
-    Focusable, FontWeight, IntoElement, KeyDownEvent, MouseButton, ParentElement, PathPromptOptions, Render,
-    ScrollHandle, SharedString, Styled, Subscription, Task, Window, div, point, prelude::*, px,
+    AnyElement, App, AppContext as _, ClickEvent, Context, DismissEvent, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    PathPromptOptions, Render, ScrollHandle, SharedString, Styled, Subscription, Task, Window, div, point,
+    prelude::*, px,
 };
 use gpui_component::input::{self as component_input, InputEvent, InputState};
+use soprano_accounts::AccountsSource;
+use soprano_accounts::models::AccountsSnapshot;
+use soprano_accounts::presentation::{PageAction, RemovalConfirmation};
 use soprano_config::{ConfigSnapshot, ConfigStore, KeyPlatform, Limits, MachineEdit};
 use soprano_launch::MachineCheck;
 use soprano_mobile::{MobileSource, MobileStateSnapshot};
 use soprano_platform::AppIdentity;
 use soprano_types::Machine;
 use soprano_ui::button::{IconButton, IconButtonSize};
+use soprano_ui::dialog::{Dialog, DialogContent};
 use soprano_ui::fonts::{self, size};
 use soprano_ui::keycaps::Keycaps;
 use soprano_ui::{ActiveSopranoTheme, IconName, ScrollList, SopranoTheme, icon};
@@ -89,9 +94,11 @@ pub(crate) enum Recording {
 
 pub struct SettingsView {
     pub(crate) store: ConfigStore,
+    pub(crate) accounts: Rc<dyn AccountsSource>,
     pub(crate) mobile: Rc<dyn MobileSource>,
     notifications: Rc<dyn NotificationStatusProvider>,
     pub(crate) snapshot: ConfigSnapshot,
+    pub(crate) accounts_snapshot: AccountsSnapshot,
     pub(crate) mobile_snapshot: MobileStateSnapshot,
     pub(crate) authorization: Option<NotificationAuthorization>,
     pub(crate) tab: SettingsTab,
@@ -113,10 +120,13 @@ pub struct SettingsView {
     pub(crate) agent_inputs: HashMap<(String, AgentField), Entity<InputState>>,
     pub(crate) new_agent_inputs: [Entity<InputState>; 3],
     pub(crate) new_agent_error: Option<&'static str>,
+    /// Confirmation dialog (removing a saved account).
+    dialog: Option<Entity<Dialog>>,
     /// The Agent Profiles row that is open for editing.
     pub(crate) expanded_agent: Option<String>,
     pub(crate) library_page: crate::agent_setup::LibraryPage,
     pub(crate) skill_name_input: Entity<InputState>,
+    pub(crate) login_code_input: Entity<InputState>,
     pub(crate) scroll: ScrollHandle,
     subscriptions: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
@@ -131,19 +141,21 @@ impl Focusable for SettingsView {
 }
 
 impl SettingsView {
-    /// The screen over `store` and the notification permission `notifications` reports. It
-    /// opens on General and takes the keyboard.
+    /// The screen over `store`, `accounts`, and the notification permission `notifications`
+    /// reports. It opens on General and takes the keyboard.
     pub fn new(
         store: ConfigStore,
+        accounts: Rc<dyn AccountsSource>,
         notifications: Rc<dyn NotificationStatusProvider>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::with_mobile(store, Rc::new(DisabledMobileSource), notifications, window, cx)
+        Self::with_mobile(store, accounts, Rc::new(DisabledMobileSource), notifications, window, cx)
     }
 
     pub fn with_mobile(
         store: ConfigStore,
+        accounts: Rc<dyn AccountsSource>,
         mobile: Rc<dyn MobileSource>,
         notifications: Rc<dyn NotificationStatusProvider>,
         window: &mut Window,
@@ -165,6 +177,8 @@ impl SettingsView {
         let mobile_port_input = new_input("", effective_mobile_port.to_string(), window, cx);
         let timeout_input = new_input("", keybindings.prefix_timeout_ms.to_string(), window, cx);
         let resize_input = new_input("", (keybindings.resize_tick_percent as i64).to_string(), window, cx);
+        let login_code_input =
+            new_input("Paste authorization code or callback URL", String::new(), window, cx);
         let new_agent_inputs = [
             new_input("id, e.g. aider", String::new(), window, cx),
             new_input("Name", String::new(), window, cx),
@@ -211,6 +225,13 @@ impl SettingsView {
                         this.commit_resize_step(window, cx);
                     }
                 }),
+                cx.subscribe_in(&login_code_input, window, |this, _, event: &InputEvent, window, cx| {
+                    match event {
+                        InputEvent::PressEnter { .. } => this.submit_login_code(window, cx),
+                        InputEvent::Change => cx.notify(),
+                        _ => {}
+                    }
+                }),
             ];
         for input in new_agent_inputs.clone() {
             subscriptions.push(cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
@@ -252,6 +273,42 @@ impl SettingsView {
             }
         });
 
+        let (accounts_tx, accounts_rx) = async_channel::unbounded::<()>();
+        accounts.add_observer(
+            &observer_id,
+            std::sync::Arc::new(move |_: &AccountsSnapshot| {
+                let _ = accounts_tx.try_send(());
+            }),
+        );
+        let accounts_task = cx.spawn_in(window, async move |this, cx| {
+            while accounts_rx.recv().await.is_ok() {
+                while accounts_rx.try_recv().is_ok() {}
+                let updated = this.update_in(cx, |this, window, cx| {
+                    let was_needing_code = this
+                        .accounts_snapshot
+                        .pending_login
+                        .as_ref()
+                        .is_some_and(|pending| pending.needs_code);
+                    this.accounts_snapshot = this.accounts.snapshot();
+                    let now_needing_code = this
+                        .accounts_snapshot
+                        .pending_login
+                        .as_ref()
+                        .is_some_and(|pending| pending.needs_code);
+                    if !now_needing_code && was_needing_code {
+                        this.login_code_input.update(cx, |state, cx| state.set_value("", window, cx));
+                    } else if now_needing_code && !was_needing_code && this.tab == SettingsTab::Accounts {
+                        this.login_code_input.update(cx, |state, cx| state.set_value("", window, cx));
+                        this.login_code_input.read(cx).focus_handle(cx).focus(window, cx);
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        });
+
         let (mobile_tx, mobile_rx) = async_channel::unbounded::<()>();
         mobile.add_observer(
             &observer_id,
@@ -273,22 +330,27 @@ impl SettingsView {
         });
 
         let release_store = store.clone();
+        let release_accounts = accounts.clone();
         let release_mobile = mobile.clone();
         let release_id = observer_id.clone();
         subscriptions.push(cx.on_release(move |_, _| {
             release_store.remove_observer(&release_id);
+            release_accounts.remove_observer(&release_id);
             release_mobile.remove_observer(&release_id);
         }));
 
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let accounts_snapshot = accounts.snapshot();
         let mobile_snapshot = mobile.snapshot();
         let authorization = notifications.authorization();
         Self {
             store,
+            accounts,
             mobile,
             notifications,
             snapshot,
+            accounts_snapshot,
             mobile_snapshot,
             authorization,
             tab: SettingsTab::General,
@@ -310,12 +372,14 @@ impl SettingsView {
             agent_inputs: HashMap::new(),
             new_agent_inputs,
             new_agent_error: None,
+            dialog: None,
             expanded_agent: None,
             library_page: Default::default(),
             skill_name_input: new_input("Skill name", String::new(), window, cx),
+            login_code_input,
             scroll: ScrollHandle::new(),
             subscriptions,
-            _tasks: vec![config_task, mobile_task],
+            _tasks: vec![config_task, accounts_task, mobile_task],
         }
     }
 
@@ -343,6 +407,10 @@ impl SettingsView {
         }
         if tab == SettingsTab::Mobile {
             self.mobile_snapshot = self.mobile.snapshot();
+        }
+        if tab == SettingsTab::Accounts {
+            self.accounts.refresh(false);
+            self.accounts_snapshot = self.accounts.snapshot();
         }
         cx.notify();
     }
@@ -714,6 +782,86 @@ impl SettingsView {
         }
     }
 
+    // MARK: - Accounts
+
+    pub(crate) fn perform_account_action(
+        &mut self,
+        action: PageAction,
+        confirmation: Option<RemovalConfirmation>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(confirmation) = confirmation {
+            self.confirm_removal(confirmation, window, cx);
+            return;
+        }
+        if let PageAction::OpenSignInUrl(url) = &action {
+            let _ = soprano_platform::system::open_default(url);
+            return;
+        }
+        let starting_code_login = matches!(
+            action,
+            PageAction::Add(soprano_accounts::models::AccountProvider::Antigravity)
+                | PageAction::Reauthenticate(soprano_accounts::models::AccountProvider::Antigravity, _)
+        );
+        action.perform(&*self.accounts);
+        self.accounts_snapshot = self.accounts.snapshot();
+        if starting_code_login {
+            self.login_code_input.update(cx, |state, cx| state.set_value("", window, cx));
+            self.login_code_input.read(cx).focus_handle(cx).focus(window, cx);
+        } else if matches!(action, PageAction::CancelLogin) {
+            self.login_code_input.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn submit_login_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let code = self.login_code_input.read(cx).value().trim().to_owned();
+        if code.is_empty() {
+            return;
+        }
+        self.accounts.submit_login_code(&code);
+        self.login_code_input.update(cx, |state, cx| state.set_value("", window, cx));
+        self.accounts_snapshot = self.accounts.snapshot();
+        cx.notify();
+    }
+
+    fn confirm_removal(
+        &mut self,
+        confirmation: RemovalConfirmation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let content = DialogContent::confirm(
+            confirmation.title.clone(),
+            confirmation.message,
+            confirmation.confirm_title,
+            true,
+        );
+        let dialog = Dialog::new(content, window, cx);
+        let accounts = self.accounts.clone();
+        let action = confirmation.action;
+        dialog.update(cx, |dialog, _| {
+            dialog.on_finish(move |result, _, _| {
+                if result.index == Some(1) {
+                    action.perform(&*accounts);
+                }
+            });
+        });
+        self.subscriptions.push(cx.subscribe_in(&dialog, window, |this, _, _: &DismissEvent, window, cx| {
+            this.dialog = None;
+            this.focus_handle.focus(window, cx);
+            cx.notify();
+        }));
+        self.dialog = Some(dialog);
+        cx.notify();
+    }
+
+    /// The account-removal confirmation on screen, if any.
+    pub fn is_confirming(&self) -> bool {
+        self.dialog.is_some()
+    }
+
     pub(crate) fn push_subscription(&mut self, subscription: Subscription) {
         self.subscriptions.push(subscription);
     }
@@ -877,6 +1025,7 @@ impl SettingsView {
             SettingsTab::KeyboardShortcuts => self.shortcuts_page(t, window, cx),
             SettingsTab::AgentProfiles => self.agents_page(t, window, cx),
             SettingsTab::AgentSetup => self.agent_setup_page(t, cx),
+            SettingsTab::Accounts => self.accounts_page(t, cx),
             SettingsTab::About => self.about_page(t, cx),
         }
     }
@@ -956,9 +1105,19 @@ impl Render for SettingsView {
                     this.escape(window, cx);
                 }
             }))
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.close(cx)))
+            // A click that cancels the dialog stops there; only a click on the bare backdrop
+            // closes Settings.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.dialog.is_none() {
+                        this.close(cx);
+                    }
+                }),
+            )
             // The workspace underneath must not take scroll.
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(card)
+            .children(self.dialog.clone())
     }
 }

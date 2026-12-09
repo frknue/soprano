@@ -1125,13 +1125,24 @@ Integrations explicitly enable key passthrough while active:
 Without an active passthrough claim, Soprano handles `⌃H/J/K/L` directly so pane
 navigation always has a working fallback.
 
-## Usage
+## Accounts & Usage
 
-Soprano reads the default sign-in of **Claude Code**, **Codex CLI**, and **Antigravity CLI**
-(`agy`) and queries each provider's rate-limit endpoint every five minutes while Soprano is
-in front. The status bar shows each signed-in provider's tightest limit (for example,
-`Claude 18% · 3h 5m`); clicking it opens the usage popover with every window and a **Refresh**
-button.
+Soprano supports multiple accounts per LLM provider — **Claude** (Claude Code), **Codex**
+(Codex CLI), and **Antigravity** (`agy`) — and queries each account's rate-limit endpoint
+every five minutes while Soprano is in front.
+
+- **One-click switching**: click the usage readout in the status bar (for example,
+  `Claude 18% · 3h 5m`) to open the switcher popover showing every account and its usage
+  windows, then click any account to switch to it immediately.
+- **Manage accounts**: open **Settings ▸ Accounts** (`⌘P` → *Accounts*, or **Manage
+  Accounts…** in the popover) to add accounts, switch in one click, re-authenticate, or
+  remove saved logins.
+
+| Provider | Where added logins live | Switching |
+|----------|-------------------------|-----------|
+| **Claude** | Soprano's OS secret store item (`Soprano Claude Code Accounts`) | Updates Claude Code's live login (`Claude Code-credentials` Keychain / `~/.claude/.credentials.json` + `~/.claude.json`) after saving rotated tokens back to the previous account. **System default** restores Claude Code's own login. |
+| **Codex** | Per-account `CODEX_HOME` under Soprano's data directory (`codex-accounts/`) | New Codex panes and Chat UI tabs start in the chosen `CODEX_HOME`; everything except `auth.json` links back to `~/.codex` so config, skills, and sessions stay shared. |
+| **Antigravity** | Soprano's OS secret store item (`Soprano Antigravity Accounts`) | Updates `agy`'s live OS keyring entry (`gemini` / `antigravity`) after saving rotated tokens back to the previous account. **System default** restores `agy`'s own login. |
 
 ## Statistics
 
@@ -1163,7 +1174,7 @@ name while one of your tabs works in it, otherwise under omp's name for the fold
 `⌘,` opens Settings as a card over the window, like Soprano Agents': **General** (theme,
 appearance, window bar, status-bar uptime, restore workspace, notifications, project
 directories, prefix key and resize step), **Keyboard Shortcuts** (searchable), **Agent
-Profiles**, **Agent Setup**, and **About**. A row whose value differs from the default shows
+Profiles**, **Agent Setup**, **Accounts**, and **About**. A row whose value differs from the default shows
 a reset button; `Esc`, the close button, or a click outside closes it.
 
 Everything it edits lives in **`~/.config/soprano/settings.json`**, and that file — not

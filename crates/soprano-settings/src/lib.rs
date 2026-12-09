@@ -27,7 +27,7 @@ pub use notifications::{
 };
 pub use os_notifications::{NotificationPlatform, open_notification_settings};
 pub use tab::SettingsTab;
-pub use usage_popover::{AccountUsagePopover, usage_bar_color, usage_percent_color};
+pub use usage_popover::{AccountUsagePopover, UsagePopoverEvent, usage_bar_color, usage_percent_color};
 pub use view::{
     CARD_MARGIN, CARD_MAX_HEIGHT, CARD_MAX_WIDTH, NAV_WIDTH, PAGE_MAX_WIDTH, SettingsEvent, SettingsView,
 };

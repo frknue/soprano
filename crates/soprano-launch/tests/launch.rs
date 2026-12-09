@@ -64,7 +64,13 @@ fn opting_in_applies_the_same_library_to_terminal_chat_resume_and_plain_shells()
     let terminal = LaunchSpec::for_agent(&ctx, &req);
     assert!(command(&terminal).contains("'agent-setup' 'run'"));
     assert!(command(&terminal).contains("'cli' 'codex' 'resume'"));
-    let chat = soprano_launch::ChatLaunch::in_context(&codex, Some("/project"), &ctx).unwrap();
+    let chat = soprano_launch::ChatLaunch::in_context(
+        &codex,
+        Some("/project"),
+        &soprano_launch::AccountAdjustments::default(),
+        &ctx,
+    )
+    .unwrap();
     assert!(chat.arguments.last().unwrap().contains("'chat' 'codex' 'app-server'"));
     let shell = LaunchSpec::default_shell(&ctx, None, "pane", "tab");
     assert_eq!(shell.env["SOPRANO_AGENT_LIBRARY"], library.root.to_string_lossy());
@@ -818,7 +824,22 @@ fn a_malformed_inherited_opencode_config_is_left_alone() {
 }
 
 #[test]
-fn agents_launch_without_account_overrides() {
+fn a_codex_pane_starts_in_the_chosen_accounts_home_even_if_the_shell_profile_sets_another() {
+    let profile = DefaultAgents::codex();
+    let accounts = soprano_launch::AccountAdjustments {
+        environment: env_of(&[("CODEX_HOME", "/acc/home")]),
+        arguments: vec![],
+    };
+    let mut request = AgentRequest::new(&profile, "p", "t");
+    request.accounts = &accounts;
+    let spec = LaunchSpec::for_agent(&context("/bin/zsh"), &request);
+    assert_eq!(spec.env["CODEX_HOME"], "/acc/home");
+    // Exported again inside the -lic script, after the rc files ran.
+    assert!(command(&spec).contains("export CODEX_HOME="));
+}
+
+#[test]
+fn agents_launch_without_account_overrides_by_default() {
     for profile in [DefaultAgents::claude_code(), DefaultAgents::codex(), DefaultAgents::omp()] {
         let spec = agent(&profile, None);
         assert!(!command(&spec).contains("--config"));

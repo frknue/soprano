@@ -9,14 +9,16 @@ use std::sync::Arc;
 use gpui::{Entity, Focusable as _, TestAppContext, VisualTestContext};
 use soprano_accounts::chrono::{Duration, Utc};
 use soprano_accounts::models::{
-    AccountIdentity, AccountProvider, AccountRow, AccountUsage, AccountsSnapshot, UsageWindow,
+    AccountIdentity, AccountList, AccountProvider, AccountRow, AccountUsage, AccountsSnapshot,
+    SYSTEM_DEFAULT_ROW_ID, UsageWindow,
 };
+use soprano_accounts::presentation::PageAction;
 use soprano_accounts::{AccountsSource, SnapshotObserver};
 use soprano_config::{AppSettings, ConfigStore, DefaultKeybindings, Severity, config_file};
 use soprano_types::{AgentCatalog, DefaultAgents};
 
 use crate::notifications::NotificationAuthorization;
-use crate::usage_popover::AccountUsagePopover;
+use crate::usage_popover::{AccountUsagePopover, UsagePopoverEvent};
 use crate::view::{Recording, SettingsEvent, SettingsView};
 use crate::{NotificationStatusProvider, SettingsTab};
 
@@ -63,11 +65,39 @@ impl AccountsSource for FakeAccounts {
     fn refresh(&self, force: bool) {
         self.record(format!("refresh force={force}"));
     }
+    fn add_account(&self, provider: AccountProvider) {
+        self.record(format!("add {}", provider.raw_value()));
+    }
+    fn reauthenticate(&self, provider: AccountProvider, account_id: &str) {
+        self.record(format!("reauth {} {account_id}", provider.raw_value()));
+    }
+    fn cancel_login(&self) {
+        self.record("cancel".into());
+    }
+    fn submit_login_code(&self, code: &str) {
+        self.record(format!("submit_code {code}"));
+        if let Some(pending) = self.snapshot.borrow_mut().pending_login.as_mut() {
+            pending.code_submitted = true;
+        }
+    }
+    fn select(&self, provider: AccountProvider, account_id: Option<&str>) {
+        self.record(format!("select {} {:?}", provider.raw_value(), account_id));
+        if let Some(list) = self.snapshot.borrow_mut().lists.get_mut(&provider) {
+            list.selected_account_id = account_id.map(str::to_owned);
+        }
+    }
+    fn remove(&self, provider: AccountProvider, account_id: &str) {
+        self.record(format!("remove {} {account_id}", provider.raw_value()));
+    }
+    fn dismiss_error(&self, provider: AccountProvider) {
+        self.record(format!("dismiss {}", provider.raw_value()));
+    }
 }
 
 fn demo_snapshot() -> AccountsSnapshot {
     let now = Utc::now();
-    let row = |email: &str, plan: &str, windows: &[(&str, f64, i64)]| AccountRow {
+    let row = |id: &str, email: &str, plan: &str, windows: &[(&str, f64, i64)]| AccountRow {
+        id: id.to_owned(),
         identity: AccountIdentity::new(email, None),
         plan: Some(plan.to_owned()),
         usage: Some(AccountUsage {
@@ -83,20 +113,27 @@ fn demo_snapshot() -> AccountsSnapshot {
         }),
         ..AccountRow::default()
     };
-    let mut accounts = BTreeMap::new();
-    accounts.insert(
-        AccountProvider::Claude,
-        row("ada@example.com", "max", &[("5h", 0.09, 14_040), ("7d", 0.06, 494_400)]),
-    );
-    accounts.insert(
-        AccountProvider::Codex,
-        row("grace@example.com", "team", &[("5h", 0.72, 2_820), ("7d", 0.93, 187_200)]),
-    );
-    AccountsSnapshot {
-        accounts,
-        last_refresh: Some(now - Duration::minutes(4)),
-        ..AccountsSnapshot::default()
-    }
+    let mut lists = BTreeMap::new();
+    let mut claude = AccountList::new(AccountProvider::Claude);
+    claude.system_default = Some(row(
+        SYSTEM_DEFAULT_ROW_ID,
+        "ada@example.com",
+        "max",
+        &[("5h", 0.09, 14_040), ("7d", 0.06, 494_400)],
+    ));
+    claude.accounts.push(row("c2", "work@example.com", "pro", &[("5h", 0.02, 14_040)]));
+    lists.insert(AccountProvider::Claude, claude);
+
+    let mut codex = AccountList::new(AccountProvider::Codex);
+    codex.system_default = Some(row(
+        SYSTEM_DEFAULT_ROW_ID,
+        "grace@example.com",
+        "team",
+        &[("5h", 0.72, 2_820), ("7d", 0.93, 187_200)],
+    ));
+    lists.insert(AccountProvider::Codex, codex);
+
+    AccountsSnapshot { lists, last_refresh: Some(now - Duration::minutes(4)), ..AccountsSnapshot::default() }
 }
 
 /// A switchable notification permission.
@@ -111,6 +148,7 @@ impl NotificationStatusProvider for Permission {
 struct Harness {
     view: Entity<SettingsView>,
     store: ConfigStore,
+    accounts: Rc<FakeAccounts>,
     permission: Rc<Permission>,
     events: Rc<RefCell<Vec<SettingsEvent>>>,
     _directory: tempfile::TempDir,
@@ -124,11 +162,13 @@ fn open(cx: &mut TestAppContext) -> (Harness, &mut VisualTestContext) {
         Arc::new(AgentCatalog::new(DefaultAgents::all())),
     );
     store.start(false, &AppSettings::default(), &DefaultKeybindings::config());
+    let accounts = FakeAccounts::new(demo_snapshot());
     let permission = Rc::new(Permission(RefCell::new(None)));
     let (view, cx) = cx.add_window_view({
         let store = store.clone();
+        let accounts: Rc<dyn AccountsSource> = accounts.clone();
         let permission: Rc<dyn NotificationStatusProvider> = permission.clone();
-        move |window, cx| SettingsView::new(store, permission, window, cx)
+        move |window, cx| SettingsView::new(store, accounts, permission, window, cx)
     });
     let events = Rc::new(RefCell::new(Vec::new()));
     cx.update({
@@ -140,7 +180,7 @@ fn open(cx: &mut TestAppContext) -> (Harness, &mut VisualTestContext) {
         }
     });
     cx.run_until_parked();
-    (Harness { view, store, permission, events, _directory: directory }, cx)
+    (Harness { view, store, accounts, permission, events, _directory: directory }, cx)
 }
 
 fn file_text(store: &ConfigStore) -> String {
@@ -337,21 +377,43 @@ fn the_notification_line_follows_the_permission_the_app_reports(cx: &mut TestApp
 // MARK: - Usage popover
 
 #[gpui::test]
-fn the_usage_popover_follows_the_accounts_and_refreshes_on_demand(cx: &mut TestAppContext) {
+fn the_usage_popover_follows_the_accounts_switches_in_one_click_and_opens_manage_accounts(
+    cx: &mut TestAppContext,
+) {
     cx.update(soprano_ui::init_for_tests);
     let accounts = FakeAccounts::new(demo_snapshot());
     let (popover, cx) = cx.add_window_view({
         let accounts: Rc<dyn AccountsSource> = accounts.clone();
         move |window, cx| AccountUsagePopover::new(accounts, window, cx)
     });
+    let events = Rc::new(RefCell::new(Vec::new()));
+    cx.update({
+        let events = events.clone();
+        let popover = popover.clone();
+        move |_, cx| {
+            cx.subscribe(&popover, move |_, event: &UsagePopoverEvent, _| events.borrow_mut().push(*event))
+                .detach();
+        }
+    });
+
     let mut next = accounts.snapshot();
     next.is_refreshing = true;
     accounts.publish(next.clone());
     cx.run_until_parked();
     assert_eq!(popover.read_with(cx, |popover, _| popover.snapshot().clone()), next);
 
-    popover.update(cx, |popover, cx| popover.refresh(cx));
-    assert_eq!(accounts.calls(), vec!["refresh force=true"]);
+    popover.update(cx, |popover, cx| popover.perform(PageAction::Refresh, cx));
+    popover.update(cx, |popover, cx| {
+        popover.perform(PageAction::Select(AccountProvider::Claude, Some("c2".into())), cx)
+    });
+    popover.update(cx, |popover, cx| popover.perform(PageAction::ManageAccounts, cx));
+
+    assert_eq!(accounts.calls(), vec!["refresh force=true", "select claude Some(\"c2\")"]);
+    assert_eq!(*events.borrow(), vec![UsagePopoverEvent::ManageAccounts]);
+    assert_eq!(
+        popover.read_with(cx, |p, _| p.snapshot().list(AccountProvider::Claude).selected_account_id),
+        Some("c2".into())
+    );
 
     // Closing releases the observer.
     cx.update(|window, _| window.remove_window());
@@ -362,13 +424,57 @@ fn the_usage_popover_follows_the_accounts_and_refreshes_on_demand(cx: &mut TestA
 }
 
 #[gpui::test]
+fn opening_accounts_settings_refreshes_and_supports_switching(cx: &mut TestAppContext) {
+    let (h, cx) = open(cx);
+    h.view.update_in(cx, |view, window, cx| view.switch_tab(SettingsTab::Accounts, window, cx));
+    assert_eq!(h.accounts.calls(), vec!["refresh force=false"]);
+
+    h.view.update_in(cx, |view, window, cx| {
+        view.perform_account_action(
+            PageAction::Select(AccountProvider::Claude, Some("c2".into())),
+            None,
+            window,
+            cx,
+        );
+    });
+    assert_eq!(h.accounts.calls(), vec!["refresh force=false", "select claude Some(\"c2\")"]);
+}
+
+#[gpui::test]
+fn submitting_an_antigravity_login_code_forwards_it_and_clears_the_input(cx: &mut TestAppContext) {
+    let (h, cx) = open(cx);
+    h.view.update_in(cx, |view, window, cx| view.switch_tab(SettingsTab::Accounts, window, cx));
+    let mut pending = h.accounts.snapshot();
+    pending.pending_login = Some(soprano_accounts::models::PendingLogin {
+        provider: AccountProvider::Antigravity,
+        account_id: None,
+        sign_in_url: Some("https://accounts.google.com/o/oauth2/auth?state=x".into()),
+        needs_code: true,
+        code_submitted: false,
+    });
+    h.accounts.publish(pending);
+    cx.run_until_parked();
+
+    h.view.update_in(cx, |view, window, cx| {
+        view.login_code_input.update(cx, |state, cx| state.set_value("  4/0A-code-123  ", window, cx));
+        view.submit_login_code(window, cx);
+    });
+    assert_eq!(h.accounts.calls(), vec!["refresh force=false", "submit_code 4/0A-code-123"]);
+    assert_eq!(h.view.read_with(cx, |view, cx| view.login_code_input.read(cx).value().to_string()), "");
+}
+
+#[gpui::test]
 fn a_usage_card_with_many_windows_stays_inside_a_short_window_with_its_footer_in_view(
     cx: &mut TestAppContext,
 ) {
     cx.update(soprano_ui::init_for_tests);
     let mut snapshot = demo_snapshot();
     let now = Utc::now();
-    let row = snapshot.accounts.get_mut(&AccountProvider::Claude).expect("claude row");
+    let row = snapshot
+        .lists
+        .get_mut(&AccountProvider::Claude)
+        .and_then(|list| list.system_default.as_mut())
+        .expect("claude row");
     row.usage = Some(AccountUsage {
         windows: (0..30)
             .map(|n| UsageWindow {

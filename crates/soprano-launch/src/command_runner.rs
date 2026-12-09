@@ -97,6 +97,35 @@ impl CancelToken {
     }
 }
 
+/// Sends interactive input from another thread into a running command's stdin.
+#[derive(Clone, Debug, Default)]
+pub struct StdinChannel {
+    sender: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+}
+
+impl StdinChannel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Writes `bytes` to the running command's stdin. Returns whether the pipe is still open.
+    pub fn send(&self, bytes: impl Into<Vec<u8>>) -> bool {
+        let sender = self.sender.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        sender.is_some_and(|tx| tx.send(bytes.into()).is_ok())
+    }
+
+    /// Closes the command's stdin pipe (EOF).
+    pub fn close(&self) {
+        self.sender.lock().unwrap_or_else(|p| p.into_inner()).take();
+    }
+
+    fn attach(&self) -> mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = mpsc::channel();
+        *self.sender.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
+        rx
+    }
+}
+
 /// Called with each complete output line (stdout and stderr), on a reader thread.
 pub type LineHandler = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -116,6 +145,8 @@ pub struct RunOptions {
     /// Leaves stdin open until the command ends, for CLIs that treat end-of-input as
     /// "cancel".
     pub keep_stdin_open: bool,
+    /// Keeps stdin open and forwards chunks sent through this channel as they arrive.
+    pub stdin_channel: Option<StdinChannel>,
     pub on_output_line: Option<LineHandler>,
     pub cancel: Option<CancelToken>,
 }
@@ -129,6 +160,7 @@ impl RunOptions {
             merge_stderr: false,
             input: None,
             keep_stdin_open: false,
+            stdin_channel: None,
             on_output_line: None,
             cancel: None,
         }
@@ -317,7 +349,7 @@ fn run_process(
     }
     hide_console(&mut command);
     lead_own_group(&mut command);
-    let wants_stdin = options.input.is_some() || options.keep_stdin_open;
+    let wants_stdin = options.input.is_some() || options.keep_stdin_open || options.stdin_channel.is_some();
     command.stdin(if wants_stdin { Stdio::piped() } else { Stdio::null() });
     let merged = if options.merge_stderr {
         let (reader, writer) = std::io::pipe().map_err(|e| CommandError::LaunchFailed(e.to_string()))?;
@@ -353,7 +385,24 @@ fn run_process(
     drop(closed_tx);
 
     let mut stdin = child.stdin.take();
-    if let Some(input) = options.input.clone() {
+    if let Some(channel) = &options.stdin_channel {
+        let rx = channel.attach();
+        let initial = options.input.clone();
+        if let Some(mut pipe) = stdin.take() {
+            thread::spawn(move || {
+                if let Some(bytes) = initial
+                    && (pipe.write_all(&bytes).is_err() || pipe.flush().is_err())
+                {
+                    return;
+                }
+                while let Ok(bytes) = rx.recv() {
+                    if pipe.write_all(&bytes).is_err() || pipe.flush().is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    } else if let Some(input) = options.input.clone() {
         // Large input would block until the command reads it; write from the side. With
         // `keep_stdin_open` a second handle writes and the original stays open until exit.
         let writer: Option<Box<dyn Write + Send>> = if options.keep_stdin_open {
@@ -400,6 +449,9 @@ fn run_process(
         thread::sleep(Duration::from_millis(10));
     };
     drop(stdin);
+    if let Some(channel) = &options.stdin_channel {
+        channel.close();
+    }
     if let Some(at) = kill_at {
         // The command ended on SIGTERM; what it started may ignore it.
         finish_stopping(&child, at);
@@ -779,6 +831,25 @@ mod tests {
             CommandRunner::default().run("/bin/sleep", &["5".into()], options).expect_err("cancelled");
         canceller.join().expect("joined");
         assert_eq!(error, CommandError::Cancelled);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdin_channel_sends_interactive_input_after_the_command_prompts() {
+        let channel = StdinChannel::new();
+        let sender = channel.clone();
+        let mut options = RunOptions::with_timeout(Duration::from_secs(10));
+        options.stdin_channel = Some(channel);
+        options.on_output_line = Some(Arc::new(move |line: &str| {
+            if line.contains("READY") {
+                assert!(sender.send(b"auth-code-42\n"));
+            }
+        }));
+        let result = CommandRunner::default()
+            .run("/bin/sh", &["-c".into(), "echo READY; read code; echo GOT:$code".into()], options)
+            .expect("ran");
+        assert!(result.succeeded());
+        assert_eq!(result.stdout, "READY\nGOT:auth-code-42\n");
     }
 
     #[test]

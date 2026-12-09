@@ -10,6 +10,10 @@ the single source of truth for the version shown in **Settings ▸ About**.
 ## [Unreleased]
 
 ### Added
+- **Multi-account switching for Claude, Codex, and Antigravity**: add multiple logins per
+  LLM provider in **Settings ▸ Accounts** (`⌘P` → *Accounts* or **Manage Accounts…** from
+  the status bar popover) and switch accounts in one click directly from the status bar
+  usage popover or Settings.
 - Manage shared instructions, skills and MCP servers for local agents in **Settings ▸ Agent Setup**, including a one-time import from your existing setup.
 - **Native iPhone app**: a SwiftUI app in `ios/` for Soprano's mobile access (pair by
   scanning the code from **Settings ▸ Mobile** in the app, follow agents live, approve,
@@ -433,11 +437,10 @@ the single source of truth for the version shown in **Settings ▸ About**.
   shape, rim, and shadow like those of its own icons.
 
 ### Removed
-- **Multi-account management (`Settings ▸ Accounts` and `⌘P` → *Accounts*)**: removed
-  multi-account sign-in, switching, `omp` `--config` account overlays (`omp-accounts.yml`),
-  managed `CODEX_HOME` directories, managed Claude Code / Antigravity Keychain storage, and
-  automatic launch-time Claude Code account selection. The status bar and usage popover
-  continue to display read-only rate-limit usage for each tool's default login.
+- **omp account overlays and automatic launch-time Claude switching**: removed `omp`
+  `--config` account preference overlays (`omp-accounts.yml`) and automatic launch-time
+  Claude Code account selection; multi-account management now focuses on the three LLM
+  providers (**Claude**, **Codex**, and **Antigravity**) with one-click switching.
 - The Agent Dashboard's live terminal view and its **Timeline** / **Terminal** switch
   (`T`): a thread is its conversation. An agent without a readable transcript says so;
   **Open** shows its pane.

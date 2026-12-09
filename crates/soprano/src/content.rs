@@ -974,8 +974,13 @@ impl ContentHost {
         profile: &soprano_types::AgentProfile,
         cwd: Option<&str>,
     ) -> Option<soprano_chat::session::AgentChatLaunch> {
+        let adjustments = soprano_accounts::AccountLaunchState::shared().adjustments(&profile.id);
+        let accounts = soprano_launch::AccountAdjustments {
+            environment: adjustments.environment,
+            arguments: adjustments.arguments,
+        };
         let ctx = &self.launch_context;
-        let launch = soprano_launch::ChatLaunch::in_context(profile, cwd, ctx)?;
+        let launch = soprano_launch::ChatLaunch::in_context(profile, cwd, &accounts, ctx)?;
         let mut argv = vec![launch.shell.clone()];
         argv.extend(launch.arguments.iter().cloned());
         let spec = soprano_chat::session::LaunchSpec {
@@ -1575,10 +1580,16 @@ pub fn launch_spec(ctx: &LaunchContext, tab: &PaneTab, pane_id: &str) -> LaunchS
         && let Some(agent) = &tab.agent
         && let Some(profile) = AgentCatalog::shared().profile(&agent.profile_id)
     {
+        let adjustments = soprano_accounts::AccountLaunchState::shared().adjustments(&profile.id);
+        let accounts = soprano_launch::AccountAdjustments {
+            environment: adjustments.environment,
+            arguments: adjustments.arguments,
+        };
         let mut request = AgentRequest::new(&profile, pane_id, &tab.id);
         request.cwd = cwd;
         request.conversation = agent.conversation.as_ref();
         request.launch = agent.launch.as_ref();
+        request.accounts = &accounts;
         return LaunchSpec::for_agent(ctx, &request);
     }
     LaunchSpec::default_shell(ctx, cwd, pane_id, &tab.id)

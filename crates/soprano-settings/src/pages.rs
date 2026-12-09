@@ -7,6 +7,7 @@ use gpui::{
     size as gpui_size,
 };
 use gpui_component::input::InputState;
+use soprano_accounts::presentation::{AccountButton, AccountEntry, AccountsPage, SectionBody, SectionFooter};
 use soprano_config::{
     AppSettings, AppearancePreference, ChatLaunchMode, ChatWidth, ConfigIssue, DefaultKeybindings, Limits,
     Severity, prefix_legend_for,
@@ -1559,6 +1560,252 @@ impl SettingsView {
                     .collect(),
             );
         vec![hero.into_any_element(), settings_file, quick_reference, notices]
+    }
+
+    // MARK: - Accounts
+
+    pub(crate) fn accounts_page(&mut self, t: &SopranoTheme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let form = Form::new(t);
+        let now = soprano_accounts::chrono::Utc::now();
+        let page = AccountsPage::build(&self.accounts_snapshot, &now);
+        let refresh = form.controls(vec![
+            form.small(page.updated.clone(), t.dim).into_any_element(),
+            self.account_button(&page.refresh, "refresh", false, cx).size(ButtonSize::Sm).into_any_element(),
+        ]);
+        let mut sections = vec![self.lead(&form, page.intro, refresh)];
+        for (section_index, section) in page.sections.iter().enumerate() {
+            let mut rows = Vec::new();
+            if let Some(error) = &section.error {
+                rows.push(
+                    form.row(error.title)
+                        .leading(icon(IconName::CircleAlert).size(15.).color(t.failed))
+                        .description(error.message.clone())
+                        .description_color(t.failed)
+                        .control(self.account_button(
+                            &error.dismiss,
+                            &format!("dismiss-{section_index}"),
+                            false,
+                            cx,
+                        ))
+                        .render(t),
+                );
+            }
+            match &section.body {
+                SectionBody::Unavailable(reason) => {
+                    rows.push(form.placeholder("Unavailable", reason.clone()))
+                }
+                SectionBody::Placeholder(text) => rows.push(form.row(*text).title_color(t.muted).render(t)),
+                SectionBody::Rows(entries) => {
+                    for (row_index, entry) in entries.iter().enumerate() {
+                        rows.push(self.account_entry_row(
+                            entry,
+                            &format!("{section_index}-{row_index}"),
+                            &form,
+                            cx,
+                        ));
+                    }
+                }
+            }
+            match &section.footer {
+                SectionFooter::Pending { text, description, buttons, code_input } => {
+                    rows.push(
+                        form.row(text.clone())
+                            .description(*description)
+                            .control(
+                                form.controls(
+                                    buttons
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, b)| {
+                                            self.account_button(
+                                                b,
+                                                &format!("pending-{section_index}-{i}"),
+                                                false,
+                                                cx,
+                                            )
+                                            .into_any_element()
+                                        })
+                                        .collect(),
+                                ),
+                            )
+                            .render(t),
+                    );
+                    if let Some(code_input) = code_input {
+                        let submit_enabled = code_input.submit_enabled
+                            && !self.login_code_input.read(cx).value().trim().is_empty();
+                        rows.push(
+                            form.bar(vec![
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(TextInput::new(&self.login_code_input).small())
+                                    .into_any_element(),
+                                Button::new(
+                                    id("account-submit-code", section_index),
+                                    code_input.submit_title,
+                                )
+                                .primary()
+                                .size(ButtonSize::Sm)
+                                .disabled(!submit_enabled)
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.submit_login_code(window, cx);
+                                }))
+                                .into_any_element(),
+                            ])
+                            .into_any_element(),
+                        );
+                    }
+                }
+                SectionFooter::Add(button) => rows.push(
+                    form.bar(vec![
+                        self.account_button(button, &format!("add-{section_index}"), true, cx)
+                            .into_any_element(),
+                    ])
+                    .into_any_element(),
+                ),
+            }
+            sections.push(form.section(section.title).note(section.note).rows(rows));
+        }
+        sections
+    }
+
+    fn account_button(
+        &self,
+        button: &AccountButton,
+        key: &str,
+        with_plus: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let variant = if button.is_destructive {
+            ButtonVariant::DestructiveOutline
+        } else if button.is_primary {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Secondary
+        };
+        let action = button.action.clone();
+        let confirmation = button.confirmation.clone();
+        let mut btn = Button::new(id(&format!("account-{}", button.title), key), button.title)
+            .variant(variant)
+            .size(ButtonSize::Xs)
+            .disabled(!button.is_enabled);
+        if with_plus {
+            btn = btn.icon(IconName::Plus);
+        }
+        btn.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.perform_account_action(action.clone(), confirmation.clone(), window, cx);
+        }))
+    }
+
+    /// One account row: mark, email + badge, plan/org/usage line, optional problem, and action
+    /// buttons. Clicking an inactive account switches to it in one click.
+    fn account_entry_row(
+        &self,
+        entry: &AccountEntry,
+        key: &str,
+        form: &Form,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = form.t;
+        let buttons: Vec<AnyElement> = entry
+            .buttons
+            .iter()
+            .enumerate()
+            .map(|(i, b)| self.account_button(b, &format!("{key}-{i}"), false, cx).into_any_element())
+            .collect();
+        let select_action = entry.select_action.clone();
+        let can_select = select_action.is_some();
+
+        let clickable_info = div()
+            .id(id("account-entry", key))
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_w_0()
+            .gap(t.z(10.))
+            .py(t.z(9.))
+            .when(can_select, |d| d.cursor_pointer())
+            .when_some(select_action, |d, action| {
+                d.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.perform_account_action(action.clone(), None, window, cx);
+                }))
+            })
+            .child(div().pt(t.z(6.)).child(account_mark(entry.is_selected, entry.has_problem, t)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .gap(t.z(1.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(t.z(8.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(t.z(size::UI))
+                                    .line_height(t.z(19.))
+                                    .when(entry.is_selected, |title| title.font_weight(FontWeight::MEDIUM))
+                                    .child(entry.title.clone()),
+                            )
+                            .when_some(entry.badge, |row, badge| row.child(form.badge(badge, t.muted))),
+                    )
+                    .when_some(entry.subtitle.clone(), |col, subtitle| {
+                        col.child(
+                            div()
+                                .text_size(t.z(size::META))
+                                .line_height(t.z(17.))
+                                .text_color(t.muted)
+                                .child(subtitle),
+                        )
+                    })
+                    .when_some(entry.problem.clone(), |col, problem| {
+                        col.child(
+                            div()
+                                .text_size(t.z(size::META))
+                                .line_height(t.z(17.))
+                                .text_color(t.failed)
+                                .child(problem),
+                        )
+                    }),
+            );
+
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(t.z(16.))
+            .min_h(t.z(52.))
+            .px(t.z(INSET))
+            .when(entry.is_selected, |row| {
+                row.bg(t.foreground.opacity(if t.is_dark() { 0.05 } else { 0.03 }))
+            })
+            .when(can_select, |row| row.hover(|s| s.bg(t.hover)))
+            .child(clickable_info)
+            .when(!buttons.is_empty(), |row| {
+                row.child(div().flex().flex_row().flex_none().gap(t.z(6.)).children(buttons))
+            })
+            .into_any_element()
+    }
+}
+
+/// Active/inactive/problem dot shared between Settings ▸ Accounts and the usage popover.
+pub(crate) fn account_mark(is_selected: bool, has_problem: bool, t: &SopranoTheme) -> AnyElement {
+    let side = t.z(8.);
+    if has_problem {
+        return icon(IconName::Square)
+            .size(7.)
+            .color(t.failed)
+            .rotate(gpui::radians(std::f32::consts::FRAC_PI_4))
+            .into_any_element();
+    }
+    if is_selected {
+        div().size(side).rounded_full().bg(t.foreground).into_any_element()
+    } else {
+        div().size(side).rounded_full().border_1().border_color(t.dim).into_any_element()
     }
 }
 
