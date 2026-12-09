@@ -140,6 +140,7 @@ impl AccountsSource for DemoAccounts {
     fn add_account(&self, _: AccountProvider) {}
     fn reauthenticate(&self, _: AccountProvider, _: &str) {}
     fn cancel_login(&self) {}
+    fn submit_login_code(&self, _: &str) {}
     fn select(&self, _: AccountProvider, _: Option<&str>) {}
     fn remove(&self, _: AccountProvider, _: &str) {}
     fn dismiss_error(&self, _: AccountProvider) {}

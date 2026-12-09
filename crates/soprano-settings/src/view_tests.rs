@@ -74,6 +74,12 @@ impl AccountsSource for FakeAccounts {
     fn cancel_login(&self) {
         self.record("cancel".into());
     }
+    fn submit_login_code(&self, code: &str) {
+        self.record(format!("submit_code {code}"));
+        if let Some(pending) = self.snapshot.borrow_mut().pending_login.as_mut() {
+            pending.code_submitted = true;
+        }
+    }
     fn select(&self, provider: AccountProvider, account_id: Option<&str>) {
         self.record(format!("select {} {:?}", provider.raw_value(), account_id));
         if let Some(list) = self.snapshot.borrow_mut().lists.get_mut(&provider) {
@@ -432,6 +438,29 @@ fn opening_accounts_settings_refreshes_and_supports_switching(cx: &mut TestAppCo
         );
     });
     assert_eq!(h.accounts.calls(), vec!["refresh force=false", "select claude Some(\"c2\")"]);
+}
+
+#[gpui::test]
+fn submitting_an_antigravity_login_code_forwards_it_and_clears_the_input(cx: &mut TestAppContext) {
+    let (h, cx) = open(cx);
+    h.view.update_in(cx, |view, window, cx| view.switch_tab(SettingsTab::Accounts, window, cx));
+    let mut pending = h.accounts.snapshot();
+    pending.pending_login = Some(soprano_accounts::models::PendingLogin {
+        provider: AccountProvider::Antigravity,
+        account_id: None,
+        sign_in_url: Some("https://accounts.google.com/o/oauth2/auth?state=x".into()),
+        needs_code: true,
+        code_submitted: false,
+    });
+    h.accounts.publish(pending);
+    cx.run_until_parked();
+
+    h.view.update_in(cx, |view, window, cx| {
+        view.login_code_input.update(cx, |state, cx| state.set_value("  4/0A-code-123  ", window, cx));
+        view.submit_login_code(window, cx);
+    });
+    assert_eq!(h.accounts.calls(), vec!["refresh force=false", "submit_code 4/0A-code-123"]);
+    assert_eq!(h.view.read_with(cx, |view, cx| view.login_code_input.read(cx).value().to_string()), "");
 }
 
 #[gpui::test]

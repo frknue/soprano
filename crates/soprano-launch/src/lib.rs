@@ -21,7 +21,9 @@ pub mod typed;
 
 pub use approvals::bypass_approvals;
 pub use chat::ChatLaunch;
-pub use command_runner::{CancelToken, CommandError, CommandResult, CommandRunner, LineHandler, RunOptions};
+pub use command_runner::{
+    CancelToken, CommandError, CommandResult, CommandRunner, LineHandler, RunOptions, StdinChannel,
+};
 pub use quote::{ShellFlavor, shell_quoted};
 pub use remote::{
     MachineCheck, RemoteProgram, RemoteTarget, check_machine, remote_kill_command, remote_session_name,

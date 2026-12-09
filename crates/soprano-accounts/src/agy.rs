@@ -24,7 +24,9 @@ use crate::models::{AccountIdentity, AccountList, AccountProvider, AccountRow, T
 use crate::secrets::SecretStore;
 use crate::state::{AccountStateStore, ManagedAccountRecord, ManagedAccountsState};
 use crate::usage_api::{self, UsageCredential};
-use soprano_launch::command_runner::{CancelToken, CommandRunner, LineHandler, RunOptions, first_url};
+use soprano_launch::command_runner::{
+    CancelToken, CommandRunner, LineHandler, RunOptions, StdinChannel, first_url,
+};
 
 /// `agy`'s own keyring service (`zalando/go-keyring`).
 pub const LIVE_SERVICE: &str = "gemini";
@@ -204,10 +206,11 @@ impl AgyAccountManager {
     pub fn add_account(
         &self,
         on_sign_in_url: LineHandler,
+        stdin: &StdinChannel,
         cancel: &CancelToken,
     ) -> AccountResult<ManagedAccountRecord> {
         let previous = self.prepare_live_for_sign_in()?;
-        let login = match self.run_sign_in(on_sign_in_url, cancel) {
+        let login = match self.run_sign_in(on_sign_in_url, stdin, cancel) {
             Ok(login) => login,
             Err(error) => {
                 self.restore_live(previous.as_deref());
@@ -228,13 +231,14 @@ impl AgyAccountManager {
         &self,
         account_id: &str,
         on_sign_in_url: LineHandler,
+        stdin: &StdinChannel,
         cancel: &CancelToken,
     ) -> AccountResult<()> {
         if !self.state().accounts.iter().any(|record| record.id == account_id) {
             return Err(AgyAccountError::UnknownAccount.into());
         }
         let previous = self.prepare_live_for_sign_in()?;
-        let login = match self.run_sign_in(on_sign_in_url, cancel) {
+        let login = match self.run_sign_in(on_sign_in_url, stdin, cancel) {
             Ok(login) => login,
             Err(error) => {
                 self.restore_live(previous.as_deref());
@@ -289,6 +293,7 @@ impl AgyAccountManager {
     fn run_sign_in(
         &self,
         on_sign_in_url: LineHandler,
+        stdin: &StdinChannel,
         cancel: &CancelToken,
     ) -> AccountResult<AgyKeyringLogin> {
         let on_line: LineHandler = Arc::new(move |line: &str| {
@@ -297,7 +302,7 @@ impl AgyAccountManager {
             }
         });
         let options = RunOptions {
-            keep_stdin_open: true,
+            stdin_channel: Some(stdin.clone()),
             on_output_line: Some(on_line),
             cancel: Some(cancel.clone()),
             ..RunOptions::with_timeout(Duration::from_secs(600))
@@ -318,11 +323,16 @@ impl AgyAccountManager {
         previous_raw: Option<&str>,
     ) -> AccountResult<ManagedAccountRecord> {
         let state = self.state();
-        if state.accounts.iter().any(|record| record.identity.matches(&login.identity)) {
+        let previous_login = previous_raw.and_then(AgyKeyringLogin::parse);
+        let matches_default = if state.active_account_id.is_none() {
+            previous_login.as_ref().is_some_and(|prev| prev.identity.matches(&login.identity))
+        } else {
+            state.system_default.as_ref().is_some_and(|default| default.identity.matches(&login.identity))
+        };
+        if matches_default || state.accounts.iter().any(|record| record.identity.matches(&login.identity)) {
             return Err(AgyAccountError::Duplicate(login.identity.email).into());
         }
         if state.active_account_id.is_none() {
-            let previous_login = previous_raw.and_then(AgyKeyringLogin::parse);
             self.save_system_default(previous_login.as_ref())?;
         }
         let now = Utc::now();

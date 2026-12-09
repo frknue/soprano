@@ -126,6 +126,7 @@ pub struct SettingsView {
     pub(crate) expanded_agent: Option<String>,
     pub(crate) library_page: crate::agent_setup::LibraryPage,
     pub(crate) skill_name_input: Entity<InputState>,
+    pub(crate) login_code_input: Entity<InputState>,
     pub(crate) scroll: ScrollHandle,
     subscriptions: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
@@ -176,6 +177,8 @@ impl SettingsView {
         let mobile_port_input = new_input("", effective_mobile_port.to_string(), window, cx);
         let timeout_input = new_input("", keybindings.prefix_timeout_ms.to_string(), window, cx);
         let resize_input = new_input("", (keybindings.resize_tick_percent as i64).to_string(), window, cx);
+        let login_code_input =
+            new_input("Paste authorization code or callback URL", String::new(), window, cx);
         let new_agent_inputs = [
             new_input("id, e.g. aider", String::new(), window, cx),
             new_input("Name", String::new(), window, cx),
@@ -220,6 +223,13 @@ impl SettingsView {
                 cx.subscribe_in(&resize_input, window, |this, _, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                         this.commit_resize_step(window, cx);
+                    }
+                }),
+                cx.subscribe_in(&login_code_input, window, |this, _, event: &InputEvent, window, cx| {
+                    match event {
+                        InputEvent::PressEnter { .. } => this.submit_login_code(window, cx),
+                        InputEvent::Change => cx.notify(),
+                        _ => {}
                     }
                 }),
             ];
@@ -273,8 +283,24 @@ impl SettingsView {
         let accounts_task = cx.spawn_in(window, async move |this, cx| {
             while accounts_rx.recv().await.is_ok() {
                 while accounts_rx.try_recv().is_ok() {}
-                let updated = this.update(cx, |this, cx| {
+                let updated = this.update_in(cx, |this, window, cx| {
+                    let was_needing_code = this
+                        .accounts_snapshot
+                        .pending_login
+                        .as_ref()
+                        .is_some_and(|pending| pending.needs_code);
                     this.accounts_snapshot = this.accounts.snapshot();
+                    let now_needing_code = this
+                        .accounts_snapshot
+                        .pending_login
+                        .as_ref()
+                        .is_some_and(|pending| pending.needs_code);
+                    if !now_needing_code && was_needing_code {
+                        this.login_code_input.update(cx, |state, cx| state.set_value("", window, cx));
+                    } else if now_needing_code && !was_needing_code && this.tab == SettingsTab::Accounts {
+                        this.login_code_input.update(cx, |state, cx| state.set_value("", window, cx));
+                        this.login_code_input.read(cx).focus_handle(cx).focus(window, cx);
+                    }
                     cx.notify();
                 });
                 if updated.is_err() {
@@ -350,6 +376,7 @@ impl SettingsView {
             expanded_agent: None,
             library_page: Default::default(),
             skill_name_input: new_input("Skill name", String::new(), window, cx),
+            login_code_input,
             scroll: ScrollHandle::new(),
             subscriptions,
             _tasks: vec![config_task, accounts_task, mobile_task],
@@ -772,7 +799,29 @@ impl SettingsView {
             let _ = soprano_platform::system::open_default(url);
             return;
         }
+        let starting_code_login = matches!(
+            action,
+            PageAction::Add(soprano_accounts::models::AccountProvider::Antigravity)
+                | PageAction::Reauthenticate(soprano_accounts::models::AccountProvider::Antigravity, _)
+        );
         action.perform(&*self.accounts);
+        self.accounts_snapshot = self.accounts.snapshot();
+        if starting_code_login {
+            self.login_code_input.update(cx, |state, cx| state.set_value("", window, cx));
+            self.login_code_input.read(cx).focus_handle(cx).focus(window, cx);
+        } else if matches!(action, PageAction::CancelLogin) {
+            self.login_code_input.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn submit_login_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let code = self.login_code_input.read(cx).value().trim().to_owned();
+        if code.is_empty() {
+            return;
+        }
+        self.accounts.submit_login_code(&code);
+        self.login_code_input.update(cx, |state, cx| state.set_value("", window, cx));
         self.accounts_snapshot = self.accounts.snapshot();
         cx.notify();
     }

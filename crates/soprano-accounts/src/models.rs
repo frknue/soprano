@@ -152,6 +152,11 @@ pub struct PendingLogin {
     pub account_id: Option<String>,
     /// The URL printed by the CLI, once seen, so the user can reopen it.
     pub sign_in_url: Option<String>,
+    /// True when the CLI requires pasting an authorization code or callback URL
+    /// back into stdin (Antigravity `agy acp --login`).
+    pub needs_code: bool,
+    /// True once the user has submitted a code and the CLI is exchanging it.
+    pub code_submitted: bool,
 }
 
 /// One provider's accounts (its System default login plus every account added in Soprano).

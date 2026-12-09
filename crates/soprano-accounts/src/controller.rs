@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use soprano_launch::command_runner::{CancelToken, CommandRunner, LineHandler};
+use soprano_launch::command_runner::{CancelToken, CommandRunner, LineHandler, StdinChannel};
 use soprano_platform::StateStore;
 
 use crate::agy::AgyAccountManager;
@@ -41,6 +41,10 @@ pub type SnapshotObserver = Arc<dyn Fn(&AccountsSnapshot) + Send + Sync>;
 pub(crate) type UsageFetcher =
     Arc<dyn Fn(AccountProvider, &UsageCredential) -> Option<AccountUsage> + Send + Sync>;
 
+/// Opens a sign-in URL in the user's browser (for CLIs that only print the URL,
+/// such as `agy acp --login`).
+pub(crate) type UrlOpener = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// One user action (select, remove) run on the serial action queue.
 type Action = Box<dyn FnOnce(&Arc<Inner>) + Send>;
 
@@ -63,6 +67,7 @@ struct Inner {
     codex: CodexAccountManager,
     agy: AgyAccountManager,
     usage: UsageFetcher,
+    open_url: UrlOpener,
 }
 
 #[derive(Default)]
@@ -73,6 +78,7 @@ struct Shared {
     /// A forced refresh asked for while one ran.
     refresh_again: bool,
     login_cancel: Option<CancelToken>,
+    login_stdin: Option<StdinChannel>,
     /// Usage fetched straight from a provider, keyed by "(provider, row id)".
     direct_usage: HashMap<(AccountProvider, String), (Timestamp, Option<AccountUsage>)>,
     /// Snapshots changed since observers were last told.
@@ -93,6 +99,7 @@ pub(crate) struct ControllerParts {
     pub launch_state: Arc<AccountLaunchState>,
     pub profile: ProfileLookup,
     pub usage: UsageFetcher,
+    pub open_url: UrlOpener,
 }
 
 impl AccountsController {
@@ -117,6 +124,9 @@ impl AccountsController {
                 }
                 AccountProvider::Antigravity => usage_api::antigravity_usage(&credential.access_token).ok(),
             }),
+            Arc::new(|url: &str| {
+                let _ = soprano_platform::system::open_default(url);
+            }),
         )
     }
 
@@ -131,6 +141,7 @@ impl AccountsController {
             parts.launch_state,
             parts.profile,
             parts.usage,
+            parts.open_url,
         )
     }
 
@@ -144,6 +155,7 @@ impl AccountsController {
         launch_state: Arc<AccountLaunchState>,
         profile: ProfileLookup,
         usage: UsageFetcher,
+        open_url: UrlOpener,
     ) -> Self {
         let agy_keyring = claude_keychain.clone().unwrap_or_else(|| Arc::clone(&secrets));
         let claude = ClaudeCodeAccountManager::new(
@@ -167,6 +179,7 @@ impl AccountsController {
             codex,
             agy,
             usage,
+            open_url,
         });
         Self { inner }
     }
@@ -235,6 +248,25 @@ impl AccountsController {
     pub fn cancel_login(&self) {
         if let Some(token) = &self.inner.lock().login_cancel {
             token.cancel();
+        }
+    }
+
+    /// Sends an authorization code or callback URL to a running interactive sign-in
+    /// (`agy acp --login`).
+    pub fn submit_login_code(&self, code: &str) {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let stdin = self.inner.mutate_shared(|shared| {
+            let stdin = shared.login_stdin.clone()?;
+            if let Some(pending) = shared.snapshot.pending_login.as_mut() {
+                pending.code_submitted = true;
+            }
+            Some(stdin)
+        });
+        if let Some(stdin) = stdin {
+            stdin.send(format!("{trimmed}\n").into_bytes());
         }
     }
 
@@ -555,14 +587,22 @@ impl Inner {
     /// the browser redirect.
     fn start_sign_in(self: &Arc<Self>, provider: AccountProvider, account_id: Option<String>) {
         let cancel = CancelToken::default();
+        let needs_code = provider == AccountProvider::Antigravity;
+        let stdin = needs_code.then(StdinChannel::new);
         let accepted = self.mutate_shared(|shared| {
             if shared.snapshot.pending_login.is_some() {
                 return false;
             }
             shared.login_cancel = Some(cancel.clone());
+            shared.login_stdin = stdin.clone();
             shared.snapshot.errors.remove(&provider);
-            shared.snapshot.pending_login =
-                Some(PendingLogin { provider, account_id: account_id.clone(), sign_in_url: None });
+            shared.snapshot.pending_login = Some(PendingLogin {
+                provider,
+                account_id: account_id.clone(),
+                sign_in_url: None,
+                needs_code,
+                code_submitted: false,
+            });
             true
         });
         if !accepted {
@@ -572,11 +612,20 @@ impl Inner {
         let on_url: LineHandler = Arc::new(move |url: &str| {
             if let Some(inner) = weak.upgrade() {
                 let url = url.to_owned();
+                let mut open_now: Option<String> = None;
                 inner.mutate(|snapshot| {
-                    if let Some(pending) = snapshot.pending_login.as_mut() {
-                        pending.sign_in_url = Some(url);
+                    if let Some(pending) = snapshot.pending_login.as_mut()
+                        && pending.sign_in_url.is_none()
+                    {
+                        pending.sign_in_url = Some(url.clone());
+                        if provider == AccountProvider::Antigravity {
+                            open_now = Some(url);
+                        }
                     }
                 });
+                if let Some(url) = open_now {
+                    (inner.open_url)(&url);
+                }
             }
         });
 
@@ -586,11 +635,18 @@ impl Inner {
                 (AccountProvider::Claude, Some(id)) => inner.claude.reauthenticate(id, on_url, &cancel),
                 (AccountProvider::Codex, None) => inner.codex.add_account(on_url, &cancel).map(|_| ()),
                 (AccountProvider::Codex, Some(id)) => inner.codex.reauthenticate(id, on_url, &cancel),
-                (AccountProvider::Antigravity, None) => inner.agy.add_account(on_url, &cancel).map(|_| ()),
-                (AccountProvider::Antigravity, Some(id)) => inner.agy.reauthenticate(id, on_url, &cancel),
+                (AccountProvider::Antigravity, None) => {
+                    let stdin = stdin.as_ref().expect("antigravity stdin channel");
+                    inner.agy.add_account(on_url, stdin, &cancel).map(|_| ())
+                }
+                (AccountProvider::Antigravity, Some(id)) => {
+                    let stdin = stdin.as_ref().expect("antigravity stdin channel");
+                    inner.agy.reauthenticate(id, on_url, stdin, &cancel)
+                }
             };
             inner.mutate_shared(|shared| {
                 shared.login_cancel = None;
+                shared.login_stdin = None;
                 shared.snapshot.pending_login = None;
                 if let Err(error) = &result
                     && !error.is_cancelled()
@@ -712,6 +768,7 @@ mod tests {
                     fetched_at: Utc::now(),
                 })
             }),
+            open_url: Arc::new(|_| {}),
         });
 
         controller.start();
@@ -774,6 +831,7 @@ mod tests {
                     fetched_at: Utc::now(),
                 })
             }),
+            open_url: Arc::new(|_| {}),
         });
 
         controller.refresh(true);
@@ -841,6 +899,7 @@ mod tests {
             launch_state: Arc::new(AccountLaunchState::new()),
             profile: Arc::new(|_| None),
             usage: Arc::new(|_, _| None),
+            open_url: Arc::new(|_| {}),
         });
 
         controller.start();
@@ -855,5 +914,158 @@ mod tests {
             controller.snapshot().list(AccountProvider::Claude).selected_account_id.as_deref(),
             Some("c2")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_sign_in_opens_url_and_completes_when_code_is_submitted() {
+        use std::sync::Mutex;
+
+        use crate::agy::{LIVE_ACCOUNT, LIVE_SERVICE, encode_go_keyring};
+        use crate::test_support::make_executable;
+
+        /// SecretStore backed by a file for the live `agy` entry so the fake `agy` CLI can write it.
+        struct FileBackedLiveKeyring {
+            live_file: std::path::PathBuf,
+            managed: MemorySecretStore,
+        }
+        impl SecretStore for FileBackedLiveKeyring {
+            fn read(&self, service: &str, account: &str) -> Result<Option<String>, crate::SecretStoreError> {
+                if service == LIVE_SERVICE && account == LIVE_ACCOUNT {
+                    return Ok(fs::read_to_string(&self.live_file).ok());
+                }
+                self.managed.read(service, account)
+            }
+            fn write(
+                &self,
+                service: &str,
+                account: &str,
+                secret: &str,
+            ) -> Result<(), crate::SecretStoreError> {
+                if service == LIVE_SERVICE && account == LIVE_ACCOUNT {
+                    fs::write(&self.live_file, secret).unwrap();
+                    return Ok(());
+                }
+                self.managed.write(service, account, secret)
+            }
+            fn delete(&self, service: &str, account: &str) -> Result<(), crate::SecretStoreError> {
+                if service == LIVE_SERVICE && account == LIVE_ACCOUNT {
+                    let _ = fs::remove_file(&self.live_file);
+                    return Ok(());
+                }
+                self.managed.delete(service, account)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let live_file = dir.path().join("agy-live-keyring");
+        let default_blob = encode_go_keyring(
+            serde_json::json!({
+                "id_token_email": "default@gmail.com",
+                "auth_method": "consumer",
+                "token": { "access_token": "tok-1", "refresh_token": "ref-1", "expiry": "2099-01-01T00:00:00Z" }
+            })
+            .as_object()
+            .unwrap(),
+        );
+        let new_blob = encode_go_keyring(
+            serde_json::json!({
+                "id_token_email": "second@gmail.com",
+                "auth_method": "consumer",
+                "token": { "access_token": "tok-2", "refresh_token": "ref-2", "expiry": "2099-01-01T00:00:00Z" }
+            })
+            .as_object()
+            .unwrap(),
+        );
+        fs::write(&live_file, &default_blob).unwrap();
+
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_agy = bin_dir.join("agy");
+        fs::write(
+            &fake_agy,
+            format!(
+                "#!/bin/sh\n\
+                 echo 'Open this link in a browser to log in with Google:'\n\
+                 echo '  https://accounts.google.com/o/oauth2/auth?state=test123'\n\
+                 echo 'Then paste the authorization code:'\n\
+                 read code\n\
+                 if [ \"$code\" = \"my-oauth-code\" ]; then\n\
+                   printf '%s' '{}' > '{}'\n\
+                   exit 0\n\
+                 fi\n\
+                 echo 'invalid code' >&2\n\
+                 exit 1\n",
+                new_blob,
+                live_file.display()
+            ),
+        )
+        .unwrap();
+        make_executable(&fake_agy);
+
+        // A fake login shell that puts our fake `agy` first on PATH.
+        let fake_shell = dir.path().join("fake-sh");
+        fs::write(
+            &fake_shell,
+            format!("#!/bin/sh\nexport PATH='{}:'$PATH\nshift\nexec /bin/sh -c \"$1\"\n", bin_dir.display()),
+        )
+        .unwrap();
+        make_executable(&fake_shell);
+
+        let keyring: Arc<dyn SecretStore> = Arc::new(FileBackedLiveKeyring {
+            live_file: live_file.clone(),
+            managed: MemorySecretStore::default(),
+        });
+        let opened_urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let opened_ref = Arc::clone(&opened_urls);
+
+        let controller = AccountsController::with_parts(ControllerParts {
+            store: AccountStateStore::new(StateStore::in_memory()),
+            paths: AccountPaths::new(dir.path().join("home"), dir.path().join("support")),
+            runner: CommandRunner::new(fake_shell.to_string_lossy()),
+            claude_keychain: Some(Arc::clone(&keyring)),
+            secrets: Arc::clone(&keyring),
+            launch_state: Arc::new(AccountLaunchState::new()),
+            profile: Arc::new(|_| None),
+            usage: Arc::new(|_, _| None),
+            open_url: Arc::new(move |url| {
+                opened_ref.lock().unwrap().push(url.to_owned());
+            }),
+        });
+
+        controller.start();
+        assert!(controller.wait_until_idle(Duration::from_secs(5)));
+
+        controller.add_account(AccountProvider::Antigravity);
+        // Wait until the URL is observed and auto-opened.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if controller.snapshot().pending_login.as_ref().and_then(|p| p.sign_in_url.as_ref()).is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let pending = controller.snapshot().pending_login.expect("pending login");
+        assert!(pending.needs_code);
+        assert_eq!(
+            pending.sign_in_url.as_deref(),
+            Some("https://accounts.google.com/o/oauth2/auth?state=test123")
+        );
+        assert_eq!(
+            *opened_urls.lock().unwrap(),
+            vec!["https://accounts.google.com/o/oauth2/auth?state=test123".to_owned()]
+        );
+
+        controller.submit_login_code("my-oauth-code");
+        assert!(controller.wait_until_idle(Duration::from_secs(5)));
+
+        let snap = controller.snapshot();
+        assert!(snap.pending_login.is_none());
+        assert!(snap.errors.is_empty(), "unexpected errors: {:?}", snap.errors);
+        let agy = snap.list(AccountProvider::Antigravity);
+        assert_eq!(agy.system_default.as_ref().unwrap().identity.email, "default@gmail.com");
+        assert_eq!(agy.accounts.len(), 1);
+        assert_eq!(agy.accounts[0].identity.email, "second@gmail.com");
+        assert_eq!(agy.selected_account_id.as_deref(), Some(agy.accounts[0].id.as_str()));
     }
 }

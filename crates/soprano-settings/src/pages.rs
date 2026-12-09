@@ -1606,30 +1606,64 @@ impl SettingsView {
                     }
                 }
             }
-            rows.push(match &section.footer {
-                SectionFooter::Pending { text, description, buttons } => form
-                    .row(text.clone())
-                    .description(*description)
-                    .control(
-                        form.controls(
-                            buttons
-                                .iter()
-                                .enumerate()
-                                .map(|(i, b)| {
-                                    self.account_button(b, &format!("pending-{section_index}-{i}"), false, cx)
-                                        .into_any_element()
-                                })
-                                .collect(),
-                        ),
-                    )
-                    .render(t),
-                SectionFooter::Add(button) => form
-                    .bar(vec![
+            match &section.footer {
+                SectionFooter::Pending { text, description, buttons, code_input } => {
+                    rows.push(
+                        form.row(text.clone())
+                            .description(*description)
+                            .control(
+                                form.controls(
+                                    buttons
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, b)| {
+                                            self.account_button(
+                                                b,
+                                                &format!("pending-{section_index}-{i}"),
+                                                false,
+                                                cx,
+                                            )
+                                            .into_any_element()
+                                        })
+                                        .collect(),
+                                ),
+                            )
+                            .render(t),
+                    );
+                    if let Some(code_input) = code_input {
+                        let submit_enabled = code_input.submit_enabled
+                            && !self.login_code_input.read(cx).value().trim().is_empty();
+                        rows.push(
+                            form.bar(vec![
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(TextInput::new(&self.login_code_input).small())
+                                    .into_any_element(),
+                                Button::new(
+                                    id("account-submit-code", section_index),
+                                    code_input.submit_title,
+                                )
+                                .primary()
+                                .size(ButtonSize::Sm)
+                                .disabled(!submit_enabled)
+                                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                    this.submit_login_code(window, cx);
+                                }))
+                                .into_any_element(),
+                            ])
+                            .into_any_element(),
+                        );
+                    }
+                }
+                SectionFooter::Add(button) => rows.push(
+                    form.bar(vec![
                         self.account_button(button, &format!("add-{section_index}"), true, cx)
                             .into_any_element(),
                     ])
                     .into_any_element(),
-            });
+                ),
+            }
             sections.push(form.section(section.title).note(section.note).rows(rows));
         }
         sections

@@ -17,6 +17,7 @@ pub trait AccountsSource {
     fn add_account(&self, provider: AccountProvider);
     fn reauthenticate(&self, provider: AccountProvider, account_id: &str);
     fn cancel_login(&self);
+    fn submit_login_code(&self, code: &str);
     fn select(&self, provider: AccountProvider, account_id: Option<&str>);
     fn remove(&self, provider: AccountProvider, account_id: &str);
     fn dismiss_error(&self, provider: AccountProvider);
@@ -44,6 +45,9 @@ impl AccountsSource for AccountsController {
     fn cancel_login(&self) {
         AccountsController::cancel_login(self);
     }
+    fn submit_login_code(&self, code: &str) {
+        AccountsController::submit_login_code(self, code);
+    }
     fn select(&self, provider: AccountProvider, account_id: Option<&str>) {
         AccountsController::select(self, provider, account_id);
     }
@@ -62,6 +66,7 @@ pub enum PageAction {
     Add(AccountProvider),
     Reauthenticate(AccountProvider, String),
     CancelLogin,
+    SubmitLoginCode(String),
     OpenSignInUrl(String),
     /// `None` switches back to System default; `Some(id)` switches to that added account.
     Select(AccountProvider, Option<String>),
@@ -79,6 +84,7 @@ impl PageAction {
             Self::Add(provider) => accounts.add_account(*provider),
             Self::Reauthenticate(provider, id) => accounts.reauthenticate(*provider, id),
             Self::CancelLogin => accounts.cancel_login(),
+            Self::SubmitLoginCode(code) => accounts.submit_login_code(code),
             Self::Select(provider, id) => accounts.select(*provider, id.as_deref()),
             Self::Remove(provider, id) => accounts.remove(*provider, id),
             Self::DismissError(provider) => accounts.dismiss_error(*provider),
@@ -398,8 +404,20 @@ pub struct AccountEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCodeInput {
+    pub placeholder: &'static str,
+    pub submit_title: &'static str,
+    pub submit_enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SectionFooter {
-    Pending { text: String, description: &'static str, buttons: Vec<AccountButton> },
+    Pending {
+        text: String,
+        description: &'static str,
+        buttons: Vec<AccountButton>,
+        code_input: Option<PendingCodeInput>,
+    },
     Add(AccountButton),
 }
 
@@ -475,11 +493,17 @@ fn build_section(snapshot: &AccountsSnapshot, provider: AccountProvider) -> Acco
                 });
             }
             buttons.push(AccountButton::plain("Cancel", PageAction::CancelLogin));
-            SectionFooter::Pending {
-                text,
-                description: "Finish signing in in your browser, then return to Soprano.",
-                buttons,
-            }
+            let description = if pending.needs_code {
+                "Sign in in your browser, then paste the authorization code or callback URL below."
+            } else {
+                "Finish signing in in your browser, then return to Soprano."
+            };
+            let code_input = pending.needs_code.then_some(PendingCodeInput {
+                placeholder: "Paste authorization code or callback URL",
+                submit_title: if pending.code_submitted { "Verifying…" } else { "Submit" },
+                submit_enabled: !pending.code_submitted,
+            });
+            SectionFooter::Pending { text, description, buttons, code_input }
         }
         _ => SectionFooter::Add(AccountButton {
             is_enabled: !any_pending && list.unavailable_reason.is_none(),
