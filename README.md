@@ -875,7 +875,7 @@ OpenCode sessions on this computer with an incremental cache. Switch between **W
 repository), and **All**, search across titles, models, branches, and conversation text,
 filter by agent CLI, sort by last updated / created / message count, expand any card to
 preview recent messages, and double-click or press `Return` (or open its `…` menu) to
-resume the session in a split pane or new tab. With **Settings ▸ Chat UI** on it opens as a chat
+resume the session in a new tab (or explicitly in a split pane). With **Settings ▸ Chat UI** on it opens as a chat
 (agents set to **CLI** there open in a terminal); **Resume in Chat** and **Resume in Terminal**
 choose for one session.
 

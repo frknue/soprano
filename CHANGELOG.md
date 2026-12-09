@@ -275,6 +275,10 @@ the single source of truth for the version shown in **Settings ▸ About**.
   the command palette. Terminals and agents keep running while they move.
 
 ### Changed
+- **History resumes in a new tab by default**: double-clicking a session, pressing `Return`,
+  or choosing **Resume**, **Resume in Chat**, or **Resume in Terminal** in **History** (`⇧⌘H`)
+  now opens the resumed session in a new tab instead of a split pane; **Resume in Split Pane**
+  (and **Split Pane** in expanded cards) remains available when you want a split.
 - **Control-hold shortcut hints moved from Windows to Agents**: holding `⌃` now reveals
   `⌃1`…`⌃9` jump hints on the first nine agents in the sidebar's **Agents** section instead
   of showing hints on windows/panes or expanding collapsed windows, and `Ctrl+1`…`Ctrl+9`

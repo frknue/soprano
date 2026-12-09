@@ -84,7 +84,7 @@ impl HistoryPanel {
                             this.set_search_query(query, cx);
                         }
                         InputEvent::PressEnter { .. } => {
-                            this.resume_selected_or_first(ResumeMode::Default, false, cx);
+                            this.resume_selected_or_first(ResumeMode::Default, true, cx);
                         }
                         _ => {
                             let _ = window;
@@ -379,7 +379,7 @@ impl HistoryPanel {
                 }
                 "enter" => {
                     cx.stop_propagation();
-                    self.resume_selected_or_first(ResumeMode::Default, false, cx);
+                    self.resume_selected_or_first(ResumeMode::Default, true, cx);
                 }
                 "space" => {
                     cx.stop_propagation();
@@ -467,15 +467,6 @@ impl HistoryPanel {
     ) {
         let this = cx.entity().downgrade();
         let mut items = vec![
-            MenuItem::new("Resume in Split Pane").icon(IconName::SplitRight).on_select({
-                let this = this.clone();
-                let session = session.clone();
-                move |_, cx| {
-                    let _ = this.update(cx, |panel, cx| {
-                        panel.resume_session(&session, ResumeMode::Default, false, cx)
-                    });
-                }
-            }),
             MenuItem::new("Resume in New Tab").icon(IconName::Plus).on_select({
                 let this = this.clone();
                 let session = session.clone();
@@ -485,12 +476,21 @@ impl HistoryPanel {
                     });
                 }
             }),
+            MenuItem::new("Resume in Split Pane").icon(IconName::SplitRight).on_select({
+                let this = this.clone();
+                let session = session.clone();
+                move |_, cx| {
+                    let _ = this.update(cx, |panel, cx| {
+                        panel.resume_session(&session, ResumeMode::Default, false, cx)
+                    });
+                }
+            }),
             MenuItem::new("Resume in Chat").icon(IconName::MessageSquare).on_select({
                 let this = this.clone();
                 let session = session.clone();
                 move |_, cx| {
                     let _ = this
-                        .update(cx, |panel, cx| panel.resume_session(&session, ResumeMode::Chat, false, cx));
+                        .update(cx, |panel, cx| panel.resume_session(&session, ResumeMode::Chat, true, cx));
                 }
             }),
             MenuItem::new("Resume in Terminal").icon(IconName::Terminal).on_select({
@@ -498,7 +498,7 @@ impl HistoryPanel {
                 let session = session.clone();
                 move |_, cx| {
                     let _ = this.update(cx, |panel, cx| {
-                        panel.resume_session(&session, ResumeMode::Terminal, false, cx)
+                        panel.resume_session(&session, ResumeMode::Terminal, true, cx)
                     });
                 }
             }),
@@ -992,7 +992,7 @@ impl HistoryPanel {
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 this.selected_key = Some(click_key.clone());
                 if event.click_count() >= 2 {
-                    this.resume_session(&dbl_session, ResumeMode::Default, false, cx);
+                    this.resume_session(&dbl_session, ResumeMode::Default, true, cx);
                 } else {
                     cx.notify();
                 }
@@ -1068,25 +1068,25 @@ impl HistoryPanel {
 
         let mut actions = div().flex().flex_row().flex_wrap().items_center().gap(t.z(6.)).mt(t.z(7.));
         actions = actions.child(action_pill(
-            SharedString::from(format!("history-resume-pane-{key}")),
+            SharedString::from(format!("history-resume-tab-{key}")),
             t,
             IconName::Play,
             "Resume",
             true,
             cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.resume_session(&s_pane, ResumeMode::Default, false, cx);
+                this.resume_session(&s_tab, ResumeMode::Default, true, cx);
             }),
         ));
         actions = actions.child(action_pill(
-            SharedString::from(format!("history-resume-tab-{key}")),
+            SharedString::from(format!("history-resume-pane-{key}")),
             t,
-            IconName::Plus,
-            "New Tab",
+            IconName::SplitRight,
+            "Split Pane",
             false,
             cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.resume_session(&s_tab, ResumeMode::Default, true, cx);
+                this.resume_session(&s_pane, ResumeMode::Default, false, cx);
             }),
         ));
         actions = actions.child(action_pill(
@@ -1097,7 +1097,7 @@ impl HistoryPanel {
             false,
             cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.resume_session(&s_chat, ResumeMode::Chat, false, cx);
+                this.resume_session(&s_chat, ResumeMode::Chat, true, cx);
             }),
         ));
         actions = actions.child(action_pill(
@@ -1108,7 +1108,7 @@ impl HistoryPanel {
             false,
             cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.resume_session(&s_terminal, ResumeMode::Terminal, false, cx);
+                this.resume_session(&s_terminal, ResumeMode::Terminal, true, cx);
             }),
         ));
         actions = actions.child(action_pill(
@@ -1365,17 +1365,22 @@ mod tests {
         panel.update(cx, |panel, cx| panel.set_scope(HistoryScope::All, cx));
         panel.read_with(cx, |panel, _| assert_eq!(panel.matched_count(), 2));
 
-        // Searching filters to the matching session and resuming emits SidebarEvent::ResumeSession.
-        panel.update(cx, |panel, cx| {
+        // Searching filters to the matching session and pressing Enter resumes it in a new tab.
+        panel.update_in(cx, |panel, window, cx| {
             panel.set_search_query("shipping".into(), cx);
-            panel.resume_selected_or_first(ResumeMode::Default, false, cx);
+            let enter = KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("enter").expect("enter keystroke"),
+                is_held: false,
+                prefer_character_input: false,
+            };
+            panel.handle_list_key(&enter, window, cx);
         });
         panel.read_with(cx, |panel, _| assert_eq!(panel.matched_count(), 1));
 
         let emitted = events.lock().unwrap();
         assert!(matches!(
             emitted.as_slice(),
-            [SidebarEvent::ResumeSession { profile_id, conversation, mode: ResumeMode::Default, new_tab: false }]
+            [SidebarEvent::ResumeSession { profile_id, conversation, mode: ResumeMode::Default, new_tab: true }]
                 if profile_id == "claude-code" && conversation.id == "sess-1"
         ));
     }
