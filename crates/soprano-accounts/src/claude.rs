@@ -39,7 +39,7 @@ use crate::models::{
 };
 use crate::secrets::SecretStore;
 use crate::state::{AccountPaths, AccountStateStore, ManagedAccountRecord, ManagedAccountsState};
-use crate::usage_api::{UsageCredential, number};
+use crate::usage_api::{RefreshedToken, UsageCredential, number};
 use soprano_launch::command_runner::{CancelToken, CommandRunner, LineHandler, RunOptions, first_url};
 
 /// Soprano's secret-store service: one item per managed account, plus the System default.
@@ -52,6 +52,9 @@ pub const SYSTEM_DEFAULT_ROW_ID: &str = "system-default";
 /// Asks Anthropic who an access token belongs to.
 pub(crate) type ProfileLookup = Arc<dyn Fn(&str) -> Option<AccountIdentity> + Send + Sync>;
 
+/// Exchanges a Claude refresh token for a fresh access token.
+pub(crate) type ClaudeTokenRefresher = Arc<dyn Fn(&str) -> Option<RefreshedToken> + Send + Sync>;
+
 pub(crate) struct ClaudeCodeAccountManager {
     store: AccountStateStore,
     /// Where Claude Code keeps its login besides the plaintext file: the
@@ -62,6 +65,7 @@ pub(crate) struct ClaudeCodeAccountManager {
     runner: CommandRunner,
     paths: AccountPaths,
     profile: ProfileLookup,
+    refresh_token: ClaudeTokenRefresher,
     keychain_user: String,
     /// Every read-back and switch runs alone: two interleaved could write one
     /// account's tokens into another's slot.
@@ -163,9 +167,15 @@ impl ClaudeCodeAccountManager {
             runner,
             paths,
             profile,
+            refresh_token: Arc::new(|_| None),
             keychain_user: keychain_user(),
             queue: Mutex::new(()),
         }
+    }
+
+    pub fn with_token_refresher(mut self, refresh_token: ClaudeTokenRefresher) -> Self {
+        self.refresh_token = refresh_token;
+        self
     }
 
     fn serial(&self) -> MutexGuard<'_, ()> {
@@ -203,39 +213,52 @@ impl ClaudeCodeAccountManager {
         list
     }
 
-    /// Tokens that are still valid, for usage lookups: the live login (whoever
-    /// is active), the saved System default when a managed login is active, and
-    /// each stored managed login that is not active.
+    /// Valid access tokens for usage lookups across EVERY Claude account: the
+    /// live login, the saved System default when a managed login is active, and
+    /// each inactive managed login. Refreshes expired access tokens in place
+    /// when a refresh token is present so inactive accounts still report usage.
     pub fn usage_credentials(&self) -> Vec<UsageCredential> {
+        let _serial = self.serial();
         let mut credentials = Vec::new();
         let now = Utc::now();
         let state = self.state();
         if let Ok(live) = self.read_live()
-            && let Some(token) = valid_access_token(live.oauth(), &now)
             && let Some(identity) = identity(live.oauth_account.as_ref())
         {
-            let row_id = state.active_account_id.clone().unwrap_or_else(|| SYSTEM_DEFAULT_ROW_ID.into());
-            credentials.push(UsageCredential { row_id, identity, access_token: token, account_id: None });
+            let token = valid_access_token(live.oauth(), &now).or_else(|| self.refresh_live_oauth(&live));
+            if let Some(token) = token {
+                let row_id = state.active_account_id.clone().unwrap_or_else(|| SYSTEM_DEFAULT_ROW_ID.into());
+                credentials.push(UsageCredential { row_id, identity, access_token: token, account_id: None });
+            }
         }
         if state.active_account_id.is_some()
             && let Ok(Some(stored)) = self.read_stored(SYSTEM_DEFAULT_SLOT)
-            && let Some(token) = valid_access_token(stored.oauth.as_ref(), &now)
             && let Some(identity) = identity(stored.oauth_account.as_ref())
                 .or_else(|| state.system_default.as_ref().map(|record| record.identity.clone()))
         {
-            credentials.push(UsageCredential {
-                row_id: SYSTEM_DEFAULT_ROW_ID.into(),
-                identity,
-                access_token: token,
-                account_id: None,
-            });
+            let now = Utc::now();
+            let token = valid_access_token(stored.oauth.as_ref(), &now)
+                .or_else(|| self.refresh_stored_oauth(SYSTEM_DEFAULT_SLOT, &stored));
+            if let Some(token) = token {
+                credentials.push(UsageCredential {
+                    row_id: SYSTEM_DEFAULT_ROW_ID.into(),
+                    identity,
+                    access_token: token,
+                    account_id: None,
+                });
+            }
         }
         for record in &state.accounts {
             if state.active_account_id.as_deref() == Some(record.id.as_str()) {
                 continue;
             }
             let Ok(Some(stored)) = self.read_stored(&record.id) else { continue };
-            let Some(token) = valid_access_token(stored.oauth.as_ref(), &now) else { continue };
+            let now = Utc::now();
+            let Some(token) = valid_access_token(stored.oauth.as_ref(), &now)
+                .or_else(|| self.refresh_stored_oauth(&record.id, &stored))
+            else {
+                continue;
+            };
             credentials.push(UsageCredential {
                 row_id: record.id.clone(),
                 identity: record.identity.clone(),
@@ -244,6 +267,41 @@ impl ClaudeCodeAccountManager {
             });
         }
         credentials
+    }
+
+    fn refresh_live_oauth(&self, live: &LiveLogin) -> Option<String> {
+        let oauth = live.oauth()?;
+        let updated = self.refresh_oauth_object(oauth)?;
+        let token = files::string(Some(&updated), "accessToken")?.to_owned();
+        if self.write_live(Some(&updated), live.oauth_account.as_ref(), live).is_ok()
+            && let Ok(reloaded) = self.read_live()
+        {
+            let _ = self.reconcile(&reloaded);
+        }
+        Some(token)
+    }
+
+    fn refresh_stored_oauth(&self, slot: &str, stored: &StoredLogin) -> Option<String> {
+        let oauth = stored.oauth.as_ref()?;
+        let updated = self.refresh_oauth_object(oauth)?;
+        let token = files::string(Some(&updated), "accessToken")?.to_owned();
+        let _ = self.write_stored(slot, Some(&updated), stored.oauth_account.as_ref());
+        Some(token)
+    }
+
+    fn refresh_oauth_object(&self, oauth: &JsonObject) -> Option<JsonObject> {
+        let refresh = files::string(Some(oauth), "refreshToken").filter(|t| !t.is_empty())?;
+        let refreshed = (self.refresh_token)(refresh)?;
+        let mut updated = oauth.clone();
+        updated.insert("accessToken".into(), Value::String(refreshed.access_token));
+        if let Some(new_refresh) = refreshed.refresh_token {
+            updated.insert("refreshToken".into(), Value::String(new_refresh));
+        }
+        if let Some(expires_in) = refreshed.expires_in_seconds {
+            let expires_at_ms = (Utc::now().timestamp() + expires_in as i64) * 1000;
+            updated.insert("expiresAt".into(), Value::from(expires_at_ms));
+        }
+        Some(updated)
     }
 
     // MARK: - Actions
@@ -290,7 +348,16 @@ impl ClaudeCodeAccountManager {
     }
 
     fn commit_new_account(&self, login: CapturedLogin) -> AccountResult<ManagedAccountRecord> {
-        if self.state().accounts.iter().any(|record| record.identity.matches(&login.identity)) {
+        let state = self.state();
+        let matches_default = if state.active_account_id.is_none() {
+            self.read_live()
+                .ok()
+                .and_then(|live| identity(live.oauth_account.as_ref()))
+                .is_some_and(|default| default.matches(&login.identity))
+        } else {
+            state.system_default.as_ref().is_some_and(|default| default.identity.matches(&login.identity))
+        };
+        if matches_default || state.accounts.iter().any(|record| record.identity.matches(&login.identity)) {
             return Err(ClaudeAccountError::Duplicate(login.identity.email).into());
         }
         let now = Utc::now();
@@ -1132,5 +1199,74 @@ mod tests {
             credentials.iter().map(|c| (c.row_id.as_str(), c.access_token.as_str())).collect();
         assert!(rows.contains(&("x", "x-a")), "missing active managed account: {rows:?}");
         assert!(rows.contains(&(SYSTEM_DEFAULT_ROW_ID, "own-a")), "missing saved system default: {rows:?}");
+    }
+
+    #[test]
+    fn expired_inactive_claude_account_refreshes_and_persists_new_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AccountPaths::new(dir.path().join("home"), dir.path().join("support"));
+        fs::create_dir_all(paths.claude_config_directory()).unwrap();
+        fs::write(
+            paths.claude_global_config_file(),
+            r#"{"oauthAccount":{"emailAddress":"live@example.com"}}"#,
+        )
+        .unwrap();
+        let live_kc = Arc::new(MemorySecretStore::default());
+        let managed = Arc::new(MemorySecretStore::default());
+        live_kc
+            .write(
+                LIVE_SERVICE,
+                &keychain_user(),
+                r#"{"claudeAiOauth":{"accessToken":"live-tok","expiresAt":4102444800000}}"#,
+            )
+            .unwrap();
+        managed
+            .write(
+                MANAGED_SERVICE,
+                "inactive",
+                r#"{"claudeAiOauth":{"accessToken":"expired-tok","refreshToken":"old-ref","expiresAt":1000},"oauthAccount":{"emailAddress":"inactive@example.com"}}"#,
+            )
+            .unwrap();
+
+        let store = AccountStateStore::new(StateStore::in_memory());
+        let now = Utc::now();
+        store.update(|state| {
+            state.claude_code.accounts.push(ManagedAccountRecord {
+                id: "inactive".into(),
+                identity: AccountIdentity::new("inactive@example.com", None),
+                organization_name: None,
+                plan: Some("max".into()),
+                created_at: now,
+                last_authenticated_at: now,
+            });
+        });
+
+        let manager = ClaudeCodeAccountManager::new(
+            store,
+            Some(Arc::clone(&live_kc) as Arc<dyn SecretStore>),
+            Arc::clone(&managed) as Arc<dyn SecretStore>,
+            CommandRunner::default(),
+            paths,
+            Arc::new(|_| None),
+        )
+        .with_token_refresher(Arc::new(|refresh| {
+            assert_eq!(refresh, "old-ref");
+            Some(RefreshedToken {
+                access_token: "fresh-tok".into(),
+                refresh_token: Some("new-ref".into()),
+                id_token: None,
+                expires_in_seconds: Some(3600),
+            })
+        }));
+
+        let creds = manager.usage_credentials();
+        let rows: Vec<(&str, &str)> =
+            creds.iter().map(|c| (c.row_id.as_str(), c.access_token.as_str())).collect();
+        assert!(rows.contains(&(SYSTEM_DEFAULT_ROW_ID, "live-tok")));
+        assert!(rows.contains(&("inactive", "fresh-tok")));
+
+        let persisted = managed.read(MANAGED_SERVICE, "inactive").unwrap().unwrap();
+        assert!(persisted.contains("fresh-tok"));
+        assert!(persisted.contains("new-ref"));
     }
 }

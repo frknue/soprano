@@ -35,12 +35,92 @@ pub enum UsageApiError {
 
 pub const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 pub const CLAUDE_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
+pub const CLAUDE_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
+const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 pub const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+pub const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
+const CODEX_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const ANTIGRAVITY_PRIMARY_ENDPOINT: &str = "https://daily-cloudcode-pa.googleapis.com";
 pub const ANTIGRAVITY_SANDBOX_ENDPOINT: &str = "https://daily-cloudcode-pa.sandbox.googleapis.com";
 const ANTIGRAVITY_LOAD_CODE_ASSIST_PATH: &str = "/v1internal:loadCodeAssist";
 const ANTIGRAVITY_QUOTA_SUMMARY_PATH: &str = "/v1internal:retrieveUserQuotaSummary";
 const ANTIGRAVITY_FETCH_MODELS_PATH: &str = "/v1internal:fetchAvailableModels";
+
+/// Tokens returned by a provider's OAuth refresh-token exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefreshedToken {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub id_token: Option<String>,
+    pub expires_in_seconds: Option<u64>,
+}
+
+/// Refreshes an expired Claude Code OAuth access token using its refresh token.
+pub fn refresh_claude_token(refresh_token: &str) -> Result<RefreshedToken, UsageApiError> {
+    let body = serde_json::json!({
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": CLAUDE_OAUTH_CLIENT_ID,
+    })
+    .to_string()
+    .into_bytes();
+    let headers = vec![
+        ("Content-Type", "application/json".to_owned()),
+        ("Accept", "application/json".to_owned()),
+        ("User-Agent", "claude-code/2.1.0".to_owned()),
+    ];
+    let data = post(CLAUDE_TOKEN_URL, &headers, &body)?;
+    parse_refreshed_token(&data)
+}
+
+/// Refreshes an expired Codex CLI OAuth access token using its refresh token.
+pub fn refresh_codex_token(refresh_token: &str) -> Result<RefreshedToken, UsageApiError> {
+    let body = format!(
+        "grant_type=refresh_token&client_id={CODEX_OAUTH_CLIENT_ID}&refresh_token={}",
+        form_encode(refresh_token)
+    )
+    .into_bytes();
+    let headers = vec![
+        ("Content-Type", "application/x-www-form-urlencoded".to_owned()),
+        ("Accept", "application/json".to_owned()),
+        ("User-Agent", "codex-cli".to_owned()),
+    ];
+    let data = post(CODEX_TOKEN_URL, &headers, &body)?;
+    parse_refreshed_token(&data)
+}
+
+pub fn parse_refreshed_token(data: &[u8]) -> Result<RefreshedToken, UsageApiError> {
+    let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(data) else {
+        return Err(UsageApiError::Unreadable);
+    };
+    let access_token = object
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .ok_or(UsageApiError::Unreadable)?
+        .to_owned();
+    let refresh_token =
+        object.get("refresh_token").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_owned);
+    let id_token =
+        object.get("id_token").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_owned);
+    let expires_in_seconds = object
+        .get("expires_in")
+        .and_then(number)
+        .and_then(|n| if n.is_finite() && n > 0.0 { Some(n.round() as u64) } else { None });
+    Ok(RefreshedToken { access_token, refresh_token, id_token, expires_in_seconds })
+}
+
+fn form_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
 
 pub fn claude_usage(access_token: &str) -> Result<AccountUsage, UsageApiError> {
     let data = get(CLAUDE_USAGE_URL, &claude_headers(access_token))?;
@@ -660,5 +740,18 @@ mod tests {
         assert!((gemini.used_fraction - 0.4).abs() < 1e-6);
         let third_party = usage.windows.iter().find(|w| w.label == "5h claude/gpt").unwrap();
         assert!((third_party.used_fraction - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_refreshed_oauth_token_and_form_encodes_special_characters() {
+        let parsed = parse_refreshed_token(
+            br#"{"access_token":"new-a","refresh_token":"new-r","id_token":"new-id","expires_in":3600}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.access_token, "new-a");
+        assert_eq!(parsed.refresh_token.as_deref(), Some("new-r"));
+        assert_eq!(parsed.id_token.as_deref(), Some("new-id"));
+        assert_eq!(parsed.expires_in_seconds, Some(3600));
+        assert_eq!(form_encode("a+b/c=d&e"), "a%2Bb%2Fc%3Dd%26e");
     }
 }

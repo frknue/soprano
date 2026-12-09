@@ -16,8 +16,8 @@ use soprano_launch::command_runner::{CancelToken, CommandRunner, LineHandler, St
 use soprano_platform::StateStore;
 
 use crate::agy::AgyAccountManager;
-use crate::claude::{ClaudeCodeAccountManager, ProfileLookup};
-use crate::codex::CodexAccountManager;
+use crate::claude::{ClaudeCodeAccountManager, ClaudeTokenRefresher, ProfileLookup};
+use crate::codex::{CodexAccountManager, CodexTokenRefresher};
 use crate::error::AccountResult;
 use crate::launch::AccountLaunchState;
 use crate::models::{
@@ -79,8 +79,9 @@ struct Shared {
     refresh_again: bool,
     login_cancel: Option<CancelToken>,
     login_stdin: Option<StdinChannel>,
-    /// Usage fetched straight from a provider, keyed by "(provider, row id)".
-    direct_usage: HashMap<(AccountProvider, String), (Timestamp, Option<AccountUsage>)>,
+    /// Usage fetched straight from a provider, keyed by "(provider, identity key)".
+    /// Only successful reports are cached so transient failures retry on the next refresh.
+    direct_usage: HashMap<(AccountProvider, String), (Timestamp, AccountUsage)>,
     /// Snapshots changed since observers were last told.
     notify_pending: bool,
     /// A thread is telling observers; others leave the newest snapshot to it.
@@ -127,6 +128,8 @@ impl AccountsController {
             Arc::new(|url: &str| {
                 let _ = soprano_platform::system::open_default(url);
             }),
+            Arc::new(|token: &str| usage_api::refresh_claude_token(token).ok()),
+            Arc::new(|token: &str| usage_api::refresh_codex_token(token).ok()),
         )
     }
 
@@ -142,6 +145,8 @@ impl AccountsController {
             parts.profile,
             parts.usage,
             parts.open_url,
+            Arc::new(|_| None),
+            Arc::new(|_| None),
         )
     }
 
@@ -156,6 +161,8 @@ impl AccountsController {
         profile: ProfileLookup,
         usage: UsageFetcher,
         open_url: UrlOpener,
+        refresh_claude: ClaudeTokenRefresher,
+        refresh_codex: CodexTokenRefresher,
     ) -> Self {
         let agy_keyring = claude_keychain.clone().unwrap_or_else(|| Arc::clone(&secrets));
         let claude = ClaudeCodeAccountManager::new(
@@ -165,8 +172,10 @@ impl AccountsController {
             runner.clone(),
             paths.clone(),
             profile,
-        );
-        let codex = CodexAccountManager::new(store.clone(), runner.clone(), paths.clone());
+        )
+        .with_token_refresher(refresh_claude);
+        let codex = CodexAccountManager::new(store.clone(), runner.clone(), paths.clone())
+            .with_token_refresher(refresh_codex);
         let agy = AgyAccountManager::new(store, agy_keyring, secrets, runner);
         let inner = Arc::new(Inner {
             shared: Mutex::new(Shared::default()),
@@ -521,8 +530,8 @@ impl Inner {
         }
 
         let now = Utc::now();
-        let mut to_fetch: Vec<(AccountProvider, String, UsageCredential)> = Vec::new();
-        let mut resolved: HashMap<(AccountProvider, String), Option<AccountUsage>> = HashMap::new();
+        let mut to_fetch: Vec<(AccountProvider, String, String, UsageCredential)> = Vec::new();
+        let mut resolved: HashMap<(AccountProvider, String), AccountUsage> = HashMap::new();
 
         for (&provider, list) in lists.iter() {
             let rows = list.system_default.iter().chain(list.accounts.iter());
@@ -530,27 +539,28 @@ impl Inner {
                 if row.identity.email.is_empty() {
                     continue;
                 }
-                let key = (provider, row.id.clone());
+                let cache_key = (provider, row.identity.key());
                 if !force
-                    && let Some((fetched_at, cached)) = self.lock().direct_usage.get(&key)
+                    && let Some((fetched_at, cached)) = self.lock().direct_usage.get(&cache_key)
                     && seconds_between(fetched_at, &now) < POLL_INTERVAL_SECONDS
                 {
-                    resolved.insert(key, cached.clone());
+                    resolved.insert((provider, row.id.clone()), cached.clone());
                     continue;
                 }
-                if let Some(cred) = credentials.get(&key) {
-                    to_fetch.push((provider, row.id.clone(), cred.clone()));
+                let cred_key = (provider, row.id.clone());
+                if let Some(cred) = credentials.get(&cred_key) {
+                    to_fetch.push((provider, row.id.clone(), row.identity.key(), cred.clone()));
                 }
             }
         }
 
-        let fetched: Vec<((AccountProvider, String), Option<AccountUsage>)> = thread::scope(|scope| {
+        let fetched: Vec<(AccountProvider, String, String, Option<AccountUsage>)> = thread::scope(|scope| {
             let handles: Vec<_> = to_fetch
                 .into_iter()
-                .map(|(provider, row_id, cred)| {
+                .map(|(provider, row_id, identity_key, cred)| {
                     scope.spawn(move || {
                         let usage = (self.usage)(provider, &cred);
-                        ((provider, row_id), usage)
+                        (provider, row_id, identity_key, usage)
                     })
                 })
                 .collect();
@@ -560,19 +570,23 @@ impl Inner {
         let fetched_at = Utc::now();
         {
             let mut shared = self.lock();
-            for (key, usage) in &fetched {
-                shared.direct_usage.insert(key.clone(), (fetched_at, usage.clone()));
+            for (provider, _, identity_key, usage) in &fetched {
+                if let Some(usage) = usage {
+                    shared
+                        .direct_usage
+                        .insert((*provider, identity_key.clone()), (fetched_at, usage.clone()));
+                }
             }
         }
-        for (key, usage) in fetched {
-            resolved.insert(key, usage);
+        for (provider, row_id, _, usage) in fetched {
+            if let Some(usage) = usage {
+                resolved.insert((provider, row_id), usage);
+            }
         }
 
         for (&provider, list) in lists.iter_mut() {
             let apply = |row: &mut AccountRow| {
-                if let Some(usage) = resolved.get(&(provider, row.id.clone())) {
-                    row.usage = usage.clone();
-                }
+                row.usage = resolved.get(&(provider, row.id.clone())).cloned();
             };
             if let Some(default_row) = list.system_default.as_mut() {
                 apply(default_row);

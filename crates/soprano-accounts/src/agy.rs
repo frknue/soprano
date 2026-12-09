@@ -146,10 +146,14 @@ impl AgyAccountManager {
         list
     }
 
-    /// Valid access tokens for usage lookups: the live login (silently refreshing it through
-    /// `agy models` if its 1-hour Google access token has expired) and each inactive stored login
-    /// whose access token is still valid.
+    /// Valid access tokens for usage lookups across EVERY Antigravity account:
+    /// the live login, the saved System default (when a managed login is active),
+    /// and each inactive managed login. If any account's 1-hour Google access
+    /// token has expired and it has a refresh token, refreshes it through the
+    /// official `agy models` command (restoring the live keyring immediately for
+    /// inactive accounts).
     pub fn usage_credentials(&self) -> Vec<UsageCredential> {
+        let _serial = self.serial();
         let mut credentials = Vec::new();
         let now = Utc::now();
         let state = self.state();
@@ -177,20 +181,72 @@ impl AgyAccountManager {
                 account_id: None,
             });
         }
+
+        let mut inactive_slots: Vec<(String, String, Option<AccountIdentity>)> = Vec::new();
+        if state.active_account_id.is_some() {
+            inactive_slots.push((
+                SYSTEM_DEFAULT_ROW_ID.to_owned(),
+                SYSTEM_DEFAULT_SLOT.to_owned(),
+                state.system_default.as_ref().map(|record| record.identity.clone()),
+            ));
+        }
         for record in &state.accounts {
             if state.active_account_id.as_deref() == Some(record.id.as_str()) {
                 continue;
             }
-            let Ok(Some(stored)) = self.read_stored(&record.id) else { continue };
+            inactive_slots.push((record.id.clone(), record.id.clone(), Some(record.identity.clone())));
+        }
+
+        for (row_id, slot, fallback_identity) in inactive_slots {
+            let Ok(Some(mut stored)) = self.read_stored(&slot) else { continue };
+            let now = Utc::now();
+            if stored.is_expired(&now)
+                && stored.refresh_token.is_some()
+                && let Some(refreshed) = self.refresh_inactive_slot(&slot, &stored)
+            {
+                stored = refreshed;
+            }
+            let now = Utc::now();
             let Some(token) = stored.valid_access_token(&now) else { continue };
-            credentials.push(UsageCredential {
-                row_id: record.id.clone(),
-                identity: record.identity.clone(),
-                access_token: token,
-                account_id: None,
-            });
+            let identity = if !stored.identity.email.is_empty() {
+                stored.identity
+            } else {
+                fallback_identity.unwrap_or_default()
+            };
+            if identity.email.is_empty() {
+                continue;
+            }
+            credentials.push(UsageCredential { row_id, identity, access_token: token, account_id: None });
         }
         credentials
+    }
+
+    /// Temporarily loads `stored` into the live keyring, runs `agy models` to let the
+    /// official CLI refresh its expired 1-hour Google access token, saves the refreshed
+    /// secret back into `slot`, and unconditionally restores the previous live keyring.
+    fn refresh_inactive_slot(&self, slot: &str, stored: &AgyKeyringLogin) -> Option<AgyKeyringLogin> {
+        struct RestoreGuard<'a> {
+            manager: &'a AgyAccountManager,
+            previous: Option<String>,
+        }
+        impl Drop for RestoreGuard<'_> {
+            fn drop(&mut self) {
+                self.manager.restore_live(self.previous.as_deref());
+            }
+        }
+
+        let previous = self.live_keyring.read(LIVE_SERVICE, LIVE_ACCOUNT).ok()?;
+        let _guard = RestoreGuard { manager: self, previous };
+        self.live_keyring.write(LIVE_SERVICE, LIVE_ACCOUNT, &stored.raw_secret).ok()?;
+        self.refresh_live_token();
+        let refreshed = self.read_live().ok()??;
+        if !refreshed.identity.matches(&stored.identity) {
+            return None;
+        }
+        if refreshed.raw_secret != stored.raw_secret {
+            let _ = self.managed.write(MANAGED_SERVICE, slot, &refreshed.raw_secret);
+        }
+        Some(refreshed)
     }
 
     /// Nudges `agy` to refresh its expired OAuth access token in the OS keyring. Fails silently
@@ -606,5 +662,35 @@ mod tests {
         manager.remove(&record.id).unwrap();
         assert_eq!(keyring.read(LIVE_SERVICE, LIVE_ACCOUNT).unwrap().as_deref(), Some(default_blob.as_str()));
         assert!(manager.list().accounts.is_empty());
+    }
+
+    #[test]
+    fn usage_credentials_include_saved_system_default_while_managed_account_is_active() {
+        let store = AccountStateStore::new(StateStore::in_memory());
+        let keyring = Arc::new(MemorySecretStore::default());
+        let managed = Arc::new(MemorySecretStore::default());
+        let default_blob =
+            keyring_blob("default@gmail.com", "tok-default", "ref-default", "2099-01-01T00:00:00Z");
+        let work_blob = keyring_blob("work@gmail.com", "tok-work", "ref-work", "2099-01-01T00:00:00Z");
+        keyring.write(LIVE_SERVICE, LIVE_ACCOUNT, &work_blob).unwrap();
+
+        let manager = AgyAccountManager::new(
+            store,
+            Arc::clone(&keyring) as Arc<dyn SecretStore>,
+            Arc::clone(&managed) as Arc<dyn SecretStore>,
+            CommandRunner::new("/bin/sh"),
+        );
+        let record = manager
+            .commit_new_account(AgyKeyringLogin::parse(&work_blob).unwrap(), Some(&default_blob))
+            .unwrap();
+
+        let creds = manager.usage_credentials();
+        let rows: Vec<(&str, &str)> =
+            creds.iter().map(|c| (c.row_id.as_str(), c.access_token.as_str())).collect();
+        assert!(rows.contains(&(record.id.as_str(), "tok-work")), "missing active account: {rows:?}");
+        assert!(
+            rows.contains(&(SYSTEM_DEFAULT_ROW_ID, "tok-default")),
+            "missing inactive system default: {rows:?}"
+        );
     }
 }

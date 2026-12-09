@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use chrono::Utc;
@@ -18,8 +19,11 @@ use crate::models::{
     AccountIdentity, AccountList, AccountProvider, AccountRow, Timestamp, timestamp_from_seconds,
 };
 use crate::state::{AccountPaths, AccountStateStore, ManagedAccountRecord, ManagedAccountsState};
-use crate::usage_api::{UsageCredential, number};
+use crate::usage_api::{RefreshedToken, UsageCredential, number};
 use soprano_launch::command_runner::{CancelToken, CommandRunner, LineHandler, RunOptions, first_url};
+
+/// Exchanges a Codex refresh token for a fresh access token.
+pub(crate) type CodexTokenRefresher = Arc<dyn Fn(&str) -> Option<RefreshedToken> + Send + Sync>;
 
 /// What a Codex `auth.json` says about its login.
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +31,7 @@ pub struct CodexAuth {
     pub identity: AccountIdentity,
     pub plan: Option<String>,
     pub access_token: Option<String>,
+    pub refresh_token: Option<String>,
     pub access_token_expiry: Option<Timestamp>,
 }
 
@@ -50,6 +55,8 @@ impl CodexAuth {
         let account_id =
             files::string(Some(tokens), "account_id").or_else(|| files::string(auth, "chatgpt_account_id"));
         let access_token = files::string(Some(tokens), "access_token").map(str::to_owned);
+        let refresh_token =
+            files::string(Some(tokens), "refresh_token").filter(|t| !t.is_empty()).map(str::to_owned);
         let expiry = access_token
             .as_deref()
             .and_then(jwt_claims)
@@ -59,6 +66,7 @@ impl CodexAuth {
             identity: AccountIdentity::new(email, account_id.map(str::to_owned)),
             plan: files::string(auth, "chatgpt_plan_type").map(str::to_owned),
             access_token,
+            refresh_token,
             access_token_expiry: expiry,
         })
     }
@@ -68,6 +76,8 @@ pub(crate) struct CodexAccountManager {
     store: AccountStateStore,
     runner: CommandRunner,
     paths: AccountPaths,
+    refresh_token: CodexTokenRefresher,
+    queue: Mutex<()>,
 }
 
 pub(crate) const MARKER_FILE: &str = ".soprano-managed-home";
@@ -75,7 +85,12 @@ pub(crate) const SYSTEM_DEFAULT_ROW_ID: &str = "system-default";
 
 impl CodexAccountManager {
     pub fn new(store: AccountStateStore, runner: CommandRunner, paths: AccountPaths) -> Self {
-        Self { store, runner, paths }
+        Self { store, runner, paths, refresh_token: Arc::new(|_| None), queue: Mutex::new(()) }
+    }
+
+    pub fn with_token_refresher(mut self, refresh_token: CodexTokenRefresher) -> Self {
+        self.refresh_token = refresh_token;
+        self
     }
 
     fn state(&self) -> ManagedAccountsState {
@@ -134,17 +149,19 @@ impl CodexAccountManager {
     }
 
     pub fn usage_credentials(&self) -> Vec<UsageCredential> {
+        let _serial = self.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut homes = vec![(SYSTEM_DEFAULT_ROW_ID.to_owned(), self.paths.codex_default_home())];
         homes.extend(self.state().accounts.iter().map(|record| (record.id.clone(), self.home(&record.id))));
-        let now = Utc::now();
         homes
             .into_iter()
             .filter_map(|(row_id, home)| {
                 let auth = CodexAuth::read(&home)?;
-                let token = auth.access_token?;
-                if auth.access_token_expiry.is_some_and(|expiry| expiry <= now) {
-                    return None;
-                }
+                let now = Utc::now();
+                let expired = auth.access_token_expiry.is_some_and(|expiry| expiry <= now);
+                let token = match auth.access_token.filter(|t| !t.is_empty() && !expired) {
+                    Some(token) => token,
+                    None => self.refresh_home_auth(&home, auth.refresh_token.as_deref()?)?,
+                };
                 Some(UsageCredential {
                     row_id,
                     account_id: auth.identity.organization_id.clone(),
@@ -153,6 +170,23 @@ impl CodexAccountManager {
                 })
             })
             .collect()
+    }
+
+    fn refresh_home_auth(&self, home: &Path, refresh_token: &str) -> Option<String> {
+        let refreshed = (self.refresh_token)(refresh_token)?;
+        let auth_file = home.join("auth.json");
+        let mut object = files::json_object_at(&auth_file).ok().flatten()?;
+        let tokens = object.get_mut("tokens")?.as_object_mut()?;
+        tokens.insert("access_token".into(), Value::String(refreshed.access_token.clone()));
+        if let Some(new_refresh) = refreshed.refresh_token {
+            tokens.insert("refresh_token".into(), Value::String(new_refresh));
+        }
+        if let Some(new_id) = refreshed.id_token {
+            tokens.insert("id_token".into(), Value::String(new_id));
+        }
+        object.insert("last_refresh".into(), Value::String(Utc::now().to_rfc3339()));
+        let _ = files::write(&files::json_data(&object, true), &auth_file, 0o600);
+        Some(refreshed.access_token)
     }
 
     // MARK: - Actions
@@ -167,7 +201,11 @@ impl CodexAccountManager {
         self.create_home(&home, &id)?;
         let result = (|| {
             let auth = self.sign_in(&home, on_sign_in_url, cancel)?;
-            if self.state().accounts.iter().any(|record| record.identity.matches(&auth.identity)) {
+            let matches_default = CodexAuth::read(&self.paths.codex_default_home())
+                .is_some_and(|default| default.identity.matches(&auth.identity));
+            if matches_default
+                || self.state().accounts.iter().any(|record| record.identity.matches(&auth.identity))
+            {
                 return Err(CodexAccountError::Duplicate(auth.identity.email).into());
             }
             let now = Utc::now();
@@ -712,5 +750,72 @@ mod tests {
         links::remove(&link).unwrap();
         assert!(fs::symlink_metadata(&link).is_err());
         assert!(dirs.source.join("sessions").is_dir());
+    }
+
+    #[test]
+    fn expired_inactive_codex_account_refreshes_and_persists_auth_json() {
+        use base64::Engine;
+        let jwt = |claims: &str| {
+            let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.as_bytes());
+            format!("eyJhbGciOiJub25lIn0.{payload}.sig")
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let paths = AccountPaths::new(root.path().join("home"), root.path().join("support"));
+        let store = AccountStateStore::new(StateStore::in_memory());
+        let now = Utc::now();
+        store.update(|state| {
+            state.codex_cli.accounts.push(ManagedAccountRecord {
+                id: "c2".into(),
+                identity: AccountIdentity::new("second@example.com", Some("acct-2".into())),
+                organization_name: None,
+                plan: Some("plus".into()),
+                created_at: now,
+                last_authenticated_at: now,
+            });
+        });
+
+        let home = paths.codex_accounts_directory().join("c2/home");
+        fs::create_dir_all(&home).unwrap();
+        let id = jwt(
+            r#"{"email":"second@example.com","https://api.openai.com/auth":{"chatgpt_account_id":"acct-2"}}"#,
+        );
+        let expired_access = jwt(r#"{"exp":1000}"#);
+        let fresh_access = jwt(r#"{"exp":4102444800}"#);
+        fs::write(
+            home.join("auth.json"),
+            serde_json::json!({
+                "tokens": {
+                    "id_token": id,
+                    "access_token": expired_access,
+                    "refresh_token": "codex-old-ref",
+                    "account_id": "acct-2"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let fresh_clone = fresh_access.clone();
+        let manager = CodexAccountManager::new(store, CommandRunner::default(), paths).with_token_refresher(
+            Arc::new(move |refresh| {
+                assert_eq!(refresh, "codex-old-ref");
+                Some(RefreshedToken {
+                    access_token: fresh_clone.clone(),
+                    refresh_token: Some("codex-new-ref".into()),
+                    id_token: None,
+                    expires_in_seconds: Some(3600),
+                })
+            }),
+        );
+
+        let creds = manager.usage_credentials();
+        assert_eq!(creds.len(), 1);
+        assert_eq!(creds[0].row_id, "c2");
+        assert_eq!(creds[0].access_token, fresh_access);
+
+        let updated = fs::read_to_string(home.join("auth.json")).unwrap();
+        assert!(updated.contains("codex-new-ref"));
+        assert!(updated.contains(&fresh_access));
     }
 }
