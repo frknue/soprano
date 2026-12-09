@@ -191,7 +191,7 @@ pub struct TerminalView {
     /// The pending wake-up at a synchronized-output hold's deadline.
     render_hold: Option<(Instant, Task<()>)>,
     _reader: Task<()>,
-    _blink: Task<()>,
+    blink_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -320,7 +320,7 @@ impl TerminalView {
             ignore_ctrl_c_timer: None,
             render_hold: None,
             _reader: Self::read_output(rx, cx),
-            _blink: Self::blink(cx),
+            blink_task: None,
             _subscriptions: subscriptions,
         }
     }
@@ -352,24 +352,43 @@ impl TerminalView {
         })
     }
 
-    fn blink(cx: &mut Context<Self>) -> Task<()> {
-        cx.spawn(async move |this, cx| {
+    /// Runs the cursor blink timer only while this terminal is focused in the active window,
+    /// so unfocused and background terminals schedule zero periodic wakeups.
+    fn sync_blink(&mut self, cx: &mut Context<Self>) {
+        if self.destroyed || self.focus_tracker.last() != Some(true) {
+            self.blink_task = None;
+            self.blink_visible = true;
+            return;
+        }
+        if self.blink_task.is_some() {
+            return;
+        }
+        self.blink_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(BLINK_INTERVAL).await;
                 let alive = this.update(cx, |this, cx| {
-                    let blinks = this.grid.borrow().cursor_blinks && this.focus_tracker.last() == Some(true);
+                    if this.destroyed || this.focus_tracker.last() != Some(true) {
+                        this.blink_task = None;
+                        if !this.blink_visible {
+                            this.blink_visible = true;
+                            cx.notify();
+                        }
+                        return false;
+                    }
+                    let blinks = this.grid.borrow().cursor_blinks;
                     let typed_recently = this.typed_at.is_some_and(|t| t.elapsed() < BLINK_INTERVAL);
                     let visible = !blinks || typed_recently || !this.blink_visible;
                     if visible != this.blink_visible {
                         this.blink_visible = visible;
                         cx.notify();
                     }
+                    true
                 });
-                if alive.is_err() {
+                if !matches!(alive, Ok(true)) {
                     break;
                 }
             }
-        })
+        }));
     }
 
     fn ingest(&mut self, turn: impl Iterator<Item = PtyMessage>, cx: &mut Context<Self>) {
@@ -867,6 +886,8 @@ impl TerminalView {
     /// Ends the terminal: copy mode, held buttons and pending confirmations go, the process
     /// is killed. Safe to call more than once.
     pub fn destroy(&mut self, cx: &mut Context<Self>) {
+        self.blink_task = None;
+        self.blink_visible = true;
         self.finish_copy_mode(false, false, cx);
         self.release_tracked_left_button();
         self.key_router.reset();
@@ -930,6 +951,7 @@ impl TerminalView {
         let bytes = self.grid.borrow().terminal.vt().focus_bytes(focused);
         self.grid.borrow().terminal.write(&bytes);
         self.blink_visible = true;
+        self.sync_blink(cx);
         if focused {
             cx.set_cursor_hide_mode(if self.settings.mouse_hide_while_typing {
                 CursorHideMode::OnTyping

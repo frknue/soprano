@@ -2067,6 +2067,7 @@ impl MainView {
             self.resolver.app_resigned_active();
             self.apply_resolver_changes(window, cx);
         }
+        cx.notify();
     }
 
     /// Saves the frame once moving or resizing has paused for [`FRAME_SAVE_DELAY`]: writing

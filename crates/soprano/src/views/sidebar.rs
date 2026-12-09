@@ -11,7 +11,7 @@ pub use model::{agent_target, watched_cwds};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui::{
     AnyElement, App, Bounds, Context, Div, ElementId, Entity, FontWeight, Hsla, IntoElement, MouseButton,
@@ -86,8 +86,8 @@ pub struct Sidebar {
     /// The working directories the branch monitor watches.
     watched: Vec<String>,
     home: String,
-    /// Ticks live durations ("Working 2m", "5m") once a second while a row shows one.
-    clock_task: Option<Task<()>>,
+    /// Next scheduled tick for live durations ("Working 2m", "5m").
+    clock_task: Option<(Instant, Task<()>)>,
     _branch_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -141,22 +141,27 @@ impl Sidebar {
         }
     }
 
-    fn update_clock(&mut self, live: bool, cx: &mut Context<Self>) {
-        if !live {
+    fn update_clock(&mut self, next_tick: Option<Duration>, cx: &mut Context<Self>) {
+        let Some(delay) = next_tick else {
             self.clock_task = None;
             return;
-        }
-        if self.clock_task.is_some() {
+        };
+        let now = Instant::now();
+        let target = now + delay;
+        if let Some((scheduled, _)) = &self.clock_task
+            && *scheduled >= now
+            && *scheduled <= target + Duration::from_millis(250)
+        {
             return;
         }
-        self.clock_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
-                    break;
-                }
-            }
-        }));
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                this.clock_task = None;
+                cx.notify();
+            });
+        });
+        self.clock_task = Some((target, task));
     }
 
     // MARK: - Menus
@@ -1127,16 +1132,32 @@ impl Render for Sidebar {
         {
             self.windows_scroll.scroll_to_item(index);
         }
-        let live = rows.iter().any(|row| match &row.row {
-            RowModel::Pane(pane) => {
-                pane.pill.is_some_and(|p| p.since.is_some()) || (pane.pill.is_none() && pane.since.is_some())
+        let mut next_tick: Option<Duration> = None;
+        let mut consider = |tick: Option<Duration>| {
+            if let Some(delay) = tick {
+                next_tick = Some(next_tick.map_or(delay, |current| current.min(delay)));
             }
-            RowModel::Subagent(subagent) => subagent.pill.since.is_some(),
-            RowModel::Window(_) => false,
-        }) || groups.iter().flat_map(|(_, rows)| rows).any(|row| {
-            row.since.is_some() || row.subagents.iter().any(|subagent| subagent.pill.since.is_some())
-        });
-        self.update_clock(live, cx);
+        };
+        for row in &rows {
+            match &row.row {
+                RowModel::Pane(pane) => {
+                    let is_agent = matches!(pane.kind, PaneKind::Agent(_) | PaneKind::Chat(_));
+                    let since = if is_agent { pane.since } else { None };
+                    consider(StatusPill::new(pane.pill).relative_to(since).now(now).next_tick());
+                }
+                RowModel::Subagent(subagent) => {
+                    consider(StatusPill::new(Some(subagent.pill)).now(now).next_tick());
+                }
+                RowModel::Window(_) => {}
+            }
+        }
+        for row in groups.iter().flat_map(|(_, rows)| rows) {
+            consider(StatusPill::new(row.pill).relative_to(row.since).now(now).next_tick());
+            for subagent in &row.subagents {
+                consider(StatusPill::new(Some(subagent.pill)).now(now).next_tick());
+            }
+        }
+        self.update_clock(next_tick, cx);
         let divider = self.agents_divider(cx);
         let split = self.agents_split.0;
         let split_bounds = self.split_bounds.clone();

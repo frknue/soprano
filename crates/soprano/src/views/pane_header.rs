@@ -261,9 +261,12 @@ impl HeaderModel {
         Some(CloseTarget::PaneTab { pane_id: self.pane_id.clone(), tab_id })
     }
 
-    /// Whether the status shows a live duration ("Working 12s").
-    pub fn has_live_time(&self) -> bool {
-        matches!(self.status, Some(HeaderStatus::Pill(pill)) if pill.since.is_some())
+    /// Start time of the live duration shown in the header, if any ("Working 12s").
+    pub fn live_since(&self) -> Option<SystemTime> {
+        match self.status {
+            Some(HeaderStatus::Pill(pill)) => pill.since,
+            _ => None,
+        }
     }
 }
 
@@ -464,23 +467,34 @@ struct TabStrip {
     revealed: Option<String>,
 }
 
-/// Redraws the window once a second while the header shows a live duration; dropped (and
-/// stopped) the first frame it is not rendered.
+/// Redraws the window when the header's live duration text next changes (1s under a minute,
+/// then once per minute); dropped (and stopped) the first frame it is not rendered.
 struct LiveClock {
-    _task: Task<()>,
+    scheduled: Option<(std::time::Instant, Task<()>)>,
 }
 
 impl LiveClock {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let task = cx.spawn_in(window, async move |_, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                if cx.update(|window, _| window.refresh()).is_err() {
-                    break;
-                }
-            }
+    fn new(_window: &mut Window, _cx: &mut Context<Self>) -> Self {
+        Self { scheduled: None }
+    }
+
+    fn schedule(&mut self, delay: Duration, window: &mut Window, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        let target = now + delay;
+        if let Some((deadline, _)) = &self.scheduled
+            && *deadline >= now
+            && *deadline <= target + Duration::from_millis(250)
+        {
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update_in(cx, |this, window, _| {
+                this.scheduled = None;
+                window.refresh();
+            });
         });
-        Self { _task: task }
+        self.scheduled = Some((target, task));
     }
 }
 
@@ -492,12 +506,14 @@ impl RenderOnce for PaneHeader {
         let mut clock = std::mem::take(cx.default_global::<StatusClock>());
         let model = HeaderModel::new(self.workspace.read(cx), &self.pane_id, &home, &mut clock, now);
         *cx.default_global::<StatusClock>() = clock;
-        if model.has_live_time() {
-            window.use_keyed_state(
+        if let Some(since) = model.live_since() {
+            let delay = soprano_ui::status::next_duration_tick(since, now);
+            let live_clock = window.use_keyed_state(
                 ElementId::Name(format!("pane-header-clock-{}", self.pane_id).into()),
                 cx,
                 LiveClock::new,
             );
+            live_clock.update(cx, |clock, cx| clock.schedule(delay, window, cx));
         }
         let leading = if model.tabs.is_empty() {
             self.title_row(&model, cx).into_any_element()

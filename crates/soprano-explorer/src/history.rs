@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, DismissEvent, Entity, FocusHandle, Focusable,
-    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
-    ParentElement, Pixels, Point, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, div, prelude::*,
+    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ListAlignment, ListState, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Point, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, div, list, prelude::*, px,
 };
 use gpui_component::input::{Escape, Input, InputEvent, InputState};
 use soprano_agents::{
@@ -38,6 +38,16 @@ const AUTO_REFRESH_COOLDOWN: Duration = Duration::from_secs(3);
 /// stay snappy in GPUI.
 const INITIAL_GROUP_LIMIT: usize = 60;
 
+/// Overdraw margin above and below the visible history viewport.
+const LIST_OVERDRAW: Pixels = px(240.0);
+
+/// One virtualized row in the history list.
+enum HistoryRow {
+    GroupHeader { group_index: usize },
+    SessionCard { group_index: usize, item_index: usize, key: SharedString },
+    ShowMore { group_index: usize, hidden: usize },
+}
+
 pub struct HistoryPanel {
     focus_handle: FocusHandle,
     search_input: Entity<InputState>,
@@ -50,6 +60,8 @@ pub struct HistoryPanel {
     search_query: String,
     sessions: Vec<AgentSessionSummary>,
     result: HistoryQueryResult,
+    /// Flattened visible rows rendered on demand by `gpui::list`.
+    rows: Vec<HistoryRow>,
     /// Flat list of visible session keys (respecting collapsed groups and per-group limits),
     /// for keyboard navigation.
     visible_keys: Vec<String>,
@@ -63,7 +75,8 @@ pub struct HistoryPanel {
     last_auto_refresh: Option<Instant>,
     refresh_generation: u64,
     _refresh_task: Option<Task<()>>,
-    scroll: ScrollHandle,
+    list_state: ListState,
+    render_now: Date,
     context_menu: Option<(Entity<ContextMenu>, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
@@ -109,6 +122,7 @@ impl HistoryPanel {
             search_query: String::new(),
             sessions: Vec::new(),
             result: HistoryQueryResult::default(),
+            rows: Vec::new(),
             visible_keys: Vec::new(),
             selected_key: None,
             expanded_sessions: HashSet::new(),
@@ -120,7 +134,8 @@ impl HistoryPanel {
             last_auto_refresh: None,
             refresh_generation: 0,
             _refresh_task: None,
-            scroll: ScrollHandle::new(),
+            list_state: ListState::new(0, ListAlignment::Top, LIST_OVERDRAW),
+            render_now: Utc::now(),
             context_menu: None,
             _subscriptions: subscriptions,
         }
@@ -265,7 +280,7 @@ impl HistoryPanel {
             sort: self.sort,
         };
         self.result = query_sessions(&self.sessions, &query);
-        self.rebuild_visible_keys();
+        self.rebuild_rows(false);
         if let Some(selected) = &self.selected_key
             && !self.visible_keys.contains(selected)
         {
@@ -274,17 +289,42 @@ impl HistoryPanel {
         cx.notify();
     }
 
-    fn rebuild_visible_keys(&mut self) {
+    fn rebuild_rows(&mut self, preserve_scroll: bool) {
+        self.rows.clear();
         self.visible_keys.clear();
-        for group in &self.result.groups {
+        for (group_index, group) in self.result.groups.iter().enumerate() {
+            self.rows.push(HistoryRow::GroupHeader { group_index });
             if self.collapsed_groups.contains(&group.key) {
                 continue;
             }
             let limit = self.group_limit(&group.key);
-            for item in group.sessions.iter().take(limit) {
-                self.visible_keys.push(item.session.key());
+            for (item_index, item) in group.sessions.iter().take(limit).enumerate() {
+                let key = item.session.key();
+                self.visible_keys.push(key.clone());
+                self.rows.push(HistoryRow::SessionCard {
+                    group_index,
+                    item_index,
+                    key: SharedString::from(key),
+                });
+            }
+            let hidden = group.sessions.len().saturating_sub(limit);
+            if hidden > 0 {
+                self.rows.push(HistoryRow::ShowMore { group_index, hidden });
             }
         }
+        if preserve_scroll {
+            let top = self.list_state.logical_scroll_top();
+            self.list_state.reset(self.rows.len());
+            self.list_state.scroll_to(top);
+        } else {
+            self.list_state.reset(self.rows.len());
+        }
+    }
+
+    fn row_index_for_session_key(&self, session_key: &str) -> Option<usize> {
+        self.rows
+            .iter()
+            .position(|row| matches!(row, HistoryRow::SessionCard { key, .. } if key.as_ref() == session_key))
     }
 
     fn group_limit(&self, group_key: &str) -> usize {
@@ -303,13 +343,16 @@ impl HistoryPanel {
         if !self.collapsed_groups.remove(group_key) {
             self.collapsed_groups.insert(group_key.to_owned());
         }
-        self.rebuild_visible_keys();
+        self.rebuild_rows(true);
         cx.notify();
     }
 
     fn toggle_expand_session(&mut self, session_key: &str, cx: &mut Context<Self>) {
         if !self.expanded_sessions.remove(session_key) {
             self.expanded_sessions.insert(session_key.to_owned());
+        }
+        if let Some(row_index) = self.row_index_for_session_key(session_key) {
+            self.list_state.splice(row_index..row_index + 1, 1);
         }
         cx.notify();
     }
@@ -327,6 +370,32 @@ impl HistoryPanel {
             mode,
             new_tab,
         });
+    }
+
+    fn resume_session_by_key(&self, key: &str, mode: ResumeMode, new_tab: bool, cx: &mut Context<Self>) {
+        if let Some(item) = self.find_session_by_key(key) {
+            self.resume_session(&item.session, mode, new_tab, cx);
+        }
+    }
+
+    fn copy_resume_command_by_key(&self, key: &str, cx: &mut Context<Self>) {
+        if let Some(item) = self.find_session_by_key(key) {
+            cx.write_to_clipboard(ClipboardItem::new_string(item.session.resume_command()));
+            cx.emit(SidebarEvent::ShowInfo("Copied resume command".into()));
+        }
+    }
+
+    fn open_session_menu_by_key(
+        &mut self,
+        key: &str,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.find_session_by_key(key).map(|item| item.session.clone()) else {
+            return;
+        };
+        self.open_session_menu(session, position, window, cx);
     }
 
     fn resume_selected_or_first(&self, mode: ResumeMode, new_tab: bool, cx: &mut Context<Self>) {
@@ -357,6 +426,11 @@ impl HistoryPanel {
                 }
             };
         self.selected_key = self.visible_keys.get(next).cloned();
+        if let Some(selected) = self.selected_key.as_deref()
+            && let Some(row_index) = self.row_index_for_session_key(selected)
+        {
+            self.list_state.scroll_to_reveal_item(row_index);
+        }
         cx.notify();
     }
 
@@ -724,21 +798,47 @@ impl HistoryPanel {
             )
     }
 
-    fn render_group(
+    fn render_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(row) = self.rows.get(index) else {
+            return div().into_any_element();
+        };
+        let t = cx.soprano_theme().clone();
+        match row {
+            HistoryRow::GroupHeader { group_index } => {
+                let Some(group) = self.result.groups.get(*group_index) else {
+                    return div().into_any_element();
+                };
+                self.render_group_header(group, &t, cx)
+            }
+            HistoryRow::SessionCard { group_index, item_index, key } => {
+                let Some(item) =
+                    self.result.groups.get(*group_index).and_then(|g| g.sessions.get(*item_index))
+                else {
+                    return div().into_any_element();
+                };
+                let focused = self.focus_handle.is_focused(window);
+                self.render_session_card(item, key.clone(), &t, self.render_now, focused, cx)
+            }
+            HistoryRow::ShowMore { group_index, hidden } => {
+                let Some(group) = self.result.groups.get(*group_index) else {
+                    return div().into_any_element();
+                };
+                self.render_show_more(group, *hidden, &t, cx)
+            }
+        }
+    }
+
+    fn render_group_header(
         &self,
         group: &HistoryProjectGroup,
         t: &SopranoTheme,
-        now: Date,
-        focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let collapsed = self.collapsed_groups.contains(&group.key);
         let group_key = group.key.clone();
         let hover = t.hover;
-        let limit = self.group_limit(&group.key);
-        let hidden = group.sessions.len().saturating_sub(limit);
 
-        let header = div()
+        div()
             .id(SharedString::from(format!("history-group-{}", group.key)))
             .flex()
             .items_center()
@@ -782,53 +882,53 @@ impl HistoryPanel {
                     .text_size(t.z(size::SMALL))
                     .text_color(t.muted)
                     .child(group.sessions.len().to_string()),
-            );
+            )
+            .into_any_element()
+    }
 
-        let mut container = div().flex().flex_col().w_full().child(header);
-        if !collapsed {
-            for item in group.sessions.iter().take(limit) {
-                container = container.child(self.render_session_card(item, t, now, focused, cx));
-            }
-            if hidden > 0 {
-                let expand_key = group.key.clone();
-                let hover = t.hover;
-                container = container.child(
-                    div()
-                        .id(SharedString::from(format!("history-show-more-{}", group.key)))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .py(t.z(8.))
-                        .border_b_1()
-                        .border_color(t.border)
-                        .cursor_pointer()
-                        .text_size(t.z(size::SMALL))
-                        .text_color(t.muted)
-                        .hover(move |s| s.bg(hover))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.uncapped_groups.insert(expand_key.clone());
-                            this.rebuild_visible_keys();
-                            cx.notify();
-                        }))
-                        .child(format!("Show {hidden} more sessions")),
-                );
-            }
-        }
-        container.into_any_element()
+    fn render_show_more(
+        &self,
+        group: &HistoryProjectGroup,
+        hidden: usize,
+        t: &SopranoTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let expand_key = group.key.clone();
+        let hover = t.hover;
+        div()
+            .id(SharedString::from(format!("history-show-more-{}", group.key)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .w_full()
+            .py(t.z(8.))
+            .border_b_1()
+            .border_color(t.border)
+            .cursor_pointer()
+            .text_size(t.z(size::SMALL))
+            .text_color(t.muted)
+            .hover(move |s| s.bg(hover))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.uncapped_groups.insert(expand_key.clone());
+                this.rebuild_rows(true);
+                cx.notify();
+            }))
+            .child(format!("Show {hidden} more sessions"))
+            .into_any_element()
     }
 
     fn render_session_card(
         &self,
         item: &HistorySessionItem,
+        key: SharedString,
         t: &SopranoTheme,
         now: Date,
         focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let session = &item.session;
-        let key = session.key();
-        let selected = self.selected_key.as_deref() == Some(key.as_str());
-        let expanded = self.expanded_sessions.contains(&key);
+        let selected = self.selected_key.as_deref() == Some(key.as_ref());
+        let expanded = self.expanded_sessions.contains(key.as_ref());
         let fill = if selected { Some(if focused { t.selected } else { t.hover }) } else { None };
         let hover = t.hover;
 
@@ -844,7 +944,7 @@ impl HistoryPanel {
 
         // Title row + expand chevron + more actions menu button.
         let expand_key = key.clone();
-        let menu_session = session.clone();
+        let menu_key = key.clone();
         let title_row = div()
             .flex()
             .items_center()
@@ -881,7 +981,7 @@ impl HistoryPanel {
                     .tooltip("Session Actions")
                     .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         cx.stop_propagation();
-                        this.open_session_menu(menu_session.clone(), event.position(), window, cx);
+                        this.open_session_menu_by_key(&menu_key, event.position(), window, cx);
                     })),
             );
 
@@ -954,11 +1054,9 @@ impl HistoryPanel {
         });
 
         // Inline expanded section: recent messages + quick resume buttons.
-        let expanded_section = expanded.then(|| self.render_expanded_details(session, t, cx));
+        let expanded_section = expanded.then(|| self.render_expanded_details(session, &key, t, cx));
 
         let click_key = key.clone();
-        let dbl_session = session.clone();
-        let ctx_session = session.clone();
         let ctx_key = key.clone();
 
         div()
@@ -985,14 +1083,14 @@ impl HistoryPanel {
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     window.focus(&this.focus_handle, cx);
-                    this.selected_key = Some(ctx_key.clone());
-                    this.open_session_menu(ctx_session.clone(), event.position, window, cx);
+                    this.selected_key = Some(ctx_key.to_string());
+                    this.open_session_menu_by_key(&ctx_key, event.position, window, cx);
                 }),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                this.selected_key = Some(click_key.clone());
+                this.selected_key = Some(click_key.to_string());
                 if event.click_count() >= 2 {
-                    this.resume_session(&dbl_session, ResumeMode::Default, false, cx);
+                    this.resume_session_by_key(&click_key, ResumeMode::Default, false, cx);
                 } else {
                     cx.notify();
                 }
@@ -1008,15 +1106,15 @@ impl HistoryPanel {
     fn render_expanded_details(
         &self,
         session: &AgentSessionSummary,
+        key: &SharedString,
         t: &SopranoTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let key = session.key();
-        let s_pane = session.clone();
-        let s_tab = session.clone();
-        let s_chat = session.clone();
-        let s_terminal = session.clone();
-        let copy_cmd = session.resume_command();
+        let k_pane = key.clone();
+        let k_tab = key.clone();
+        let k_chat = key.clone();
+        let k_terminal = key.clone();
+        let k_copy = key.clone();
 
         let mut turns = div()
             .flex()
@@ -1075,7 +1173,7 @@ impl HistoryPanel {
             true,
             cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.resume_session(&s_pane, ResumeMode::Default, false, cx);
+                this.resume_session_by_key(&k_pane, ResumeMode::Default, false, cx);
             }),
         ));
         actions = actions.child(action_pill(
@@ -1086,7 +1184,7 @@ impl HistoryPanel {
             false,
             cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.resume_session(&s_tab, ResumeMode::Default, true, cx);
+                this.resume_session_by_key(&k_tab, ResumeMode::Default, true, cx);
             }),
         ));
         actions = actions.child(action_pill(
@@ -1097,7 +1195,7 @@ impl HistoryPanel {
             false,
             cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.resume_session(&s_chat, ResumeMode::Chat, false, cx);
+                this.resume_session_by_key(&k_chat, ResumeMode::Chat, false, cx);
             }),
         ));
         actions = actions.child(action_pill(
@@ -1108,7 +1206,7 @@ impl HistoryPanel {
             false,
             cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.resume_session(&s_terminal, ResumeMode::Terminal, false, cx);
+                this.resume_session_by_key(&k_terminal, ResumeMode::Terminal, false, cx);
             }),
         ));
         actions = actions.child(action_pill(
@@ -1117,10 +1215,9 @@ impl HistoryPanel {
             IconName::Copy,
             "Copy cmd",
             false,
-            cx.listener(move |_, _, _, cx| {
+            cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                cx.write_to_clipboard(ClipboardItem::new_string(copy_cmd.clone()));
-                cx.emit(SidebarEvent::ShowInfo("Copied resume command".into()));
+                this.copy_resume_command_by_key(&k_copy, cx);
             }),
         ));
 
@@ -1181,7 +1278,7 @@ impl Render for HistoryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.soprano_theme().clone();
         let now = Utc::now();
-        let focused = self.focus_handle.is_focused(window);
+        self.render_now = now;
 
         let filter_badge = self.agent_filter.map(|format| {
             let hover = t.hover;
@@ -1249,20 +1346,12 @@ impl Render for HistoryPanel {
             };
             ui::empty_state(&t, &msg).into_any_element()
         } else {
-            let groups: Vec<AnyElement> = self
-                .result
-                .groups
-                .iter()
-                .map(|group| self.render_group(group, &t, now, focused, cx))
-                .collect();
             div()
                 .id("history-scroll")
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .child(div().flex().flex_col().w_full().children(groups))
+                .child(list(self.list_state.clone(), cx.processor(Self::render_row)).size_full())
                 .into_any_element()
         };
 
@@ -1378,5 +1467,67 @@ mod tests {
             [SidebarEvent::ResumeSession { profile_id, conversation, mode: ResumeMode::Default, new_tab: false }]
                 if profile_id == "claude-code" && conversation.id == "sess-1"
         ));
+    }
+
+    #[gpui::test]
+    fn history_panel_virtualized_rows_track_groups_collapse_and_expand(cx: &mut TestAppContext) {
+        cx.update(soprano_ui::init_for_tests);
+        let home = tempfile::tempdir().expect("home");
+        let repo = home.path().join("demo");
+        fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+
+        let claude_dir = home.path().join(".claude/projects/-demo");
+        fs::create_dir_all(&claude_dir).expect("mkdir claude");
+        for i in 0..2 {
+            fs::write(
+                claude_dir.join(format!("sess-{i}.jsonl")),
+                format!(
+                    r#"{{"type":"user","uuid":"u{i}","sessionId":"sess-{i}","cwd":"{cwd}","timestamp":"2026-11-24T09:0{i}:00.000Z","message":{{"role":"user","content":"Prompt {i}"}}}}
+"#,
+                    cwd = repo.to_string_lossy()
+                ),
+            )
+            .expect("write claude");
+        }
+
+        let index = AgentSessionIndex::new(home.path().to_path_buf(), HashMap::new(), None);
+        let (panel, cx) = cx.add_window_view(|window, cx| HistoryPanel::with_index(index, window, cx));
+        panel.update(cx, |panel, cx| {
+            panel.set_scope(HistoryScope::All, cx);
+            panel.set_active(true, cx);
+        });
+        cx.run_until_parked();
+
+        // One group header + 2 session cards = 3 virtualized rows.
+        let (row_count, list_count, group_key, first_key) = panel.read_with(cx, |panel, _| {
+            (
+                panel.rows.len(),
+                panel.list_state.item_count(),
+                panel.result.groups[0].key.clone(),
+                panel.visible_keys[0].clone(),
+            )
+        });
+        assert_eq!(row_count, 3);
+        assert_eq!(list_count, 3);
+
+        // Collapsing the group leaves only the group header row.
+        panel.update(cx, |panel, cx| panel.toggle_group(&group_key, cx));
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.rows.len(), 1);
+            assert_eq!(panel.list_state.item_count(), 1);
+            assert!(panel.visible_keys.is_empty());
+        });
+
+        // Re-expanding restores the cards and supports expanding a card in place.
+        panel.update(cx, |panel, cx| {
+            panel.toggle_group(&group_key, cx);
+            panel.toggle_expand_session(&first_key, cx);
+        });
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.rows.len(), 3);
+            assert_eq!(panel.list_state.item_count(), 3);
+            assert!(panel.expanded_sessions.contains(&first_key));
+        });
     }
 }

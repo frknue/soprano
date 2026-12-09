@@ -345,6 +345,7 @@ impl AgentDashboard {
                     cx.stop_propagation();
                 }
             }),
+            cx.observe_window_activation(window, |_, _, cx| cx.notify()),
         ];
         let tasks = vec![
             cx.spawn_in(window, async move |this, cx| {
@@ -521,16 +522,34 @@ impl AgentDashboard {
         cx.notify();
     }
 
-    /// Once a second: live durations, transcripts, and whether the thread takes a message.
+    /// Once a second: refreshes live transcripts/availability, redrawing only when visible
+    /// state or displayed durations actually change.
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let minute_of = |time: SystemTime| {
+            time.duration_since(SystemTime::UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs() / 60
+        };
+        let previous = self.now;
         self.now = SystemTime::now();
-        self.transcripts.refresh();
+        let minute_changed = minute_of(self.now) != minute_of(previous);
+        let any_running = self.list.entries().any(|entry| entry.status() == AgentStatus::Running);
+        if any_running || minute_changed {
+            self.transcripts.refresh();
+        }
         let accepted = self.accepts_replies;
+        let previous_options = self.options.clone();
         self.read_availability(cx);
+        let availability_changed = accepted != self.accepts_replies || self.options != previous_options;
         if accepted != self.accepts_replies {
             self.sync_composer(window, cx);
         }
-        cx.notify();
+        let subminute_live = self.list.entries().any(|entry| {
+            entry.pill().and_then(|pill| pill.since).is_some_and(|since| {
+                self.now.duration_since(since).unwrap_or(Duration::ZERO) < Duration::from_secs(60)
+            })
+        });
+        if availability_changed || minute_changed || subminute_live {
+            cx.notify();
+        }
     }
 
     fn selected(&self) -> Option<&DashboardEntry> {

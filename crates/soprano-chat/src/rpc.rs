@@ -201,8 +201,7 @@ struct Shared {
     pending: Mutex<HashSet<u64>>,
     exited: AtomicBool,
     exit_signal: (Mutex<bool>, Condvar),
-    terminate_requested: Mutex<Option<Instant>>,
-    pid: Mutex<Option<u32>>,
+    reaper: Arc<ChildReaper>,
 }
 
 impl Shared {
@@ -263,8 +262,7 @@ impl JsonRpcConnection {
                 pending: Mutex::new(HashSet::new()),
                 exited: AtomicBool::new(false),
                 exit_signal: (Mutex::new(false), Condvar::new()),
-                terminate_requested: Mutex::new(None),
-                pid: Mutex::new(None),
+                reaper: Arc::new(ChildReaper::new()),
             }),
             next_request_id: 1,
             started: false,
@@ -273,7 +271,7 @@ impl JsonRpcConnection {
     }
 
     pub fn process_id(&self) -> Option<u32> {
-        *lock(&self.shared.pid)
+        self.shared.reaper.pid()
     }
 
     /// Blocks until the process is gone. Returns at once for a process that never started.
@@ -310,7 +308,7 @@ impl JsonRpcPeer for JsonRpcConnection {
     fn start(&mut self, sink: PeerSink) -> std::io::Result<()> {
         let mut child = self.spawn_child()?;
         self.started = true;
-        *lock(&self.shared.pid) = Some(child.id());
+        self.shared.reaper.attach(child.id());
         *lock(&self.shared.stdin) = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -349,9 +347,8 @@ impl JsonRpcPeer for JsonRpcConnection {
         drop(finished);
 
         let shared = Arc::clone(&self.shared);
-        let grace = self.exit_grace_period;
         let waiter = std::thread::spawn(move || {
-            let status = wait_child(&mut child, &shared, grace);
+            let status = shared.reaper.wait(&mut child);
             // Lets the readers deliver what the agent wrote before it ended, so no reply is
             // lost, but only briefly: a tool child, language server or background job that
             // inherited the pipes can hold them open forever, and Swift reported the exit as
@@ -403,10 +400,7 @@ impl JsonRpcPeer for JsonRpcConnection {
         if !self.started || self.shared.exited.load(Ordering::SeqCst) {
             return;
         }
-        let mut requested = lock(&self.shared.terminate_requested);
-        if requested.is_none() {
-            *requested = Some(Instant::now());
-        }
+        self.shared.reaper.terminate(self.exit_grace_period);
     }
 
     fn has_exited(&self) -> bool {
@@ -480,29 +474,90 @@ fn receive(line: &[u8], shared: &Shared, sink: &PeerSink) {
     sink.send(PeerEvent::Response { id: request_id, result });
 }
 
-/// Waits for the child, sending SIGTERM when asked and SIGKILL once the grace period passed.
-/// Returns the exit code, or the signal number for a process a signal ended (what
-/// `Process.terminationStatus` reports).
-fn wait_child(child: &mut Child, shared: &Shared, grace: Duration) -> i32 {
-    let mut signalled = false;
-    let mut killed = false;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return exit_code(status),
-            Ok(None) => {}
-            Err(_) => return -1,
+/// Tracks a running child process so waiting blocks in the OS (`Child::wait`, zero polling)
+/// while [`terminate`](Self::terminate) sends SIGTERM and escalates to SIGKILL after `grace` if
+/// the child has not yet been reaped.
+pub(crate) struct ChildReaper {
+    state: Mutex<ReaperState>,
+    reaped: Condvar,
+}
+
+struct ReaperState {
+    pid: Option<u32>,
+    reaped: bool,
+    terminating: bool,
+}
+
+impl ChildReaper {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(ReaperState { pid: None, reaped: false, terminating: false }),
+            reaped: Condvar::new(),
         }
-        let requested = *lock(&shared.terminate_requested);
-        if let Some(at) = requested {
-            if !signalled {
-                signalled = true;
-                platform::terminate(child);
-            } else if !killed && at.elapsed() >= grace {
-                killed = true;
-                platform::kill(child);
+    }
+
+    pub(crate) fn attach(&self, pid: u32) {
+        lock(&self.state).pid = Some(pid);
+    }
+
+    pub(crate) fn pid(&self) -> Option<u32> {
+        lock(&self.state).pid
+    }
+
+    /// Blocks on `child.wait()` without polling, then marks the child reaped so any pending
+    /// grace-period SIGKILL cancels immediately. Returns the exit code, or the signal number
+    /// for a process a signal ended (what `Process.terminationStatus` reports).
+    pub(crate) fn wait(&self, child: &mut Child) -> i32 {
+        let status = match child.wait() {
+            Ok(status) => exit_code(status),
+            Err(_) => -1,
+        };
+        let mut state = lock(&self.state);
+        state.reaped = true;
+        self.reaped.notify_all();
+        status
+    }
+
+    /// Sends SIGTERM immediately and, on Unix, spawns a short-lived grace timer that sends
+    /// SIGKILL only if the child is still not reaped after `grace`. Safe to call multiple times
+    /// or after the child has already exited.
+    pub(crate) fn terminate(self: &Arc<Self>, grace: Duration) {
+        let pid = {
+            let mut state = lock(&self.state);
+            if state.reaped || state.terminating {
+                return;
             }
+            let Some(pid) = state.pid else { return };
+            state.terminating = true;
+            pid
+        };
+        platform::terminate_pid(pid);
+        #[cfg(unix)]
+        {
+            let reaper = Arc::clone(self);
+            let _ = std::thread::Builder::new().name("soprano-chat-kill-grace".into()).spawn(move || {
+                let deadline = Instant::now() + grace;
+                let mut state = lock(&reaper.state);
+                while !state.reaped {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        platform::kill_pid(pid);
+                        break;
+                    }
+                    let (guard, timeout) = reaper
+                        .reaped
+                        .wait_timeout(state, remaining)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state = guard;
+                    if timeout.timed_out() && !state.reaped {
+                        platform::kill_pid(pid);
+                        break;
+                    }
+                }
+            });
         }
-        std::thread::sleep(Duration::from_millis(10));
+        #[cfg(not(unix))]
+        let _ = grace;
     }
 }
 
@@ -517,28 +572,16 @@ pub(crate) fn configure_child(command: &mut Command) {
     platform::configure(command);
 }
 
-pub(crate) fn terminate_child(child: &mut Child) {
-    platform::terminate(child);
-}
-
-pub(crate) fn kill_child(child: &mut Child) {
-    platform::kill(child);
-}
-
-pub(crate) fn child_exit_code(status: std::process::ExitStatus) -> i32 {
-    exit_code(status)
-}
-
 #[cfg(unix)]
 mod platform {
     use std::os::unix::process::ExitStatusExt;
-    use std::process::{Child, Command};
+    use std::process::Command;
 
     pub fn configure(_command: &mut Command) {}
 
     /// SIGTERM, which lets the agent save its session before it exits.
-    pub fn terminate(child: &mut Child) {
-        if let Ok(pid) = libc::pid_t::try_from(child.id()) {
+    pub fn terminate_pid(pid: u32) {
+        if let Ok(pid) = libc::pid_t::try_from(pid) {
             // SAFETY: `kill` takes a pid and a signal number and touches no memory.
             unsafe {
                 libc::kill(pid, libc::SIGTERM);
@@ -547,8 +590,13 @@ mod platform {
     }
 
     /// SIGKILL once the grace period passed.
-    pub fn kill(child: &mut Child) {
-        let _ = child.kill();
+    pub fn kill_pid(pid: u32) {
+        if let Ok(pid) = libc::pid_t::try_from(pid) {
+            // SAFETY: `kill` takes a pid and a signal number and touches no memory.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
     }
 
     pub fn signal_of(status: std::process::ExitStatus) -> Option<i32> {
@@ -559,7 +607,7 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use std::os::windows::process::CommandExt;
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Command, Stdio};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -571,19 +619,14 @@ mod platform {
     /// Windows has no SIGTERM for a console child. The agent runs under a shell
     /// (`pwsh -Command "& 'omp' …"`, no `exec`), so the whole tree is ended (`taskkill /T`), else
     /// an orphaned `omp acp` keeps the conversation open.
-    pub fn terminate(child: &mut Child) {
+    pub fn terminate_pid(pid: u32) {
         let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .args(["/T", "/F", "/PID", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .status();
-        let _ = child.kill();
-    }
-
-    pub fn kill(child: &mut Child) {
-        terminate(child);
     }
 
     pub fn signal_of(_status: std::process::ExitStatus) -> Option<i32> {

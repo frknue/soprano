@@ -446,6 +446,12 @@ the single source of truth for the version shown in **Settings ▸ About**.
   actions. Workspaces saved with depth layers reopen with each layer as its own tab.
 
 ### Fixed
+- **Lower idle CPU and battery usage**: the **History** (`⇧⌘H`) sidebar now virtualizes its
+  session list instead of laying out every card on every redraw; status clocks in the sidebar,
+  pane headers, and Agent Dashboard wake only when their displayed time changes (minutes/hours
+  for idle agents instead of every second); working spinners pause when the window is in the
+  background or under Reduce Motion; unfocused terminal panes stop running cursor blink timers;
+  and Chat UI process waiters block on child exit instead of polling every 10 ms.
 - **Extra `Ctrl+C` presses after returning from Chat UI no longer abort shell startup**: pressing
   `Ctrl+C` more than twice to leave a Chat UI tab no longer interrupts `.zshrc` (Powerlevel10k,
   plugins, aliases, `PATH`) or other shells while the replacement terminal starts.

@@ -47,6 +47,29 @@ pub fn relative_time(date: SystemTime, now: SystemTime) -> String {
     }
 }
 
+/// How long until [`compact_duration`] for a live timer starting at `since` changes text.
+/// Under a minute it counts in seconds (`1s`); from one minute up it counts in whole minutes.
+pub fn next_duration_tick(since: SystemTime, now: SystemTime) -> Duration {
+    let seconds = now.duration_since(since).unwrap_or(Duration::ZERO).as_secs();
+    if seconds < 60 { Duration::from_secs(1) } else { Duration::from_secs(60 - (seconds % 60)) }
+}
+
+/// How long until [`relative_time`] for `date` changes text ("now" → "1m" → "1h" → "1d").
+/// Never wakes more often than once a minute (capped at one hour for clock adjustments).
+pub fn next_relative_tick(date: SystemTime, now: SystemTime) -> Duration {
+    let seconds = now.duration_since(date).unwrap_or(Duration::ZERO).as_secs();
+    let remaining = if seconds < 60 {
+        60 - seconds
+    } else if seconds < 3600 {
+        60 - (seconds % 60)
+    } else if seconds < 86_400 {
+        3600 - (seconds % 3600)
+    } else {
+        86_400 - (seconds % 86_400)
+    };
+    Duration::from_secs(remaining.clamp(1, 3600))
+}
+
 /// Soprano Agents' status pill: Working (live duration), Approval, Input, Failed, Done, and
 /// Soprano's Starting, Running (a shell running a command) and Stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -291,8 +314,16 @@ impl StatusPill {
     }
 
     pub fn has_live_time(&self) -> bool {
-        self.pill.is_some_and(|pill| pill.since.is_some())
-            || (self.pill.is_none() && self.relative_to.is_some())
+        self.next_tick().is_some()
+    }
+
+    /// How long until this pill's displayed time text next changes, or `None` when static.
+    pub fn next_tick(&self) -> Option<Duration> {
+        if let Some(pill) = self.pill {
+            pill.since.map(|since| next_duration_tick(since, self.now))
+        } else {
+            self.relative_to.map(|date| next_relative_tick(date, self.now))
+        }
     }
 }
 
@@ -425,24 +456,29 @@ impl StatusGlyph {
 }
 
 impl RenderOnce for StatusGlyph {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.soprano_theme();
         let color = self.color.or(self.tone.map(|tone| theme.tone(tone))).unwrap_or(theme.idle);
         let z = |v: f32| theme.z(v);
         match self.kind {
-            GlyphKind::Spinner => div()
-                .flex_none()
-                .mx(z(1.))
-                .child(
-                    svg().path(IconName::Spinner.path()).size(z(12.)).text_color(color).with_animation(
+            GlyphKind::Spinner => {
+                let icon = svg().path(IconName::Spinner.path()).size(z(12.)).text_color(color);
+                // Pause the 10 FPS animation while the window is in the background or under
+                // Reduce Motion so idle/occluded windows don't keep redrawing.
+                let glyph = if window.is_window_active() && !theme.reduce_motion() {
+                    icon.with_animation(
                         "soprano-spinner",
                         Animation::new(SPINNER_REVOLUTION)
                             .repeat_synced()
                             .with_max_fps(1000.0 / SPINNER_STEP.as_millis() as f32),
                         |svg, turn| svg.with_transformation(Transformation::rotate(radians(turn * TAU))),
-                    ),
-                )
-                .into_any_element(),
+                    )
+                    .into_any_element()
+                } else {
+                    icon.into_any_element()
+                };
+                div().flex_none().mx(z(1.)).child(glyph).into_any_element()
+            }
             GlyphKind::Pill(label) => div()
                 .flex()
                 .flex_none()
@@ -500,6 +536,29 @@ mod tests {
         assert_eq!(compact_duration(Duration::from_secs(12)), "12s");
         assert_eq!(compact_duration(Duration::from_secs(125)), "2m");
         assert_eq!(compact_duration(Duration::from_secs(3 * 3600 + 7 * 60 + 5)), "3h 7m");
+    }
+
+    #[test]
+    fn adaptive_ticks_match_when_displayed_text_actually_changes() {
+        assert_eq!(next_duration_tick(at(0), at(12)), Duration::from_secs(1));
+        assert_eq!(next_duration_tick(at(0), at(59)), Duration::from_secs(1));
+        assert_eq!(next_duration_tick(at(0), at(60)), Duration::from_secs(60));
+        assert_eq!(next_duration_tick(at(0), at(125)), Duration::from_secs(55));
+
+        assert_eq!(next_relative_tick(at(0), at(0)), Duration::from_secs(60));
+        assert_eq!(next_relative_tick(at(0), at(45)), Duration::from_secs(15));
+        assert_eq!(next_relative_tick(at(0), at(5 * 60 + 10)), Duration::from_secs(50));
+        assert_eq!(next_relative_tick(at(0), at(2 * 3600 + 600)), Duration::from_secs(3000));
+        assert_eq!(next_relative_tick(at(0), at(3 * 86_400)), Duration::from_secs(3600));
+
+        let working = StatusPillSpec::of(AgentStatus::Running, None, Some(at(0)));
+        assert_eq!(StatusPill::new(working).now(at(10)).next_tick(), Some(Duration::from_secs(1)));
+        assert_eq!(StatusPill::new(working).now(at(125)).next_tick(), Some(Duration::from_secs(55)));
+        assert_eq!(
+            StatusPill::new(None).relative_to(Some(at(0))).now(at(30)).next_tick(),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(StatusPill::new(None).now(at(30)).next_tick(), None);
     }
 
     #[test]

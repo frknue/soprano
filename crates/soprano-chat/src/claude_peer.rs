@@ -10,12 +10,12 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 use soprano_agents::{
@@ -24,8 +24,8 @@ use soprano_agents::{
 };
 
 use crate::rpc::{
-    JsonRpcConnection, JsonRpcError, JsonRpcPeer, LineSplitter, PeerEvent, PeerSink, StderrTail,
-    child_exit_code, configure_child, kill_child, terminate_child,
+    ChildReaper, JsonRpcConnection, JsonRpcError, JsonRpcPeer, LineSplitter, PeerEvent, PeerSink, StderrTail,
+    configure_child,
 };
 
 /// Claude Code's model aliases, shown until its `initialize` reply lists the real models.
@@ -767,7 +767,7 @@ impl ClaudeStreamTranslator {
 struct ChildState {
     stdin: Mutex<Option<ChildStdin>>,
     exited: AtomicBool,
-    terminate_requested: Mutex<Option<Instant>>,
+    reaper: Arc<ChildReaper>,
 }
 
 impl ChildState {
@@ -811,7 +811,7 @@ impl ClaudeStreamJsonPeer {
             child: Arc::new(ChildState {
                 stdin: Mutex::new(None),
                 exited: AtomicBool::new(false),
-                terminate_requested: Mutex::new(None),
+                reaper: Arc::new(ChildReaper::new()),
             }),
             started: false,
             spawned: false,
@@ -859,6 +859,7 @@ impl ClaudeStreamJsonPeer {
 
         let mut child = command.spawn()?;
         self.spawned = true;
+        self.child.reaper.attach(child.id());
         *lock(&self.child.stdin) = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -900,8 +901,7 @@ impl ClaudeStreamJsonPeer {
         let child_state = Arc::clone(&self.child);
         let translator = Arc::clone(&self.translator);
         let waiter = std::thread::spawn(move || {
-            let status =
-                wait_claude_child(&mut child, &child_state, JsonRpcConnection::DEFAULT_EXIT_GRACE_PERIOD);
+            let status = child_state.reaper.wait(&mut child);
             let deadline = Instant::now() + JsonRpcConnection::OUTPUT_DRAIN_TIMEOUT;
             for _ in 0..readers {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -1097,10 +1097,7 @@ impl JsonRpcPeer for ClaudeStreamJsonPeer {
             return;
         }
         *lock(&self.child.stdin) = None;
-        let mut requested = lock(&self.child.terminate_requested);
-        if requested.is_none() {
-            *requested = Some(Instant::now());
-        }
+        self.child.reaper.terminate(JsonRpcConnection::DEFAULT_EXIT_GRACE_PERIOD);
     }
 
     fn has_exited(&self) -> bool {
@@ -1146,29 +1143,6 @@ fn read_claude_stdout(
                 sink.send(event);
             }
         }
-    }
-}
-
-fn wait_claude_child(child: &mut Child, state: &ChildState, grace: Duration) -> i32 {
-    let mut signalled = false;
-    let mut killed = false;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return child_exit_code(status),
-            Ok(None) => {}
-            Err(_) => return -1,
-        }
-        let requested = *lock(&state.terminate_requested);
-        if let Some(at) = requested {
-            if !signalled {
-                signalled = true;
-                terminate_child(child);
-            } else if !killed && at.elapsed() >= grace {
-                killed = true;
-                kill_child(child);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
