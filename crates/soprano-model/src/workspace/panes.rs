@@ -230,6 +230,48 @@ impl Workspace {
         true
     }
 
+    /// Switches a local chat tab to another chat-capable agent in place, keeping the tab a chat
+    /// in its working folder. Clears the previous agent's conversation record so the new agent
+    /// opens its own conversation, and updates an auto-generated `<Agent>: <folder>` title.
+    /// Does not emit `TerminalLifecycleAction::Restart`: the host swaps the live `ChatView`'s
+    /// session directly so earlier turns stay visible above a divider.
+    pub fn switch_chat_agent(&mut self, pane_id: &str, tab_id: &str, profile_id: &str) -> bool {
+        if !crate::pane::chat_supports(profile_id) {
+            return false;
+        }
+        let target = TerminalTarget::new(pane_id, tab_id);
+        let can_switch = self.tab(pane_id, tab_id).is_some_and(|tab| {
+            tab.is_chat()
+                && tab.remote.is_none()
+                && tab.agent.as_ref().is_some_and(|agent| agent.profile_id != profile_id)
+        });
+        if !can_switch {
+            return false;
+        }
+        self.cancel_agent_readiness_generation(&target);
+        let Some(tab) = self.tab_mut(pane_id, tab_id) else { return false };
+        let old_profile = tab.agent.as_ref().map(|a| a.profile_id.clone()).unwrap_or_default();
+        let old_cwd = tab.cwd.clone();
+        let cwd = tab
+            .agent
+            .as_ref()
+            .and_then(|agent| agent.conversation.as_ref().and_then(|c| c.cwd.clone()))
+            .or_else(|| old_cwd.clone());
+        tab.cwd = cwd;
+        let old_name = Self::agent_name(&old_profile);
+        let auto_old = Self::agent_title(&old_name, old_cwd.as_deref());
+        let auto_new = Self::agent_title(&old_name, tab.cwd.as_deref());
+        if tab.title == auto_old || tab.title == auto_new || tab.title == old_name {
+            tab.title = Self::agent_title(&Self::agent_name(profile_id), tab.cwd.as_deref());
+        }
+        let mut next = AgentInstance::new(tab_id, profile_id);
+        next.status = soprano_types::AgentStatus::Starting;
+        next.started_at = Some(std::time::SystemTime::now());
+        tab.agent = Some(next);
+        self.notify_model(true);
+        true
+    }
+
     /// Opens a terminal running `<launcher> web` (omp's web UI) beside the active pane, on
     /// this computer.
     pub fn spawn_omp_web(&mut self, launcher: &Path) -> Option<String> {

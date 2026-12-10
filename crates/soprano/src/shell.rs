@@ -19,6 +19,9 @@ use soprano_types::{KeyBindingConfig, KeybindingState, Machine};
 
 /// Persisted visibility of the left sidebar (`MainContentViewController.sidebarVisibleKey`).
 pub const SIDEBAR_VISIBLE_KEY: &str = "soprano-sidebar-visible";
+/// Persisted profile id of the last chat agent opened or switched to (`soprano` in a terminal
+/// opens Chat UI with this agent pre-selected).
+pub const LAST_CHAT_AGENT_KEY: &str = "soprano-last-chat-agent";
 
 /// A full-workspace page right of the sidebar (`showAutomations`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,6 +172,42 @@ impl Shell {
             soprano_explorer::ResumeMode::Chat => soprano_model::chat_supports(profile_id),
             soprano_explorer::ResumeMode::Terminal => false,
         }
+    }
+
+    /// Last chat-capable agent the user opened or switched to, if still chat-capable.
+    pub fn last_chat_agent(&self) -> Option<String> {
+        self.state.get::<String>(LAST_CHAT_AGENT_KEY).filter(|id| soprano_model::chat_supports(id))
+    }
+
+    /// Remembers `profile_id` as the last chat agent used, for bare `soprano` in a terminal.
+    pub fn record_last_chat_agent(&self, profile_id: &str) {
+        if soprano_model::chat_supports(profile_id) {
+            self.state.set(LAST_CHAT_AGENT_KEY, &profile_id.to_owned());
+        }
+    }
+
+    /// Resolves a CLI name, profile id, or display name (e.g. `claude`, `claude-code`, `codex`,
+    /// `antigravity`, `agy`) to a chat-capable agent profile id.
+    pub fn resolve_chat_agent_name(raw: &str) -> Option<String> {
+        let needle = raw.trim().to_lowercase();
+        if needle.is_empty() {
+            return None;
+        }
+        let profiles = soprano_launch::ChatLaunch::chat_profiles();
+        if let Some(exact) = profiles.iter().find(|p| p.id.eq_ignore_ascii_case(&needle)) {
+            return Some(exact.id.clone());
+        }
+        if let Some(by_cmd) = profiles.iter().find(|p| p.command.eq_ignore_ascii_case(&needle)) {
+            return Some(by_cmd.id.clone());
+        }
+        if let Some(by_name) = profiles.iter().find(|p| {
+            p.name.eq_ignore_ascii_case(&needle)
+                || p.name.replace(' ', "-").eq_ignore_ascii_case(&needle)
+                || p.name.replace(' ', "").eq_ignore_ascii_case(&needle)
+        }) {
+            return Some(by_name.id.clone());
+        }
+        None
     }
 
     pub fn new(state: StateStore, settings: AppSettings, keybindings: KeyBindingConfig) -> Self {
@@ -400,5 +439,24 @@ mod tests {
         assert_eq!(opens(&shell), [true, true, false]);
         shell.settings.chat_ui.agents.insert("claude-code".into(), soprano_config::ChatLaunchMode::Cli);
         assert_eq!(opens(&shell), [false, true, false]);
+    }
+
+    #[test]
+    fn last_chat_agent_persists_in_state_and_resolves_friendly_cli_names() {
+        let shell = shell();
+        assert_eq!(shell.last_chat_agent(), None);
+        shell.record_last_chat_agent("terminal");
+        assert_eq!(shell.last_chat_agent(), None, "plain terminal is not a chat agent");
+        shell.record_last_chat_agent("claude-code");
+        assert_eq!(shell.last_chat_agent().as_deref(), Some("claude-code"));
+
+        assert_eq!(Shell::resolve_chat_agent_name("claude").as_deref(), Some("claude-code"));
+        assert_eq!(Shell::resolve_chat_agent_name("claude-code").as_deref(), Some("claude-code"));
+        assert_eq!(Shell::resolve_chat_agent_name("codex").as_deref(), Some("codex"));
+        assert_eq!(Shell::resolve_chat_agent_name("antigravity").as_deref(), Some("agy"));
+        assert_eq!(Shell::resolve_chat_agent_name("agy").as_deref(), Some("agy"));
+        assert_eq!(Shell::resolve_chat_agent_name("open-code").as_deref(), Some("opencode"));
+        assert_eq!(Shell::resolve_chat_agent_name("terminal"), None);
+        assert_eq!(Shell::resolve_chat_agent_name("unknown"), None);
     }
 }

@@ -45,10 +45,12 @@ pub use attachments::Attachment;
 pub use branch_switcher::{BranchSwitcher, BranchSwitcherEvent};
 pub use chat_view::{ChatView, ChatViewEvent};
 pub use composer::{ComposerEvent, ComposerView};
+pub use composer_logic::{AvailableChatAgent, ModelChoice};
 pub use popovers::PopoverKind;
 pub use rows::{
     TimelineExpansion, TimelineRow, TimelineRowContent, find_matching_rows, fold_label, timeline_rows,
+    timeline_rows_with_dividers,
 };
-pub use source::{SessionSource, SharedSession, TimelineSource, TranscriptSource};
+pub use source::{ArchivedSegment, SessionSource, SharedSession, TimelineSource, TranscriptSource};
 pub use subagents::{SubagentsPanel, SubagentsPanelEvent};
 pub use timeline_view::{TimelineEvent, TimelineView};

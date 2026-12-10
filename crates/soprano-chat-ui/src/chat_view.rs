@@ -32,6 +32,7 @@ use soprano_ui::fonts::UI_FONT_FAMILY;
 use soprano_ui::{ActiveSopranoTheme, IconName, Keycaps, SopranoTheme, StatusPill, StatusPillSpec, icon};
 
 use crate::composer::{ComposerEvent, ComposerView};
+use crate::composer_logic::AvailableChatAgent;
 use crate::keys;
 use crate::source::{SessionSource, SharedSession, TranscriptSource};
 use crate::subagents::{SubagentsPanel, SubagentsPanelEvent};
@@ -55,6 +56,8 @@ pub enum ChatViewEvent {
     RestartRequested,
     /// Stop the chat agent and turn the tab back into a plain shell terminal (double `Ctrl+C`).
     ReturnToTerminalRequested,
+    /// Switch the chat tab in-place to another agent (and optionally `(option_id, model_value)`).
+    SwitchAgent { profile_id: String, model: Option<(String, String)> },
     /// The person entered (`Some(id)`) or left (`None`) a subagent's conversation.
     SubagentOpened(Option<String>),
 }
@@ -72,6 +75,9 @@ struct OpenSubagent {
 
 pub struct ChatView {
     session: SharedSession,
+    source: Rc<SessionSource>,
+    agent_name: String,
+    wake: mpsc::UnboundedSender<()>,
     timeline: Entity<TimelineView>,
     composer: Entity<ComposerView>,
     find_input: Entity<InputState>,
@@ -132,9 +138,9 @@ impl ChatView {
                 waker.unbounded_send(()).ok();
             });
         }
-        let source = Rc::new(SessionSource(session.clone()));
-        let timeline = cx.new(|cx| TimelineView::new(source, agent_name.clone(), window, cx));
-        let composer = cx.new(|cx| ComposerView::new(session.clone(), agent_name, window, cx));
+        let source = Rc::new(SessionSource::new(session.clone()));
+        let timeline = cx.new(|cx| TimelineView::new(source.clone(), agent_name.clone(), window, cx));
+        let composer = cx.new(|cx| ComposerView::new(session.clone(), agent_name.clone(), window, cx));
         let subagents = cx.new(|_| SubagentsPanel::new());
         let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in chat…"));
         let pump = cx.spawn_in(window, async move |this, cx| {
@@ -153,6 +159,13 @@ impl ChatView {
                 ComposerEvent::RestartRequested => {
                     cx.emit(ChatViewEvent::FocusRequested);
                     cx.emit(ChatViewEvent::RestartRequested);
+                }
+                ComposerEvent::SwitchAgent { profile_id, model } => {
+                    cx.emit(ChatViewEvent::FocusRequested);
+                    cx.emit(ChatViewEvent::SwitchAgent {
+                        profile_id: profile_id.clone(),
+                        model: model.clone(),
+                    });
                 }
                 ComposerEvent::FocusChanged(true) => cx.emit(ChatViewEvent::FocusRequested),
                 ComposerEvent::FocusChanged(false) => {}
@@ -187,6 +200,9 @@ impl ChatView {
         ];
         Self {
             session,
+            source,
+            agent_name,
+            wake,
             timeline,
             composer,
             find_input,
@@ -207,6 +223,66 @@ impl ChatView {
     /// The tab's session (the host reads its conversation and phase).
     pub fn session(&self) -> SharedSession {
         self.session.clone()
+    }
+
+    /// The display name of the agent currently running in this chat tab.
+    pub fn agent_name(&self) -> &str {
+        &self.agent_name
+    }
+
+    /// Supplies the available chat-capable agents for the composer's agent picker and cross-agent
+    /// model search.
+    pub fn set_available_agents(&mut self, agents: Vec<AvailableChatAgent>, cx: &mut Context<Self>) {
+        self.composer.update(cx, |composer, cx| composer.set_available_agents(agents, cx));
+    }
+
+    /// Replaces the live agent session in-place: stops the previous agent, archives any earlier
+    /// turns above a `Switched to <new>` divider, attaches a compact handoff summary for the new
+    /// agent's first prompt, optionally pins `opening_model`, and starts the new session without
+    /// discarding the composer's draft text or attachments.
+    pub fn swap_session(
+        &mut self,
+        mut next_session: AgentChatSession,
+        next_agent_name: impl Into<String>,
+        opening_model: Option<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next_agent_name = next_agent_name.into();
+        self.source.archive_current(&self.agent_name, &next_agent_name);
+        next_session.set_handoff_context(self.source.handoff_context());
+        if let Some((option_id, value)) = opening_model {
+            next_session.set_opening_options(vec![(option_id, value)]);
+        }
+        let on_change = self.wake.clone();
+        next_session.set_on_change(move || {
+            on_change.unbounded_send(()).ok();
+        });
+        let on_event = self.wake.clone();
+        let events = self.reported.clone();
+        next_session.set_on_event(move |event| {
+            events.borrow_mut().push(event.clone());
+            on_event.unbounded_send(()).ok();
+        });
+        let waker = self.wake.clone();
+        next_session.set_waker(move || {
+            waker.unbounded_send(()).ok();
+        });
+        let mut old = std::mem::replace(&mut *self.session.borrow_mut(), next_session);
+        old.set_on_change(|| {});
+        old.set_on_event(|_| {});
+        old.stop();
+        self.reported.borrow_mut().clear();
+
+        self.agent_name = next_agent_name.clone();
+        let scroll_to_end = self.source.has_archived_turns();
+        self.timeline.update(cx, |timeline, cx| {
+            timeline.set_agent_name(next_agent_name.clone(), cx);
+            timeline.reload(scroll_to_end, cx);
+        });
+        self.composer.update(cx, |composer, cx| composer.set_agent_name(next_agent_name, window, cx));
+        self.start(None, window, cx);
+        cx.notify();
     }
 
     pub fn timeline(&self) -> &Entity<TimelineView> {

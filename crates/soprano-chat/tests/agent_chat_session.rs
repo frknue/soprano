@@ -1427,3 +1427,27 @@ fn a_turn_followed_by_a_queued_message_does_not_notify() {
         })
     );
 }
+
+#[test]
+fn handoff_context_prepends_only_to_the_first_wire_prompt_and_keeps_the_user_bubble_clean() {
+    let (mut session, agent, _) = started();
+    session.set_handoff_context(Some("<conversation_handoff>\nPrior work.\n</conversation_handoff>".into()));
+
+    assert!(session.send("Continue with tests"));
+    settle(&mut session);
+    assert_eq!(session.thread().turns[0].user_message.text, "Continue with tests");
+    assert_eq!(
+        agent.sent_prompts(),
+        vec![json!("<conversation_handoff>\nPrior work.\n</conversation_handoff>\n\nContinue with tests")]
+    );
+
+    agent.end_turn("end_turn");
+    settle(&mut session);
+    assert!(session.send("Second message"));
+    settle(&mut session);
+    assert_eq!(
+        agent.sent_prompts()[1],
+        json!("Second message"),
+        "handoff context is consumed after the first prompt"
+    );
+}

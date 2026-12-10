@@ -165,10 +165,13 @@ pub fn run_cli_with(args: &[String], env: &HashMap<String, String>, host: &mut d
     if run_agent_event(args, env, host) || run_navigation(args, env, host) {
         return CliOutcome::Exit(0);
     }
+    let runs_owning_app = launch::runs_owning_app(host.executable_path().as_deref(), env);
+    if let Some(code) = run_chat(args, env, host, runs_owning_app) {
+        return CliOutcome::Exit(code);
+    }
     if let Some(code) = crate::machines::run_ssh(args, env, host) {
         return CliOutcome::Exit(code);
     }
-    let runs_owning_app = launch::runs_owning_app(host.executable_path().as_deref(), env);
     match LaunchDispatch::decide(args, env, runs_owning_app) {
         LaunchDispatch::Help => {
             write_line(host, Stream::Out, USAGE);
@@ -382,6 +385,55 @@ fn run_agent_event(args: &[String], env: &HashMap<String, String>, host: &mut dy
         let _ = host.send(&endpoint, &request);
     }
     true
+}
+
+const CHAT_USAGE: &str = "Usage:
+  soprano              open Chat UI in this terminal with the last-used agent
+  soprano chat [agent] open Chat UI in this terminal (optionally naming an agent)";
+
+/// Bare `soprano` inside a Soprano terminal, or `soprano chat [agent]`: turns the calling
+/// terminal tab into a Chat UI tab in the shell's current folder.
+fn run_chat(
+    args: &[String],
+    env: &HashMap<String, String>,
+    host: &mut dyn CliHost,
+    runs_owning_app: bool,
+) -> Option<i32> {
+    let rest = args.get(1..).unwrap_or(&[]);
+    let (explicit, profile_id) = match rest {
+        [] if runs_owning_app => {
+            let has_pane = env.get("SOPRANO_PANE_ID").is_some_and(|id| !id.is_empty());
+            let has_tab = env.get("SOPRANO_TAB_ID").is_some_and(|id| !id.is_empty());
+            if !(has_pane && has_tab && endpoint_from_environment(env).is_some()) {
+                return None;
+            }
+            (false, None)
+        }
+        [command] if command == "chat" => (true, None),
+        [command, flag] if command == "chat" && matches!(flag.as_str(), "--help" | "-h" | "help") => {
+            write_line(host, Stream::Out, CHAT_USAGE);
+            return Some(0);
+        }
+        [command, agent] if command == "chat" && !agent.starts_with('-') => (true, Some(agent.clone())),
+        [command, ..] if command == "chat" => {
+            write_line(host, Stream::Err, CHAT_USAGE);
+            return Some(2);
+        }
+        _ => return None,
+    };
+    let pane = env.get("SOPRANO_PANE_ID").filter(|id| !id.is_empty());
+    let tab = env.get("SOPRANO_TAB_ID").filter(|id| !id.is_empty());
+    let (Some(pane_id), Some(tab_id), Some(endpoint)) = (pane, tab, endpoint_from_environment(env)) else {
+        if explicit {
+            write_line(host, Stream::Err, "soprano chat works in a Soprano terminal.");
+            return Some(1);
+        }
+        return None;
+    };
+    let cwd = host.current_directory();
+    let cwd = (!cwd.as_os_str().is_empty()).then(|| cwd.to_string_lossy().into_owned());
+    let request = Request::OpenChat { pane_id: pane_id.clone(), tab_id: tab_id.clone(), profile_id, cwd };
+    Some(exchange(host, &endpoint, &request, "Soprano did not answer."))
 }
 
 fn run_navigation(args: &[String], env: &HashMap<String, String>, host: &mut dyn CliHost) -> bool {

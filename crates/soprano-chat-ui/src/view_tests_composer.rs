@@ -3,13 +3,13 @@
 
 use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, point, px};
 use serde_json::{Value, json};
-use soprano_chat::PeerEvent;
+use soprano_chat::{ConfigOptionValue, PeerEvent};
 
-use crate::PopoverKind;
 use crate::composer::ComposerView;
 use crate::composer_logic::ComposerPrimaryAction;
 #[allow(unused_imports)]
 use crate::view_tests::*;
+use crate::{AvailableChatAgent, ChatViewEvent, PopoverKind, TimelineRowContent};
 
 fn composer(chat: &Chat, cx: &mut VisualTestContext) -> Entity<ComposerView> {
     cx.update(|_, cx| chat.view.read(cx).composer().clone())
@@ -349,4 +349,158 @@ fn the_slash_menu_empty_state_fits_a_narrow_composer(cx: &mut TestAppContext) {
     let menu = cx.debug_bounds("composer-slash-menu").expect("the / menu");
     let empty = cx.debug_bounds("composer-slash-empty").expect("its empty state");
     assert!(inside(empty, menu), "the empty state {empty:?} must wrap inside the menu {menu:?}");
+}
+
+fn sample_available_agents() -> Vec<AvailableChatAgent> {
+    vec![
+        AvailableChatAgent {
+            profile_id: "omp".into(),
+            name: "omp".into(),
+            model_option_id: Some("model".into()),
+            models: vec![ConfigOptionValue {
+                value: "anthropic/sonnet".into(),
+                name: "Claude Sonnet".into(),
+                detail: Some("anthropic".into()),
+            }],
+        },
+        AvailableChatAgent {
+            profile_id: "codex".into(),
+            name: "Codex".into(),
+            model_option_id: Some("model".into()),
+            models: vec![ConfigOptionValue {
+                value: "gpt-5".into(),
+                name: "GPT-5".into(),
+                detail: Some("openai".into()),
+            }],
+        },
+        AvailableChatAgent {
+            profile_id: "agy".into(),
+            name: "Antigravity".into(),
+            model_option_id: Some("model".into()),
+            models: vec![ConfigOptionValue {
+                value: "gemini-2.5-pro".into(),
+                name: "Gemini 2.5 Pro".into(),
+                detail: Some("google".into()),
+            }],
+        },
+    ]
+}
+
+#[gpui::test]
+fn agent_chip_opens_agent_picker_and_emits_switch_agent(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    cx.update(|_, cx| {
+        chat.view.update(cx, |v, cx| v.set_available_agents(sample_available_agents(), cx));
+    });
+    settle(cx);
+
+    let agent_chip = cx.debug_bounds("composer-agent").expect("agent chip");
+    cx.simulate_click(agent_chip.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        composer(&chat, cx).read_with(cx, |c, _| c.popover.as_ref().map(|p| p.kind)),
+        Some(PopoverKind::Agent)
+    );
+
+    // Arrow down from omp (index 0) to Codex (index 1), press Enter.
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert!(
+        chat.events
+            .borrow()
+            .contains(&ChatViewEvent::SwitchAgent { profile_id: "codex".into(), model: None })
+    );
+}
+
+#[gpui::test]
+fn cross_agent_model_search_finds_other_agents_models_and_switches_in_one_pick(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    cx.update(|_, cx| {
+        chat.view.update(cx, |v, cx| v.set_available_agents(sample_available_agents(), cx));
+    });
+    settle(cx);
+
+    let composer = composer(&chat, cx);
+    cx.update(|window, cx| composer.update(cx, |c, cx| c.toggle_popover(PopoverKind::Model, window, cx)));
+    cx.run_until_parked();
+    let search = composer.read_with(cx, |c, _| c.popover.as_ref().and_then(|p| p.search.clone()).unwrap());
+    cx.update(|window, cx| search.update(cx, |s, cx| s.set_value("gpt-5", window, cx)));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(chat.events.borrow().contains(&ChatViewEvent::SwitchAgent {
+        profile_id: "codex".into(),
+        model: Some(("model".into(), "gpt-5".into())),
+    }));
+}
+
+#[gpui::test]
+fn swapping_session_mid_conversation_keeps_prior_turns_above_a_divider_and_hands_off_context(
+    cx: &mut TestAppContext,
+) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    chat.type_text("Explain the bug", cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    chat.agent.send(json!({
+        "sessionUpdate": "agent_message_chunk",
+        "messageId": "m1",
+        "content": {"type": "text", "text": "The cache missed on resize."},
+    }));
+    chat.agent.end_turn();
+    settle(cx);
+
+    // Draft text typed before switching must survive the swap.
+    chat.type_text("Now write a fix", cx);
+    let next_agent = FakeAgent::default();
+    let next_session = session(&next_agent);
+    cx.update(|window, cx| {
+        chat.view.update(cx, |view, cx| {
+            view.swap_session(next_session, "Codex", None, window, cx);
+        });
+    });
+    settle(cx);
+
+    let rows = cx.update(|_, cx| chat.view.read(cx).timeline().read(cx).rows().to_vec());
+    assert!(
+        rows.iter().any(
+            |r| matches!(&r.content, TimelineRowContent::User(u) if u.message.text == "Explain the bug")
+        ),
+        "previous user turn stays visible"
+    );
+    assert!(
+        rows.iter().any(
+            |r| matches!(&r.content, TimelineRowContent::Notice { text } if text == "Switched to Codex")
+        ),
+        "handoff divider appears after archived turns: {rows:?}"
+    );
+    assert_eq!(
+        composer(&chat, cx).read_with(cx, |c, cx| c.text(cx)),
+        "Now write a fix",
+        "composer draft survives agent switch"
+    );
+
+    // Sending the drafted message delivers the handoff preamble over the wire while keeping
+    // the visible user bubble clean.
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    let sent = next_agent.sent_prompts();
+    assert_eq!(sent.len(), 1);
+    let wire = sent[0].as_str();
+    assert!(wire.contains("<conversation_handoff>"), "handoff preamble sent: {wire}");
+    assert!(wire.contains("Explain the bug"), "prior prompt included: {wire}");
+    assert!(wire.contains("The cache missed on resize."), "prior reply included: {wire}");
+    assert!(wire.ends_with("Now write a fix"), "user message appended: {wire}");
+
+    let rows_after = cx.update(|_, cx| chat.view.read(cx).timeline().read(cx).rows().to_vec());
+    assert!(
+        rows_after.iter().any(
+            |r| matches!(&r.content, TimelineRowContent::User(u) if u.message.text == "Now write a fix")
+        ),
+        "visible bubble keeps only the user's message"
+    );
 }

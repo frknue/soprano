@@ -18,8 +18,8 @@ use soprano_ui::{
 
 use crate::composer::ComposerView;
 use crate::composer_logic::{
-    ContextLevel, MODE_CATEGORY, MODEL_CATEGORY, THINKING_CATEGORY, model_provider, option_of, option_title,
-    shown_models,
+    ContextLevel, MODE_CATEGORY, MODEL_CATEGORY, ModelChoice, THINKING_CATEGORY, model_provider, option_of,
+    option_title, shown_model_choices,
 };
 use crate::composer_parts::agent_glyph;
 use crate::keys;
@@ -34,6 +34,7 @@ const CONTEXT_CARD_WIDTH: f32 = 272.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PopoverKind {
+    Agent,
     Model,
     Traits,
     Permissions,
@@ -45,6 +46,8 @@ pub struct Popover {
     pub kind: PopoverKind,
     pub(crate) highlighted: Option<usize>,
     pub(crate) search: Option<Entity<InputState>>,
+    /// Another agent's profile id being browsed in the model picker's left rail (`None` = active agent).
+    pub(crate) browsed_agent: Option<String>,
     focus: FocusHandle,
     /// The model or option list's scroll position (the highlight stays in view).
     pub(crate) scroll: gpui::ScrollHandle,
@@ -63,32 +66,46 @@ impl Popover {
             kind,
             highlighted: None,
             search: None,
+            browsed_agent: None,
             focus,
             scroll: gpui::ScrollHandle::new(),
             _subscription: None,
         };
         match kind {
+            PopoverKind::Agent => {
+                let current = composer.session.borrow().launch.profile_id.clone();
+                popover.highlighted = composer
+                    .available_agents
+                    .iter()
+                    .position(|agent| agent.profile_id == current)
+                    .or_else(|| (!composer.available_agents.is_empty()).then_some(0));
+                popover.focus.focus(window, cx);
+            }
             PopoverKind::Model => {
-                let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search models..."));
+                let placeholder = if composer.can_switch_agent() {
+                    "Search models (all agents)..."
+                } else {
+                    "Search models..."
+                };
+                let search = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
                 popover._subscription = Some(cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
                     if matches!(event, InputEvent::Change) {
                         let query = this
                             .popover
                             .as_ref()
                             .and_then(|p| p.search.clone())
-                            .map(|s| s.read(cx).value().to_string());
-                        if let (Some(query), Some(option)) = (query, composer_option(this, MODEL_CATEGORY)) {
-                            let (shown, _) = shown_models(&option, &query);
-                            let highlighted = if query.trim().is_empty() {
-                                shown.iter().position(|v| v.value == option.current_value).or(Some(0))
-                            } else {
-                                Some(0)
-                            };
-                            if let Some(popover) = this.popover.as_mut() {
-                                popover.highlighted = highlighted.filter(|_| !shown.is_empty());
-                                if let Some(index) = popover.highlighted {
-                                    popover.scroll.scroll_to_item(index);
-                                }
+                            .map(|s| s.read(cx).value().to_string())
+                            .unwrap_or_default();
+                        let (shown, _) = model_choices(this, &query);
+                        let highlighted = if query.trim().is_empty() {
+                            shown.iter().position(|c| c.is_current_model).or(Some(0))
+                        } else {
+                            Some(0)
+                        };
+                        if let Some(popover) = this.popover.as_mut() {
+                            popover.highlighted = highlighted.filter(|_| !shown.is_empty());
+                            if let Some(index) = popover.highlighted {
+                                popover.scroll.scroll_to_item(index);
                             }
                         }
                         cx.notify();
@@ -96,11 +113,11 @@ impl Popover {
                 }));
                 search.update(cx, |search, cx| search.focus(window, cx));
                 popover.search = Some(search);
-                if let Some(option) = composer_option(composer, MODEL_CATEGORY) {
-                    let (shown, _) = shown_models(&option, "");
-                    popover.highlighted =
-                        shown.iter().position(|v| v.value == option.current_value).or(Some(0));
-                }
+                let (shown, _) = model_choices(composer, "");
+                popover.highlighted = shown
+                    .iter()
+                    .position(|c| c.is_current_model)
+                    .or_else(|| (!shown.is_empty()).then_some(0));
             }
             PopoverKind::Traits | PopoverKind::Permissions => {
                 let category = if kind == PopoverKind::Traits { THINKING_CATEGORY } else { MODE_CATEGORY };
@@ -125,23 +142,55 @@ fn category(kind: PopoverKind) -> &'static str {
     match kind {
         PopoverKind::Model => MODEL_CATEGORY,
         PopoverKind::Traits => THINKING_CATEGORY,
-        PopoverKind::Permissions | PopoverKind::Context => MODE_CATEGORY,
+        PopoverKind::Agent | PopoverKind::Permissions | PopoverKind::Context => MODE_CATEGORY,
     }
 }
 
-/// The values a list popover offers, in order.
-fn values(composer: &ComposerView, kind: PopoverKind, cx: &App) -> Vec<String> {
-    let Some(option) = composer_option(composer, category(kind)) else { return Vec::new() };
-    if kind == PopoverKind::Model {
-        let query = composer
-            .popover
-            .as_ref()
-            .and_then(|p| p.search.as_ref())
-            .map(|s| s.read(cx).value().to_string())
-            .unwrap_or_default();
-        return shown_models(&option, &query).0.into_iter().map(|v| v.value.clone()).collect();
+fn model_choices(composer: &ComposerView, query: &str) -> (Vec<ModelChoice>, usize) {
+    let profile_id = composer.session.borrow().launch.profile_id.clone();
+    let option = composer_option(composer, MODEL_CATEGORY);
+    let browsed = composer.popover.as_ref().and_then(|p| p.browsed_agent.as_deref());
+    shown_model_choices(
+        &profile_id,
+        &composer.agent_name,
+        option.as_ref(),
+        &composer.available_agents,
+        browsed,
+        query,
+        composer.can_switch_agent(),
+    )
+}
+
+#[derive(Clone)]
+enum PickTarget {
+    Option { kind: PopoverKind, value: String },
+    Agent { profile_id: String },
+    Model(ModelChoice),
+}
+
+/// The selectable rows of a list popover, in order.
+fn targets(composer: &ComposerView, kind: PopoverKind, cx: &App) -> Vec<PickTarget> {
+    match kind {
+        PopoverKind::Agent => composer
+            .available_agents
+            .iter()
+            .map(|agent| PickTarget::Agent { profile_id: agent.profile_id.clone() })
+            .collect(),
+        PopoverKind::Model => {
+            let query = composer
+                .popover
+                .as_ref()
+                .and_then(|p| p.search.as_ref())
+                .map(|s| s.read(cx).value().to_string())
+                .unwrap_or_default();
+            model_choices(composer, &query).0.into_iter().map(PickTarget::Model).collect()
+        }
+        PopoverKind::Traits | PopoverKind::Permissions => {
+            let Some(option) = composer_option(composer, category(kind)) else { return Vec::new() };
+            option.values.into_iter().map(|v| PickTarget::Option { kind, value: v.value }).collect()
+        }
+        PopoverKind::Context => Vec::new(),
     }
-    option.values.iter().map(|v| v.value.clone()).collect()
 }
 
 impl ComposerView {
@@ -183,8 +232,8 @@ impl ComposerView {
             && (1..=9).contains(&digit)
         {
             cx.stop_propagation();
-            if let Some(value) = values(self, kind, cx).get(digit - 1).cloned() {
-                self.pick(kind, &value, window, cx);
+            if let Some(target) = targets(self, kind, cx).get(digit - 1).cloned() {
+                self.apply_pick(target, window, cx);
             }
             return;
         }
@@ -210,7 +259,7 @@ impl ComposerView {
             }
             return false;
         }
-        let options = values(self, kind, cx);
+        let options = targets(self, kind, cx);
         let Some(popover) = self.popover.as_mut() else { return false };
         match key {
             "down" | "up" => {
@@ -227,8 +276,8 @@ impl ComposerView {
                 true
             }
             "enter" => {
-                if let Some(value) = popover.highlighted.and_then(|h| options.get(h)).cloned() {
-                    self.pick(kind, &value, window, cx);
+                if let Some(target) = popover.highlighted.and_then(|h| options.get(h)).cloned() {
+                    self.apply_pick(target, window, cx);
                 }
                 true
             }
@@ -246,9 +295,46 @@ impl ComposerView {
         }
     }
 
-    fn pick(&mut self, kind: PopoverKind, value: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(option) = composer_option(self, category(kind)) {
-            self.set_option(&option.id, value, window, cx);
+    fn apply_pick(&mut self, target: PickTarget, window: &mut Window, cx: &mut Context<Self>) {
+        match target {
+            PickTarget::Option { kind, value } => {
+                if let Some(option) = composer_option(self, category(kind)) {
+                    self.set_option(&option.id, &value, window, cx);
+                }
+            }
+            PickTarget::Agent { profile_id } => {
+                self.request_switch_agent(profile_id, None, window, cx);
+            }
+            PickTarget::Model(choice) => {
+                if choice.is_current_agent {
+                    self.set_option(&choice.option_id, &choice.value.value, window, cx);
+                } else {
+                    self.request_switch_agent(
+                        choice.profile_id,
+                        Some((choice.option_id, choice.value.value)),
+                        window,
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    fn browse_model_agent(&mut self, profile_id: String, cx: &mut Context<Self>) {
+        let current = self.session.borrow().launch.profile_id.clone();
+        if let Some(popover) = self.popover.as_mut() {
+            popover.browsed_agent = (profile_id != current).then_some(profile_id);
+            let query = popover.search.as_ref().map(|s| s.read(cx).value().to_string()).unwrap_or_default();
+            let (shown, _) = model_choices(self, &query);
+            let highlighted =
+                shown.iter().position(|c| c.is_current_model).or_else(|| (!shown.is_empty()).then_some(0));
+            if let Some(popover) = self.popover.as_mut() {
+                popover.highlighted = highlighted;
+                if let Some(index) = highlighted {
+                    popover.scroll.scroll_to_item(index);
+                }
+            }
+            cx.notify();
         }
     }
 
@@ -259,6 +345,7 @@ impl ComposerView {
         let t = cx.soprano_theme().clone();
         let focus = self.popover.as_ref().map(|p| p.focus.clone()).expect("popover");
         let (anchor_bounds, corner) = match kind {
+            PopoverKind::Agent => (self.anchors.agent.get(), Anchor::BottomLeft),
             PopoverKind::Model => (self.anchors.model.get(), Anchor::BottomRight),
             PopoverKind::Traits => (self.anchors.traits.get(), Anchor::BottomRight),
             PopoverKind::Permissions => (self.anchors.permissions.get(), Anchor::BottomLeft),
@@ -269,6 +356,7 @@ impl ComposerView {
             _ => point(anchor_bounds.left(), anchor_bounds.top() - t.cz(GAP)),
         };
         let content = match kind {
+            PopoverKind::Agent => self.render_agent_menu(cx),
             PopoverKind::Model => self.render_model_picker(cx),
             PopoverKind::Traits | PopoverKind::Permissions => self.render_option_menu(kind, cx),
             PopoverKind::Context => self.render_context_card(cx),
@@ -327,28 +415,124 @@ impl ComposerView {
         layers
     }
 
-    /// The model picker: a 44 px column with the agent's mark and the searchable model list,
-    /// the current model checked, ⌘1–9 jumps and Return to pick.
+    /// The agent switcher menu: all available chat agents with their icons, current one checked.
+    fn render_agent_menu(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.soprano_theme().clone();
+        let Some(popover) = self.popover.as_ref() else { return div().into_any_element() };
+        let highlighted = popover.highlighted;
+        let scroll = popover.scroll.clone();
+        let current_profile = self.session.borrow().launch.profile_id.clone();
+        let rows: Vec<AnyElement> = self
+            .available_agents
+            .iter()
+            .enumerate()
+            .map(|(index, agent)| {
+                let current = agent.profile_id == current_profile;
+                let profile_id = agent.profile_id.clone();
+                let fill = if highlighted == Some(index) {
+                    Some(t.foreground.opacity(0.09))
+                } else if current {
+                    Some(t.foreground.opacity(0.06))
+                } else {
+                    None
+                };
+                let id = SharedString::from(format!("composer-agent-{index}"));
+                let selector = id.to_string();
+                div()
+                    .id(id)
+                    .debug_selector(move || selector.clone())
+                    .min_h(t.cz(28.0))
+                    .px(t.cz(8.0))
+                    .py(t.cz(4.0))
+                    .rounded(t.cz(4.0))
+                    .flex()
+                    .items_center()
+                    .gap(t.cz(8.0))
+                    .cursor_pointer()
+                    .when_some(fill, |row, fill| row.bg(fill))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if *hovered {
+                            this.highlight_popover_row(index, cx);
+                        }
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_pick(PickTarget::Agent { profile_id: profile_id.clone() }, window, cx)
+                    }))
+                    .child(agent_glyph(&agent.profile_id, 15.0, t.muted, &t))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(UI_FONT_FAMILY)
+                            .text_size(t.cz(text_size::BODY))
+                            .text_color(t.foreground)
+                            .truncate()
+                            .child(agent.name.clone()),
+                    )
+                    .child(check(current, &t))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .w(t.cz(OPTION_MENU_WIDTH))
+            .p(t.cz(4.0))
+            .flex()
+            .flex_col()
+            .gap(t.cz(2.0))
+            .child(
+                div()
+                    .px(t.cz(8.0))
+                    .pt(t.cz(6.0))
+                    .pb(t.cz(4.0))
+                    .font_family(UI_FONT_FAMILY)
+                    .text_size(t.cz(text_size::SMALL))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.muted)
+                    .child("Agent"),
+            )
+            .child(
+                div()
+                    .id("composer-agent-list")
+                    .debug_selector(|| "composer-agent-list".into())
+                    .max_h(t.cz(400.0))
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .flex()
+                    .flex_col()
+                    .gap(t.cz(2.0))
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
+    /// The model picker: a 44 px agent rail and the searchable model list (searching across all
+    /// available agents when a query is typed), the current model checked, ⌘1–9 jumps and Return
+    /// to pick.
     fn render_model_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.soprano_theme().clone();
-        let Some(option) = composer_option(self, MODEL_CATEGORY) else { return div().into_any_element() };
         let popover = self.popover.as_ref().expect("popover");
         let search = popover.search.clone().expect("model search");
         let highlighted = popover.highlighted;
         let scroll = popover.scroll.clone();
+        let browsed_agent = popover.browsed_agent.clone();
         let query = search.read(cx).value().to_string();
-        let (shown, hidden) = shown_models(&option, &query);
+        let (shown, hidden) = model_choices(self, &query);
         let profile_id = self.session.borrow().launch.profile_id.clone();
+        let can_switch = self.can_switch_agent();
+        let active_rail = browsed_agent.as_deref().unwrap_or(&profile_id).to_owned();
         let rows: Vec<AnyElement> = shown
             .iter()
             .enumerate()
-            .map(|(index, value)| {
-                let current = value.value == option.current_value;
+            .map(|(index, choice)| {
+                let current = choice.is_current_model;
                 let kbd = (index < 9).then(|| keys::command_digit(index + 1));
-                let picked = value.value.clone();
+                let picked = choice.clone();
+                let show_agent_badge = !choice.is_current_agent;
+                let provider = model_provider(&choice.value).map(str::to_owned);
+                let secondary = if show_agent_badge { Some(choice.agent_name.clone()) } else { provider };
                 list_row(
                     SharedString::from(format!("composer-model-{index}")),
-                    value.name.clone(),
+                    choice.value.name.clone(),
                     None,
                     highlighted == Some(index),
                     current,
@@ -359,18 +543,17 @@ impl ComposerView {
                         this.highlight_popover_row(index, cx);
                     }
                 }))
-                .on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        this.pick(PopoverKind::Model, &picked, window, cx)
-                    }),
-                )
-                .when_some(model_provider(value).map(str::to_owned), |row, provider| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.apply_pick(PickTarget::Model(picked.clone()), window, cx)
+                }))
+                .when(show_agent_badge, |row| row.child(agent_glyph(&choice.profile_id, 12.0, t.muted, &t)))
+                .when_some(secondary, |row, label| {
                     row.child(
                         div()
                             .font_family(UI_FONT_FAMILY)
                             .text_size(t.cz(10.0))
                             .text_color(t.muted)
-                            .child(provider),
+                            .child(label),
                     )
                 })
                 .when_some(kbd, |row, kbd| row.child(Keycaps::new([kbd]).small().scale(t.chat_zoom_factor())))
@@ -379,6 +562,84 @@ impl ComposerView {
             })
             .collect();
         let empty = shown.is_empty();
+        let rail_items: Vec<AnyElement> = if self.available_agents.len() > 1 {
+            self.available_agents
+                .iter()
+                .map(|agent| {
+                    let selected = agent.profile_id == active_rail;
+                    let is_current = agent.profile_id == profile_id;
+                    let clickable = is_current || can_switch;
+                    let agent_id = agent.profile_id.clone();
+                    let selector = format!("composer-model-rail-{}", agent.profile_id);
+                    div()
+                        .id(SharedString::from(selector.clone()))
+                        .debug_selector(move || selector.clone())
+                        .relative()
+                        .size(t.cz(36.0))
+                        .rounded(t.cz(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .tooltip(soprano_ui::tooltip(agent.name.clone()))
+                        .when(selected, |slot| slot.bg(t.foreground.opacity(0.08)))
+                        .when(!selected && clickable, |slot| slot.cursor_pointer().hover(|s| s.bg(t.hover)))
+                        .when(selected && clickable, |slot| slot.cursor_pointer())
+                        .when(!clickable, |slot| slot.opacity(0.4))
+                        .when(clickable, |slot| {
+                            slot.on_click(cx.listener(move |this, _, _, cx| {
+                                this.browse_model_agent(agent_id.clone(), cx);
+                            }))
+                        })
+                        .child(agent_glyph(
+                            &agent.profile_id,
+                            18.0,
+                            if selected { t.foreground } else { t.muted },
+                            &t,
+                        ))
+                        .when(selected, |slot| {
+                            slot.child(
+                                div()
+                                    .absolute()
+                                    .right(t.cz(-4.0))
+                                    .top(t.cz(8.0))
+                                    .w(t.cz(3.0))
+                                    .h(t.cz(20.0))
+                                    .rounded(t.cz(1.5))
+                                    .bg(t.accent),
+                            )
+                        })
+                        .into_any_element()
+                })
+                .collect()
+        } else {
+            vec![
+                div()
+                    .relative()
+                    .size(t.cz(36.0))
+                    .rounded(t.cz(6.0))
+                    .bg(t.foreground.opacity(0.08))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(agent_glyph(&profile_id, 20.0, t.foreground, &t))
+                    .child(
+                        div()
+                            .absolute()
+                            .right(t.cz(-4.0))
+                            .top(t.cz(8.0))
+                            .w(t.cz(3.0))
+                            .h(t.cz(20.0))
+                            .rounded(t.cz(1.5))
+                            .bg(t.accent),
+                    )
+                    .into_any_element(),
+            ]
+        };
+        let switch_browsed = browsed_agent
+            .as_ref()
+            .filter(|_| empty && query.trim().is_empty() && can_switch)
+            .and_then(|id| self.available_agents.iter().find(|a| &a.profile_id == id))
+            .map(|agent| (agent.profile_id.clone(), agent.name.clone()));
         div()
             .w(t.cz(MODEL_PICKER_WIDTH))
             .flex()
@@ -388,27 +649,10 @@ impl ComposerView {
                     .flex_none()
                     .bg(t.raised.opacity(0.3))
                     .p(t.cz(4.0))
-                    .relative()
-                    .child(
-                        div()
-                            .size(t.cz(36.0))
-                            .rounded(t.cz(6.0))
-                            .bg(t.foreground.opacity(0.08))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(agent_glyph(&profile_id, 20.0, t.foreground, &t)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .right(t.cz(0.0))
-                            .top(t.cz(12.0))
-                            .w(t.cz(3.0))
-                            .h(t.cz(20.0))
-                            .rounded(t.cz(1.5))
-                            .bg(t.accent),
-                    ),
+                    .flex()
+                    .flex_col()
+                    .gap(t.cz(4.0))
+                    .children(rail_items),
             )
             .child(
                 div()
@@ -440,13 +684,45 @@ impl ComposerView {
                     )
                     .when(empty, |column| {
                         column.child(
-                            div().h(t.cz(40.0)).flex().items_center().justify_center().child(
-                                div()
-                                    .font_family(UI_FONT_FAMILY)
-                                    .text_size(t.cz(text_size::BODY))
-                                    .text_color(t.muted)
-                                    .child("No models found"),
-                            ),
+                            div()
+                                .min_h(t.cz(56.0))
+                                .px(t.cz(12.0))
+                                .py(t.cz(10.0))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(t.cz(8.0))
+                                .child(
+                                    div()
+                                        .font_family(UI_FONT_FAMILY)
+                                        .text_size(t.cz(text_size::BODY))
+                                        .text_color(t.muted)
+                                        .child(if switch_browsed.is_some() {
+                                            "Models not loaded yet"
+                                        } else {
+                                            "No models found"
+                                        }),
+                                )
+                                .when_some(switch_browsed, |box_, (switch_id, switch_name)| {
+                                    box_.child(
+                                        Button::new(
+                                            "composer-model-switch-agent",
+                                            format!("Switch to {switch_name}"),
+                                        )
+                                        .size(ButtonSize::Sm)
+                                        .scale(t.chat_zoom_factor())
+                                        .on_click(cx.listener(
+                                            move |this, _, window, cx| {
+                                                this.apply_pick(
+                                                    PickTarget::Agent { profile_id: switch_id.clone() },
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        )),
+                                    )
+                                }),
                         )
                     })
                     .when(!empty, |column| {
@@ -508,7 +784,9 @@ impl ComposerView {
                         this.highlight_popover_row(index, cx);
                     }
                 }))
-                .on_click(cx.listener(move |this, _, window, cx| this.pick(kind, &picked, window, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.apply_pick(PickTarget::Option { kind, value: picked.clone() }, window, cx)
+                }))
                 .child(check(current, &t))
                 .into_any_element()
             })

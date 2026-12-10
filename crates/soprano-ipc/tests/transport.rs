@@ -527,3 +527,51 @@ fn soprano_ssh_asks_the_app_to_move_the_calling_tab_and_a_bare_name_only_for_kno
     };
     assert_eq!(app.join().expect("app thread"), vec![to("vps"), to("pi")]);
 }
+
+#[test]
+fn bare_soprano_and_soprano_chat_open_chat_ui_in_the_calling_terminal() {
+    let (server, incoming) = IpcServer::start(unique_endpoint()).expect("server");
+    let env = pane_env(server.endpoint());
+    let app = thread::spawn(move || {
+        let mut seen = Vec::new();
+        for response in [
+            Response::success("Opening Chat UI…"),
+            Response::success("Opening Chat UI…"),
+            Response::success("Opening Claude Code…"),
+        ] {
+            let message = incoming.recv_timeout(Duration::from_secs(5)).expect("request");
+            seen.push(message.request);
+            message.reply.expect("replier").send(&response).expect("reply");
+        }
+        seen
+    });
+
+    let mut bare = host();
+    assert_eq!(run_cli_with(&args(&["soprano"]), &env, &mut bare), CliOutcome::Exit(0));
+    let mut sub = host();
+    assert_eq!(run_cli_with(&args(&["soprano", "chat"]), &env, &mut sub), CliOutcome::Exit(0));
+    let mut named = host();
+    assert_eq!(run_cli_with(&args(&["soprano", "chat", "claude"]), &env, &mut named), CliOutcome::Exit(0));
+
+    // Outside a Soprano terminal, bare `soprano` still launches the app and `soprano chat` reports why it needs one.
+    let mut outside = host();
+    assert_eq!(run_cli_with(&args(&["soprano"]), &HashMap::new(), &mut outside), CliOutcome::StartApp);
+    let mut outside_chat = host();
+    assert_eq!(
+        run_cli_with(&args(&["soprano", "chat"]), &HashMap::new(), &mut outside_chat),
+        CliOutcome::Exit(1)
+    );
+    assert!(outside_chat.stderr.contains("works in a Soprano terminal"));
+
+    let expected_cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let expected = |profile_id: Option<&str>| Request::OpenChat {
+        pane_id: "pane-1".into(),
+        tab_id: "tab-2".into(),
+        profile_id: profile_id.map(str::to_owned),
+        cwd: Some(expected_cwd.clone()),
+    };
+    assert_eq!(
+        app.join().expect("app thread"),
+        vec![expected(None), expected(None), expected(Some("claude"))]
+    );
+}

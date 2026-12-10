@@ -24,7 +24,8 @@ use soprano_ui::{ActiveSopranoTheme, IconName, SopranoTheme, icon};
 
 use crate::changed_file_tree::normalized_path;
 use crate::rows::{
-    ExpansionSet, FindHit, TimelineExpansion, TimelineRow, TimelineRowContent, find_hits, timeline_rows,
+    ExpansionSet, FindHit, TimelineExpansion, TimelineRow, TimelineRowContent, find_hits,
+    timeline_rows_with_dividers,
 };
 use crate::source::TimelineSource;
 use crate::widgets::text_size;
@@ -210,7 +211,8 @@ impl TimelineView {
         let current_match_id = self.current_find_row_id();
         let thread = self.source.thread();
         let empty = self.source.empty_timeline_text(&self.agent_name);
-        let rows = timeline_rows(&thread, &empty, &self.expansion);
+        let dividers = self.source.dividers();
+        let rows = timeline_rows_with_dividers(&thread, &empty, &self.expansion, &dividers);
         self.set_rows(rows);
         if !self.find_query.is_empty() {
             self.recompute_find_matches(&thread, current_match_id.as_deref());
@@ -575,11 +577,12 @@ impl TimelineView {
         expansion.set(ExpansionSet::Turns, turn_id, true);
         let thread = self.source.thread();
         let empty = self.source.empty_timeline_text(&self.agent_name);
+        let dividers = self.source.dividers();
         let message_row =
             thread.turns.iter().find(|t| t.id == turn_id).map(|t| format!("user:{}", t.user_message.id));
         let fold_row = format!("fold:{turn_id}");
         for _ in 0..2 {
-            let rows = timeline_rows(&thread, &empty, &expansion);
+            let rows = timeline_rows_with_dividers(&thread, &empty, &expansion, &dividers);
             let Some(start) =
                 rows.iter().position(|r| Some(&r.id) == message_row.as_ref() || r.id == fold_row)
             else {

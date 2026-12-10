@@ -38,8 +38,9 @@ use crate::attachments::{self, Attachment};
 use crate::branch_switcher::{BranchSwitcher, BranchSwitcherEvent};
 
 use crate::composer_logic::{
-    AnswerDraft, ComposerHistory, ComposerPrimaryAction, ContextMeterReading, MODE_CATEGORY, MODEL_CATEGORY,
-    SlashToken, THINKING_CATEGORY, chip_compaction, matching_commands, option_of, placeholder,
+    AnswerDraft, AvailableChatAgent, ComposerHistory, ComposerPrimaryAction, ContextMeterReading,
+    MODE_CATEGORY, MODEL_CATEGORY, SlashToken, THINKING_CATEGORY, chip_compaction, matching_commands,
+    option_of, placeholder,
 };
 use crate::keys;
 use crate::mentions::{
@@ -69,6 +70,8 @@ pub enum ComposerEvent {
     Submitted,
     /// The person asked to start the stopped agent again.
     RestartRequested,
+    /// The person picked another agent (and optionally `(option_id, model_value)` on it).
+    SwitchAgent { profile_id: String, model: Option<(String, String)> },
     /// The editor took (`true`) or lost the keyboard.
     FocusChanged(bool),
 }
@@ -85,6 +88,8 @@ pub(crate) struct SlashMenu {
 pub struct ComposerView {
     pub(crate) session: SharedSession,
     pub(crate) agent_name: String,
+    /// Available chat-capable agents for the agent chip and cross-agent model search.
+    pub(crate) available_agents: Vec<AvailableChatAgent>,
     pub(crate) editor: Entity<TextareaState>,
     history: ComposerHistory,
     /// How many messages `history` was built from: it is rebuilt only when one is added.
@@ -158,6 +163,7 @@ impl Drop for ComposerView {
 #[derive(Default)]
 pub(crate) struct Anchors {
     pub surface: Cell<Bounds<Pixels>>,
+    pub agent: Cell<Bounds<Pixels>>,
     pub model: Cell<Bounds<Pixels>>,
     pub traits: Cell<Bounds<Pixels>>,
     pub permissions: Cell<Bounds<Pixels>>,
@@ -210,6 +216,7 @@ impl ComposerView {
         let mut view = Self {
             session,
             agent_name,
+            available_agents: Vec::new(),
             editor,
             history: ComposerHistory::default(),
             history_len: 0,
@@ -263,6 +270,58 @@ impl ComposerView {
         self.attachments.drain(..).for_each(Attachment::discard);
         self.attach_error = None;
         cx.notify();
+    }
+
+    /// Sets the chat-capable agents offered by the composer's agent chip and cross-agent
+    /// model search.
+    pub fn set_available_agents(&mut self, agents: Vec<AvailableChatAgent>, cx: &mut Context<Self>) {
+        if self.available_agents == agents {
+            return;
+        }
+        self.available_agents = agents;
+        cx.notify();
+    }
+
+    /// Updates the displayed agent name after an in-place agent switch, closing any open
+    /// settings popover and refreshing placeholders and history.
+    pub fn set_agent_name(&mut self, name: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_name = name.into();
+        self.popover = None;
+        self.popover_focus = None;
+        self.slash = None;
+        self.question_request_id = None;
+        self.shown_question = None;
+        self.plan_expanded = false;
+        self.history_len = usize::MAX;
+        self.refresh_context_info();
+        self.refresh(window, cx);
+    }
+
+    /// Whether the person can switch agents right now (multiple available agents, not mid-turn).
+    pub(crate) fn can_switch_agent(&self) -> bool {
+        self.available_agents.len() > 1 && *self.session.borrow().phase() != ChatPhase::Working
+    }
+
+    /// Emits a request to switch the chat tab to `profile_id` (optionally opening on `model`).
+    pub(crate) fn request_switch_agent(
+        &mut self,
+        profile_id: String,
+        model: Option<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_popover(cx);
+        self.focus_editor(window, cx);
+        if self.session.borrow().launch.profile_id == profile_id {
+            if let Some((option_id, value)) = model {
+                self.set_option(&option_id, &value, window, cx);
+            }
+            return;
+        }
+        if !self.can_switch_agent() {
+            return;
+        }
+        cx.emit(ComposerEvent::SwitchAgent { profile_id, model });
     }
 
     /// Sets the remote machine label shown in the context bar under the composer (`None` = local
@@ -552,15 +611,27 @@ impl ComposerView {
             self.slash = None;
             self.mention = None;
         }
-        // The settings can't change once the agent stopped: their menus close with it.
-        if !self.session.borrow().is_running()
-            && self.popover.as_ref().is_some_and(|p| p.kind != PopoverKind::Context)
-        {
+        // The settings can't change once the agent stopped; switching agents locks while working.
+        let close_for_state = match self.popover.as_ref().map(|p| p.kind) {
+            Some(PopoverKind::Context) | None => false,
+            Some(PopoverKind::Agent) => !self.can_switch_agent(),
+            Some(PopoverKind::Model | PopoverKind::Traits | PopoverKind::Permissions) => {
+                !self.session.borrow().is_running()
+            }
+        };
+        if close_for_state {
             self.popover = None;
             // The picker had the keyboard: the editor takes it back, where Return restarts.
             if self.popover_focus.take().is_some_and(|focus| focus.is_focused(window)) {
                 self.focus_editor(window, cx);
             }
+        }
+        let can_switch = self.can_switch_agent();
+        if let Some(popover) = self.popover.as_mut()
+            && popover.kind == PopoverKind::Model
+            && !can_switch
+        {
+            popover.browsed_agent = None;
         }
         self.refresh_stale_context_info();
         cx.notify();
@@ -1023,15 +1094,20 @@ impl ComposerView {
             self.focus_editor(window, cx);
             return;
         }
-        // Settings change only while the agent runs; the context card always opens.
-        if kind != PopoverKind::Context && !self.session.borrow().is_running() {
+        // Agent switching works whenever idle/stopped/errored and multiple agents exist; settings
+        // change only while the agent runs; the context card always opens.
+        if kind == PopoverKind::Agent {
+            if !self.can_switch_agent() {
+                return;
+            }
+        } else if kind != PopoverKind::Context && !self.session.borrow().is_running() {
             return;
         }
         let category = match kind {
             PopoverKind::Model => Some(MODEL_CATEGORY),
             PopoverKind::Traits => Some(THINKING_CATEGORY),
             PopoverKind::Permissions => Some(MODE_CATEGORY),
-            PopoverKind::Context => None,
+            PopoverKind::Agent | PopoverKind::Context => None,
         };
         if let Some(category) = category
             && option_of(self.session.borrow().config_options(), category).is_none()

@@ -137,6 +137,17 @@ pub enum Request {
     /// as a shell on that `machines` entry; answered with a [`Response`].
     #[serde(rename_all = "camelCase")]
     OpenOnMachine { pane_id: String, tab_id: String, machine: String },
+    /// Bare `soprano` or `soprano chat [agent]` inside a Soprano terminal: the calling terminal
+    /// tab turns into a Chat UI tab in `cwd`; answered with a [`Response`].
+    #[serde(rename_all = "camelCase")]
+    OpenChat {
+        pane_id: String,
+        tab_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
     /// Dev builds (`visual-snapshot`): render the main window, or with `agents` the Agents
     /// window, into a PNG at `path` (absolute); answered with the written path.
     #[cfg(feature = "visual-snapshot")]
@@ -162,7 +173,13 @@ impl Request {
         if matches!(self, Self::DebugSnapshot { .. } | Self::DebugInput { .. }) {
             return true;
         }
-        matches!(self, Self::OpenMarkdown { .. } | Self::Browser { .. } | Self::OpenOnMachine { .. })
+        matches!(
+            self,
+            Self::OpenMarkdown { .. }
+                | Self::Browser { .. }
+                | Self::OpenOnMachine { .. }
+                | Self::OpenChat { .. }
+        )
     }
 }
 

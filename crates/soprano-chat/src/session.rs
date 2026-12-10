@@ -648,6 +648,9 @@ pub struct AgentChatSession {
     /// The opening option that is with the agent; prompts wait for its answer. An agent that
     /// goes away first leaves it for the next conversation ([`Self::retire_opening_option`]).
     opening_in_flight: Option<(String, String)>,
+    /// Opening handoff context prepended to the first wire prompt when this session continues a
+    /// conversation from another agent. Consumed once sent; never shown in the visible user bubble.
+    handoff_context: Option<String>,
     /// The `/` commands the agent offers.
     commands: Vec<AgentChatCommand>,
     /// Context tokens in use and the window's size, after the last turn.
@@ -707,6 +710,7 @@ impl AgentChatSession {
             queue: Vec::new(),
             opening_options: VecDeque::new(),
             opening_in_flight: None,
+            handoff_context: None,
             commands: Vec::new(),
             context_usage: None,
             session_id: None,
@@ -1163,6 +1167,13 @@ impl AgentChatSession {
 
     // MARK: - Prompts
 
+    /// Context prepended to the wire text of the next prompt sent to this session (used when
+    /// continuing a conversation handed off from another agent). Consumed on first prompt; the
+    /// visible user bubble keeps only what the person typed.
+    pub fn set_handoff_context(&mut self, context: Option<String>) {
+        self.handoff_context = context.filter(|c| !c.trim().is_empty());
+    }
+
     /// Sends `text`, or queues it while a turn runs; it goes out when the turn ends. False when
     /// the agent is not running.
     pub fn send(&mut self, text: &str) -> bool {
@@ -1282,7 +1293,14 @@ impl AgentChatSession {
         self.turn_started_at = Some(started);
         self.report(AgentChatEvent::status(AgentStatus::Running));
         self.changed();
-        let params = json!({"sessionId": session_id, "prompt": [{"type": "text", "text": text}]});
+        let wire_text = if text != "/compact"
+            && let Some(context) = self.handoff_context.take()
+        {
+            format!("{context}\n\n{text}")
+        } else {
+            text.to_owned()
+        };
+        let params = json!({"sessionId": session_id, "prompt": [{"type": "text", "text": wire_text}]});
         self.send_request("session/prompt", params, Pending::Prompt);
     }
 
@@ -1848,4 +1866,140 @@ impl AgentChatSession {
 
 fn now() -> Date {
     Utc::now()
+}
+
+const HANDOFF_MAX_CHARS: usize = 6_000;
+const HANDOFF_USER_MAX_CHARS: usize = 600;
+const HANDOFF_ASSISTANT_MAX_CHARS: usize = 1_000;
+
+/// Builds a compact handoff summary from prior agent conversation segments (`(agent_name, turns)`)
+/// to prepend to the next agent's first prompt. Returns `None` when there are no prior turns.
+pub fn build_handoff_context(segments: &[(&str, &[soprano_agents::Turn])]) -> Option<String> {
+    let mut blocks: Vec<String> = Vec::new();
+    for (agent_name, turns) in segments {
+        for turn in *turns {
+            let mut block = String::new();
+            let user = truncate_chars(turn.user_message.text.trim(), HANDOFF_USER_MAX_CHARS);
+            if !user.is_empty() {
+                block.push_str("User: ");
+                block.push_str(&user);
+            }
+            for steer in &turn.steers {
+                let s = truncate_chars(steer.text.trim(), HANDOFF_USER_MAX_CHARS);
+                if !s.is_empty() {
+                    if !block.is_empty() {
+                        block.push('\n');
+                    }
+                    block.push_str("User (follow-up): ");
+                    block.push_str(&s);
+                }
+            }
+            let answer = last_assistant_text(turn);
+            if let Some(answer) = answer {
+                let compact = truncate_chars(answer.trim(), HANDOFF_ASSISTANT_MAX_CHARS);
+                if !compact.is_empty() {
+                    if !block.is_empty() {
+                        block.push('\n');
+                    }
+                    block.push_str(agent_name);
+                    block.push_str(": ");
+                    block.push_str(&compact);
+                }
+            }
+            let mut touched: Vec<&str> = Vec::new();
+            for item in &turn.items {
+                if let TurnItemKind::FileChange(changes) = &item.kind {
+                    for change in changes {
+                        let path = change.move_path.as_deref().unwrap_or(&change.path);
+                        if !touched.contains(&path) {
+                            touched.push(path);
+                        }
+                    }
+                }
+            }
+            if !touched.is_empty() {
+                if !block.is_empty() {
+                    block.push('\n');
+                }
+                block.push_str("Changed files: ");
+                block.push_str(&touched.join(", "));
+            }
+            if !block.is_empty() {
+                blocks.push(block);
+            }
+        }
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    // Keep the most recent turns within the character budget.
+    let mut kept: Vec<String> = Vec::new();
+    let mut total = 0usize;
+    for block in blocks.into_iter().rev() {
+        let len = block.chars().count();
+        if !kept.is_empty() && total + len + 2 > HANDOFF_MAX_CHARS {
+            break;
+        }
+        total += len + 2;
+        kept.push(block);
+    }
+    kept.reverse();
+    Some(format!(
+        "<conversation_handoff>\nEarlier turns in this chat tab handled by another agent (continue from here without repeating finished work):\n\n{}\n</conversation_handoff>",
+        kept.join("\n\n")
+    ))
+}
+
+fn last_assistant_text(turn: &soprano_agents::Turn) -> Option<&str> {
+    turn.items
+        .iter()
+        .rev()
+        .find_map(|item| match &item.kind {
+            TurnItemKind::AssistantMessage { text, is_final: true } if !text.trim().is_empty() => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+        .or_else(|| {
+            turn.items.iter().rev().find_map(|item| match &item.kind {
+                TurnItemKind::AssistantMessage { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
+                _ => None,
+            })
+        })
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let kept: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() { format!("{kept}…") } else { kept }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::*;
+    use soprano_agents::{FileChange, FileChangeKind, Turn, TurnItem, TurnItemStatus};
+
+    #[test]
+    fn handoff_context_is_none_for_empty_segments_and_includes_prompts_answers_and_files() {
+        assert_eq!(build_handoff_context(&[]), None);
+        assert_eq!(build_handoff_context(&[("Claude Code", &[])]), None);
+
+        let mut turn = Turn::new("t1", UserMessage::new("u1", "Fix the header layout", None));
+        turn.items.push(TurnItem::with_status(
+            "fc1",
+            TurnItemKind::FileChange(vec![FileChange::new("src/header.rs", FileChangeKind::Update)]),
+            TurnItemStatus::Completed,
+        ));
+        turn.items.push(TurnItem::with_status(
+            "a1",
+            TurnItemKind::AssistantMessage { text: "Updated padding in header.rs.".into(), is_final: true },
+            TurnItemStatus::Completed,
+        ));
+
+        let summary = build_handoff_context(&[("Claude Code", &[turn])]).expect("summary");
+        assert!(summary.contains("<conversation_handoff>"));
+        assert!(summary.contains("User: Fix the header layout"));
+        assert!(summary.contains("Claude Code: Updated padding in header.rs."));
+        assert!(summary.contains("Changed files: src/header.rs"));
+    }
 }

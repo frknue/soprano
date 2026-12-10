@@ -10,6 +10,13 @@ the single source of truth for the version shown in **Settings ▸ About**.
 ## [Unreleased]
 
 ### Added
+- **Universal Chat UI (`soprano` / `soprano chat [agent]` and in-chat agent switcher)**: type
+  `soprano` (or `soprano chat [agent]`) in any local Soprano terminal to open Chat UI in the
+  shell's folder with your last-used agent pre-selected; switch between installed agents
+  (Claude Code, Codex, Antigravity, omp, OpenCode, Hermes) at any time from the composer's
+  **Agent** chip or by searching across all agents' models in the **Model** picker, keeping
+  earlier turns visible above a `Switched to <Agent>` divider and passing a compact context
+  handoff to the new agent.
 - **Multi-account switching for Claude, Codex, and Antigravity**: add multiple logins per
   LLM provider in **Settings ▸ Accounts** (`⌘P` → *Accounts* or **Manage Accounts…** from
   the status bar popover) and switch accounts in one click directly from the status bar

@@ -22,6 +22,7 @@ pub const USAGE: &str = "Usage:
   soprano agent-event <state> [options]
   soprano ssh <machine>                continue this terminal on a machine (or soprano <machine>)
   soprano machine add|list|remove ...    (soprano machine --help)
+  soprano                              open Chat UI in this terminal (or soprano chat [agent])
 
 Window commands drive the Soprano instance that owns the calling terminal.
 Start the app itself from Finder, Spotlight, or `open -a Soprano`.";

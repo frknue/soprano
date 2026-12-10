@@ -398,6 +398,147 @@ pub fn shown_models<'a>(
     (shown, hidden)
 }
 
+/// One chat-capable agent offered by the composer's agent picker and cross-agent model search.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AvailableChatAgent {
+    pub profile_id: String,
+    pub name: String,
+    /// Cached model option id (e.g. `"model"`) and offered values, when known.
+    pub model_option_id: Option<String>,
+    pub models: Vec<ConfigOptionValue>,
+}
+
+/// One selectable model row in the model picker, belonging either to the current chat session's
+/// agent or to another available agent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelChoice {
+    pub profile_id: String,
+    pub agent_name: String,
+    pub option_id: String,
+    pub value: ConfigOptionValue,
+    pub is_current_agent: bool,
+    pub is_current_model: bool,
+}
+
+fn model_matches_query(
+    value: &ConfigOptionValue,
+    agent_name: &str,
+    profile_id: &str,
+    tokens: &[&str],
+) -> bool {
+    if tokens.is_empty() {
+        return true;
+    }
+    let haystack = format!(
+        "{} {} {} {} {}",
+        value.name,
+        value.detail.as_deref().unwrap_or(""),
+        value.value,
+        agent_name,
+        profile_id,
+    )
+    .to_lowercase();
+    tokens.iter().all(|t| haystack.contains(t))
+}
+
+/// Builds the model picker's rows:
+/// - Empty query: models of the viewed agent (`browsed_agent`, defaulting to the current agent).
+/// - Non-empty query: matches from the viewed/current agent first, followed (when
+///   `allow_cross_agent` is true) by matching models from other available agents.
+#[allow(clippy::too_many_arguments)]
+pub fn shown_model_choices(
+    current_profile_id: &str,
+    current_agent_name: &str,
+    current_option: Option<&AgentChatConfigOption>,
+    available_agents: &[AvailableChatAgent],
+    browsed_agent: Option<&str>,
+    query: &str,
+    allow_cross_agent: bool,
+) -> (Vec<ModelChoice>, usize) {
+    let trimmed = query.trim();
+    let lower = trimmed.to_lowercase();
+    let tokens: Vec<&str> = lower.split_whitespace().collect();
+    let viewed = browsed_agent.unwrap_or(current_profile_id);
+
+    if trimmed.is_empty() {
+        if viewed == current_profile_id {
+            let Some(option) = current_option else { return (Vec::new(), 0) };
+            let (shown, hidden) = shown_models(option, "");
+            let choices = shown
+                .into_iter()
+                .map(|value| ModelChoice {
+                    profile_id: current_profile_id.to_owned(),
+                    agent_name: current_agent_name.to_owned(),
+                    option_id: option.id.clone(),
+                    is_current_agent: true,
+                    is_current_model: value.value == option.current_value,
+                    value: value.clone(),
+                })
+                .collect();
+            return (choices, hidden);
+        }
+        let Some(agent) = available_agents.iter().find(|a| a.profile_id == viewed) else {
+            return (Vec::new(), 0);
+        };
+        let option_id = agent.model_option_id.as_deref().unwrap_or(MODEL_CATEGORY);
+        let hidden = agent.models.len().saturating_sub(MODEL_ROW_LIMIT);
+        let choices = agent
+            .models
+            .iter()
+            .take(MODEL_ROW_LIMIT)
+            .map(|value| ModelChoice {
+                profile_id: agent.profile_id.clone(),
+                agent_name: agent.name.clone(),
+                option_id: option_id.to_owned(),
+                value: value.clone(),
+                is_current_agent: false,
+                is_current_model: false,
+            })
+            .collect();
+        return (choices, hidden);
+    }
+
+    let mut all: Vec<ModelChoice> = Vec::new();
+    // Current agent's models first (from its live session option when available).
+    if let Some(option) = current_option {
+        for value in &option.values {
+            if model_matches_query(value, current_agent_name, current_profile_id, &tokens) {
+                all.push(ModelChoice {
+                    profile_id: current_profile_id.to_owned(),
+                    agent_name: current_agent_name.to_owned(),
+                    option_id: option.id.clone(),
+                    is_current_agent: true,
+                    is_current_model: value.value == option.current_value,
+                    value: value.clone(),
+                });
+            }
+        }
+    }
+    if allow_cross_agent {
+        for agent in available_agents {
+            if agent.profile_id == current_profile_id {
+                continue;
+            }
+            let option_id = agent.model_option_id.as_deref().unwrap_or(MODEL_CATEGORY);
+            for value in &agent.models {
+                if model_matches_query(value, &agent.name, &agent.profile_id, &tokens) {
+                    all.push(ModelChoice {
+                        profile_id: agent.profile_id.clone(),
+                        agent_name: agent.name.clone(),
+                        option_id: option_id.to_owned(),
+                        value: value.clone(),
+                        is_current_agent: false,
+                        is_current_model: false,
+                    });
+                }
+            }
+        }
+    }
+    let hidden = all.len().saturating_sub(MODEL_ROW_LIMIT);
+    let shown = all.into_iter().take(MODEL_ROW_LIMIT).collect();
+    (shown, hidden)
+}
+
 /// Answers being drafted for the agent's questions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AnswerDraft {

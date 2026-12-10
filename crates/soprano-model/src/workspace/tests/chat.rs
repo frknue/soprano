@@ -264,3 +264,38 @@ fn returning_a_chat_tab_to_terminal_replaces_it_with_a_shell_in_the_same_folder(
         )))]
     );
 }
+
+#[test]
+fn switching_a_chat_tab_to_another_agent_updates_profile_and_auto_title_without_restarting() {
+    let mut workspace = Workspace::new();
+    let chat_pane = workspace.spawn_agent("claude-code", Some("/work/repo"), true).expect("chat pane");
+    let chat_tab = active_tab_id(&workspace, &chat_pane);
+    workspace.record_agent_conversation(
+        AgentConversation {
+            id: "conv-claude".into(),
+            cwd: Some("/work/repo/sub".into()),
+            transcript_path: None,
+        },
+        &chat_pane,
+        &chat_tab,
+        None,
+    );
+    let _ = workspace.take_events();
+
+    assert!(!workspace.switch_chat_agent(&chat_pane, &chat_tab, "claude-code"), "same agent is a no-op");
+    assert!(!workspace.switch_chat_agent(&chat_pane, &chat_tab, "terminal"), "terminal has no chat");
+
+    assert!(workspace.switch_chat_agent(&chat_pane, &chat_tab, "codex"));
+    let tab = workspace.tab(&chat_pane, &chat_tab).expect("tab");
+    assert!(tab.is_chat());
+    assert_eq!(tab.cwd.as_deref(), Some("/work/repo/sub"));
+    assert_eq!(tab.agent.as_ref().map(|a| a.profile_id.as_str()), Some("codex"));
+    assert_eq!(tab.agent.as_ref().and_then(|a| a.conversation.as_ref()), None);
+    assert_eq!(tab.title, "Codex: sub");
+    assert!(workspace.take_events().is_empty(), "in-place switch does not tear down the ChatView");
+
+    // A custom or conversation title survives switching agents.
+    workspace.rename_tab(&chat_pane, &chat_tab, "Fix checkout bug");
+    assert!(workspace.switch_chat_agent(&chat_pane, &chat_tab, "agy"));
+    assert_eq!(workspace.tab(&chat_pane, &chat_tab).map(|t| t.title.as_str()), Some("Fix checkout bug"));
+}

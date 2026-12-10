@@ -546,6 +546,62 @@ impl ComposerView {
             .when(!can_attach, |button| button.opacity(0.45))
             .child(icon(IconName::Plus).size(15.0 * zoom).color(t.muted));
 
+        let can_switch_agent = self.can_switch_agent();
+        let multiple_agents = self.available_agents.len() > 1;
+        let is_working = *self.session.borrow().phase() == ChatPhase::Working;
+        let agent_chip =
+            (!self.available_agents.is_empty()).then(|| {
+                let anchors = anchors.clone();
+                let show_label = compaction < 2;
+                let tip = if multiple_agents && is_working {
+                    "Finish or stop the current turn to switch agents".to_owned()
+                } else if multiple_agents {
+                    format!("Switch agent ({})", self.agent_name)
+                } else {
+                    self.agent_name.clone()
+                };
+                div()
+                    .id("composer-agent")
+                    .debug_selector(|| "composer-agent".into())
+                    .relative()
+                    .h(t.cz(28.0))
+                    .px(t.cz(7.0))
+                    .rounded(t.cz(8.0))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(t.cz(5.0))
+                    .when(open == Some(PopoverKind::Agent), |chip| chip.bg(t.hover))
+                    .when(can_switch_agent, |chip| {
+                        chip.cursor_pointer().hover(|s| s.bg(t.hover)).on_click(cx.listener(
+                            |this, _, window, cx| this.toggle_popover(PopoverKind::Agent, window, cx),
+                        ))
+                    })
+                    .when(multiple_agents && is_working, |chip| chip.opacity(0.55))
+                    .tooltip(soprano_ui::tooltip(tip))
+                    .child(agent_glyph(&profile_id, 14.0, t.muted, &t))
+                    .when(show_label, |chip| {
+                        chip.child(
+                            div()
+                                .max_w(t.cz(116.0))
+                                .truncate()
+                                .font_family(UI_FONT_FAMILY)
+                                .text_size(t.cz(text_size::SMALL))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.foreground.opacity(0.84))
+                                .child(self.agent_name.clone()),
+                        )
+                    })
+                    .when(multiple_agents, |chip| {
+                        chip.child(icon(IconName::ChevronDown).size(11.0 * zoom).color(t.muted))
+                    })
+                    .child(
+                        canvas(move |bounds, _, _| anchors.agent.set(bounds), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
+            });
+
         // The shield is a glyph already and the mode has no other way in: it stays until the
         // narrowest composer.
         let permissions_chip = option_of(&options, MODE_CATEGORY).filter(|_| compaction < 3).map(|mode| {
@@ -646,6 +702,7 @@ impl ComposerView {
                     .items_center()
                     .gap(t.cz(4.0))
                     .child(attach_button)
+                    .children(agent_chip)
                     .children(permissions_chip)
                     .child(div().flex_1().min_w_0().when_some(self.attach_error.clone(), |slot, error| {
                         slot.pl(t.cz(6.0))

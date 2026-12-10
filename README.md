@@ -696,7 +696,13 @@ and switching back opens the agent's own CLI.
 
 With Chat UI on, typing a plain `claude`, `codex`, `omp`, `opencode` or `agy` at a shell prompt
 (macOS and Linux, with shell integration) opens its chat right away: the terminal's shell ends
-and the tab becomes a new chat in the same folder. No hooks are needed. Permission-bypass
+and the tab becomes a new chat in the same folder. No hooks are needed. You can also type bare
+`soprano` (or `soprano chat [agent]`) in any local Soprano terminal to open Chat UI directly in
+the shell's folder with your last-used agent pre-selected. Inside any Chat UI tab, use the
+composer's **Agent** chip — or search across all installed agents' models in the **Model**
+picker — to switch between Claude Code, Codex, Antigravity, omp, OpenCode and Hermes at any
+time; switching mid-conversation keeps earlier turns above a `Switched to <Agent>` divider and
+hands off a compact context summary to the new agent. Permission-bypass
 options, Claude Code's `--effort`, `--teammate-mode` and `--remote-control`, and Codex's
 `-c notify=…` are allowed but not passed on to the chat. Anything else stays in the terminal: a
 first prompt, `-p` / `exec` runs, subcommands, resumed conversations, other options, an agent

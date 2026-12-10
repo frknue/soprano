@@ -540,12 +540,32 @@ pub fn timeline_rows(
     empty_text: &str,
     expansion: &TimelineExpansion,
 ) -> Vec<TimelineRow> {
+    timeline_rows_with_dividers(thread, empty_text, expansion, &[])
+}
+
+/// [`timeline_rows`] with optional handoff divider notices placed after the specified 1-based
+/// turn counts (`(turn_count, label)`).
+pub fn timeline_rows_with_dividers(
+    thread: &ChatThread,
+    empty_text: &str,
+    expansion: &TimelineExpansion,
+    dividers: &[(usize, String)],
+) -> Vec<TimelineRow> {
     let mut rows = preamble_rows(thread);
     if thread.turns.is_empty() && thread.queue.is_empty() && rows.is_empty() {
         return vec![TimelineRow::new("empty".into(), TimelineRowContent::Empty(empty_text.to_owned()))];
     }
-    for turn in &thread.turns {
+    for (index, turn) in thread.turns.iter().enumerate() {
         TurnRows::new(turn, expansion, &mut rows).append();
+        let completed = index + 1;
+        for (div_ix, (after, label)) in dividers.iter().enumerate() {
+            if *after == completed {
+                rows.push(TimelineRow::new(
+                    format!("handoff-divider:{after}:{div_ix}"),
+                    TimelineRowContent::Notice { text: label.clone() },
+                ));
+            }
+        }
     }
     rows.extend(queued_rows(thread));
     apply_spacing(&mut rows);

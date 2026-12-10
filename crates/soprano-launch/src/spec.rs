@@ -123,7 +123,7 @@ impl LaunchContext {
         }
     }
 
-    pub(crate) fn agent_command(&self, profile: &AgentProfile, chat: bool) -> Vec<String> {
+    pub fn agent_command(&self, profile: &AgentProfile, chat: bool) -> Vec<String> {
         let mut command = Vec::new();
         if let Some(library) = &self.agent_setup
             && crate::setup::PROFILES.contains(&profile.id.as_str())

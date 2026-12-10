@@ -2375,6 +2375,52 @@ impl MainView {
                     Response::failure("Only a terminal tab can continue on a machine.")
                 });
             }
+            Request::OpenChat { pane_id, tab_id, profile_id, cwd } => {
+                let resolved_profile = match profile_id.as_deref() {
+                    Some(requested) => match Shell::resolve_chat_agent_name(requested) {
+                        Some(id) => id,
+                        None => {
+                            let known: Vec<String> = soprano_launch::ChatLaunch::chat_profiles()
+                                .into_iter()
+                                .map(|p| p.id)
+                                .collect();
+                            return respond(Response::failure(format!(
+                                "No chat agent named {requested}. Available: {}.",
+                                known.join(", ")
+                            )));
+                        }
+                    },
+                    None => match self.default_open_chat_profile(cx) {
+                        Some(id) => id,
+                        None => return respond(Response::failure("No chat-capable agent is available.")),
+                    },
+                };
+                let tab_info = self
+                    .workspace
+                    .read(cx)
+                    .tab(&pane_id, &tab_id)
+                    .map(|tab| (tab.pane_type, tab.remote.is_some()));
+                let opened = self.workspace.update(cx, |ws| {
+                    ws.open_typed_agent_as_chat(&pane_id, &tab_id, &resolved_profile, cwd.as_deref())
+                });
+                if opened {
+                    self.shell.read(cx).record_last_chat_agent(&resolved_profile);
+                    let name = AgentCatalog::shared()
+                        .profile(&resolved_profile)
+                        .map(|p| p.name)
+                        .unwrap_or_else(|| resolved_profile.clone());
+                    respond(Response::success(format!("Opening {name}…")))
+                } else {
+                    let reason = match tab_info {
+                        Some((_, true)) => "Chat UI is only available in local terminals.",
+                        Some((soprano_model::PaneType::Terminal, false)) => {
+                            "Cannot open Chat UI in this terminal."
+                        }
+                        _ => "soprano chat works in a local terminal tab.",
+                    };
+                    respond(Response::failure(reason))
+                }
+            }
             Request::Browser { command, arguments, target_pane_id, .. } => {
                 if soprano_browser::is_open_command(&command) {
                     let response = self.workspace.update(cx, |ws| crate::ipc::open_browser(ws, &arguments));
@@ -2407,6 +2453,22 @@ impl MainView {
     }
 
     // MARK: - Toasts
+
+    /// The agent bare `soprano` opens in a terminal: the last-used chat agent when installed (or
+    /// when no installed subset is known), else the first installed chat agent, else the first
+    /// chat-capable profile in the catalog.
+    fn default_open_chat_profile(&self, cx: &App) -> Option<String> {
+        let installed = self.content.read(cx).installed_chat_agents();
+        if let Some(last) = self.shell.read(cx).last_chat_agent()
+            && (installed.is_empty() || installed.iter().any(|id| id == &last))
+        {
+            return Some(last);
+        }
+        installed
+            .into_iter()
+            .next()
+            .or_else(|| soprano_launch::ChatLaunch::chat_profiles().into_iter().next().map(|p| p.id))
+    }
 
     fn toast(&mut self, level: ToastLevel, title: impl Into<SharedString>, cx: &mut Context<Self>) {
         let toast = Toast::new(level, title);
