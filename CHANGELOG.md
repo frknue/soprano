@@ -10,6 +10,7 @@ the single source of truth for the version shown in **Settings ▸ About**.
 ## [Unreleased]
 
 ### Added
+- **New Chat in This Tab** starts fresh with any Chat UI agent in the same folder. Resume the previous conversation from **History** (`⇧⌘H`).
 - **Universal Chat UI (`soprano` / `soprano chat [agent]` and in-chat agent switcher)**: type
   `soprano` (or `soprano chat [agent]`) in any local Soprano terminal to open Chat UI in the
   shell's folder with your last-used agent pre-selected; switch between installed agents

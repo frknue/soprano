@@ -225,6 +225,28 @@ impl ChatView {
         self.session.clone()
     }
 
+    /// Replacing an idle conversation is one click. Ask first if work would be lost.
+    pub fn needs_new_chat_confirmation(&self, cx: &App) -> bool {
+        let session = self.session.borrow();
+        let composer = self.composer.read(cx);
+        *session.phase() == ChatPhase::Working
+            || !session.queued_prompts().is_empty()
+            || !composer.text(cx).is_empty()
+            || !composer.attachments().is_empty()
+    }
+
+    /// The agent's own conversation, excluding earlier agents' turns above the divider.
+    pub fn history_summary(&self) -> Option<soprano_agents::AgentSessionSummary> {
+        let session = self.session.borrow();
+        let mut conversation = soprano_types::AgentConversation::new(session.session_id()?);
+        conversation.cwd = Some(session.launch.working_directory());
+        soprano_agents::AgentSessionSummary::from_chat(
+            &session.launch.profile_id,
+            &conversation,
+            &session.builder().thread().turns,
+        )
+    }
+
     /// The display name of the agent currently running in this chat tab.
     pub fn agent_name(&self) -> &str {
         &self.agent_name

@@ -45,12 +45,14 @@ pub struct AgentReadinessGeneration {
 pub enum TerminalLifecycleAction {
     Stop(TerminalTarget),
     Restart(TerminalTarget),
+    /// Replace the chat view and open a fresh conversation, without replay or handoff.
+    NewChat(TerminalTarget),
 }
 
 impl TerminalLifecycleAction {
     pub fn target(&self) -> &TerminalTarget {
         match self {
-            Self::Stop(target) | Self::Restart(target) => target,
+            Self::Stop(target) | Self::Restart(target) | Self::NewChat(target) => target,
         }
     }
 }

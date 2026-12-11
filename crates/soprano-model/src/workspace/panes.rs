@@ -230,6 +230,26 @@ impl Workspace {
         true
     }
 
+    /// Starts another conversation in this chat tab, leaving the previous session on disk.
+    pub fn new_chat_in_tab(&mut self, target: &TerminalTarget) -> bool {
+        let (pane_id, tab_id) = (&target.pane_id, &target.tab_id);
+        let Some(tab) = self.tab_mut(pane_id, tab_id) else { return false };
+        if !tab.is_chat() || !tab.can_toggle_chat() {
+            return false;
+        }
+        let Some(agent) = tab.agent.as_mut() else { return false };
+        if let Some(cwd) = agent.conversation.as_ref().and_then(|c| c.cwd.clone()) {
+            tab.cwd = Some(cwd);
+        }
+        tab.title = Self::agent_title(&Self::agent_name(&agent.profile_id), tab.cwd.as_deref());
+        *agent = AgentInstance::new(tab_id, &agent.profile_id);
+        self.cancel_agent_readiness_generation(target);
+        self.focus_tab(pane_id, tab_id, false);
+        self.events.push(WorkspaceEvent::Terminal(TerminalLifecycleAction::NewChat(target.clone())));
+        self.notify_model(true);
+        true
+    }
+
     /// Switches a local chat tab to another chat-capable agent in place, keeping the tab a chat
     /// in its working folder. Clears the previous agent's conversation record so the new agent
     /// opens its own conversation, and updates an auto-generated `<Agent>: <folder>` title.

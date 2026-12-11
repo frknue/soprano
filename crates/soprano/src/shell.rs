@@ -15,7 +15,7 @@ use gpui::{AnyView, App, Context, DismissEvent, Entity, EventEmitter, ManagedVie
 use soprano_config::AppSettings;
 use soprano_explorer::SidebarWidthStore;
 use soprano_platform::StateStore;
-use soprano_types::{KeyBindingConfig, KeybindingState, Machine};
+use soprano_types::{KeyBindingConfig, KeybindingState, Machine, TerminalTarget};
 
 /// Persisted visibility of the left sidebar (`MainContentViewController.sidebarVisibleKey`).
 pub const SIDEBAR_VISIBLE_KEY: &str = "soprano-sidebar-visible";
@@ -117,6 +117,8 @@ pub enum Command {
         pane_id: Option<String>,
         tab_id: Option<String>,
     },
+    /// Start a fresh conversation with the same agent in this chat tab.
+    NewChatInTab(TerminalTarget),
     /// Open Find in Chat for the active chat tab.
     FindInChat,
     /// Focus a parent tab and enter one of its subagents when the tab runs in Chat UI.

@@ -710,6 +710,12 @@ started by a script, a shell with background jobs, a remote terminal, Hermes, ag
 **CLI** under **Settings ▸ Chat UI**, and agents whose shell sets another account than Soprano's
 own environment (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, an API key, …).
 
+Click the pencil icon in the chat header or choose **New Chat in This Tab** from the
+command palette to start fresh with the same agent in the same folder. Soprano asks before
+stopping a turn or discarding a draft or queued messages. To continue the previous
+conversation, open **History** in the right sidebar (`⇧⌘H`) and choose **… → Resume in Chat**.
+Each agent keeps its own session when you switch agents.
+
 Search inside an open chat with `⌘F` (or `⌃A` → `F` / `find-in-chat`), stepping through matches
 with `Return` / `⇧Return` or `⌘G` / `⇧⌘G`.
 
@@ -875,8 +881,8 @@ its tab when Soprano Git already shows it.
 ## Session history
 
 The right sidebar's third tab, **History** (`⇧⌘H` / `toggle-session-history`, or the
-**History** toggle next to Files and Changes), indexes past Claude Code, omp, Codex, and
-OpenCode sessions on this computer with an incremental cache. Switch between **Workspace**
+**History** toggle next to Files and Changes), indexes past Claude Code, omp, Codex,
+OpenCode, Antigravity, and Hermes sessions on this computer with an incremental cache. Switch between **Workspace**
 (the active pane's worktree or folder), **Project** (all worktrees of the same git
 repository), and **All**, search across titles, models, branches, and conversation text,
 filter by agent CLI, sort by last updated / created / message count, expand any card to

@@ -282,7 +282,12 @@ fn return_sends_and_messages_during_a_turn_wait_in_the_queue(cx: &mut TestAppCon
     let (chat, cx) = open_chat(cx);
     chat.start(cx);
 
+    chat.view.read_with(cx, |view, cx| {
+        assert!(!view.needs_new_chat_confirmation(cx));
+        assert!(view.history_summary().is_none());
+    });
     chat.type_text("First", cx);
+    chat.view.read_with(cx, |view, cx| assert!(view.needs_new_chat_confirmation(cx)));
     cx.simulate_keystrokes("enter");
     settle(cx);
     assert_eq!(chat.agent.sent_prompts(), ["session/prompt: First"]);
@@ -294,6 +299,14 @@ fn return_sends_and_messages_during_a_turn_wait_in_the_queue(cx: &mut TestAppCon
     cx.simulate_keystrokes("enter");
     settle(cx);
     assert_eq!(chat.queued(cx), ["Second"]);
+    chat.view.read_with(cx, |view, cx| {
+        assert!(view.needs_new_chat_confirmation(cx));
+        let summary = view.history_summary().unwrap();
+        assert_eq!(summary.id, "new-session");
+        assert_eq!(summary.cwd.as_deref(), Some("/work/repo"));
+        assert_eq!(summary.first_prompt.as_deref(), Some("First"));
+        assert!(!summary.search_text.contains("Second"));
+    });
     assert!(chat.rows(cx).iter().any(|r| matches!(r, TimelineRowContent::Queued(m) if m.text == "Second")));
 
     chat.agent.send(json!({"sessionUpdate": "agent_message_chunk", "messageId": "m1", "content": {"type": "text", "text": "Done."}}));
