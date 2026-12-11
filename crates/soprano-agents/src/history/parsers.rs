@@ -351,7 +351,7 @@ impl SessionAccumulator {
         format: AgentTranscriptFormat,
         fallback_id: Option<String>,
         modified_ms: i64,
-        transcript_path: PathBuf,
+        transcript_path: impl Into<Option<PathBuf>>,
     ) -> Option<AgentSessionSummary> {
         let id = self.id.or(fallback_id).filter(|id| AgentConversation::valid_id(id))?;
         if self.message_count == 0 && self.explicit_title.is_none() && self.summary_title.is_none() {
@@ -378,10 +378,40 @@ impl SessionAccumulator {
             subagent_count: self.subagent_count,
             created_at: self.created_at,
             updated_at,
-            transcript_path: Some(transcript_path),
+            transcript_path: transcript_path.into(),
             recent_messages: self.recent_messages,
             search_text: self.search_text,
         })
+    }
+}
+
+impl AgentSessionSummary {
+    /// A temporary History entry until the agent's own transcript is indexed. Only sent
+    /// messages belong to the conversation, never drafts, queued prompts or other agents' turns.
+    pub fn from_chat(
+        profile_id: &str,
+        conversation: &AgentConversation,
+        turns: &[crate::Turn],
+    ) -> Option<Self> {
+        let format = AgentTranscriptFormat::from_profile_id(profile_id)?;
+        let mut acc = SessionAccumulator::new();
+        acc.cwd = conversation.cwd.clone();
+        for turn in turns {
+            acc.note_timestamp(turn.started_at.or(turn.user_message.created_at));
+            acc.push_message(HistoryMessageRole::User, &turn.user_message.text);
+            for item in &turn.items {
+                if let crate::TurnItemKind::AssistantMessage { text, .. } = &item.kind {
+                    acc.push_message(HistoryMessageRole::Assistant, text);
+                }
+            }
+            acc.note_timestamp(turn.completed_at);
+        }
+        acc.finish(
+            format,
+            Some(conversation.id.clone()),
+            chrono::Utc::now().timestamp_millis(),
+            conversation.transcript_path.as_deref().map(PathBuf::from),
+        )
     }
 }
 

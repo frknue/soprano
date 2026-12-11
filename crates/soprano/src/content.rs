@@ -223,6 +223,8 @@ pub enum ContentEvent {
     ProgramResume { target: TerminalTarget, resume: ProgramResume },
     /// A chat tab's agent reported a status the way a hook does (`AgentEventPayload`).
     ChatStatus(soprano_ipc::AgentEvent),
+    /// A chat is moving on to another session. Keep the last one available in History.
+    ChatHistory(Box<soprano_agents::AgentSessionSummary>),
     /// A terminal or a chat took the keyboard (clears its attention and delivered banners).
     SurfaceFocused(TerminalTarget),
     /// A terminal was destroyed or restarted: its pending clipboard prompts are denied.
@@ -635,6 +637,29 @@ impl ContentHost {
                 // Closing ssh would leave the machine's program running.
                 if let Some((machine, session)) = self.remote_session_of(target, cx) {
                     self.end_remote_session(&machine, &session, Some(&now_stamp()));
+                }
+            }
+            TerminalLifecycleAction::NewChat(target) => {
+                use soprano_chat_ui::composer_logic::{
+                    MODE_CATEGORY, MODEL_CATEGORY, THINKING_CATEGORY, option_of,
+                };
+
+                let Some(tab) = self.workspace.read(cx).tab(&target.pane_id, &target.tab_id).cloned() else {
+                    return;
+                };
+                // Rebuild the whole view: a restart resumes the old session, and switching
+                // agents would keep the earlier turns and handoff in the timeline.
+                self.remember_chat(target, cx);
+                let options = self.chat_options(target, cx);
+                self.remove_content(target, cx);
+                if let PaneContent::Chat(view) = self.ensure_content(&tab, &target.pane_id, None, window, cx)
+                {
+                    let opening = [MODEL_CATEGORY, THINKING_CATEGORY, MODE_CATEGORY]
+                        .into_iter()
+                        .filter_map(|category| option_of(&options, category))
+                        .map(|option| (option.id.clone(), option.current_value.clone()))
+                        .collect();
+                    view.read(cx).session().borrow_mut().set_opening_options(opening);
                 }
             }
             TerminalLifecycleAction::Restart(target) => {
@@ -1165,6 +1190,12 @@ impl ContentHost {
         }
     }
 
+    fn remember_chat(&self, target: &TerminalTarget, cx: &mut Context<Self>) {
+        if let Some(summary) = self.chat_for(target).and_then(|view| view.read(cx).history_summary()) {
+            cx.emit(ContentEvent::ChatHistory(Box::new(summary)));
+        }
+    }
+
     /// Switches a live chat tab to `profile_id` in place (preserving earlier turns above a
     /// divider and handing off context), optionally selecting `model` on startup.
     fn switch_chat_agent(
@@ -1189,6 +1220,7 @@ impl ContentHost {
         if !switched {
             return;
         }
+        self.remember_chat(target, cx);
         self.shell.read(cx).record_last_chat_agent(profile_id);
         let next_session = soprano_chat::session::AgentChatSession::new(chat_launch);
         view.update(cx, |view, cx| view.swap_session(next_session, profile.name.clone(), model, window, cx));
@@ -2347,6 +2379,44 @@ pub(crate) mod tests {
         assert_eq!(created.len(), 1, "returning to terminal starts a fresh shell");
         assert_eq!(created[0].cwd.as_deref(), Some(Path::new("/work/repo")));
         assert_eq!(created[0].argv, vec!["/bin/zsh", "-l"]);
+    }
+
+    #[gpui::test]
+    fn new_chat_replaces_the_view_and_drops_the_old_draft_without_opening_a_terminal(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(soprano_ui::init_for_tests);
+        let mut model = Workspace::new();
+        let pane = model.spawn_agent("omp", Some("/work/repo"), true).expect("chat");
+        let target = TerminalTarget::new(&pane, &model.pane(&pane).unwrap().tabs[0].id);
+        model.stop_agent(&target);
+        let (workspace, host, terminals, cx) = host(model, cx);
+        terminals.created.borrow_mut().clear();
+        let old = cx.update(|window, cx| {
+            let view = host.read(cx).chat_for(&target).unwrap();
+            view.read(cx)
+                .composer()
+                .clone()
+                .update(cx, |composer, cx| composer.set_text("unsent", window, cx));
+            view
+        });
+        cx.update(|_, cx| {
+            workspace.update(cx, |ws| {
+                assert!(ws.new_chat_in_tab(&target));
+                // Keep the new view stopped too, so no real agent process runs in this test.
+                ws.stop_agent(&target);
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let new = host.read(cx).chat_for(&target).unwrap();
+            assert_ne!(old.entity_id(), new.entity_id());
+            assert!(new.read(cx).composer().read(cx).text(cx).is_empty());
+            let session = new.read(cx).session();
+            assert!(session.borrow().session_id().is_none());
+            assert!(session.borrow().thread().turns.is_empty());
+            assert!(terminals.created.borrow().is_empty());
+        });
     }
 
     #[gpui::test]

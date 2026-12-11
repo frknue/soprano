@@ -1,11 +1,11 @@
-//! The History card: indexed Agent Session History across Claude Code, omp, Codex, and
-//! OpenCode, scoped to the focused pane's Workspace / Project / All, with full-text search,
+//! The History card: indexed Agent Session History across all six chat agents,
+//! scoped to the focused pane's Workspace / Project / All, with full-text search,
 //! inline turn previews, and one-click session resume.
 //!
 //! Nothing is scanned while the panel is inactive; indexing runs on a background thread with
 //! an mtime+size SQLite cache so refreshes stay fast even with hundreds of transcripts.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,8 @@ pub struct HistoryPanel {
     sort: HistorySort,
     search_query: String,
     sessions: Vec<AgentSessionSummary>,
+    /// Chats left via New Chat whose transcripts have not appeared in the index yet.
+    pending_chats: HashMap<String, AgentSessionSummary>,
     result: HistoryQueryResult,
     /// Flat list of visible session keys (respecting collapsed groups and per-group limits),
     /// for keyboard navigation.
@@ -108,6 +110,7 @@ impl HistoryPanel {
             sort: HistorySort::LastUpdated,
             search_query: String::new(),
             sessions: Vec::new(),
+            pending_chats: HashMap::new(),
             result: HistoryQueryResult::default(),
             visible_keys: Vec::new(),
             selected_key: None,
@@ -175,6 +178,9 @@ impl HistoryPanel {
         }
         self.is_active = active;
         if active {
+            if !self.pending_chats.is_empty() {
+                self.recompute(cx);
+            }
             if !self.has_loaded {
                 self.refresh(cx);
             } else {
@@ -218,6 +224,21 @@ impl HistoryPanel {
         self.recompute(cx);
     }
 
+    /// Make the previous chat resumable even if History was already open, or the agent
+    /// has yet to flush its transcript. Hidden panels still wait until shown to scan.
+    pub fn remember_chat(&mut self, summary: AgentSessionSummary, cx: &mut Context<Self>) {
+        let key = summary.key();
+        self.sessions.retain(|session| session.key() != key);
+        self.sessions.push(summary.clone());
+        self.pending_chats.insert(key, summary);
+        if self.is_active {
+            self.recompute(cx);
+            self.refresh(cx);
+        } else {
+            self.last_auto_refresh = None;
+        }
+    }
+
     fn maybe_auto_refresh(&mut self, cx: &mut Context<Self>) {
         if self.is_loading {
             return;
@@ -247,6 +268,28 @@ impl HistoryPanel {
                     return;
                 }
                 this.sessions = outcome.sessions;
+                if !this.pending_chats.is_empty() {
+                    let mut indexed = HashSet::new();
+                    for session in &mut this.sessions {
+                        let key = session.key();
+                        if let Some(chat) = this.pending_chats.get(&key) {
+                            // Some agents omit the working directory. Keep the known
+                            // folder across refreshes so Project scope still finds it.
+                            if session.cwd.is_none() {
+                                session.cwd.clone_from(&chat.cwd);
+                                indexed.insert(key);
+                            } else {
+                                this.pending_chats.remove(&key);
+                            }
+                        }
+                    }
+                    this.sessions.extend(
+                        this.pending_chats
+                            .iter()
+                            .filter(|(key, _)| !indexed.contains(*key))
+                            .map(|(_, session)| session.clone()),
+                    );
+                }
                 this.refreshed_at = Some(outcome.refreshed_at);
                 this.is_loading = false;
                 this.has_loaded = true;
@@ -1223,7 +1266,7 @@ impl Render for HistoryPanel {
                 cx.listener(|this, _, _, cx| this.refresh(cx)),
             ));
 
-        let body: AnyElement = if self.is_loading && !self.has_loaded {
+        let body: AnyElement = if self.is_loading && !self.has_loaded && self.result.groups.is_empty() {
             ui::empty_state(
                 &t,
                 "Indexing agent sessions…\nReading Claude Code, omp, Codex, OpenCode, Antigravity, and Hermes history.",
@@ -1301,6 +1344,46 @@ mod tests {
     use gpui::TestAppContext;
 
     use super::*;
+
+    #[gpui::test]
+    fn new_chat_keeps_the_previous_session_in_history_until_its_transcript_arrives(cx: &mut TestAppContext) {
+        cx.update(soprano_ui::init_for_tests);
+        let home = tempfile::tempdir().unwrap();
+        let cwd = home.path().to_string_lossy().into_owned();
+        let index = AgentSessionIndex::new(home.path().to_path_buf(), HashMap::new(), None);
+        let (panel, cx) = cx.add_window_view(|window, cx| HistoryPanel::with_index(index, window, cx));
+        let mut conversation = soprano_types::AgentConversation::new("previous");
+        conversation.cwd = Some(cwd.clone());
+        let turn = soprano_agents::Turn::new("1", soprano_agents::UserMessage::new("u", "Old topic", None));
+        let chat = AgentSessionSummary::from_chat("claude-code", &conversation, &[turn]).unwrap();
+        panel.update(cx, |panel, cx| {
+            panel.set_working_directory(Some(&cwd), cx);
+            panel.remember_chat(chat.clone(), cx);
+            assert!(!panel.is_loading);
+            panel.set_active(true, cx);
+            assert_eq!(panel.matched_count(), 1);
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            let item = panel.find_session_by_key("claude-code:previous").unwrap();
+            assert_eq!(item.session.conversation(), conversation);
+            assert_eq!(item.session.title, "Old topic");
+        });
+        let dir = home.path().join(".claude/projects/test");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("previous.jsonl");
+        fs::write(&path, format!(
+            r#"{{"type":"user","uuid":"u1","sessionId":"previous","cwd":{cwd:?},"message":{{"role":"user","content":"Saved topic"}}}}"#
+        )).unwrap();
+        panel.update(cx, |panel, cx| panel.remember_chat(chat, cx));
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.matched_count(), 1);
+            let item = panel.find_session_by_key("claude-code:previous").unwrap();
+            assert_eq!(item.session.transcript_path.as_ref(), Some(&path));
+            assert!(panel.pending_chats.is_empty());
+        });
+    }
 
     #[gpui::test]
     fn history_panel_scopes_searches_and_emits_resume_events(cx: &mut TestAppContext) {

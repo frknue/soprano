@@ -235,3 +235,23 @@ fn formats_relative_ages_human_readably() {
     assert_eq!(format_relative_age(now - Duration::days(3), now), "3d ago");
     assert_eq!(format_relative_age(now - Duration::days(21), now), "3w ago");
 }
+
+#[test]
+fn every_chat_agent_can_return_from_history_by_its_own_session_id() {
+    let mut turn = Turn::new("one", UserMessage::new("msg", "Fix the bug", None));
+    turn.items.push(TurnItem::new(
+        "answer",
+        TurnItemKind::AssistantMessage { text: "Fixed it".into(), is_final: true },
+    ));
+    let mut conversation = soprano_types::AgentConversation::new("previous");
+    conversation.cwd = Some("/work/repo".into());
+    for profile in ["omp", "opencode", "agy", "hermes", "codex", "claude-code"] {
+        assert!(AgentSessionSummary::from_chat(profile, &conversation, &[]).is_none());
+        let summary =
+            AgentSessionSummary::from_chat(profile, &conversation, std::slice::from_ref(&turn)).unwrap();
+        assert_eq!(summary.profile_id, profile);
+        assert_eq!(summary.conversation(), conversation);
+        assert_eq!(summary.message_count, 2);
+        assert_eq!(summary.last_message_text.as_deref(), Some("Fixed it"));
+    }
+}

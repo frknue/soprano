@@ -299,3 +299,54 @@ fn switching_a_chat_tab_to_another_agent_updates_profile_and_auto_title_without_
     assert!(workspace.switch_chat_agent(&chat_pane, &chat_tab, "agy"));
     assert_eq!(workspace.tab(&chat_pane, &chat_tab).map(|t| t.title.as_str()), Some("Fix checkout bug"));
 }
+
+#[test]
+fn a_new_chat_in_the_same_tab_leaves_each_agents_previous_conversation_resumable() {
+    for profile in ["omp", "opencode", "agy", "hermes", "codex", "claude-code"] {
+        let mut workspace = Workspace::new();
+        let pane = workspace.spawn_agent(profile, Some("/work/repo"), true).expect("chat");
+        let tab = active_tab_id(&workspace, &pane);
+        let target = TerminalTarget::new(&pane, &tab);
+        let old = AgentConversation {
+            id: format!("previous-{profile}"),
+            cwd: Some("/work/repo/sub".into()),
+            transcript_path: None,
+        };
+        workspace.record_agent_conversation(old.clone(), &pane, &tab, None);
+        workspace.rename_tab(&pane, &tab, "Previous topic");
+        workspace.stop_agent(&target);
+        let _ = workspace.take_events();
+
+        assert!(workspace.new_chat_in_tab(&target));
+        let fresh = active_tab(&workspace);
+        assert!(fresh.is_chat());
+        assert_eq!(fresh.id, tab);
+        assert_eq!(fresh.cwd.as_deref(), Some("/work/repo/sub"));
+        assert!(fresh.title.ends_with(": sub"), "{}", fresh.title);
+        let agent = fresh.agent.expect("agent");
+        assert_eq!(agent.profile_id, profile);
+        assert_eq!(agent.status, AgentStatus::Starting);
+        assert!(agent.conversation.is_none());
+        assert_eq!(
+            workspace.take_events(),
+            [WorkspaceEvent::Terminal(TerminalLifecycleAction::NewChat(target))]
+        );
+
+        workspace.resume_agent_session(profile, old.clone(), true, true).expect("resume from History");
+        assert_eq!(active_tab(&workspace).agent.unwrap().conversation, Some(old));
+        assert!(workspace.agent(&pane, &tab).unwrap().conversation.is_none());
+    }
+}
+
+#[test]
+fn new_chat_in_tab_ignores_a_tab_that_already_switched_to_cli() {
+    let mut workspace = Workspace::new();
+    let pane = workspace.spawn_agent("codex", None, true).expect("chat");
+    let tab = active_tab_id(&workspace, &pane);
+    assert!(workspace.toggle_tab_chat_mode(&pane, &tab));
+    let before = active_tab(&workspace);
+    let _ = workspace.take_events();
+    assert!(!workspace.new_chat_in_tab(&TerminalTarget::new(pane, tab)));
+    assert!(workspace.take_events().is_empty());
+    assert_eq!(active_tab(&workspace), before);
+}

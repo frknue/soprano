@@ -19,7 +19,7 @@ use soprano_model::{
     PaneContentKind, PaneState, PaneTab, PaneType, SplitNode, Workspace, chat_supports, terminal_title,
 };
 use soprano_types::AgentCatalog;
-use soprano_types::SplitDirection;
+use soprano_types::{SplitDirection, TerminalTarget};
 use soprano_ui::fonts::size;
 use soprano_ui::tooltip::tooltip;
 use soprano_ui::{
@@ -752,6 +752,12 @@ impl PaneHeader {
                 });
             })
         });
+        let new_chat = model.active_tab_id.as_ref().filter(|_| model.chat_toggle == Some(true)).map(|tab| {
+            let target = TerminalTarget::new(&self.pane_id, tab);
+            let shell = self.shell.clone();
+            button("new-chat", IconName::NEW_THREAD, "New Chat in This Tab")
+                .on_click(move |_, _, cx| shell::dispatch(&shell, Command::NewChatInTab(target.clone()), cx))
+        });
         let chat_toggle = model.chat_toggle.and_then(|is_chat| {
             let tab_id = model.active_tab_id.clone()?;
             let pane_id = self.pane_id.clone();
@@ -780,6 +786,7 @@ impl PaneHeader {
             .flex_none()
             .items_center()
             .gap(theme.z(2.))
+            .children(new_chat)
             .children(chat_toggle)
             .child(split("split-right", IconName::SplitRight, "Split Right", split_right_direction()))
             .child(split("split-down", IconName::SplitDown, "Split Down", split_down_direction()))

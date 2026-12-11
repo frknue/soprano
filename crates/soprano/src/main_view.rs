@@ -671,6 +671,7 @@ impl MainView {
                     }
                 }
             }
+            Command::NewChatInTab(target) => self.new_chat_in_tab(target, window, cx),
             Command::FindInChat => match self.content.read(cx).active_chat(cx) {
                 Some(chat) => chat.update(cx, |chat, cx| chat.open_find(window, cx)),
                 None => self.toast(ToastLevel::Warning, "Find in Chat works in a Chat UI tab.", cx),
@@ -1105,6 +1106,30 @@ impl MainView {
             });
         })
         .detach();
+    }
+
+    fn new_chat_in_tab(&mut self, target: TerminalTarget, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chat) = self.content.read(cx).chat_for(&target) else { return };
+        if !chat.read(cx).needs_new_chat_confirmation(cx) {
+            self.workspace.update(cx, |ws| ws.new_chat_in_tab(&target));
+            return;
+        }
+        let workspace = self.workspace.clone();
+        let content = self.content.clone();
+        self.present_dialog(
+            DialogContent::confirm(
+                "Start a new chat?",
+                "This stops any active turn and discards drafts and queued messages. You can resume the conversation from History.",
+                "New Chat",
+                true,
+            ),
+            move |result, _, cx| {
+                if result.index == Some(1) && content.read(cx).chat_for(&target).as_ref() == Some(&chat) {
+                    workspace.update(cx, |ws| ws.new_chat_in_tab(&target));
+                }
+            },
+            window, cx,
+        );
     }
 
     fn confirm_close_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1902,6 +1927,10 @@ impl MainView {
             }
             ContentEvent::TerminalDestroyed(id) => self.clipboard.cancel_requests(*id),
             ContentEvent::ShowError(message) => self.toast(ToastLevel::Error, message.clone(), cx),
+            ContentEvent::ChatHistory(summary) => {
+                let history = self.right_sidebar.read(cx).history().clone();
+                history.update(cx, |panel, cx| panel.remember_chat(*summary.clone(), cx));
+            }
             ContentEvent::ChatStatus(event) => {
                 let notifications = self.notifications.clone();
                 let event = event.clone();

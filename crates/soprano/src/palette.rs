@@ -10,7 +10,7 @@ use std::rc::Rc;
 use gpui::{App, Entity, Window};
 use soprano_launch::ChatLaunch;
 use soprano_model::{PaneContentKind, PaneType, Workspace};
-use soprano_types::{AgentCatalog, Machine};
+use soprano_types::{AgentCatalog, Machine, TerminalTarget};
 use soprano_ui::{IconName, PickerItem};
 
 use crate::shell::{CloseTarget, Command, MarkdownTarget, Shell, dispatch};
@@ -163,6 +163,25 @@ pub fn command_items(
         ),
         command(shell, Command::FindInChat),
     ));
+    let ws = workspace.read(cx);
+    if let Some(tab) = ws.pane(ws.active_pane_id()).and_then(|pane| pane.active_tab())
+        && tab.is_chat()
+        && tab.can_toggle_chat()
+    {
+        entries.push(entry(
+            searchable(
+                spec(
+                    "new-chat-in-tab",
+                    IconName::NEW_THREAD,
+                    "New Chat in This Tab",
+                    "Start fresh with the same agent and keep this conversation in History",
+                    Vec::new(),
+                ),
+                "new chat reset clear context fresh conversation history",
+            ),
+            command(shell, Command::NewChatInTab(TerminalTarget::new(ws.active_pane_id(), &tab.id))),
+        ));
+    }
     // A chat opens wherever a terminal can.
     let chat_profiles = ChatLaunch::chat_profiles();
     let default_chat = chat_profiles.first().map(|p| p.id.clone());
