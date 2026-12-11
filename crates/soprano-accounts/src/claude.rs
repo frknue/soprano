@@ -51,8 +51,8 @@ const LEGACY_DEFAULT_SLOT: &str = "system-default";
 /// Asks Anthropic who an access token belongs to.
 pub(crate) type ProfileLookup = Arc<dyn Fn(&str) -> Option<AccountIdentity> + Send + Sync>;
 
-/// Exchanges a Claude refresh token for a fresh access token.
-pub(crate) type ClaudeTokenRefresher = Arc<dyn Fn(&str) -> Option<RefreshedToken> + Send + Sync>;
+/// Exchanges a Claude refresh token (and optional granted scopes) for a fresh access token.
+pub(crate) type ClaudeTokenRefresher = Arc<dyn Fn(&str, &[String]) -> Option<RefreshedToken> + Send + Sync>;
 
 pub(crate) struct ClaudeCodeAccountManager {
     store: AccountStateStore,
@@ -166,7 +166,7 @@ impl ClaudeCodeAccountManager {
             runner,
             paths,
             profile,
-            refresh_token: Arc::new(|_| None),
+            refresh_token: Arc::new(|_, _| None),
             keychain_user: keychain_user(),
             queue: Mutex::new(()),
         }
@@ -236,7 +236,8 @@ impl ClaudeCodeAccountManager {
         let _serial = self.serial();
         let _ = self.migrate_legacy_default_and_dedupe();
         let mut credentials = Vec::new();
-        let now = Utc::now();
+        // Refresh slightly ahead of expiry so tokens do not expire mid-request.
+        let fresh_after = Utc::now() + chrono::Duration::seconds(60);
 
         let live = self.read_live().ok();
         if let Some(live) = live.as_ref() {
@@ -247,7 +248,8 @@ impl ClaudeCodeAccountManager {
             && let Some(live) = live.as_ref()
             && let Some(identity) = identity(live.oauth_account.as_ref())
         {
-            let token = valid_access_token(live.oauth(), &now).or_else(|| self.refresh_live_oauth(live));
+            let token =
+                valid_access_token(live.oauth(), &fresh_after).or_else(|| self.refresh_live_oauth(live));
             if let Some(token) = token {
                 credentials.push(UsageCredential {
                     row_id: active_id.to_owned(),
@@ -262,8 +264,8 @@ impl ClaudeCodeAccountManager {
                 continue;
             }
             let Ok(Some(stored)) = self.read_stored(&record.id) else { continue };
-            let now = Utc::now();
-            let Some(token) = valid_access_token(stored.oauth.as_ref(), &now)
+            let fresh_after = Utc::now() + chrono::Duration::seconds(60);
+            let Some(token) = valid_access_token(stored.oauth.as_ref(), &fresh_after)
                 .or_else(|| self.refresh_stored_oauth(&record.id, &stored))
             else {
                 continue;
@@ -276,6 +278,43 @@ impl ClaudeCodeAccountManager {
             });
         }
         credentials
+    }
+
+    /// Recovers from an HTTP 401 on `/api/oauth/usage` by re-reading credentials (in case Claude
+    /// Code already refreshed the token concurrently) or exchanging the refresh token in place.
+    pub fn refresh_usage_credential(&self, row_id: &str, rejected_token: &str) -> Option<UsageCredential> {
+        let _serial = self.serial();
+        let now = Utc::now();
+        let live = self.read_live().ok();
+        if let Some(live) = live.as_ref() {
+            let _ = self.sync_live(live);
+        }
+        let state = self.state();
+        if state.active_account_id.as_deref() == Some(row_id)
+            && let Some(live) = live.as_ref()
+            && let Some(identity) = identity(live.oauth_account.as_ref())
+        {
+            let token = valid_access_token(live.oauth(), &now)
+                .filter(|token| token != rejected_token)
+                .or_else(|| self.refresh_live_oauth(live))?;
+            return Some(UsageCredential {
+                row_id: row_id.to_owned(),
+                identity,
+                access_token: token,
+                account_id: None,
+            });
+        }
+        let record = state.accounts.iter().find(|record| record.id == row_id)?;
+        let stored = self.read_stored(&record.id).ok().flatten()?;
+        let token = valid_access_token(stored.oauth.as_ref(), &now)
+            .filter(|token| token != rejected_token)
+            .or_else(|| self.refresh_stored_oauth(&record.id, &stored))?;
+        Some(UsageCredential {
+            row_id: record.id.clone(),
+            identity: record.identity.clone(),
+            access_token: token,
+            account_id: None,
+        })
     }
 
     fn refresh_live_oauth(&self, live: &LiveLogin) -> Option<String> {
@@ -300,15 +339,29 @@ impl ClaudeCodeAccountManager {
 
     fn refresh_oauth_object(&self, oauth: &JsonObject) -> Option<JsonObject> {
         let refresh = files::string(Some(oauth), "refreshToken").filter(|t| !t.is_empty())?;
-        let refreshed = (self.refresh_token)(refresh)?;
+        let scopes: Vec<String> = oauth
+            .get("scopes")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default();
+        let refreshed = (self.refresh_token)(refresh, &scopes)?;
+        let now_secs = Utc::now().timestamp();
         let mut updated = oauth.clone();
         updated.insert("accessToken".into(), Value::String(refreshed.access_token));
         if let Some(new_refresh) = refreshed.refresh_token {
             updated.insert("refreshToken".into(), Value::String(new_refresh));
         }
         if let Some(expires_in) = refreshed.expires_in_seconds {
-            let expires_at_ms = (Utc::now().timestamp() + expires_in as i64) * 1000;
+            let expires_at_ms = (now_secs + expires_in as i64) * 1000;
             updated.insert("expiresAt".into(), Value::from(expires_at_ms));
+        }
+        if let Some(refresh_expires_in) = refreshed.refresh_token_expires_in_seconds {
+            let refresh_expires_at_ms = (now_secs + refresh_expires_in as i64) * 1000;
+            updated.insert("refreshTokenExpiresAt".into(), Value::from(refresh_expires_at_ms));
+        }
+        if let Some(new_scopes) = refreshed.scopes {
+            updated
+                .insert("scopes".into(), Value::Array(new_scopes.into_iter().map(Value::String).collect()));
         }
         Some(updated)
     }
@@ -1359,13 +1412,14 @@ mod tests {
             paths,
             Arc::new(|_| None),
         )
-        .with_token_refresher(Arc::new(|refresh| {
+        .with_token_refresher(Arc::new(|refresh, _scopes| {
             assert_eq!(refresh, "old-ref");
             Some(RefreshedToken {
                 access_token: "fresh-tok".into(),
                 refresh_token: Some("new-ref".into()),
                 id_token: None,
                 expires_in_seconds: Some(3600),
+                ..RefreshedToken::default()
             })
         }));
 
@@ -1378,6 +1432,49 @@ mod tests {
         let persisted = managed.read(MANAGED_SERVICE, "inactive").unwrap().unwrap();
         assert!(persisted.contains("fresh-tok"));
         assert!(persisted.contains("new-ref"));
+    }
+
+    #[test]
+    fn refresh_usage_credential_reuses_concurrently_refreshed_live_token_before_calling_oauth() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AccountPaths::new(dir.path().join("home"), dir.path().join("support"));
+        fs::create_dir_all(paths.claude_config_directory()).unwrap();
+        fs::write(
+            paths.claude_global_config_file(),
+            r#"{"oauthAccount":{"emailAddress":"live@example.com"}}"#,
+        )
+        .unwrap();
+        let live_kc = Arc::new(MemorySecretStore::default());
+        let managed = Arc::new(MemorySecretStore::default());
+        live_kc
+            .write(
+                LIVE_SERVICE,
+                &keychain_user(),
+                r#"{"claudeAiOauth":{"accessToken":"already-rotated","refreshToken":"r2","expiresAt":4102444800000}}"#,
+            )
+            .unwrap();
+
+        let store = AccountStateStore::new(StateStore::in_memory());
+        let refresh_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&refresh_calls);
+        let manager = ClaudeCodeAccountManager::new(
+            store,
+            Some(Arc::clone(&live_kc) as Arc<dyn SecretStore>),
+            Arc::clone(&managed) as Arc<dyn SecretStore>,
+            CommandRunner::default(),
+            paths,
+            Arc::new(|_| None),
+        )
+        .with_token_refresher(Arc::new(move |_, _| {
+            calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            None
+        }));
+
+        let list = manager.list();
+        let active_id = list.selected_account_id.unwrap();
+        let cred = manager.refresh_usage_credential(&active_id, "stale-tok").unwrap();
+        assert_eq!(cred.access_token, "already-rotated");
+        assert_eq!(refresh_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

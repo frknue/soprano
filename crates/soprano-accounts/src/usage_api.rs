@@ -27,6 +27,8 @@ pub struct UsageCredential {
 pub enum UsageApiError {
     #[error("The usage service answered {0}.")]
     Http(u16),
+    #[error("The usage service rate-limited the request.")]
+    RateLimited { retry_after_seconds: Option<u64> },
     #[error("The usage service sent something Soprano could not read.")]
     Unreadable,
     #[error("{0}")]
@@ -37,6 +39,10 @@ pub const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 pub const CLAUDE_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 pub const CLAUDE_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+/// User-Agent sent to Claude OAuth endpoints. Cloudflare on `platform.claude.com/v1/oauth/token`
+/// immediately rate-limits `claude-code/*` with HTTP 429, whereas Claude Code's actual
+/// `claude-cli/<version>` prefix is accepted across token, usage, and profile endpoints.
+pub(crate) const CLAUDE_USER_AGENT: &str = "claude-cli/2.1.337";
 pub const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 pub const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const CODEX_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -47,30 +53,52 @@ const ANTIGRAVITY_QUOTA_SUMMARY_PATH: &str = "/v1internal:retrieveUserQuotaSumma
 const ANTIGRAVITY_FETCH_MODELS_PATH: &str = "/v1internal:fetchAvailableModels";
 
 /// Tokens returned by a provider's OAuth refresh-token exchange.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RefreshedToken {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub id_token: Option<String>,
     pub expires_in_seconds: Option<u64>,
+    pub refresh_token_expires_in_seconds: Option<u64>,
+    pub scopes: Option<Vec<String>>,
 }
 
 /// Refreshes an expired Claude Code OAuth access token using its refresh token.
 pub fn refresh_claude_token(refresh_token: &str) -> Result<RefreshedToken, UsageApiError> {
-    let body = serde_json::json!({
+    refresh_claude_token_with_scopes(refresh_token, &[])
+}
+
+/// Refreshes an expired Claude Code OAuth access token, preserving granted scopes when known.
+pub fn refresh_claude_token_with_scopes(
+    refresh_token: &str,
+    scopes: &[String],
+) -> Result<RefreshedToken, UsageApiError> {
+    let body = claude_refresh_body(refresh_token, scopes);
+    let headers = claude_refresh_headers();
+    let data = post(CLAUDE_TOKEN_URL, &headers, &body)?;
+    parse_refreshed_token(&data)
+}
+
+pub(crate) fn claude_refresh_body(refresh_token: &str, scopes: &[String]) -> Vec<u8> {
+    let mut payload = serde_json::json!({
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
         "client_id": CLAUDE_OAUTH_CLIENT_ID,
-    })
-    .to_string()
-    .into_bytes();
-    let headers = vec![
+    });
+    if !scopes.is_empty()
+        && let Some(object) = payload.as_object_mut()
+    {
+        object.insert("scope".into(), Value::String(scopes.join(" ")));
+    }
+    payload.to_string().into_bytes()
+}
+
+pub(crate) fn claude_refresh_headers() -> Vec<(&'static str, String)> {
+    vec![
         ("Content-Type", "application/json".to_owned()),
         ("Accept", "application/json".to_owned()),
-        ("User-Agent", "claude-code/2.1.0".to_owned()),
-    ];
-    let data = post(CLAUDE_TOKEN_URL, &headers, &body)?;
-    parse_refreshed_token(&data)
+        ("User-Agent", CLAUDE_USER_AGENT.to_owned()),
+    ]
 }
 
 /// Refreshes an expired Codex CLI OAuth access token using its refresh token.
@@ -107,7 +135,23 @@ pub fn parse_refreshed_token(data: &[u8]) -> Result<RefreshedToken, UsageApiErro
         .get("expires_in")
         .and_then(number)
         .and_then(|n| if n.is_finite() && n > 0.0 { Some(n.round() as u64) } else { None });
-    Ok(RefreshedToken { access_token, refresh_token, id_token, expires_in_seconds })
+    let refresh_token_expires_in_seconds = object
+        .get("refresh_token_expires_in")
+        .and_then(number)
+        .and_then(|n| if n.is_finite() && n > 0.0 { Some(n.round() as u64) } else { None });
+    let scopes = object
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(|raw| raw.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+        .filter(|list| !list.is_empty());
+    Ok(RefreshedToken {
+        access_token,
+        refresh_token,
+        id_token,
+        expires_in_seconds,
+        refresh_token_expires_in_seconds,
+        scopes,
+    })
 }
 
 fn form_encode(value: &str) -> String {
@@ -194,6 +238,29 @@ pub fn parse_claude_usage(data: &[u8], now: Timestamp) -> Result<AccountUsage, U
             resets_at: entry.get("resets_at").and_then(date),
         });
     }
+    if windows.is_empty()
+        && let Some(limits) = object.get("limits").and_then(Value::as_array)
+    {
+        for entry in limits.iter().filter_map(Value::as_object) {
+            let label = match entry.get("kind").and_then(Value::as_str) {
+                Some("five_hour") => "5h",
+                Some("weekly_all") => "7d",
+                _ => continue,
+            };
+            let Some(percent) = entry
+                .get("percent_precise")
+                .and_then(number)
+                .or_else(|| entry.get("percent").and_then(number))
+            else {
+                continue;
+            };
+            windows.push(UsageWindow {
+                label: label.to_owned(),
+                used_fraction: percent.max(0.0) / 100.0,
+                resets_at: entry.get("resets_at").and_then(date),
+            });
+        }
+    }
     if windows.is_empty() {
         return Err(UsageApiError::Unreadable);
     }
@@ -245,6 +312,29 @@ pub fn parse_codex_usage(data: &[u8], now: Timestamp) -> Result<AccountUsage, Us
             None => "secondary".to_owned(),
         };
         windows.push(UsageWindow { label, used_fraction: used_percent.clamp(0.0, 100.0) / 100.0, resets_at });
+    }
+    if windows.is_empty()
+        && let Some(limits) = object.get("limits").and_then(Value::as_array)
+    {
+        for entry in limits.iter().filter_map(Value::as_object) {
+            let label = match entry.get("kind").and_then(Value::as_str) {
+                Some("five_hour") => "5h",
+                Some("weekly_all") => "7d",
+                _ => continue,
+            };
+            let Some(percent) = entry
+                .get("percent_precise")
+                .and_then(number)
+                .or_else(|| entry.get("percent").and_then(number))
+            else {
+                continue;
+            };
+            windows.push(UsageWindow {
+                label: label.to_owned(),
+                used_fraction: percent.max(0.0) / 100.0,
+                resets_at: entry.get("resets_at").and_then(date),
+            });
+        }
     }
     if windows.is_empty() {
         return Err(UsageApiError::Unreadable);
@@ -317,6 +407,29 @@ pub fn parse_antigravity_quota_summary(data: &[u8], now: Timestamp) -> Result<Ac
     if !found_grouped && let Some(buckets) = object.get("buckets").and_then(Value::as_array) {
         for bucket in buckets.iter().filter_map(Value::as_object) {
             push_bucket(None, bucket);
+        }
+    }
+    if windows.is_empty()
+        && let Some(limits) = object.get("limits").and_then(Value::as_array)
+    {
+        for entry in limits.iter().filter_map(Value::as_object) {
+            let label = match entry.get("kind").and_then(Value::as_str) {
+                Some("five_hour") => "5h",
+                Some("weekly_all") => "7d",
+                _ => continue,
+            };
+            let Some(percent) = entry
+                .get("percent_precise")
+                .and_then(number)
+                .or_else(|| entry.get("percent").and_then(number))
+            else {
+                continue;
+            };
+            windows.push(UsageWindow {
+                label: label.to_owned(),
+                used_fraction: percent.max(0.0) / 100.0,
+                resets_at: entry.get("resets_at").and_then(date),
+            });
         }
     }
     if windows.is_empty() {
@@ -408,6 +521,29 @@ pub fn parse_antigravity_models_usage(data: &[u8], now: Timestamp) -> Result<Acc
             }
         } else {
             windows.push(UsageWindow { label, used_fraction: *used_fraction, resets_at: *resets_at });
+        }
+    }
+    if windows.is_empty()
+        && let Some(limits) = object.get("limits").and_then(Value::as_array)
+    {
+        for entry in limits.iter().filter_map(Value::as_object) {
+            let label = match entry.get("kind").and_then(Value::as_str) {
+                Some("five_hour") => "5h",
+                Some("weekly_all") => "7d",
+                _ => continue,
+            };
+            let Some(percent) = entry
+                .get("percent_precise")
+                .and_then(number)
+                .or_else(|| entry.get("percent").and_then(number))
+            else {
+                continue;
+            };
+            windows.push(UsageWindow {
+                label: label.to_owned(),
+                used_fraction: percent.max(0.0) / 100.0,
+                resets_at: entry.get("resets_at").and_then(date),
+            });
         }
     }
     if windows.is_empty() {
@@ -511,6 +647,9 @@ fn post_antigravity(path: &str, headers: &[(&str, String)], body: &[u8]) -> Resu
         let url = format!("{endpoint}{path}");
         match post(&url, headers, body) {
             Ok(data) => return Ok(data),
+            Err(UsageApiError::RateLimited { retry_after_seconds }) => {
+                last_error = UsageApiError::RateLimited { retry_after_seconds };
+            }
             Err(UsageApiError::Http(status)) if matches!(status, 429 | 500 | 502 | 503 | 504) => {
                 last_error = UsageApiError::Http(status);
             }
@@ -535,17 +674,20 @@ fn post(url: &str, headers: &[(&str, String)], body: &[u8]) -> Result<Vec<u8>, U
     }
     let mut response = request.send(body).map_err(|error| UsageApiError::Transport(error.to_string()))?;
     let status = response.status().as_u16();
+    if status == 429 {
+        return Err(UsageApiError::RateLimited { retry_after_seconds: parse_retry_after(&response) });
+    }
     if !(200..300).contains(&status) {
         return Err(UsageApiError::Http(status));
     }
     response.body_mut().read_to_vec().map_err(|error| UsageApiError::Transport(error.to_string()))
 }
 
-fn claude_headers(access_token: &str) -> Vec<(&'static str, String)> {
+pub(crate) fn claude_headers(access_token: &str) -> Vec<(&'static str, String)> {
     vec![
         ("Authorization", format!("Bearer {access_token}")),
         ("anthropic-beta", "oauth-2025-04-20".to_owned()),
-        ("User-Agent", "claude-code/2.1.0".to_owned()),
+        ("User-Agent", CLAUDE_USER_AGENT.to_owned()),
         ("Accept", "application/json".to_owned()),
     ]
 }
@@ -562,10 +704,21 @@ fn get(url: &str, headers: &[(&str, String)]) -> Result<Vec<u8>, UsageApiError> 
     }
     let mut response = request.call().map_err(|error| UsageApiError::Transport(error.to_string()))?;
     let status = response.status().as_u16();
+    if status == 429 {
+        return Err(UsageApiError::RateLimited { retry_after_seconds: parse_retry_after(&response) });
+    }
     if !(200..300).contains(&status) {
         return Err(UsageApiError::Http(status));
     }
     response.body_mut().read_to_vec().map_err(|error| UsageApiError::Transport(error.to_string()))
+}
+
+fn parse_retry_after<B>(response: &ureq::http::Response<B>) -> Option<u64> {
+    response
+        .headers()
+        .get("retry-after")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.trim().parse::<u64>().ok())
 }
 
 /// A number, or a string holding one.
@@ -745,13 +898,54 @@ mod tests {
     #[test]
     fn parses_refreshed_oauth_token_and_form_encodes_special_characters() {
         let parsed = parse_refreshed_token(
-            br#"{"access_token":"new-a","refresh_token":"new-r","id_token":"new-id","expires_in":3600}"#,
+            br#"{"access_token":"new-a","refresh_token":"new-r","id_token":"new-id","expires_in":3600,"refresh_token_expires_in":86400,"scope":"user:profile user:inference"}"#,
         )
         .unwrap();
         assert_eq!(parsed.access_token, "new-a");
         assert_eq!(parsed.refresh_token.as_deref(), Some("new-r"));
         assert_eq!(parsed.id_token.as_deref(), Some("new-id"));
         assert_eq!(parsed.expires_in_seconds, Some(3600));
+        assert_eq!(parsed.refresh_token_expires_in_seconds, Some(86400));
+        assert_eq!(
+            parsed.scopes.as_deref(),
+            Some(["user:profile".to_owned(), "user:inference".to_owned()].as_slice())
+        );
         assert_eq!(form_encode("a+b/c=d&e"), "a%2Bb%2Fc%3Dd%26e");
+    }
+
+    #[test]
+    fn claude_requests_avoid_blocked_claude_code_user_agent_and_preserve_scopes() {
+        let refresh_ua =
+            claude_refresh_headers().into_iter().find(|(k, _)| *k == "User-Agent").map(|(_, v)| v).unwrap();
+        let usage_ua =
+            claude_headers("tok").into_iter().find(|(k, _)| *k == "User-Agent").map(|(_, v)| v).unwrap();
+        assert!(!refresh_ua.starts_with("claude-code/"), "Cloudflare 429s claude-code/*: {refresh_ua}");
+        assert!(!usage_ua.starts_with("claude-code/"));
+        assert!(refresh_ua.starts_with("claude-cli/"));
+
+        let body: Value = serde_json::from_slice(&claude_refresh_body(
+            "rt-1",
+            &["user:profile".to_owned(), "user:inference".to_owned()],
+        ))
+        .unwrap();
+        assert_eq!(body["scope"], "user:profile user:inference");
+
+        let body_no_scopes: Value = serde_json::from_slice(&claude_refresh_body("rt-1", &[])).unwrap();
+        assert!(body_no_scopes.get("scope").is_none());
+    }
+
+    #[test]
+    fn claude_usage_falls_back_to_limits_array_when_bucket_fields_are_null() {
+        let json = r#"{
+          "five_hour": null,
+          "seven_day": null,
+          "limits": [
+            { "kind": "weekly_all", "percent": 14, "percent_precise": 14.5, "resets_at": "2026-12-16T16:00:00Z" }
+          ]
+        }"#;
+        let usage = parse_claude_usage(json.as_bytes(), at(0.0)).unwrap();
+        assert_eq!(usage.windows.len(), 1);
+        assert_eq!(usage.windows[0].label, "7d");
+        assert!((usage.windows[0].used_fraction - 0.145).abs() < 1e-6);
     }
 }

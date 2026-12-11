@@ -247,11 +247,14 @@ impl StatusBar {
         }
     }
 
-    /// Once a second: the uptime moves, and the usage countdowns (in minutes) on a new minute.
+    /// Once a second: the uptime moves, and on a new minute the usage countdowns advance and
+    /// due background usage refreshes kick off.
     fn tick(&mut self, cx: &mut Context<Self>) {
-        if self.shell.read(cx).settings.status_bar_uptime
-            || minute_number(SystemTime::now()) != self.usage_minute
-        {
+        let minute_changed = minute_number(SystemTime::now()) != self.usage_minute;
+        if minute_changed {
+            self.services.accounts.refresh_due(chrono::Utc::now());
+        }
+        if self.shell.read(cx).settings.status_bar_uptime || minute_changed {
             cx.notify();
         }
     }

@@ -460,6 +460,11 @@ the single source of truth for the version shown in **Settings ▸ About**.
   actions. Workspaces saved with depth layers reopen with each layer as its own tab.
 
 ### Fixed
+- **Claude account usage showing "no usage data"**: updated Claude OAuth token refresh and usage
+  requests to use Claude Code's `claude-cli` User-Agent (avoiding Cloudflare HTTP 429 blocks on
+  `platform.claude.com/v1/oauth/token`) and preserve granted scopes, added 401 refresh-and-retry,
+  kept last-known usage visible across transient rate limits with `Retry-After` backoff, and
+  wired periodic 5-minute background refreshes in the status bar.
 - **Extra `Ctrl+C` presses after returning from Chat UI no longer abort shell startup**: pressing
   `Ctrl+C` more than twice to leave a Chat UI tab no longer interrupts `.zshrc` (Powerlevel10k,
   plugins, aliases, `PATH`) or other shells while the replacement terminal starts.

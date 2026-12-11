@@ -809,6 +809,7 @@ mod tests {
                     refresh_token: Some("codex-new-ref".into()),
                     id_token: None,
                     expires_in_seconds: Some(3600),
+                    ..RefreshedToken::default()
                 })
             }),
         );
