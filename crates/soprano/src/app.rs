@@ -141,6 +141,14 @@ pub fn run() {
             shell
         });
 
+        // Both the chat and the separate Agents window use the main workspace's reader.
+        let link_shell = shell.downgrade();
+        cx.on_action(move |file: &soprano_editor::rich::markdown::OpenChatFile, cx| {
+            if let Some(shell) = link_shell.upgrade() {
+                crate::shell::dispatch(&shell, Command::OpenChatFile(file.0.clone()), cx);
+            }
+        });
+
         sizing::import_appkit_frame(&state, window_chrome::primary_display_height(cx));
         let frame = sizing::load_frame(&state, &window_chrome::visible_frames(cx))
             .unwrap_or_else(|| sizing::initial_frame(window_chrome::main_visible_frame(cx)));

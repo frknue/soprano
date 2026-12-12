@@ -108,6 +108,8 @@ pub enum Command {
     OpenAutomationRun(String),
     /// Choose a Markdown file and open it in a live reader there.
     OpenMarkdown(MarkdownTarget),
+    /// A file URL clicked in a chat answer or dashboard transcript.
+    OpenChatFile(String),
     OpenInSopranoGit,
     /// Open the active tab's directory in Visual Studio Code.
     OpenInVsCode,

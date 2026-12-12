@@ -83,6 +83,26 @@ pub fn path_from_file_url(value: &str) -> Option<PathBuf> {
     url.to_file_path().ok()
 }
 
+/// Chat links may name files on this computer, never remote hosts or UNC shares.
+/// Keep this stricter than the decoder for persisted workspace tabs.
+pub fn local_link_path(value: &str) -> Option<PathBuf> {
+    let (scheme, rest) = value.split_once("://")?;
+    let (host, relative) = rest.split_once('/')?;
+    // Check the original spelling before URL conversion collapses leading slashes.
+    if !scheme.eq_ignore_ascii_case("file")
+        || !(host.is_empty() || host.eq_ignore_ascii_case("localhost"))
+        || relative.starts_with(['/', '\\'])
+    {
+        return None;
+    }
+    let path = path_from_file_url(value)?;
+    let text = path.to_string_lossy();
+    if !path.is_absolute() || text.starts_with("//") || text.starts_with(r"\\") || text.contains('\0') {
+        return None;
+    }
+    Some(path)
+}
+
 /// The directory holding `path` as a string (`/` for a file at the root).
 pub(crate) fn parent_directory(path: &Path) -> String {
     path.parent().unwrap_or(path).to_string_lossy().into_owned()

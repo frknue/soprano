@@ -583,6 +583,7 @@ impl MainView {
             }
             Command::OpenAutomationRun(run_id) => self.open_automation_run(&run_id, window, cx),
             Command::OpenMarkdown(target) => self.choose_markdown_file(target, window, cx),
+            Command::OpenChatFile(url) => self.open_chat_file(&url, window, cx),
             Command::OpenInSopranoGit => {
                 let (machine, cwd) = {
                     let ws = self.workspace.read(cx);
@@ -1368,6 +1369,34 @@ impl MainView {
         });
         let entries = palette::project_items(&self.workspace, &roots, choose);
         self.show_picker(entries, Some("Search projects..."), Vec::new(), window, cx);
+    }
+
+    fn open_chat_file(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = soprano_model::file_url::local_link_path(url).filter(|path| path.exists()) else {
+            window.activate_window();
+            self.toast(ToastLevel::Error, "This link doesn't point to an existing local file.", cx);
+            return;
+        };
+        if is_markdown(&path) && path.is_file() {
+            let opened = self.workspace.update(cx, |ws| ws.open_markdown_in_file_pane(&path));
+            if let Some(target) = opened {
+                self.show_tab(&target, false, window, cx);
+            } else {
+                window.activate_window();
+                self.file_opened(false, true, window, cx);
+            }
+            return;
+        }
+        // Match the reader: view documents, only reveal scripts and executables.
+        let result = if soprano_text::markdown::opens_linked_file(&path) {
+            soprano_platform::system::open_default(&path.to_string_lossy())
+        } else {
+            soprano_platform::system::reveal_in_file_manager(&path)
+        };
+        if let Err(error) = result {
+            window.activate_window();
+            self.toast(ToastLevel::Error, format!("Could not open {}: {error}", path.display()), cx);
+        }
     }
 
     /// `MarkdownFilePicker`: a Markdown file into a new reader pane, a new tab, or as a tab of

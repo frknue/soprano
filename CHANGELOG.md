@@ -465,6 +465,7 @@ the single source of truth for the version shown in **Settings ▸ About**.
   actions. Workspaces saved with depth layers reopen with each layer as its own tab.
 
 ### Fixed
+- Clicking a local `file://` link in chat or the Agent Dashboard now opens Markdown in Soprano’s reader. Missing files show an error.
 - **Claude account usage showing "no usage data"**: updated Claude OAuth token refresh and usage
   requests to use Claude Code's `claude-cli` User-Agent (avoiding Cloudflare HTTP 429 blocks on
   `platform.claude.com/v1/oauth/token`) and preserve granted scopes, added 401 refresh-and-retry,

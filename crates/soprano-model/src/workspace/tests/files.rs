@@ -34,6 +34,32 @@ fn titles(tabs: &[PaneTab]) -> Vec<&str> {
 // MARK: - Opening
 
 #[test]
+fn a_chat_file_url_opens_a_reader_beside_the_chat_and_reuses_it() {
+    let mut workspace = Workspace::new();
+    let chat = workspace.active_pane_id().to_owned();
+    let url = url_of("Chat Streaming #1.md");
+    let path = file_url::local_link_path(&url).expect("local URL");
+    assert_eq!(path, tmp("Chat Streaming #1.md"));
+    assert_eq!(
+        file_url::local_link_path(&url.replacen("file://", "file://localhost", 1)),
+        Some(path.clone())
+    );
+    let first = workspace.open_markdown_in_file_pane(&path).expect("reader");
+    assert_ne!(first.pane_id, chat);
+    assert!(workspace.pane(&first.pane_id).unwrap().active_tab().unwrap().is_markdown());
+    workspace.focus_pane(&chat);
+    assert_eq!(workspace.open_markdown_in_file_pane(&path), Some(first));
+    for url in [
+        "file://other-host/path.md",
+        "file:relative.md",
+        "file:////server/share.md",
+        "https://example.org/a.md",
+    ] {
+        assert_eq!(file_url::local_link_path(url), None);
+    }
+}
+
+#[test]
 fn files_open_in_a_split_beside_the_focused_pane_and_never_cover_it() {
     let mut workspace = Workspace::new();
     let terminal_pane = workspace.active_pane_id().to_owned();

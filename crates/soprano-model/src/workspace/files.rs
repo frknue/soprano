@@ -125,6 +125,11 @@ impl Workspace {
         self.open_file_tab(file, kind, preview, pane_id)
     }
 
+    /// Opens a linked document beside the chat, reusing its reader if already open.
+    pub fn open_markdown_in_file_pane(&mut self, file: &Path) -> Option<TerminalTarget> {
+        self.open_file_tab(file, PaneContentKind::MARKDOWN, false, None)
+    }
+
     /// Opens `file` in a Markdown reader tab of `pane_id`, the way [`Self::open_editor`] opens
     /// files; a full pane gets it in a new split.
     pub fn open_markdown(&mut self, file: &Path, pane_id: &str) -> Option<TerminalTarget> {

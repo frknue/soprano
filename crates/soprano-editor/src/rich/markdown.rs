@@ -273,9 +273,7 @@ impl Markdown {
         self
     }
 
-    /// Receives a clicked link's destination. Without a handler, `http`, `https` and
-    /// `mailto` links open in their default app and other links do nothing
-    /// (`MarkdownTextView.opensExternally`).
+    /// Overrides the default chat handler for web, email and local file links.
     pub fn on_link(mut self, handler: impl Fn(&str, &mut Window, &mut App) + 'static) -> Self {
         self.on_link = Some(Rc::new(handler));
         self
@@ -328,6 +326,12 @@ impl Markdown {
     }
 }
 
+/// Let the host open local files, including links clicked in the Agents window.
+/// Never pass a file URL directly to the system URL handler.
+#[derive(Clone, Debug, PartialEq, Eq, gpui::Action)]
+#[action(namespace = soprano_reader, no_json)]
+pub struct OpenChatFile(pub String);
+
 /// Whether the chat hands a link to its default app (`MarkdownTextView.opensExternally`).
 pub fn opens_externally(destination: &str) -> bool {
     let scheme = destination.split(':').next().unwrap_or_default().to_ascii_lowercase();
@@ -345,9 +349,14 @@ impl RenderOnce for Markdown {
         let zoom = self.scale.unwrap_or(theme_zoom);
         let body = self.text_color.unwrap_or_else(|| colors.foreground.opacity(self.style.foreground_alpha));
         let on_link = self.on_link.clone().unwrap_or_else(|| {
-            Rc::new(|destination: &str, _: &mut Window, cx: &mut App| {
+            Rc::new(|destination: &str, window: &mut Window, cx: &mut App| {
                 if opens_externally(destination) {
                     cx.open_url(destination);
+                } else if destination
+                    .split_once(':')
+                    .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
+                {
+                    window.dispatch_action(Box::new(OpenChatFile(destination.to_owned())), cx);
                 }
             })
         });
@@ -1195,7 +1204,7 @@ mod tests {
     }
 
     #[test]
-    fn only_web_and_mail_links_open_from_the_chat() {
+    fn only_web_and_mail_links_go_directly_to_the_external_url_handler() {
         assert!(opens_externally("https://example.com"));
         assert!(opens_externally("HTTP://example.com"));
         assert!(opens_externally("mailto:a@b.c"));
@@ -1253,6 +1262,36 @@ mod tests {
                 MarkdownStyle::ASSISTANT,
             )
         }
+    }
+
+    struct Report;
+
+    impl gpui::Render for Report {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            Markdown::new(
+                "report",
+                "[Detailed benchmarks and methodology](file:///tmp/Chat%20Streaming.md)",
+                MarkdownStyle::ASSISTANT,
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn clicking_a_local_report_in_an_answer_sends_the_file_url_to_the_app(cx: &mut gpui::TestAppContext) {
+        cx.update(soprano_ui::init_for_tests);
+        let clicks = Rc::new(RefCell::new(Vec::new()));
+        let received = clicks.clone();
+        cx.update(|cx| {
+            cx.on_action(move |file: &OpenChatFile, _| received.borrow_mut().push(file.0.clone()));
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Report);
+        cx.run_until_parked();
+        let at = gpui::point(px(20.0), px(10.0));
+        cx.simulate_mouse_move(at, None, Default::default());
+        cx.simulate_mouse_down(at, gpui::MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(at, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert_eq!(&*clicks.borrow(), &["file:///tmp/Chat%20Streaming.md"]);
     }
 
     struct Table;
