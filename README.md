@@ -1,74 +1,53 @@
 <div align="center">
 
-<img src="app-icon.png" alt="" width="112">
+<img src="app-icon.png" alt="" width="96">
 
 # Soprano
 
-**A native tiling multiplexer for running a room full of AI coding agents — on macOS, Linux
-and Windows.**
+**A native tiling terminal for AI coding agents on macOS, Linux, and Windows.**
 
-Codex, Claude Code, and OpenCode side by side in real GPU-rendered terminals — every
-pane says what its agent is doing, and your desktop tells you which one is waiting on you.
+Run Codex, Claude Code, OpenCode, omp, Antigravity, and Hermes side by side.
+See which agents need input and reply without switching terminals.
 
 <img alt="macOS 14+" src="https://img.shields.io/badge/macOS-14%2B-111111?logo=apple&logoColor=white">
 <img alt="Linux" src="https://img.shields.io/badge/Linux-x86__64%20%7C%20arm64-111111?logo=linux&logoColor=white">
 <img alt="Windows 10+" src="https://img.shields.io/badge/Windows-10%2B-111111?logo=windows&logoColor=white">
-<img alt="Rust" src="https://img.shields.io/badge/Rust-GPUI-b7410e?logo=rust&logoColor=white">
-<img alt="libghostty-vt" src="https://img.shields.io/badge/terminal-libghostty--vt-8f3f71">
-<img alt="MIT" src="https://img.shields.io/badge/license-MIT-b8bb26">
 
-**[frknue.github.io/soprano-site](https://frknue.github.io/soprano-site/)** ·
-[Changelog](CHANGELOG.md) · [Contributing](AGENTS.md)
-
-```bash
-brew install --cask frknue/tap/soprano
-```
-
-[Install options](#install) · [First five minutes](#the-first-five-minutes) ·
-[Shortcuts](#keyboard-shortcuts) · [Settings](#settings)
+[Install](#install) · [First five minutes](#the-first-five-minutes) ·
+[Shortcuts](#keyboard-shortcuts) · [Reference](#reference) ·
+[Changelog](CHANGELOG.md) · [Website](https://frknue.github.io/soprano-site/)
 
 </div>
 
-```
-┌ ◧ Session 1 ⌄ ────────┬─ Codex ─────── ◌ Working 2m ─┬─ Claude Code ────── ⓘ Input ─┐
-│ ⌕ Search              │ • editing SplitNode.swift    │ Drop the legacy column? [y/n]│
-│ soprano 2 ⌄           │ • 3 files changed            │ >                            │
-│  SO soprano ◌ Working │                              │                              │
-│  Codex                ├─ Terminal 1 ─────────────────┴──────────────────────────────┤
-│  SO soprano  ⓘ Input  │ > swift test                                                │
-│  Claude Code          │ Executed 142 tests, 0 failures                              │
-│ webapp 1 ⌄            │ >                                                           │
-├───────────────────────┴─────────────────────────────────────────────────────────────┤
-│ Normal  work / soprano / Claude Code          1 needs you   ⌘P Commands   ⌃A Prefix │
-└─────────────────────────────────────────────────────────────────────────────────────┘
-```
+![Agent Dashboard with a Claude Code migration awaiting approval, its work log, and other projects grouped by status](docs/images/agent-dashboard.png)
+
+*[Agent Dashboard](#agent-dashboard) in Folio Ink. See also [Chat UI](#agent-chat)
+in Folio Paper and [Statistics](#statistics) with sample usage data.*
 
 ## Why
 
-One agent is easy. Four is a scheduling problem. They run asynchronously, they all
-stop to ask you something eventually, and terminal tabs hide the one that is blocked.
-Soprano is built around the question you actually have all day: *which agent needs me
-right now?*
+Suppose one agent is fixing a checkout bug while another is writing a database migration.
+When the migration needs a decision, you can answer it without losing your place in the
+checkout logs.
 
-- **Panes report their own status.** Starting · Working (with its duration) · Done ·
-  Approval · Input · Failed · Stopped, driven by real agent lifecycle hooks rather than
-  output scraping.
-- **Notifications say what happened, and where.** `Claude Code needs approval` over the
-  conversation's name; clicking one activates Soprano and focuses that exact tab.
-- **A real terminal.** Every pane runs [libghostty-vt](https://github.com/ghostty-org/ghostty),
-  Ghostty's terminal core, drawn on the GPU with [GPUI](https://www.gpui.rs). No Electron,
-  no web view, no reimplemented VT parser.
-- **Tabs.** Every window holds a row of tabs, each with its own split layout, so one
-  window can carry several complete layouts while every agent in them keeps running.
-- **A browser your agents can drive.** `⌘B` splits a native web view pane (WebKit on
-  macOS and Linux, WebView2 on Windows); `"$SOPRANO_BIN" browser click @e1` works from
-  inside any terminal.
-- **Documentation beside the work.** Open a local Markdown file in a themed reader that
-  follows edits as an agent writes them.
-- **Layouts that come back.** The last workspace restores on launch, and `⇧⌘S` saves
-  named sessions.
+- **Work side by side.** Give each project a [session](#sessions-and-windows). Open a
+  [browser](#in-app-browser), a [diff](#source-control), or another agent beside your terminal.
+  Each [tab](#tabs) keeps its own layout.
+- **Find the thread that needs you.** [Agent hooks](#agents-that-report-in) update pane
+  headers and the dashboard. Click a desktop notification to focus the exact tab.
+- **Keep the conversation.** Switch between an agent’s CLI and [Chat UI](#agent-chat),
+  hand the task to another agent with a summary, or resume a past thread from
+  [History](#session-history).
+
+Soprano is a Rust terminal multiplexer. [GPUI](https://www.gpui.rs) renders the interface
+on the GPU, and Ghostty’s [libghostty-vt](https://github.com/ghostty-org/ghostty) powers
+the terminals.
 
 ## Install
+
+Choose [macOS](#macos), [Linux](#linux), or [Windows](#windows). Desktop releases bundle
+libghostty-vt, Ghostty’s shell integration, and terminfo. You don’t need to install Rust,
+Zig, or Ghostty. For access from your phone, see [iPhone](#iphone).
 
 ### macOS
 
@@ -119,9 +98,6 @@ that URL in Safari for the web app, or build the native iOS app from source and 
 with a free Apple ID: `scripts/ios.sh device` (setup, the 7-day re-signing and the limits
 are in [`ios/README.md`](ios/README.md)).
 
-Every release contains Soprano, libghostty-vt, and Ghostty's shell integration and
-terminfo; installing it does not require Rust, Zig, Ghostty, or a source checkout.
-
 <details>
 <summary><b>Build from source</b></summary>
 
@@ -156,28 +132,45 @@ Install the result:
 
 ## The first five minutes
 
-Launch Soprano, then:
+Install and sign in to the agent CLI you want to use. Soprano looks for it on your
+shell’s `PATH`. You can also use Soprano as a terminal without installing an agent.
 
-| Press | And |
+> [!IMPORTANT]
+> Soprano’s [built-in launchers](#agent-permissions) skip agent approval prompts.
+> The Codex launcher also disables the sandbox. Choose a project you trust.
+
+On Linux and Windows, use `Ctrl+Shift` for `⌘` and `Ctrl+Shift+Alt` for `⇧⌘`.
+
+1. **Open a project.** Press `⇧⌘P` and choose a directory. Run your tests or start a dev
+   server in the terminal.
+2. **Start an agent beside it.** Press `⌘1` for Codex or `⌘2` for Claude Code. The new
+   pane inherits the current folder. Ask the agent to explain a failing test.
+3. **Follow the work.** Press `⇧⌘D` to open the [Agent Dashboard](#agent-dashboard).
+   Select a thread to read its progress, reply, or choose **Open** to return to its pane.
+4. **Review the result.** Press `⇧⌘G` to inspect Git changes or `⌘B` to open a browser
+   pane and enter your dev server’s URL. Press `⌘P` to find any command by name.
+
+| Agent | macOS / Linux and Windows |
 |---|---|
-| `⌘2` | Claude Code launches in the active pane; the header takes its color and starts reporting status |
-| `⌃A` then `\|` | Split vertically. `⌃A` is the tmux-style prefix; `-` splits horizontally |
-| `⌘1` | Codex starts in the new pane |
-| `⌘4` | omp (Oh My Pi) starts in a new agent pane |
-| `⌘5` | Antigravity (`agy`) starts in a new agent pane |
-| `⌘6` | Hermes Agent (`hermes`) starts in a new agent pane |
-| `⌘I` | omp opens as a chat beside the pane: the same agent as a conversation with a composer instead of a terminal |
-| `⌃H` `⌃J` `⌃K` `⌃L` | Move between panes — no prefix needed |
-| `⌘B` | A browser pane splits off to the right |
-| *drag a file from Finder onto a terminal* | Its shell-safe path is inserted at the cursor |
-| `⌃A` then `M` | Maximize the active pane, and again to restore it |
-| `⌃A` then `I` | Dive into that pane's private inner workspace; `O` comes back out |
-| `⌃A` then `⇧C` | Create a named session for a separate project |
-| `⌃A` then `C` | Create a window inside the current session; `P` / `N` moves between its windows |
-| `⌃A` then `S` | Switch sessions while their terminals keep running |
-| *hold* `⌃` | The sidebar reveals `⌃1`…`⌃9` jump hints on the Agents list |
-| *switch away, let an agent finish* | A desktop notification such as `Claude Code finished`, plus an attention outline on the pane |
-| `⌘P` | Command palette for everything above |
+| Codex | `⌘1` / `Ctrl+Shift+1` |
+| Claude Code | `⌘2` / `Ctrl+Shift+2` |
+| OpenCode | `⌘3` / `Ctrl+Shift+3` |
+| Oh My Pi (omp) | `⌘4` / `Ctrl+Shift+4` |
+| Antigravity | `⌘5` / `Ctrl+Shift+5` |
+| Hermes Agent | `⌘6` / `Ctrl+Shift+6` |
+
+See [Keyboard shortcuts](#keyboard-shortcuts) for pane navigation, splits, and sessions.
+
+## Reference
+
+| Task | Guides |
+|---|---|
+| Use the terminal | [Shortcuts](#keyboard-shortcuts) · [Pane navigation](#knowing-where-you-are) · [Copy mode](#terminal-copy-mode) · [omp web](#omp-web) |
+| Organize your workspace | [Sessions and windows](#sessions-and-windows) · [Tabs](#tabs) · [Nested panes](#nested-pane-navigation) · [Remote terminals](#terminals-on-other-machines) |
+| Run agents | [Status and hooks](#agents-that-report-in) · [Dashboard](#agent-dashboard) · [Chat](#agent-chat) · [History](#session-history) · [Automations](#automations) |
+| Inspect changes | [Explorer](#file-explorer) · [Editor](#file-editor) · [Source control](#source-control) · [Markdown](#markdown-reader) · [Browser](#in-app-browser) |
+| Configure Soprano | [Settings](#settings) · [Themes](#themes) · [Shared agent setup](#shared-agent-setup) · [Accounts](#accounts--usage) · [Statistics](#statistics) |
+| Contribute | [Development](#development) · [Contributor guide](AGENTS.md) · [License](#license) |
 
 ## Agents that report in
 
@@ -447,15 +440,24 @@ the agent shuts down cannot leave the pane without your theme and plugins.
 Agents wait for your next input; closing the app does not keep their processes working
 in the background.
 
-Soprano starts every agent with its approval prompts skipped ("bypass permissions"):
-Claude Code with `--dangerously-skip-permissions`, Codex with
-`--dangerously-bypass-approvals-and-sandbox`, omp with `--auto-approve` (its chats with
-`--approval-mode=yolo`), and OpenCode with `--auto`. That holds for tabs you open, threads
-from the Agent Dashboard, automation runs, restarts, and agents on other machines, with
-no exception: an approval option in such an agent's `args` (`--permission-mode`,
-`--ask-for-approval`, `--sandbox`, `--approval-mode`) is replaced by the bypass. Only
-what Soprano does not start this way keeps its own behavior: an agent you type into a
-terminal yourself, an agent with an id of your own, and one started by a `launchScript`.
+### Agent permissions
+
+Soprano’s built-in launchers skip approval prompts for new tabs, dashboard threads,
+automations, restarts, and remote agents. They replace conflicting approval or sandbox
+options in the profile’s `args`.
+
+| Agent | Launch flag |
+|---|---|
+| Claude Code and Antigravity | `--dangerously-skip-permissions` |
+| Codex | `--dangerously-bypass-approvals-and-sandbox` |
+| OpenCode | `--auto` |
+| omp | `--auto-approve` in the terminal, `--approval-mode=yolo` in chat |
+| Hermes | `--yolo` |
+
+Commands you run directly in a shell, profiles with a custom ID, and agents started
+through a `launchScript` keep their own approval settings.
+
+### Resuming conversations
 
 Conversation IDs are recorded per tab, so two agents in the same project resume their
 own conversations. Claude Code reports its ID through launch-scoped lifecycle hooks;
@@ -493,7 +495,7 @@ terminal. Then open a terminal there:
 - or pick **New Terminal on vps** in the command palette or the sidebar's **+** menu.
 
 Whatever you open from a pane on vps runs there too: splits, pane tabs, new windows and
-agents (`⌘1` in a vps pane starts Claude Code on vps). The sidebar names the machine in
+agents (`⌘1` in a vps pane starts Codex on vps). The sidebar names the machine in
 the pane's line. A folder you pick yourself, a new session, and browser tabs stay here.
 
 Nothing needs setting up on the machine beyond `sshd` and, for panes that outlive the
@@ -540,11 +542,13 @@ directory, browser URL, or agent name. Window-title matches rank ahead of matche
 only inside a split pane; selecting a result restores that window's remembered active
 pane.
 
-Open the **Agent Dashboard** from the sidebar's Agents header, the **Commands** menu, or
-`⇧⌘D` (`agent-dashboard`). It is a window of its own, laid out like Soprano Agents, that
-you can keep beside the main window or on another screen: `⇧⌘D` brings it forward while it
-is behind and closes it while it is in front (`⌘W` and `Esc` on the list close it too). It
-reopens where you left it.
+### Agent Dashboard
+
+Press `⇧⌘D` (`agent-dashboard`) or open **Agent Dashboard** from the sidebar’s Agents
+header or the **Commands** menu. The dashboard opens in its own window, so you can keep
+it on a second screen. Press `⇧⌘D` again to bring it forward or close it if it already
+has focus. You can also close it with `⌘W` or press `Esc` in the list. It remembers its
+position when you reopen it.
 
 On the left, the inbox lists every agent across all logical windows as a thread under
 **Needs you** (waiting for input, failed, or asking for attention), **Working**,
@@ -580,25 +584,17 @@ The agent reads them by their paths, which follow your text; a pasted image is f
 kept as a file in `attachments/` in the app's data folder
 (`~/Library/Application Support/com.soprano.app/` on macOS).
 
-**New thread** (the pencil button, `N`, or `⌘N`) starts an agent from the dashboard:
-"What should we build in *project*?" opens on the open thread's project — click the name
-to pick another from the projects open in your windows and the `projectDirectories`, or
-any folder — and the chip in the composer picks the agent: Codex, Claude Code, OpenCode,
-or omp (the last choice is remembered). With no thread yet, the dashboard opens on a new
-one with the cursor in the composer. Your first message starts the thread. It opens as a
-tab of the window that already works on that project, or in a new window named after it
-when none does; the line under the headline says which. Nothing in the main window
-moves: the tab waits behind the visible one until you **Open** it.
+Choose **New thread** (the pencil button, `N`, or `⌘N`) to start an agent from the
+dashboard. Click the project name to choose an open project, a folder from
+`projectDirectories`, or another directory. The agent picker remembers your last choice
+across Codex, Claude Code, OpenCode, omp, Antigravity, and Hermes. Your first message
+starts the thread in a background tab in the project’s window. If the project has no
+window yet, Soprano creates one. Choose **Open** to switch to the new tab.
 
-An omp thread runs as a [chat](#agent-chat), so the composer also shows its **model** and
-**thinking level**, as in Soprano Agents. Click the model (or press `⇧⌘M`) to search every
-model omp knows, grouped by provider, and the level (or `⇧⌘E`) to choose how hard it
-thinks; a model changes which levels there are. Both can be set before the first message
-and changed at any time while the thread runs, and a new omp thread starts with what the
-last one started with. Codex, Claude Code, and OpenCode threads run in their terminal,
-where the dashboard cannot set a model: use the agent's own `/model` there. A custom
-agent, or one started through a `launchScript`, cannot be handed a first message in its
-terminal and is not offered; start it from the main window.
+Dashboard threads use [Chat UI](#agent-chat) for omp and follow **Settings ▸ Chat UI**
+for other agents. When a chat offers a model or thinking level, press `⇧⌘M` to search
+models or `⇧⌘E` to choose a level. Each agent remembers the options you used to start
+its last thread. For a terminal thread, choose the model in the agent’s CLI.
 
 Use `J` / `K` or the arrow keys to move through threads, `Tab` (or `R`) to focus the
 composer and `Esc` or `⇧Tab` to leave it again, and `Return` to open the selected thread
@@ -606,6 +602,8 @@ in its window. In the conversation, `⇧J` / `⇧K` (or `Page Down` / `Page Up`)
 `[` / `]` jump to the previous or next prompt, `O` toggles details (every step and diff
 open, or the minimal work log), and `G` jumps back to the newest entry and keeps following
 it. Clicking into the text to copy from it leaves these keys working.
+
+### Arranging the workspace
 
 Drag the sidebar's trailing edge to resize it between 160 and 520 points; the cursor
 changes to a resize arrow over the edge and the border accents while you drag. A narrow
@@ -678,37 +676,41 @@ PATH, custom launch scripts and SSH machines use the setup of the executable the
 
 ## Agent chat
 
-A chat runs an agent without a terminal, like Orca's Chat UI: Soprano drives **omp**
-(`omp acp`), **OpenCode** (`opencode acp`), **Antigravity** (`agy acp`), and **Hermes**
-(`hermes --yolo acp`) over the
-[Agent Client Protocol](https://agentclientprotocol.com), **Codex** over its native
-`codex app-server --stdio` JSON-RPC protocol, and **Claude Code** over its native
-bidirectional `stream-json` protocol — all launched through your login shell like an agent
-pane.
+Type `soprano` in a local Soprano terminal to start a chat in the current folder with
+your last-used agent. To pick one explicitly, use `soprano chat [agent]`, for example
+`soprano chat codex`. Press `⌘I` to open a chat beside the current pane.
 
-Turn on **Settings ▸ Chat UI** (`chatUi.enabled`, `chatUi.width`: `"default"` | `"full"`, and
-per-agent `chatUi.agents` in `settings.json`) to launch agents in Chat UI by default, choose
-between the centered column and full window width, or switch any open agent tab between Chat UI
-and its terminal CLI at any time with `⇧⌘I` (`toggle-chat-ui`) or the pane header's mode toggle
-button (preserving the conversation). That includes an agent you typed into a terminal (`omp`,
-`codex`, …) once it has reported its conversation: switching moves that conversation into a chat,
-and switching back opens the agent's own CLI.
+![Chat UI in Folio Paper showing an agent’s redirect fix, a Rust snippet, and the two files it changed](docs/images/agent-chat.png)
 
-With Chat UI on, typing a plain `claude`, `codex`, `omp`, `opencode` or `agy` at a shell prompt
-(macOS and Linux, with shell integration) opens its chat right away: the terminal's shell ends
-and the tab becomes a new chat in the same folder. No hooks are needed. You can also type bare
-`soprano` (or `soprano chat [agent]`) in any local Soprano terminal to open Chat UI directly in
-the shell's folder with your last-used agent pre-selected. Inside any Chat UI tab, use the
-composer's **Agent** chip — or search across all installed agents' models in the **Model**
-picker — to switch between Claude Code, Codex, Antigravity, omp, OpenCode and Hermes at any
-time; switching mid-conversation keeps earlier turns above a `Switched to <Agent>` divider and
-hands off a compact context summary to the new agent. Permission-bypass
-options, Claude Code's `--effort`, `--teammate-mode` and `--remote-control`, and Codex's
-`-c notify=…` are allowed but not passed on to the chat. Anything else stays in the terminal: a
-first prompt, `-p` / `exec` runs, subcommands, resumed conversations, other options, an agent
-started by a script, a shell with background jobs, a remote terminal, Hermes, agents set to
-**CLI** under **Settings ▸ Chat UI**, and agents whose shell sets another account than Soprano's
-own environment (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, an API key, …).
+Expand **Worked for** to see commands, searches, and edits. Click a changed file to
+jump to its diff. Local `file://` links to Markdown open in Soprano’s
+[reader](#markdown-reader) from both chat and the [dashboard](#agent-dashboard).
+
+### Switching agents and views
+
+Use the composer’s **Agent** chip or search the **Model** picker to switch agents.
+Earlier turns stay visible above a `Switched to <Agent>` divider. The new agent gets
+a compact summary of the conversation.
+
+Press `⇧⌘I` (`toggle-chat-ui`) or use the pane header’s mode toggle to move a
+conversation between chat and the agent’s CLI. This also works for an agent you
+started in the terminal once it reports its conversation ID.
+
+In **Settings ▸ Chat UI**, choose whether agents open in chat by default
+(`chatUi.enabled`), set per-agent overrides (`chatUi.agents`), and choose a centered
+column or full width (`chatUi.width` set to `"default"` or `"full"`).
+
+With Chat UI on and shell integration enabled on macOS or Linux, typing a plain
+`claude`, `codex`, `omp`, `opencode`, or `agy` replaces the shell with a chat in the same
+folder. Soprano accepts but drops permission-bypass options, Claude Code’s `--effort`,
+`--teammate-mode` and `--remote-control`, and Codex’s `-c notify=…`.
+
+A first prompt, `-p` or `exec` run, subcommand, resumed conversation, or other option
+keeps the CLI in the terminal. The same applies to scripts, shells with background jobs,
+remote terminals, Hermes, agents set to **CLI**, and shells that use a different account
+through `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, or an API key.
+
+### Starting and finding conversations
 
 Click the pencil icon in the chat header or choose **New Chat in This Tab** from the
 command palette to start fresh with the same agent in the same folder. Soprano asks before
@@ -723,17 +725,22 @@ Press `Ctrl+C` twice within 1.5 seconds inside a Chat UI tab to stop the agent a
 tab to a plain shell terminal in the same folder (the first press shows a brief hint; any other
 key cancels it).
 
-Open one wherever a terminal opens: `⌘I` (`new-chat`) or **New \<Agent\> Chat Pane** in the
-sidebar **+** menu beside the focused pane, and from the command palette **New \<Agent\> Chat**,
-**New \<Agent\> Chat in This Pane** (a pane tab), **New \<Agent\> Chat Tab**, or
-**New \<Agent\> Chat Window**. Splitting a chat (`⌃A` then `|` or `-`) opens another chat with
-the same agent.
+The sidebar’s **+** menu offers **New &lt;Agent&gt; Chat Pane**. The command palette also
+lets you open a chat in a pane tab, layout tab, or window. Splitting a chat
+(`⌃A` then `|` or `-`) opens another chat with the same agent.
 
-The chat looks and works like [Soprano Agents](https://github.com/frknue/soprano_agents)'
-chat column: your messages as bubbles on the right, the agent's answers as Markdown, and
-each turn's work under **Working for** / **Worked for** — a line per step (thinking,
-commands, reads, searches) with each edit's diff, and a card of the files the turn
-changed. Clicking a file in that card scrolls to its diff.
+<details>
+<summary>How Soprano connects to agent CLIs</summary>
+
+Soprano launches each agent through your login shell. It talks to **omp** (`omp acp`),
+**OpenCode** (`opencode acp`), **Antigravity** (`agy acp`), and **Hermes**
+(`hermes --yolo acp`) over the [Agent Client Protocol](https://agentclientprotocol.com).
+**Codex** uses JSON-RPC over `codex app-server --stdio`, and **Claude Code** uses
+bidirectional `stream-json`.
+
+</details>
+
+### Composer
 
 The composer floats at the bottom:
 
@@ -754,11 +761,10 @@ The composer floats at the bottom:
   much of the context window is in use (click it to compact the conversation), and omp's
   plan above the composer while it has one.
 
-A chat reports status, notifies, and appears in the
-[Agent Dashboard](#knowing-where-you-are) like an agent pane, and **Stop** / **Restart**
-work the same. Its conversation is an ordinary omp session, so a restored workspace
-reopens it in the chat, and `omp --resume <id>` opens it in a terminal — use one at a
-time. An older Soprano opens a saved chat as an omp terminal on the same conversation.
+Chats report status, send notifications, and appear in the [Agent Dashboard](#agent-dashboard).
+**Stop** and **Restart** work as they do in a terminal pane. An omp chat uses a regular
+omp session. A restored workspace reopens it in chat, and `omp --resume <id>` opens it in
+a terminal. Use one at a time.
 
 ## Automations
 
@@ -1155,50 +1161,52 @@ every five minutes while Soprano is in front.
   check the browser login, and redeem an available reset there. Click **Refresh** when
   you return to Soprano.
 
-| Provider | Where added logins live | Switching |
-|----------|-------------------------|-----------|
-| **Claude** | Soprano's OS secret store item (`Soprano Claude Code Accounts`) | Updates Claude Code's live login (`Claude Code-credentials` Keychain / `~/.claude/.credentials.json` + `~/.claude.json`) after saving rotated tokens back to the previous account. |
-| **Codex** | Per-account `CODEX_HOME` under Soprano's data directory (`codex-accounts/`) | New Codex panes and Chat UI tabs start in the chosen `CODEX_HOME`; everything except `auth.json` links back to `~/.codex` so config, skills, and sessions stay shared. |
-| **Antigravity** | Soprano's OS secret store item (`Soprano Antigravity Accounts`) | Updates `agy`'s live OS keyring entry (`gemini` / `antigravity`) after saving rotated tokens back to the previous account. |
+### What changes when you switch accounts
+
+- **Claude** logins live in the OS secret store under `Soprano Claude Code Accounts`.
+  Soprano saves refreshed tokens to the previous account before updating Claude Code’s
+  live login (`Claude Code-credentials` in Keychain or `~/.claude/.credentials.json`,
+  plus `~/.claude.json`).
+- **Codex** gets a separate `CODEX_HOME` per account under `codex-accounts/` in Soprano’s
+  data directory. New panes and chats use the selected account. Everything except
+  `auth.json` links back to `~/.codex` so settings, skills, and sessions stay shared.
+- **Antigravity** logins live in the OS secret store under `Soprano Antigravity Accounts`.
+  Soprano saves refreshed tokens to the previous account before updating the keyring
+  entry that `agy` uses (`gemini` / `antigravity`).
 
 ## Statistics
 
-**Statistics** — `⇧⌘U` (`statistics`), the sidebar's **Statistics** row, the **Commands**
-menu, or `⌘P` → *Statistics* — shows what omp used, like Soprano Agents' board and T3
-Code's Usage page: requests, tokens, and the estimated API-equivalent cost over **24h**,
-**7d**, **30d**, **90d**, or **All** time. Switch between **Cost** and **Tokens**; four
-tiles give the headline numbers (estimated cost, cache savings, requests, and cost per
-request — or total, input, output, and cache-read tokens), and a stacked chart shows each
-hour, day, week, or month by output, input, cache write, and cache read; hover a bar for
-its numbers. Below it, **Models** lists every model with its share, requests, and cache
-hit rate — click one to limit the board to it, click it again or the chip at the top to
-show every model — over **Projects** (the eight largest, the rest summed) and **Agents**
-(main agent, subagents, advisor).
+Press `⇧⌘U` (`statistics`) or choose **Statistics** in the sidebar, **Commands** menu,
+or command palette. The board combines local usage records from **omp**, **Antigravity**,
+and **Hermes**, including sessions started outside Soprano.
 
-While the board is open, `1`–`5` pick the period, `C` / `T` switch Cost / Tokens, and
-`Esc` (or `⇧⌘U` again) returns to the workspace.
+![Statistics with sample data showing 30 days of estimated costs, cache savings, requests, and a breakdown by model](docs/images/statistics.png)
 
-The numbers are omp's own records (`omp stats`, kept in `~/.omp/stats.db`), so every omp
-session on this computer counts, whether Soprano started it or not; Claude Code, Codex,
-and OpenCode are not included. Opening the board and **Refresh** let omp ingest its newest
-session files first; switching the period only reads. Cost is an estimate at the
-providers' API prices, not a subscription bill. A project is listed under its folder's
-name while one of your tabs works in it, otherwise under omp's name for the folder
-(`git-private-app` for `~/git/private/app`).
+- Press `1`–`5` to select **24h**, **7d**, **30d**, **90d**, or **All**. Hover over a
+  bar to see input, output, cache writes, and cache reads for that period.
+- Press `C` for **Cost** or `T` for **Tokens**. Soprano uses API prices for estimates
+  and the costs Hermes records when available. Requests without prices still count
+  toward usage and appear as **Unpriced**.
+- Click a model to filter the chart and the **Projects** and **Agents** breakdowns.
+  Click it again or clear the filter at the top to see all models.
+- Press `Esc` or `⇧⌘U` to return to your workspace.
+
+Opening the board or clicking **Refresh** runs `omp stats` to update `~/.omp/stats.db`.
+Soprano also reads Antigravity transcripts and Hermes session databases. Changing
+the period reads existing records. For Claude Code, Codex, and Antigravity account
+limits, see [Accounts & Usage](#accounts--usage).
 
 ## Settings
 
-`⌘,` opens Settings as a card over the window, like Soprano Agents': **General** (theme,
-appearance, window bar, status-bar uptime, restore workspace, notifications, project
-directories, prefix key and resize step), **Keyboard Shortcuts** (searchable), **Agent
-Profiles**, **Agent Setup**, **Accounts**, and **About**. A row whose value differs from the default shows
-a reset button; `Esc`, the close button, or a click outside closes it.
+Press `⌘,` to open Settings. Choose **General**, [Chat UI](#agent-chat),
+[Machines](#terminals-on-other-machines), [Mobile](#iphone),
+[Keyboard Shortcuts](#keyboard-shortcuts), **Agent Profiles**,
+[Agent Setup](#shared-agent-setup), [Accounts](#accounts--usage), or **About**.
+A reset button appears beside any value you’ve changed. Press `Esc` to close Settings.
 
-Everything it edits lives in **`~/.config/soprano/settings.json`**, and that file — not
-the UI, not `defaults` — is the source of truth. The screen is a view over it: clicking
-a control rewrites one key in the file, and saving the file applies to the running app
-immediately. Open it with **Commands ▸ Open settings.json**, `⌘P` → *Open settings.json*,
-or the button on any settings tab.
+Soprano saves preferences in **`~/.config/soprano/settings.json`**. Each control
+updates its own key, and edits you save in the file apply immediately. Open it from
+**Commands ▸ Open settings.json**, the command palette (`⌘P`), or any settings tab.
 
 The path follows `XDG_CONFIG_HOME` when set, and `SOPRANO_CONFIG=/path/to/file.json`
 overrides it outright. The file is created on first launch, pre-seeded with whatever you
@@ -1281,10 +1289,9 @@ A user-defined agent is a first-class one: it appears in the sidebar's **+** men
 shortcut, and its panes restore with the workspace. Instead of `command`/`args` you can
 give a `launchScript` to run something multi-step (`nvm use 22 && aider`).
 
-What it does *not* get automatically is status reporting — Working / Done / Input
-come from lifecycle hooks, and Soprano only injects those for its four built-in
-launchers. Every pane exports `SOPRANO_BIN`, `SOPRANO_PANE_ID`, and `SOPRANO_TAB_ID`, so
-an agent with its own hook mechanism can report in the same way the built-ins do.
+Custom agents need [lifecycle hooks](#agents-that-report-in) to report states such
+as **Working**, **Done**, and **Input**. Every pane exports `SOPRANO_BIN`,
+`SOPRANO_PANE_ID`, and `SOPRANO_TAB_ID` for those hooks.
 
 A malformed file never takes the app down: Soprano keeps the last values that worked,
 and the parse error — with its line number — plus any warning about an unknown theme,
@@ -1299,9 +1306,9 @@ only where the keyboard is. The default theme, `folio`, follows the app's appear
 
 `appearance` sets the app's appearance: `system` (the default) follows macOS and
 switches with it live, while `light` and `dark` pin it. `folio-paper` and `folio-ink`
-pin one palette and the matching appearance. The seven bundled themes — Gruvbox Dark,
-Catppuccin Mocha, Dracula, Solarized Dark, Nord, Tokyo Night, and Atom One Dark — are
-dark and keep the app dark whatever `appearance` says. Every theme colors the chrome and
+pin one palette and the matching appearance. Eight other themes keep the app dark regardless
+of `appearance`. Choose Gruvbox Dark, Catppuccin Mocha, Dracula, Solarized Dark, Nord,
+Tokyo Night, Atom One Dark, or T3 Code Dark. Every theme colors the chrome and
 the terminal palette together; an unknown theme id falls back to `folio` with a warning
 in **Settings ▸ General**.
 
