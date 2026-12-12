@@ -7872,7 +7872,7 @@ dependencies = [
 
 [[package]]
 name = "soprano"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -7919,7 +7919,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-accounts"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -7941,7 +7941,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-agents"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
@@ -7960,7 +7960,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-automations"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -7983,7 +7983,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-automations-ui"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -8003,7 +8003,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-browser"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "async-channel",
  "block2 0.6.2",
@@ -8023,7 +8023,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-chat"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "chrono",
  "libc",
@@ -8037,7 +8037,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-chat-ui"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8063,7 +8063,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-config"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -8080,7 +8080,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-dashboard"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8101,7 +8101,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-editor"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8127,7 +8127,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-explorer"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8152,7 +8152,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-files"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "libc",
  "notify",
@@ -8166,7 +8166,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-git"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "notify",
  "soprano-platform",
@@ -8177,7 +8177,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-ipc"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "interprocess",
  "libc",
@@ -8193,14 +8193,14 @@ dependencies = [
 
 [[package]]
 name = "soprano-keys"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "soprano-types",
 ]
 
 [[package]]
 name = "soprano-launch"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -8221,7 +8221,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-mobile"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "async-channel",
  "axum",
@@ -8243,7 +8243,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-model"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "libc",
  "serde",
@@ -8259,7 +8259,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-notify"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "block2 0.6.2",
  "notify-rust",
@@ -8276,7 +8276,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-platform"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "dirs 6.0.0",
@@ -8290,7 +8290,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-settings"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8311,7 +8311,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-statistics"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -8325,7 +8325,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-term"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -8347,7 +8347,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-text"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "caseless",
  "imagesize 0.14.0",
@@ -8365,7 +8365,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-types"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -8373,7 +8373,7 @@ dependencies = [
 
 [[package]]
 name = "soprano-ui"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "gpui-base",

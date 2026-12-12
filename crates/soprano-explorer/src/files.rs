@@ -653,17 +653,19 @@ impl FilesPanel {
             return;
         }
         let Some(state) = self.state.as_ref() else { return };
-        if needs_rescan {
-            self.refresh_all(cx);
+        // A rescan can coalesce or omit the .git event. Check before reloading the old root.
+        let check_git_entry = needs_rescan
+            || paths.iter().any(|path| {
+                state
+                    .relative(path)
+                    .is_some_and(|relative| relative == ".git" || relative.starts_with(".git/"))
+            });
+        if check_git_entry && state.root.path.join(".git").exists() != state.root.is_git_repository {
+            self.resolve_root_again(cx);
             return;
         }
-        // `.git` appearing at or vanishing from the root makes it a repository or stops it
-        // being one.
-        let touches_git_entry = paths.iter().any(|path| {
-            state.relative(path).is_some_and(|relative| relative == ".git" || relative.starts_with(".git/"))
-        });
-        if touches_git_entry && state.root.path.join(".git").exists() != state.root.is_git_repository {
-            self.resolve_root_again(cx);
+        if needs_rescan {
+            self.refresh_all(cx);
             return;
         }
         let routing =

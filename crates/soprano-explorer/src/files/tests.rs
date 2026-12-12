@@ -410,6 +410,27 @@ fn refused_drops_are_not_offered_and_leaving_a_folder_cancels_its_spring_loading
 }
 
 #[gpui::test]
+fn a_full_rescan_detects_git_creation_and_removal_even_without_event_paths(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let root = directory.path();
+    let entry = root.join(".git");
+    let (panel, cx) = panel(cx);
+    panel.update(cx, |panel, cx| {
+        panel.set_working_directory(Some(&root.to_string_lossy()), cx);
+        panel.set_active(true, cx);
+        assert!(!panel.is_git_repository());
+
+        fs::create_dir(&entry).expect("create .git");
+        panel.handle_file_system_events(std::slice::from_ref(&entry), true, cx);
+        assert!(panel.is_git_repository());
+
+        fs::remove_dir(&entry).expect("remove .git");
+        panel.handle_file_system_events(&[], true, cx);
+        assert!(!panel.is_git_repository());
+    });
+}
+
+#[gpui::test]
 fn git_init_in_the_shown_folder_turns_it_into_a_repository_and_removing_git_undoes_it(
     cx: &mut TestAppContext,
 ) {

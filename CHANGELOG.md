@@ -9,7 +9,15 @@ the single source of truth for the version shown in **Settings ▸ About**.
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-12
+
+### Fixed
+- The file explorer now updates Git status after `git init` or removal of `.git` even
+  when the file system reports several changes together.
+
 ## [0.7.0] - 2026-12-12
+
+The v0.7.0 build stopped during testing. The changes below ship in v0.7.1.
 
 ### Added
 - **Manage Accounts** shows banked Codex resets and their expiry dates, lets you redeem one after confirmation, and opens Claude Usage to check for free resets.
