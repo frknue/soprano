@@ -9,6 +9,8 @@ the single source of truth for the version shown in **Settings ▸ About**.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-12
+
 ### Added
 - **Manage Accounts** shows banked Codex resets and their expiry dates, lets you redeem one after confirmation, and opens Claude Usage to check for free resets.
 - **New Chat in This Tab** starts fresh with any Chat UI agent in the same folder. Resume the previous conversation from **History** (`⇧⌘H`).

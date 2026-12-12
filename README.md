@@ -77,7 +77,8 @@ Download `soprano-<version>-linux-<arch>.tar.gz` (x86_64 or aarch64) from
 prefix, for example `~/.local`:
 
 ```bash
-tar -xzf soprano-*-linux-x86_64.tar.gz -C ~/.local
+mkdir -p ~/.local
+tar -xzf soprano-*-linux-x86_64.tar.gz --strip-components=1 -C ~/.local
 ```
 
 That installs `bin/soprano`, its resources under `share/soprano`, and a desktop entry.
