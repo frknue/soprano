@@ -21,7 +21,7 @@ use gpui::{
 use gpui_component::input::{self as component_input, InputEvent, InputState};
 use soprano_accounts::AccountsSource;
 use soprano_accounts::models::AccountsSnapshot;
-use soprano_accounts::presentation::{PageAction, RemovalConfirmation};
+use soprano_accounts::presentation::{AccountConfirmation, PageAction};
 use soprano_config::{ConfigSnapshot, ConfigStore, KeyPlatform, Limits, MachineEdit};
 use soprano_launch::MachineCheck;
 use soprano_mobile::{MobileSource, MobileStateSnapshot};
@@ -787,15 +787,15 @@ impl SettingsView {
     pub(crate) fn perform_account_action(
         &mut self,
         action: PageAction,
-        confirmation: Option<RemovalConfirmation>,
+        confirmation: Option<AccountConfirmation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(confirmation) = confirmation {
-            self.confirm_removal(confirmation, window, cx);
+            self.confirm_account_action(confirmation, window, cx);
             return;
         }
-        if let PageAction::OpenSignInUrl(url) = &action {
+        if let PageAction::OpenUrl(url) = &action {
             let _ = soprano_platform::system::open_default(url);
             return;
         }
@@ -826,24 +826,31 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn confirm_removal(
+    fn confirm_account_action(
         &mut self,
-        confirmation: RemovalConfirmation,
+        confirmation: AccountConfirmation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let content = DialogContent::confirm(
-            confirmation.title.clone(),
+        let mut content = DialogContent::confirm(
+            confirmation.title,
             confirmation.message,
             confirmation.confirm_title,
             true,
         );
+        // Return chooses the last button. A banked reset requires an explicit click.
+        let confirm_index = if matches!(confirmation.action, PageAction::RedeemCodexReset(_)) {
+            content.buttons.reverse();
+            0
+        } else {
+            1
+        };
         let dialog = Dialog::new(content, window, cx);
         let accounts = self.accounts.clone();
         let action = confirmation.action;
         dialog.update(cx, |dialog, _| {
             dialog.on_finish(move |result, _, _| {
-                if result.index == Some(1) {
+                if result.index == Some(confirm_index) {
                     action.perform(&*accounts);
                 }
             });
@@ -857,7 +864,7 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// The account-removal confirmation on screen, if any.
+    /// The account confirmation on screen, if any.
     pub fn is_confirming(&self) -> bool {
         self.dialog.is_some()
     }

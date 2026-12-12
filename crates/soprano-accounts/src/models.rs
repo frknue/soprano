@@ -100,10 +100,34 @@ pub struct UsageWindow {
     pub resets_at: Option<Timestamp>,
 }
 
+/// One provider-granted reset, distinct from a scheduled usage window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BankedReset {
+    pub id: String,
+    pub title: String,
+    pub expires_at: Option<Timestamp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BankedResets {
+    /// The provider may return fewer details than the number available.
+    pub available: u64,
+    pub credits: Vec<BankedReset>,
+}
+
+/// Pins a confirmation to one login, workspace and grant even if the active account changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexRedemption {
+    pub row_id: String,
+    pub identity: AccountIdentity,
+    pub credit_id: String,
+}
+
 /// The provider's rate-limit report for one account.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccountUsage {
     pub windows: Vec<UsageWindow>,
+    pub resets: Option<BankedResets>,
     pub fetched_at: Timestamp,
 }
 
@@ -196,6 +220,8 @@ impl AccountList {
 pub struct AccountsSnapshot {
     pub lists: BTreeMap<AccountProvider, AccountList>,
     pub pending_login: Option<PendingLogin>,
+    pub redeeming: Option<CodexRedemption>,
+    pub last_reset: Option<CodexRedemption>,
     pub errors: BTreeMap<AccountProvider, String>,
     pub is_refreshing: bool,
     pub last_refresh: Option<Timestamp>,
@@ -320,6 +346,7 @@ mod tests {
         assert_eq!(usage_format::window(&window, &now), "5h 9% · 3h 54m");
         let usage = AccountUsage {
             windows: vec![window, UsageWindow { label: "7d".into(), used_fraction: 0.1, resets_at: None }],
+            resets: None,
             fetched_at: now,
         };
         assert_eq!(usage_format::summary(&usage), "5h 9% · 7d 10%");
@@ -334,6 +361,7 @@ mod tests {
             identity: AccountIdentity::new("first@x", None),
             usage: Some(AccountUsage {
                 windows: vec![UsageWindow { label: "5h".into(), used_fraction: 0.9, resets_at: None }],
+                resets: None,
                 fetched_at: at(0.0),
             }),
             removable: true,
@@ -344,6 +372,7 @@ mod tests {
             identity: AccountIdentity::new("second@x", None),
             usage: Some(AccountUsage {
                 windows: vec![UsageWindow { label: "5h".into(), used_fraction: 0.2, resets_at: None }],
+                resets: None,
                 fetched_at: at(0.0),
             }),
             removable: true,

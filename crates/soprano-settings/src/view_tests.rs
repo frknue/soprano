@@ -88,6 +88,9 @@ impl AccountsSource for FakeAccounts {
     fn remove(&self, provider: AccountProvider, account_id: &str) {
         self.record(format!("remove {} {account_id}", provider.raw_value()));
     }
+    fn redeem_codex_reset(&self, request: soprano_accounts::models::CodexRedemption) {
+        self.record(format!("reset {} {}", request.row_id, request.credit_id));
+    }
     fn dismiss_error(&self, provider: AccountProvider) {
         self.record(format!("dismiss {}", provider.raw_value()));
     }
@@ -108,6 +111,7 @@ fn demo_snapshot() -> AccountsSnapshot {
                     resets_at: Some(now + Duration::seconds(*seconds)),
                 })
                 .collect(),
+            resets: None,
             fetched_at: now,
         }),
         ..AccountRow::default()
@@ -437,6 +441,41 @@ fn opening_accounts_settings_refreshes_and_supports_switching(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn a_banked_reset_requires_an_explicit_click_in_the_confirmation(cx: &mut TestAppContext) {
+    use soprano_accounts::models::{BankedReset, BankedResets};
+    let (h, cx) = open(cx);
+    let mut snapshot = h.accounts.snapshot();
+    let codex = snapshot.lists.get_mut(&AccountProvider::Codex).unwrap();
+    codex.accounts[0].usage.as_mut().unwrap().resets = Some(BankedResets {
+        available: 1,
+        credits: vec![BankedReset {
+            id: "gift".into(),
+            title: "Full reset".into(),
+            expires_at: Some(Utc::now() + Duration::days(1)),
+        }],
+    });
+    h.accounts.publish(snapshot);
+    h.view.update_in(cx, |view, window, cx| view.switch_tab(SettingsTab::Accounts, window, cx));
+    cx.run_until_parked();
+    let click = |cx: &mut VisualTestContext, id: &'static str| {
+        let bounds = cx.debug_bounds(id).unwrap_or_else(|| panic!("missing {id}"));
+        cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+    };
+    assert!(cx.debug_bounds("account-Open Claude Usage-claude-usage").is_some());
+    let button = "account-Use reset…-1-0-reset-0";
+    click(cx, button);
+    assert!(h.view.read_with(cx, |view, _| view.is_confirming()));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(!h.view.read_with(cx, |view, _| view.is_confirming()));
+    assert_eq!(h.accounts.calls(), ["refresh force=false"]);
+    click(cx, button);
+    click(cx, "dialog-button-0");
+    assert_eq!(h.accounts.calls(), ["refresh force=false", "reset codex-default gift"]);
+}
+
+#[gpui::test]
 fn submitting_an_antigravity_login_code_forwards_it_and_clears_the_input(cx: &mut TestAppContext) {
     let (h, cx) = open(cx);
     h.view.update_in(cx, |view, window, cx| view.switch_tab(SettingsTab::Accounts, window, cx));
@@ -479,6 +518,7 @@ fn a_usage_card_with_many_windows_stays_inside_a_short_window_with_its_footer_in
                 resets_at: Some(now + Duration::hours(1)),
             })
             .collect(),
+        resets: None,
         fetched_at: now,
     });
     let accounts = FakeAccounts::new(snapshot);

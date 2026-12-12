@@ -1149,6 +1149,11 @@ every five minutes while Soprano is in front.
 - **Manage accounts**: open **Settings ▸ Accounts** (`⌘P` → *Accounts*, or **Manage
   Accounts…** in the popover) to add accounts, switch in one click, re-authenticate, or
   remove saved logins.
+- **Banked resets** appear under the Codex account that received them, with the earliest
+  expiry first. Choose **Use reset…** and confirm the account, workspace and reset. Soprano
+  refreshes usage without switching accounts. For Claude, choose **Open Claude Usage**,
+  check the browser login, and redeem an available reset there. Click **Refresh** when
+  you return to Soprano.
 
 | Provider | Where added logins live | Switching |
 |----------|-------------------------|-----------|

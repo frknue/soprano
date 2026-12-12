@@ -21,11 +21,12 @@ use crate::codex::{CodexAccountManager, CodexTokenRefresher};
 use crate::error::AccountResult;
 use crate::launch::AccountLaunchState;
 use crate::models::{
-    AccountList, AccountProvider, AccountUsage, AccountsSnapshot, PendingLogin, Timestamp, seconds_between,
+    AccountList, AccountProvider, AccountUsage, AccountsSnapshot, CodexRedemption, PendingLogin, Timestamp,
+    seconds_between,
 };
 use crate::secrets::{SecretStore, platform_stores};
 use crate::state::{AccountPaths, AccountStateStore};
-use crate::usage_api::{self, UsageApiError, UsageCredential};
+use crate::usage_api::{self, ResetResult, UsageApiError, UsageCredential};
 
 /// Background refresh cadence while Soprano is the active app (5 minutes).
 pub const POLL_INTERVAL_SECONDS: f64 = 300.0;
@@ -242,6 +243,7 @@ impl AccountsController {
         let due = {
             let shared = self.inner.lock();
             !shared.is_refreshing
+                && shared.snapshot.redeeming.is_none()
                 && shared
                     .snapshot
                     .last_refresh
@@ -317,6 +319,83 @@ impl AccountsController {
         });
     }
 
+    /// Only called after the user confirms a specific banked reset.
+    pub fn redeem_codex_reset(&self, request: CodexRedemption) {
+        self.redeem_with(request, usage_api::redeem_codex_reset);
+    }
+
+    fn redeem_with(
+        &self,
+        request: CodexRedemption,
+        redeem: impl FnOnce(&UsageCredential, &str) -> Result<ResetResult, UsageApiError> + Send + 'static,
+    ) {
+        let provider = AccountProvider::Codex;
+        let accepted = self.inner.mutate_shared(|shared| {
+            let snapshot = &mut shared.snapshot;
+            if snapshot.redeeming.is_some() {
+                return false;
+            }
+            if snapshot.is_refreshing || snapshot.pending_login.is_some() || !request.is_available(snapshot) {
+                snapshot.errors.insert(
+                    provider,
+                    "Check the latest Codex usage and select an available reset again.".into(),
+                );
+                return false;
+            }
+            snapshot.errors.remove(&provider);
+            snapshot.redeeming = Some(request.clone());
+            true
+        });
+        if !accepted {
+            return;
+        }
+        self.inner.enqueue(Box::new(move |inner| {
+            // Resolve the original row again on the action queue. In particular,
+            // ~/.codex can have been replaced by a login outside Soprano.
+            let credential = inner
+                .codex
+                .usage_credentials()
+                .into_iter()
+                .find(|c| c.row_id == request.row_id && c.identity.key() == request.identity.key());
+            let result = match credential {
+                Some(cred) if request.is_available(&inner.lock().snapshot) => {
+                    match redeem(&cred, &request.credit_id) {
+                        Ok(ResetResult::Reset | ResetResult::AlreadyRedeemed) => Ok(()),
+                        Ok(ResetResult::NothingToReset) => {
+                            Err("No Codex limit qualifies for a reset right now.")
+                        }
+                        Ok(ResetResult::NoCredit) => Err("This Codex reset is no longer available."),
+                        Err(UsageApiError::Http(401 | 403)) => {
+                            Err("Codex denied this reset. Check your login and workspace.")
+                        }
+                        Err(_) => Err("Couldn’t confirm the reset. Check Codex usage before trying again."),
+                    }
+                }
+                _ => Err("The login or reset changed. Check the account and refresh usage."),
+            };
+            // Invalidate only this login, including on ambiguous transport errors.
+            // Never retry the POST or derive new quotas from the old report.
+            inner.lock().direct_usage.remove(&(provider, request.identity.key()));
+            inner.refresh_lists_keeping_cached_usage();
+            let again = inner.mutate_shared(|shared| {
+                shared.snapshot.redeeming = None;
+                match result {
+                    Ok(()) => shared.snapshot.last_reset = Some(request),
+                    Err(message) => {
+                        shared
+                            .snapshot
+                            .errors
+                            .insert(provider, format!("{} · {message}", request.identity.email));
+                    }
+                }
+                std::mem::take(&mut shared.refresh_again)
+            });
+            if again {
+                inner.refresh(true);
+            }
+        }));
+    }
+
     pub fn dismiss_error(&self, provider: AccountProvider) {
         self.inner.mutate(|snapshot| {
             snapshot.errors.remove(&provider);
@@ -336,6 +415,30 @@ impl AccountsController {
                 self.inner.idle.wait_timeout(shared, remaining).map_or_else(|e| e.into_inner().0, |r| r.0);
         }
         true
+    }
+}
+
+impl CodexRedemption {
+    fn is_available(&self, snapshot: &AccountsSnapshot) -> bool {
+        snapshot.last_reset.as_ref() != Some(self)
+            && snapshot
+                .lists
+                .get(&AccountProvider::Codex)
+                .and_then(|list| {
+                    list.accounts.iter().find(|row| {
+                        row.id == self.row_id
+                            && row.identity.key() == self.identity.key()
+                            && row.problem.is_none()
+                    })
+                })
+                .and_then(|row| row.usage.as_ref()?.resets.as_ref())
+                .is_some_and(|resets| {
+                    resets.available > 0
+                        && resets.credits.iter().any(|credit| {
+                            credit.id == self.credit_id
+                                && credit.expires_at.is_none_or(|expiry| expiry > Utc::now())
+                        })
+                })
     }
 }
 
@@ -435,7 +538,7 @@ impl Inner {
 
     fn refresh(self: &Arc<Self>, force: bool) {
         let start = self.mutate_shared(|shared| {
-            if shared.is_refreshing {
+            if shared.is_refreshing || shared.snapshot.redeeming.is_some() {
                 if force {
                     shared.refresh_again = true;
                 }
@@ -478,6 +581,7 @@ impl Inner {
         let again = self.mutate_shared(|shared| {
             shared.snapshot.lists = lists;
             shared.snapshot.last_refresh = Some(Utc::now());
+            shared.snapshot.last_reset = None;
             shared.snapshot.is_refreshing = false;
             shared.is_refreshing = false;
             std::mem::take(&mut shared.refresh_again)
@@ -583,7 +687,9 @@ impl Inner {
             let mut to_fetch: Vec<(AccountProvider, String, String, UsageCredential)> = Vec::new();
             let mut missing_creds: Vec<(AccountProvider, String, String)> = Vec::new();
             for (provider, row_id, identity_key) in pending_rows {
-                if let Some(cred) = credentials.get(&(provider, row_id.clone())) {
+                if let Some(cred) = credentials.get(&(provider, row_id.clone()))
+                    && (provider != AccountProvider::Codex || cred.identity.key() == identity_key)
+                {
                     to_fetch.push((provider, row_id, identity_key, cred.clone()));
                 } else {
                     missing_creds.push((provider, row_id, identity_key));
@@ -835,6 +941,7 @@ mod tests {
                 };
                 Ok(AccountUsage {
                     windows: vec![UsageWindow { label: "5h".into(), used_fraction: frac, resets_at: None }],
+                    resets: None,
                     fetched_at: Utc::now(),
                 })
             }),
@@ -863,6 +970,95 @@ mod tests {
         controller.select(AccountProvider::Codex, CODEX_HOME_ROW_ID);
         assert!(controller.wait_until_idle(Duration::from_secs(5)));
         assert!(!launch_state.adjustments("codex").environment.contains_key("CODEX_HOME"));
+    }
+
+    #[test]
+    fn a_reset_is_bound_to_the_confirmed_workspace_and_refreshes_only_that_login() {
+        use crate::models::{BankedReset, BankedResets};
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AccountPaths::new(dir.path().join("home"), dir.path().join("support"));
+        let default_home = paths.codex_default_home();
+        write_codex_auth(&default_home, "ada@example.com", "personal");
+        write_codex_auth(&paths.codex_accounts_directory().join("work/home"), "ada@example.com", "team");
+        let store = AccountStateStore::new(StateStore::in_memory());
+        let request = CodexRedemption {
+            row_id: "work".into(),
+            identity: AccountIdentity::new("ada@example.com", Some("team".into())),
+            credit_id: "grant".into(),
+        };
+        store.update(|state| {
+            state.codex_cli.accounts.push(ManagedAccountRecord {
+                id: request.row_id.clone(),
+                identity: request.identity.clone(),
+                organization_name: None,
+                plan: None,
+                created_at: Utc::now(),
+                last_authenticated_at: Utc::now(),
+            })
+        });
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reads = calls.clone();
+        let controller = AccountsController::with_parts(ControllerParts {
+            store,
+            paths,
+            runner: CommandRunner::default(),
+            claude_keychain: None,
+            secrets: Arc::new(MemorySecretStore::default()),
+            launch_state: Arc::new(AccountLaunchState::new()),
+            profile: Arc::new(|_| None),
+            usage: Arc::new(move |_, _| {
+                let before = reads.fetch_add(1, Ordering::SeqCst) < 2;
+                Ok(AccountUsage {
+                    windows: vec![],
+                    fetched_at: Utc::now(),
+                    resets: Some(BankedResets {
+                        available: u64::from(before),
+                        credits: if before {
+                            vec![BankedReset {
+                                id: "grant".into(),
+                                title: "Full reset".into(),
+                                expires_at: None,
+                            }]
+                        } else {
+                            vec![]
+                        },
+                    }),
+                })
+            }),
+            open_url: Arc::new(|_| {}),
+            refresh_claude: Arc::new(|_, _| None),
+        });
+        controller.start();
+        assert!(controller.wait_until_idle(Duration::from_secs(5)));
+        let mut wrong = request.clone();
+        wrong.identity.organization_id = Some("personal".into());
+        controller.redeem_with(wrong, |_, _| panic!("wrong workspace"));
+        assert!(controller.snapshot().errors.contains_key(&AccountProvider::Codex));
+        controller.redeem_with(request.clone(), |credential, credit| {
+            assert_eq!(credential.account_id.as_deref(), Some("team"));
+            assert_eq!(credit, "grant");
+            Ok(ResetResult::Reset)
+        });
+        controller.redeem_with(request.clone(), |_, _| panic!("duplicate redemption"));
+        assert!(controller.wait_until_idle(Duration::from_secs(5)));
+        let snap = controller.snapshot();
+        assert_eq!(snap.last_reset, Some(request));
+        assert!(snap.redeeming.is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let list = snap.list(AccountProvider::Codex);
+        assert_eq!(list.selected_row().unwrap().id, CODEX_HOME_ROW_ID);
+        assert_eq!(list.accounts[1].usage.as_ref().unwrap().resets.as_ref().unwrap().available, 0);
+
+        // A different login took over ~/.codex after the dialog opened.
+        write_codex_auth(&default_home, "ada@example.com", "new");
+        let changed = CodexRedemption {
+            row_id: CODEX_HOME_ROW_ID.into(),
+            identity: AccountIdentity::new("ada@example.com", Some("personal".into())),
+            credit_id: "grant".into(),
+        };
+        controller.redeem_with(changed, |_, _| panic!("replaced login"));
+        assert!(controller.wait_until_idle(Duration::from_secs(5)));
+        assert!(controller.snapshot().errors[&AccountProvider::Codex].contains("changed"));
     }
 
     #[test]
@@ -899,6 +1095,7 @@ mod tests {
                         used_fraction: 0.1 * n as f64,
                         resets_at: None,
                     }],
+                    resets: None,
                     fetched_at: Utc::now(),
                 })
             }),
@@ -1176,6 +1373,7 @@ mod tests {
                 assert_eq!(cred.access_token, "fresh-tok");
                 Ok(AccountUsage {
                     windows: vec![UsageWindow { label: "5h".into(), used_fraction: 0.32, resets_at: None }],
+                    resets: None,
                     fetched_at: Utc::now(),
                 })
             }),
@@ -1237,6 +1435,7 @@ mod tests {
                             used_fraction: 0.42,
                             resets_at: None,
                         }],
+                        resets: None,
                         fetched_at: Utc::now(),
                     })
                 } else {

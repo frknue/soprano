@@ -142,6 +142,7 @@ impl AccountsSource for DemoAccounts {
     fn submit_login_code(&self, _: &str) {}
     fn select(&self, _: AccountProvider, _: &str) {}
     fn remove(&self, _: AccountProvider, _: &str) {}
+    fn redeem_codex_reset(&self, _: soprano_accounts::models::CodexRedemption) {}
     fn dismiss_error(&self, _: AccountProvider) {}
 }
 
@@ -156,6 +157,7 @@ fn demo_accounts() -> Rc<dyn AccountsSource> {
         plan: Some("max".into()),
         usage: Some(AccountUsage {
             windows: vec![UsageWindow { label: "5h".into(), used_fraction: 0.18, resets_at: None }],
+            resets: None,
             fetched_at: now,
         }),
         ..AccountRow::default()
@@ -167,6 +169,27 @@ fn demo_accounts() -> Rc<dyn AccountsSource> {
         ..AccountRow::default()
     });
     snapshot.lists.insert(AccountProvider::Claude, claude);
+    let mut codex = AccountList::new(AccountProvider::Codex);
+    codex.accounts.push(AccountRow {
+        id: "codex-1".into(),
+        identity: AccountIdentity::new("work@example.com", Some("demo-workspace".into())),
+        plan: Some("plus".into()),
+        removable: true,
+        usage: Some(AccountUsage {
+            windows: vec![UsageWindow { label: "7d".into(), used_fraction: 0.97, resets_at: None }],
+            resets: Some(soprano_accounts::models::BankedResets {
+                available: 1,
+                credits: vec![soprano_accounts::models::BankedReset {
+                    id: "demo".into(),
+                    title: "Full reset (Weekly + 5 hr)".into(),
+                    expires_at: Some(now + soprano_accounts::chrono::Duration::days(5)),
+                }],
+            }),
+            fetched_at: now,
+        }),
+        ..AccountRow::default()
+    });
+    snapshot.lists.insert(AccountProvider::Codex, codex);
     Rc::new(DemoAccounts(snapshot))
 }
 

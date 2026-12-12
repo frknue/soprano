@@ -1606,6 +1606,12 @@ impl SettingsView {
                     }
                 }
             }
+            if let Some(button) = &section.web_resets {
+                rows.push(form.row("Limit resets")
+                    .description("Check for a free reset in Claude. Verify the account in your browser before using it.")
+                    .control(self.account_button(button, "claude-usage", false, cx))
+                    .render(t));
+            }
             match &section.footer {
                 SectionFooter::Pending { text, description, buttons, code_input } => {
                     rows.push(
@@ -1773,21 +1779,37 @@ impl SettingsView {
                     }),
             );
 
-        div()
+        let account = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(t.z(16.))
             .min_h(t.z(52.))
             .px(t.z(INSET))
-            .when(entry.is_selected, |row| {
-                row.bg(t.foreground.opacity(if t.is_dark() { 0.05 } else { 0.03 }))
-            })
             .when(can_select, |row| row.hover(|s| s.bg(t.hover)))
             .child(clickable_info)
             .when(!buttons.is_empty(), |row| {
                 row.child(div().flex().flex_row().flex_none().gap(t.z(6.)).children(buttons))
+            });
+        div()
+            .flex()
+            .flex_col()
+            .when(entry.is_selected, |row| {
+                row.bg(t.foreground.opacity(if t.is_dark() { 0.05 } else { 0.03 }))
             })
+            .child(account)
+            .children(entry.resets.iter().enumerate().map(|(index, (label, button))| {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(t.z(10.))
+                    .pl(t.z(INSET + 18.))
+                    .pr(t.z(INSET))
+                    .pb(t.z(8.))
+                    .child(form.small(label.clone(), t.muted))
+                    .child(self.account_button(button, &format!("{key}-reset-{index}"), false, cx))
+            }))
             .into_any_element()
     }
 }

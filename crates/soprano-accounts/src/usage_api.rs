@@ -9,7 +9,8 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::models::{
-    AccountIdentity, AccountUsage, Timestamp, UsageWindow, seconds_since_epoch, timestamp_from_seconds,
+    AccountIdentity, AccountUsage, BankedReset, BankedResets, Timestamp, UsageWindow, seconds_since_epoch,
+    timestamp_from_seconds,
 };
 
 /// A valid access token for an account row, used to query the provider's
@@ -44,6 +45,7 @@ const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 /// `claude-cli/<version>` prefix is accepted across token, usage, and profile endpoints.
 pub(crate) const CLAUDE_USER_AGENT: &str = "claude-cli/2.1.337";
 pub const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
+const CODEX_RESETS_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 pub const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 const CODEX_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const ANTIGRAVITY_PRIMARY_ENDPOINT: &str = "https://daily-cloudcode-pa.googleapis.com";
@@ -178,7 +180,7 @@ pub fn claude_profile(access_token: &str) -> Result<AccountIdentity, UsageApiErr
     parse_claude_profile(&data).ok_or(UsageApiError::Unreadable)
 }
 
-pub fn codex_usage(access_token: &str, account_id: Option<&str>) -> Result<AccountUsage, UsageApiError> {
+fn codex_headers(access_token: &str, account_id: Option<&str>) -> Vec<(&'static str, String)> {
     let mut headers = vec![
         ("Authorization", format!("Bearer {access_token}")),
         ("User-Agent", "codex-cli".to_owned()),
@@ -187,8 +189,80 @@ pub fn codex_usage(access_token: &str, account_id: Option<&str>) -> Result<Accou
     if let Some(account_id) = account_id {
         headers.push(("ChatGPT-Account-Id", account_id.to_owned()));
     }
+    headers
+}
+
+pub fn codex_usage(access_token: &str, account_id: Option<&str>) -> Result<AccountUsage, UsageApiError> {
+    let headers = codex_headers(access_token, account_id);
     let data = get(CODEX_USAGE_URL, &headers)?;
-    parse_codex_usage(&data, chrono::Utc::now())
+    let mut usage = parse_codex_usage(&data, chrono::Utc::now())?;
+    // The summary is part of normal polling. Details are optional and must never
+    // hide the usage windows if the second endpoint is temporarily unavailable.
+    if usage.resets.as_ref().is_some_and(|r| r.available > 0)
+        && let Ok(details) = get(CODEX_RESETS_URL, &headers)
+        && let Some(resets) = parse_codex_resets(&details, chrono::Utc::now())
+    {
+        usage.resets = Some(resets);
+    }
+    Ok(usage)
+}
+
+fn parse_codex_resets(data: &[u8], now: Timestamp) -> Option<BankedResets> {
+    let data: Value = serde_json::from_slice(data).ok()?;
+    let available = data["available_count"].as_u64()?;
+    let mut credits = Vec::new();
+    for credit in data["credits"].as_array()? {
+        if credit["status"] != "available" || credit["reset_type"] != "codex_rate_limits" {
+            continue;
+        }
+        let Some(id) = credit["id"].as_str().filter(|id| !id.is_empty()) else { continue };
+        let expires_at = match &credit["expires_at"] {
+            Value::Null => None,
+            value => match date(value) {
+                Some(expiry) if expiry > now => Some(expiry),
+                _ => continue,
+            },
+        };
+        let title =
+            credit["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("Codex reset");
+        credits.push(BankedReset { id: id.into(), title: title.into(), expires_at });
+    }
+    credits.sort_by_key(|r| (r.expires_at.is_none(), r.expires_at));
+    credits.truncate(available as usize);
+    Some(BankedResets { available, credits })
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ResetResult {
+    Reset,
+    AlreadyRedeemed,
+    NothingToReset,
+    NoCredit,
+}
+
+pub(crate) fn redeem_codex_reset(
+    credential: &UsageCredential,
+    credit_id: &str,
+) -> Result<ResetResult, UsageApiError> {
+    let mut headers = codex_headers(&credential.access_token, credential.account_id.as_deref());
+    headers.push(("Content-Type", "application/json".into()));
+    let body = serde_json::json!({
+        "redeem_request_id": uuid::Uuid::new_v4().to_string(),
+        "credit_id": credit_id,
+    });
+    let data = post(&format!("{CODEX_RESETS_URL}/consume"), &headers, body.to_string().as_bytes())?;
+    parse_reset_result(&data)
+}
+
+fn parse_reset_result(data: &[u8]) -> Result<ResetResult, UsageApiError> {
+    #[derive(serde::Deserialize)]
+    struct Response {
+        code: ResetResult,
+    }
+    serde_json::from_slice::<Response>(data)
+        .map(|response| response.code)
+        .map_err(|_| UsageApiError::Unreadable)
 }
 
 /// Fetches Antigravity quota windows via Cloud Code Assist: resolves the account's
@@ -264,7 +338,7 @@ pub fn parse_claude_usage(data: &[u8], now: Timestamp) -> Result<AccountUsage, U
     if windows.is_empty() {
         return Err(UsageApiError::Unreadable);
     }
-    Ok(AccountUsage { windows, fetched_at: now })
+    Ok(AccountUsage { windows, resets: None, fetched_at: now })
 }
 
 /// `{"account": {"email": …}, "organization": {"uuid": …}}`.
@@ -292,12 +366,16 @@ pub fn parse_codex_usage(data: &[u8], now: Timestamp) -> Result<AccountUsage, Us
     let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(data) else {
         return Err(UsageApiError::Unreadable);
     };
-    let Some(rate_limit) = object.get("rate_limit").and_then(Value::as_object) else {
-        return Err(UsageApiError::Unreadable);
-    };
+    let resets = object
+        .get("rate_limit_reset_credits")
+        .and_then(|summary| summary.get("available_count")?.as_u64())
+        .map(|available| BankedResets { available, credits: Vec::new() });
+    let rate_limit = object.get("rate_limit").and_then(Value::as_object);
     let mut windows = Vec::new();
     for key in ["primary_window", "secondary_window"] {
-        let Some(entry) = rate_limit.get(key).and_then(Value::as_object) else { continue };
+        let Some(entry) = rate_limit.and_then(|limit| limit.get(key)).and_then(Value::as_object) else {
+            continue;
+        };
         let Some(used_percent) = entry.get("used_percent").and_then(number) else { continue };
         let seconds = entry.get("limit_window_seconds").and_then(number);
         let mut resets_at = entry.get("reset_at").and_then(date);
@@ -336,10 +414,10 @@ pub fn parse_codex_usage(data: &[u8], now: Timestamp) -> Result<AccountUsage, Us
             });
         }
     }
-    if windows.is_empty() {
+    if windows.is_empty() && resets.is_none() {
         return Err(UsageApiError::Unreadable);
     }
-    Ok(AccountUsage { windows, fetched_at: now })
+    Ok(AccountUsage { windows, resets, fetched_at: now })
 }
 
 /// "5h" for 18 000 s, "7d" for 604 800 s.
@@ -435,7 +513,7 @@ pub fn parse_antigravity_quota_summary(data: &[u8], now: Timestamp) -> Result<Ac
     if windows.is_empty() {
         return Err(UsageApiError::Unreadable);
     }
-    Ok(AccountUsage { windows, fetched_at: now })
+    Ok(AccountUsage { windows, resets: None, fetched_at: now })
 }
 
 /// Fallback parser for `fetchAvailableModels` (`{"models": {"...": {"quotaInfo": ...}}}`),
@@ -549,7 +627,7 @@ pub fn parse_antigravity_models_usage(data: &[u8], now: Timestamp) -> Result<Acc
     if windows.is_empty() {
         return Err(UsageApiError::Unreadable);
     }
-    Ok(AccountUsage { windows, fetched_at: now })
+    Ok(AccountUsage { windows, resets: None, fetched_at: now })
 }
 
 fn classify_antigravity_window(
@@ -787,6 +865,50 @@ mod tests {
         // Percentages past 100 are clamped, as the Codex CLI shows them.
         assert_eq!(usage.windows[1].used_fraction, 1.0);
         assert_eq!(usage.windows[1].resets_at, Some(at(1_060.0)));
+    }
+
+    #[test]
+    fn codex_banked_resets_are_separate_from_window_timers_and_paid_credits() {
+        let now = at(100.0);
+        let usage = parse_codex_usage(
+            br#"{
+            "rate_limit":{"primary_window":{"used_percent":80,"reset_at":500}},
+            "credits":{"balance":42},
+            "rate_limit_reset_credits":{"available_count":3}
+        }"#,
+            now,
+        )
+        .unwrap();
+        assert_eq!(usage.resets.unwrap().available, 3);
+        assert_eq!(usage.windows[0].resets_at, Some(at(500.0)));
+        let resets = parse_codex_resets(br#"{"available_count":3,"credits":[
+            {"id":"no-expiry","reset_type":"codex_rate_limits","status":"available","expires_at":null},
+            {"id":"spent","reset_type":"codex_rate_limits","status":"redeemed"},
+            {"id":"other","reset_type":"other","status":"available"},
+            {"id":"expired","reset_type":"codex_rate_limits","status":"available","expires_at":100},
+            {"id":"invalid","reset_type":"codex_rate_limits","status":"available","expires_at":"bad"},
+            {"id":"first","reset_type":"codex_rate_limits","status":"available","title":"Full reset","expires_at":"1970-01-01T00:05:00Z"}
+        ]}"#, now).unwrap();
+        assert_eq!(resets.available, 3);
+        assert_eq!(resets.credits.len(), 2);
+        assert_eq!(resets.credits[0].id, "first");
+        assert_eq!(resets.credits[0].expires_at, Some(at(300.0)));
+        assert_eq!(resets.credits[1].id, "no-expiry");
+        assert!(parse_codex_resets(b"{}", now).is_none());
+    }
+
+    #[test]
+    fn codex_reports_whether_a_reset_actually_applied() {
+        for (code, expected) in [
+            ("reset", ResetResult::Reset),
+            ("already_redeemed", ResetResult::AlreadyRedeemed),
+            ("no_credit", ResetResult::NoCredit),
+            ("nothing_to_reset", ResetResult::NothingToReset),
+        ] {
+            let body = serde_json::json!({"code":code}).to_string();
+            assert_eq!(parse_reset_result(body.as_bytes()), Ok(expected));
+        }
+        assert_eq!(parse_reset_result(br#"{"code":"unknown"}"#), Err(UsageApiError::Unreadable));
     }
 
     #[test]

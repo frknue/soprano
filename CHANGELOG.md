@@ -10,6 +10,7 @@ the single source of truth for the version shown in **Settings ▸ About**.
 ## [Unreleased]
 
 ### Added
+- **Manage Accounts** shows banked Codex resets and their expiry dates, lets you redeem one after confirmation, and opens Claude Usage to check for free resets.
 - **New Chat in This Tab** starts fresh with any Chat UI agent in the same folder. Resume the previous conversation from **History** (`⇧⌘H`).
 - **Universal Chat UI (`soprano` / `soprano chat [agent]` and in-chat agent switcher)**: type
   `soprano` (or `soprano chat [agent]`) in any local Soprano terminal to open Chat UI in the

@@ -3,8 +3,8 @@
 
 use crate::controller::{AccountsController, SnapshotObserver};
 use crate::models::{
-    AccountList, AccountProvider, AccountRow, AccountsSnapshot, Timestamp, UsageSeverity, UsageWindow,
-    seconds_between, usage_format,
+    AccountList, AccountProvider, AccountRow, AccountsSnapshot, CodexRedemption, Timestamp, UsageSeverity,
+    UsageWindow, seconds_between, usage_format,
 };
 
 /// What the status bar, usage popover, and Settings ▸ Accounts talk to:
@@ -20,6 +20,7 @@ pub trait AccountsSource {
     fn submit_login_code(&self, code: &str);
     fn select(&self, provider: AccountProvider, account_id: &str);
     fn remove(&self, provider: AccountProvider, account_id: &str);
+    fn redeem_codex_reset(&self, request: CodexRedemption);
     fn dismiss_error(&self, provider: AccountProvider);
 }
 
@@ -54,6 +55,9 @@ impl AccountsSource for AccountsController {
     fn remove(&self, provider: AccountProvider, account_id: &str) {
         AccountsController::remove(self, provider, account_id);
     }
+    fn redeem_codex_reset(&self, request: CodexRedemption) {
+        AccountsController::redeem_codex_reset(self, request);
+    }
     fn dismiss_error(&self, provider: AccountProvider) {
         AccountsController::dismiss_error(self, provider);
     }
@@ -67,7 +71,8 @@ pub enum PageAction {
     Reauthenticate(AccountProvider, String),
     CancelLogin,
     SubmitLoginCode(String),
-    OpenSignInUrl(String),
+    OpenUrl(String),
+    RedeemCodexReset(CodexRedemption),
     Select(AccountProvider, String),
     Remove(AccountProvider, String),
     DismissError(AccountProvider),
@@ -76,7 +81,7 @@ pub enum PageAction {
 
 impl PageAction {
     /// Runs controller-backed actions directly. UI-only actions
-    /// (`ManageAccounts`, `OpenSignInUrl`) are handled by the view.
+    /// (`ManageAccounts`, `OpenUrl`) are handled by the view.
     pub fn perform(&self, accounts: &dyn AccountsSource) {
         match self {
             Self::Refresh => accounts.refresh(true),
@@ -86,15 +91,16 @@ impl PageAction {
             Self::SubmitLoginCode(code) => accounts.submit_login_code(code),
             Self::Select(provider, id) => accounts.select(*provider, id),
             Self::Remove(provider, id) => accounts.remove(*provider, id),
+            Self::RedeemCodexReset(request) => accounts.redeem_codex_reset(request.clone()),
             Self::DismissError(provider) => accounts.dismiss_error(*provider),
-            Self::OpenSignInUrl(_) | Self::ManageAccounts => {}
+            Self::OpenUrl(_) | Self::ManageAccounts => {}
         }
     }
 }
 
-/// A confirmation prompt before removing a saved account.
+/// A confirmation prompt before an irreversible account action.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemovalConfirmation {
+pub struct AccountConfirmation {
     pub title: String,
     pub message: String,
     pub confirm_title: &'static str,
@@ -109,7 +115,7 @@ pub struct AccountButton {
     pub is_primary: bool,
     pub is_destructive: bool,
     pub action: PageAction,
-    pub confirmation: Option<RemovalConfirmation>,
+    pub confirmation: Option<AccountConfirmation>,
 }
 
 impl AccountButton {
@@ -344,6 +350,7 @@ pub struct AccountSection {
     pub error: Option<SectionError>,
     pub body: SectionBody,
     pub footer: SectionFooter,
+    pub web_resets: Option<AccountButton>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -371,6 +378,7 @@ pub struct AccountEntry {
     pub has_problem: bool,
     pub select_action: Option<PageAction>,
     pub buttons: Vec<AccountButton>,
+    pub resets: Vec<(String, AccountButton)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -393,7 +401,7 @@ pub enum SectionFooter {
 
 impl AccountsPage {
     pub fn build(snapshot: &AccountsSnapshot, now: &Timestamp) -> Self {
-        let sections = AccountProvider::ALL.into_iter().map(|p| build_section(snapshot, p)).collect();
+        let sections = AccountProvider::ALL.into_iter().map(|p| build_section(snapshot, p, now)).collect();
         Self {
             intro: ACCOUNTS_INTRO,
             updated: refresh_text(snapshot, now),
@@ -419,7 +427,7 @@ fn provider_note(provider: AccountProvider) -> &'static str {
     }
 }
 
-fn build_section(snapshot: &AccountsSnapshot, provider: AccountProvider) -> AccountSection {
+fn build_section(snapshot: &AccountsSnapshot, provider: AccountProvider, now: &Timestamp) -> AccountSection {
     let list = snapshot.list(provider);
     let any_pending = snapshot.pending_login.is_some();
     let error = snapshot.errors.get(&provider).map(|message| SectionError {
@@ -439,7 +447,7 @@ fn build_section(snapshot: &AccountsSnapshot, provider: AccountProvider) -> Acco
                 .iter()
                 .map(|row| {
                     let is_selected = selected_id == Some(row.id.as_str());
-                    build_entry(provider, row, is_selected, any_pending)
+                    build_entry(provider, row, is_selected, snapshot, now)
                 })
                 .collect(),
         )
@@ -455,7 +463,7 @@ fn build_section(snapshot: &AccountsSnapshot, provider: AccountProvider) -> Acco
             if let Some(url) = &pending.sign_in_url {
                 buttons.push(AccountButton {
                     is_primary: true,
-                    ..AccountButton::plain("Open Sign-In Page", PageAction::OpenSignInUrl(url.clone()))
+                    ..AccountButton::plain("Open Sign-In Page", PageAction::OpenUrl(url.clone()))
                 });
             }
             buttons.push(AccountButton::plain("Cancel", PageAction::CancelLogin));
@@ -484,15 +492,98 @@ fn build_section(snapshot: &AccountsSnapshot, provider: AccountProvider) -> Acco
         error,
         body,
         footer,
+        web_resets: (provider == AccountProvider::Claude && list.has_signed_in_account()).then(|| {
+            AccountButton::plain(
+                "Open Claude Usage",
+                PageAction::OpenUrl("https://claude.ai/settings/usage".into()),
+            )
+        }),
     }
+}
+
+fn codex_resets(
+    row: &AccountRow,
+    snapshot: &AccountsSnapshot,
+    now: &Timestamp,
+    meta: &mut Vec<String>,
+) -> Vec<(String, AccountButton)> {
+    let redeemed = snapshot.last_reset.as_ref().filter(|r| r.row_id == row.id && r.identity == row.identity);
+    if redeemed.is_some() {
+        meta.push("Reset redeemed".into());
+    }
+    let Some(usage) = &row.usage else { return Vec::new() };
+    let Some(balance) = &usage.resets else { return Vec::new() };
+    let account = match row.identity.organization_id.as_deref() {
+        Some(workspace) => format!("{}\nWorkspace {workspace}", row.identity.email),
+        None => row.identity.email.clone(),
+    };
+    let mut resets = Vec::new();
+    let mut stale = false;
+    for credit in &balance.credits {
+        if credit.expires_at.is_some_and(|expiry| expiry <= *now)
+            || redeemed.is_some_and(|r| r.credit_id == credit.id)
+        {
+            stale = true;
+            continue;
+        }
+        let request = CodexRedemption {
+            row_id: row.id.clone(),
+            identity: row.identity.clone(),
+            credit_id: credit.id.clone(),
+        };
+        let mut label = credit.title.clone();
+        let mut details = format!("{account}\n{}", credit.title);
+        if let Some(expiry) = credit.expires_at {
+            let local = expiry.with_timezone(&chrono::Local);
+            let date = local.format("%b %-d, %Y at %H:%M %:z");
+            label.push_str(&format!(" · expires {date}"));
+            details.push_str(&format!("\nExpires {date}"));
+        }
+        if !usage.windows.is_empty() {
+            details.push_str(&format!("\nUsage now · {}", usage_format::summary(usage)));
+        }
+        let button =
+            if snapshot.redeeming.as_ref() == Some(&request) { "Redeeming…" } else { "Use reset…" };
+        let action = PageAction::RedeemCodexReset(request);
+        let confirmation = AccountConfirmation {
+            title: "Use one Codex reset?".into(),
+            message: format!("{details}\n\nThis spends one banked reset and can’t be undone."),
+            confirm_title: "Use reset",
+            action: action.clone(),
+        };
+        resets.push((
+            label,
+            AccountButton {
+                is_enabled: snapshot.pending_login.is_none()
+                    && !snapshot.is_refreshing
+                    && snapshot.redeeming.is_none(),
+                confirmation: Some(confirmation),
+                ..AccountButton::plain(button, action)
+            },
+        ));
+    }
+    if stale {
+        meta.push("Refresh to check remaining resets".into());
+    } else {
+        meta.push(match balance.available {
+            1 => "1 reset available".to_owned(),
+            n => format!("{n} resets available"),
+        });
+        if balance.available > resets.len() as u64 {
+            meta.push("Refresh to check missing reset details".into());
+        }
+    }
+    resets
 }
 
 fn build_entry(
     provider: AccountProvider,
     row: &AccountRow,
     is_selected: bool,
-    any_pending: bool,
+    snapshot: &AccountsSnapshot,
+    now: &Timestamp,
 ) -> AccountEntry {
+    let any_pending = snapshot.pending_login.is_some();
     let title = row.identity.email.clone();
     let problem = row.problem.clone().filter(|p| !p.is_empty());
 
@@ -509,6 +600,11 @@ fn build_entry(
             meta.push(summary);
         }
     }
+    let resets = if provider == AccountProvider::Codex && problem.is_none() {
+        codex_resets(row, snapshot, now, &mut meta)
+    } else {
+        Vec::new()
+    };
     let subtitle = (!meta.is_empty()).then(|| meta.join(" · "));
 
     let can_select = !is_selected && !any_pending && problem.is_none();
@@ -523,7 +619,7 @@ fn build_entry(
         buttons.push(AccountButton {
             is_enabled: !any_pending,
             is_destructive: true,
-            confirmation: Some(RemovalConfirmation {
+            confirmation: Some(AccountConfirmation {
                 title: format!("Remove {title}?"),
                 message: format!(
                     "Soprano will remove its saved {} login for {title}.",
@@ -545,6 +641,7 @@ fn build_entry(
         problem,
         is_selected,
         select_action,
+        resets,
         buttons,
     }
 }
@@ -573,6 +670,7 @@ mod tests {
                     },
                     UsageWindow { label: "7d".into(), used_fraction: 0.06, resets_at: None },
                 ],
+                resets: None,
                 fetched_at: now,
             }),
             removable: true,
@@ -591,6 +689,7 @@ mod tests {
                     used_fraction: 0.75,
                     resets_at: Some(now + Duration::hours(128)),
                 }],
+                resets: None,
                 fetched_at: now,
             }),
             removable: true,
