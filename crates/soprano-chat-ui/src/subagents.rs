@@ -56,8 +56,6 @@ pub struct SubagentsPanel {
     /// The last delayed single-click toggle that fired, and when, so a slow double-click's
     /// second click can undo it.
     last_toggle: Option<(String, Instant)>,
-    /// Redraws once a second while a Working pill counts.
-    clock: Option<Task<()>>,
 }
 
 impl EventEmitter<SubagentsPanelEvent> for SubagentsPanel {}
@@ -70,7 +68,6 @@ impl SubagentsPanel {
             expanded: HashSet::new(),
             pending_toggle: None,
             last_toggle: None,
-            clock: None,
         }
     }
 
@@ -91,7 +88,6 @@ impl SubagentsPanel {
         if self.pending_toggle.as_ref().is_some_and(|(id, _)| !listed.contains(id.as_str())) {
             self.pending_toggle = None;
         }
-        self.update_clock(running, cx);
         cx.notify();
     }
 
@@ -116,10 +112,9 @@ impl SubagentsPanel {
         self.subagents.iter().find(|s| s.id == id)
     }
 
-    /// Stops the clock (the tab is closing).
+    /// Cancels outstanding clicks when the tab closes.
     pub fn close(&mut self) {
         self.pending_toggle = None;
-        self.clock = None;
     }
 
     fn running(&self) -> usize {
@@ -180,24 +175,6 @@ impl SubagentsPanel {
             self.toggle_row(id, cx);
         }
         cx.emit(SubagentsPanelEvent::Open(id.to_owned()));
-    }
-
-    fn update_clock(&mut self, running: bool, cx: &mut Context<Self>) {
-        if !running {
-            self.clock = None;
-            return;
-        }
-        if self.clock.is_some() {
-            return;
-        }
-        self.clock = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
-                    break;
-                }
-            }
-        }));
     }
 
     fn render_row(
@@ -357,7 +334,7 @@ impl Default for SubagentsPanel {
 }
 
 impl Render for SubagentsPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.subagents.is_empty() {
             return div().into_any_element();
         }
@@ -365,6 +342,9 @@ impl Render for SubagentsPanel {
         let zoom = t.chat_zoom_factor();
         let (total, running) = self.counts();
         let folded = self.is_folded();
+        if running > 0 && !folded {
+            soprano_ui::live_time::tick_while_visible(("subagent-time", cx.entity_id()), window, cx);
+        }
         let header = SectionHeader::new("chat-subagents-header", "Subagents")
             .count(total)
             .collapsed(folded)

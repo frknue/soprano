@@ -464,7 +464,7 @@ pub fn find_hits(
             add(row, structure);
         }
     }
-    for row in &queued_rows(thread) {
+    for row in &queued_rows(&thread.queue) {
         add(row, Vec::new());
     }
     hits
@@ -560,16 +560,66 @@ pub fn timeline_rows_with_dividers(
         let completed = index + 1;
         for (div_ix, (after, label)) in dividers.iter().enumerate() {
             if *after == completed {
-                rows.push(TimelineRow::new(
-                    format!("handoff-divider:{after}:{div_ix}"),
-                    TimelineRowContent::Notice { text: label.clone() },
-                ));
+                rows.push(divider(*after, div_ix, label));
             }
         }
     }
-    rows.extend(queued_rows(thread));
+    rows.extend(queued_rows(&thread.queue));
     apply_spacing(&mut rows);
     rows
+}
+
+/// Everything before this turn has already been laid out. A live update rebuilds
+/// the former last turn (which may just have finished), newer turns and the queue.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LivePrefix {
+    revision: u64,
+    turn: usize,
+    row: usize,
+}
+
+/// The session's current rows starting at the returned absolute row index.
+/// Handoffs replace the builder, giving the new session its own history revision.
+pub(crate) fn live_rows(
+    prefix: &mut Option<LivePrefix>,
+    thread: &ChatThread,
+    revision: u64,
+    archived: &[crate::source::ArchivedSegment],
+    queue: &[UserMessage],
+    expansion: &TimelineExpansion,
+) -> (usize, Vec<TimelineRow>) {
+    let (start, first, mut rows) = match *prefix {
+        Some(prev) if prev.revision == revision && prev.turn < thread.turns.len() => {
+            (prev.row, prev.turn, Vec::new())
+        }
+        _ => {
+            let mut rows = preamble_rows(thread);
+            let mut after = 0;
+            for (index, segment) in archived.iter().enumerate() {
+                for turn in &segment.turns {
+                    TurnRows::new(turn, expansion, &mut rows).append();
+                }
+                after += segment.turns.len();
+                rows.push(divider(after, index, &segment.divider_label));
+            }
+            (0, 0, rows)
+        }
+    };
+    *prefix = None;
+    for (offset, turn) in thread.turns[first..].iter().enumerate() {
+        *prefix = Some(LivePrefix { revision, turn: first + offset, row: start + rows.len() });
+        TurnRows::new(turn, expansion, &mut rows).append();
+    }
+    rows.extend(queued_rows(queue));
+    apply_spacing(&mut rows);
+    (start, rows)
+}
+
+fn divider(after: usize, index: usize, label: &str) -> TimelineRow {
+    TimelineRow::new(
+        format!("handoff-divider:{after}:{index}"),
+        TimelineRowContent::Notice { text: label.to_owned() },
+    )
 }
 
 /// Errors and notices before the first turn.
@@ -591,9 +641,8 @@ fn preamble_rows(thread: &ChatThread) -> Vec<TimelineRow> {
         .collect()
 }
 
-fn queued_rows(thread: &ChatThread) -> Vec<TimelineRow> {
-    thread
-        .queue
+fn queued_rows(queue: &[UserMessage]) -> Vec<TimelineRow> {
+    queue
         .iter()
         .map(|queued| {
             TimelineRow::new(format!("queued:{}", queued.id), TimelineRowContent::Queued(queued.clone()))
@@ -973,45 +1022,51 @@ fn interleave<'a>(items: &[&'a TurnItem], steers: &'a [UserMessage]) -> Vec<Piec
 /// entries end with 4).
 fn apply_spacing(rows: &mut [TimelineRow]) {
     for index in 0..rows.len() {
-        let continues = rows.get(index + 1).is_some_and(|next| next.content.is_work_log());
-        let spacing =
-            match &rows[index].content {
-                TimelineRowContent::User(_) | TimelineRowContent::ChangedFiles(_) => 16.0,
-                TimelineRowContent::Fold(_) | TimelineRowContent::Working { .. } => 6.0,
-                TimelineRowContent::Assistant(model) => {
-                    if model.show_meta {
-                        16.0
-                    } else {
-                        8.0
-                    }
-                }
-                TimelineRowContent::WorkGroup(WorkGroupRowModel { expanded, .. })
-                | TimelineRowContent::LiveWork(LiveWorkRowModel { expanded, .. }) => {
-                    if continues || *expanded { 0.0 } else { 8.0 }
-                }
-                TimelineRowContent::WorkEntry(WorkEntryRowModel { grouped, .. })
-                | TimelineRowContent::FileDiff(FileDiffRowModel { grouped, .. }) => {
-                    if continues {
-                        0.0
-                    } else if *grouped {
-                        4.0
-                    } else {
-                        8.0
-                    }
-                }
-                TimelineRowContent::Thinking | TimelineRowContent::Approval(_) => {
-                    if continues {
-                        0.0
-                    } else {
-                        8.0
-                    }
-                }
-                TimelineRowContent::Error { .. }
-                | TimelineRowContent::Notice { .. }
-                | TimelineRowContent::Queued(_) => 8.0,
-                TimelineRowContent::Empty(_) => 0.0,
-            };
-        rows[index].bottom_spacing = spacing;
+        rows[index].bottom_spacing = spacing_after(&rows[index], rows.get(index + 1));
+    }
+}
+
+pub(crate) fn spacing_after(row: &TimelineRow, next: Option<&TimelineRow>) -> f32 {
+    let continues = next.is_some_and(|next| next.content.is_work_log());
+    match &row.content {
+        TimelineRowContent::User(_) | TimelineRowContent::ChangedFiles(_) => 16.0,
+        TimelineRowContent::Fold(_) | TimelineRowContent::Working { .. } => 6.0,
+        TimelineRowContent::Assistant(model) => {
+            if model.show_meta {
+                16.0
+            } else {
+                8.0
+            }
+        }
+        TimelineRowContent::WorkGroup(WorkGroupRowModel { expanded, .. })
+        | TimelineRowContent::LiveWork(LiveWorkRowModel { expanded, .. }) => {
+            if continues || *expanded {
+                0.0
+            } else {
+                8.0
+            }
+        }
+        TimelineRowContent::WorkEntry(WorkEntryRowModel { grouped, .. })
+        | TimelineRowContent::FileDiff(FileDiffRowModel { grouped, .. }) => {
+            if continues {
+                0.0
+            } else if *grouped {
+                4.0
+            } else {
+                8.0
+            }
+        }
+        TimelineRowContent::Thinking | TimelineRowContent::Approval(_) => {
+            if continues {
+                0.0
+            } else {
+                8.0
+            }
+        }
+        TimelineRowContent::Error { .. }
+        | TimelineRowContent::Notice { .. }
+        | TimelineRowContent::Queued(_) => 8.0,
+        TimelineRowContent::Empty(_) => 0.0,
     }
 }
 

@@ -47,6 +47,30 @@ impl SessionSource {
         Self { session, archived: RefCell::new(Vec::new()) }
     }
 
+    /// Build the changed rows directly from borrowed turns. The empty state
+    /// uses the ordinary timeline path, including any archived segments.
+    pub(crate) fn updated_rows(
+        &self,
+        prefix: &mut Option<crate::rows::LivePrefix>,
+        expansion: &crate::rows::TimelineExpansion,
+    ) -> Option<(usize, Vec<crate::rows::TimelineRow>, bool)> {
+        let session = self.session.borrow();
+        let builder = session.builder();
+        let thread = builder.thread();
+        if thread.turns.is_empty() {
+            return None;
+        }
+        let (start, rows) = crate::rows::live_rows(
+            prefix,
+            thread,
+            builder.history_revision(),
+            &self.archived.borrow(),
+            session.queued_messages(),
+            expansion,
+        );
+        Some((start, rows, thread.is_running()))
+    }
+
     /// Snapshots the live session's turns (if any) into an archived segment before swapping to
     /// `new_agent_name`. When the live session has no turns yet but earlier archived segments
     /// exist, updates the latest divider label instead of stacking empty dividers.

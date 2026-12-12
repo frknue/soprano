@@ -803,6 +803,11 @@ impl AgentChatSession {
         thread
     }
 
+    /// Borrow the queue alongside the builder's thread without copying chat history.
+    pub fn queued_messages(&self) -> &[UserMessage] {
+        &self.queue
+    }
+
     pub fn queued_prompts(&self) -> Vec<String> {
         self.queue.iter().map(|m| m.text.clone()).collect()
     }
@@ -828,6 +833,20 @@ impl AgentChatSession {
             self.handle(peer_id, event);
         }
         any
+    }
+
+    /// Drain a bounded amount of work on the UI thread. True asks the caller
+    /// to yield and schedule another pass, even if no new events arrive.
+    pub fn process_event_batch(&mut self) -> bool {
+        let start = Instant::now();
+        for _ in 0..128 {
+            let Ok((peer_id, event)) = self.events.try_recv() else { return false };
+            self.handle(peer_id, event);
+            if start.elapsed() >= Duration::from_millis(3) {
+                return true;
+            }
+        }
+        true
     }
 
     /// Waits up to `timeout` for the agent to say something, then applies it and whatever else
@@ -978,6 +997,7 @@ impl AgentChatSession {
         if self.turn_started_at.take().is_some() {
             self.builder.finish_turn(Some("cancelled"), None, now());
         }
+        self.builder.release_tool_payloads();
         self.phase = ChatPhase::Stopped(None);
     }
 

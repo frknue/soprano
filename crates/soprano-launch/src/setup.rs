@@ -2,6 +2,8 @@
 mod adapters;
 mod codex;
 mod import;
+#[cfg(unix)]
+mod npx;
 mod servers;
 mod shell;
 

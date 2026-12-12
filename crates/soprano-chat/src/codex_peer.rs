@@ -207,9 +207,7 @@ impl JsonRpcPeer for CodexAppServerPeer {
         let handle = std::thread::Builder::new()
             .name("soprano-codex-bridge".into())
             .spawn(move || {
-                while let Ok((_, event)) = rx.recv() {
-                    handle_inner_event(event, &inner, &state, &sink, &exited);
-                }
+                forward_events(rx, |event| handle_inner_event(event, &inner, &state, &sink, &exited));
             })
             .ok();
         self.bridge_thread = handle;
@@ -473,6 +471,59 @@ fn send_codex_request(
     let codex_id = inner_guard.request(method, params)?;
     state_guard.pending_requests.insert(codex_id, pending);
     Ok(())
+}
+
+/// Combine adjacent chunks before translating them into cumulative output
+/// snapshots. Never cross a different item, thread, request, completion or exit.
+/// An empty bridge sleeps indefinitely. Only a command burst gets a short wait.
+fn forward_events(rx: mpsc::Receiver<(u64, PeerEvent)>, mut emit: impl FnMut(PeerEvent)) {
+    use std::time::{Duration, Instant};
+
+    let mut pending = None;
+    while let Some((peer, mut event)) = pending.take().or_else(|| rx.recv().ok()) {
+        if let PeerEvent::Notification { method, params } = &mut event
+            && matches!(
+                method.as_str(),
+                "item/commandExecution/outputDelta"
+                    | "item/agentMessage/delta"
+                    | "item/reasoning/summaryTextDelta"
+                    | "item/reasoning/textDelta"
+            )
+            && params.get("itemId").is_some_and(Value::is_string)
+            && params.get("delta").is_some_and(Value::is_string)
+        {
+            let Value::String(mut delta) = params["delta"].take() else { unreachable!() };
+            let deadline = Instant::now() + Duration::from_millis(8);
+            for _ in 1..256 {
+                if delta.len() >= COMMAND_OUTPUT_TAIL_BYTES {
+                    break;
+                }
+                let next = if method == "item/commandExecution/outputDelta" {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else { break };
+                    rx.recv_timeout(remaining).ok()
+                } else {
+                    // For prose, only combine chunks already waiting in the queue.
+                    rx.try_recv().ok()
+                };
+                let Some((next_peer, next)) = next else { break };
+                if peer == next_peer
+                    && let PeerEvent::Notification { method: other, params: more } = &next
+                    && other == method
+                    && let Some(chunk) = more.get("delta").and_then(Value::as_str)
+                    && ["threadId", "turnId", "itemId", "contentIndex", "summaryIndex"]
+                        .iter()
+                        .all(|key| params.get(*key) == more.get(*key))
+                {
+                    delta.push_str(chunk);
+                } else {
+                    pending = Some((next_peer, next));
+                    break;
+                }
+            }
+            params["delta"] = Value::String(delta);
+        }
+        emit(event);
+    }
 }
 
 fn handle_inner_event(
@@ -2014,6 +2065,42 @@ mod tests {
                 ("notes.md", FileChangeKind::Add),
                 ("old.md", FileChangeKind::Delete),
                 ("lib.rs", FileChangeKind::Update),
+            ]
+        );
+    }
+
+    #[test]
+    fn bursts_preserve_all_text_and_flush_before_other_items_requests_and_exit() {
+        let (tx, rx) = mpsc::channel();
+        let delta = |thread: &str, item: &str, chunk: &str| PeerEvent::Notification {
+            method: "item/commandExecution/outputDelta".into(),
+            params: json!({"threadId": thread, "itemId": item, "delta": chunk}),
+        };
+        let request = PeerEvent::Request { id: json!(1), method: "approval".into(), params: json!({}) };
+        let exit = PeerEvent::Exit { status: 1, stderr: "failed".into() };
+        for event in [
+            delta("a", "1", "ü"),
+            delta("a", "1", "✓"),
+            delta("a", "2", "b"),
+            delta("c", "2", "c"),
+            request.clone(),
+            delta("c", "2", "d"),
+            exit.clone(),
+        ] {
+            tx.send((1, event)).unwrap();
+        }
+        drop(tx);
+        let mut events = Vec::new();
+        forward_events(rx, |event| events.push(event));
+        assert_eq!(
+            events,
+            vec![
+                delta("a", "1", "ü✓"),
+                delta("a", "2", "b"),
+                delta("c", "2", "c"),
+                request,
+                delta("c", "2", "d"),
+                exit,
             ]
         );
     }

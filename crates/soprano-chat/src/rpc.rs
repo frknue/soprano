@@ -136,21 +136,32 @@ pub struct LineSplitter {
 impl LineSplitter {
     /// The complete lines `chunk` finishes.
     pub fn append(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
-        // Bytes already in the buffer hold no newline: they were scanned by an earlier call.
-        let mut search_from = self.buffer.len();
-        self.buffer.extend_from_slice(chunk);
         let mut lines = Vec::new();
-        let mut line_start = 0;
-        while let Some(offset) = self.buffer[search_from..].iter().position(|&b| b == b'\n') {
-            let newline = search_from + offset;
-            if newline > line_start {
-                lines.push(self.buffer[line_start..newline].to_vec());
-            }
-            line_start = newline + 1;
-            search_from = line_start;
-        }
-        self.buffer.drain(..line_start);
+        self.for_each(chunk, |line| lines.push(line.to_vec()));
         lines
+    }
+
+    /// The common case is a complete JSON message already in the reader's
+    /// buffer. Only copy fragments that cross a read boundary.
+    fn for_each(&mut self, mut chunk: &[u8], mut receive: impl FnMut(&[u8])) {
+        while let Some(end) = chunk.iter().position(|&b| b == b'\n') {
+            let fragment = &chunk[..end];
+            if !self.buffer.is_empty() {
+                self.buffer.extend_from_slice(fragment);
+                receive(&self.buffer);
+                // A large history response should not set the idle footprint
+                // of this connection for the rest of the session.
+                if self.buffer.capacity() > 256 * 1024 {
+                    self.buffer = Vec::new();
+                } else {
+                    self.buffer.clear();
+                }
+            } else if !fragment.is_empty() {
+                receive(fragment);
+            }
+            chunk = &chunk[end + 1..];
+        }
+        self.buffer.extend_from_slice(chunk);
     }
 
     /// Bytes of the line still waiting for its end.
@@ -201,7 +212,6 @@ struct Shared {
     pending: Mutex<HashSet<u64>>,
     exited: AtomicBool,
     exit_signal: (Mutex<bool>, Condvar),
-    terminate_requested: Mutex<Option<Instant>>,
     pid: Mutex<Option<u32>>,
 }
 
@@ -232,6 +242,7 @@ pub struct JsonRpcConnection {
     shared: Arc<Shared>,
     next_request_id: u64,
     started: bool,
+    shutdown: Option<Shutdown>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -263,11 +274,11 @@ impl JsonRpcConnection {
                 pending: Mutex::new(HashSet::new()),
                 exited: AtomicBool::new(false),
                 exit_signal: (Mutex::new(false), Condvar::new()),
-                terminate_requested: Mutex::new(None),
                 pid: Mutex::new(None),
             }),
             next_request_id: 1,
             started: false,
+            shutdown: None,
             threads: Vec::new(),
         }
     }
@@ -308,12 +319,12 @@ impl JsonRpcConnection {
 
 impl JsonRpcPeer for JsonRpcConnection {
     fn start(&mut self, sink: PeerSink) -> std::io::Result<()> {
-        let mut child = self.spawn_child()?;
+        let child = shared_child::SharedChild::new(self.spawn_child()?)?;
         self.started = true;
         *lock(&self.shared.pid) = Some(child.id());
-        *lock(&self.shared.stdin) = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+        *lock(&self.shared.stdin) = child.take_stdin();
+        let stdout = child.take_stdout();
+        let stderr = child.take_stderr();
         let tail = Arc::new(StderrTail::new(Self::STDERR_LIMIT));
 
         // Each output reader says when it reached the end of its pipe.
@@ -349,9 +360,10 @@ impl JsonRpcPeer for JsonRpcConnection {
         drop(finished);
 
         let shared = Arc::clone(&self.shared);
-        let grace = self.exit_grace_period;
+        let (shutdown, wait) = supervise(child, self.exit_grace_period);
+        self.shutdown = Some(shutdown);
         let waiter = std::thread::spawn(move || {
-            let status = wait_child(&mut child, &shared, grace);
+            let status = wait();
             // Lets the readers deliver what the agent wrote before it ended, so no reply is
             // lost, but only briefly: a tool child, language server or background job that
             // inherited the pipes can hold them open forever, and Swift reported the exit as
@@ -403,9 +415,8 @@ impl JsonRpcPeer for JsonRpcConnection {
         if !self.started || self.shared.exited.load(Ordering::SeqCst) {
             return;
         }
-        let mut requested = lock(&self.shared.terminate_requested);
-        if requested.is_none() {
-            *requested = Some(Instant::now());
+        if let Some(shutdown) = self.shutdown.take() {
+            shutdown.terminate();
         }
     }
 
@@ -430,27 +441,31 @@ fn reply_message(id: Value, result: Result<Value, JsonRpcError>) -> Value {
     }
 }
 
-fn read_messages(stdout: impl Read, shared: &Shared, sink: &PeerSink) {
+pub(crate) fn read_lines(stdout: impl Read, exited: &AtomicBool, mut receive: impl FnMut(&[u8])) {
     let mut reader = BufReader::new(stdout);
     let mut splitter = LineSplitter::default();
-    loop {
+    while !exited.load(Ordering::SeqCst) {
         let chunk = match reader.fill_buf() {
             Err(error) if error.kind() == ErrorKind::Interrupted => continue,
             Ok([]) | Err(_) => return,
-            Ok(chunk) => chunk.to_vec(),
+            Ok(chunk) => chunk,
         };
-        reader.consume(chunk.len());
-        for line in splitter.append(&chunk) {
-            receive(&line, shared, sink);
-        }
+        let len = chunk.len();
+        splitter.for_each(chunk, |line| {
+            // A process left behind by the agent may still be writing to the pipe.
+            if !exited.load(Ordering::SeqCst) {
+                receive(line);
+            }
+        });
+        reader.consume(len);
     }
 }
 
+fn read_messages(stdout: impl Read, shared: &Shared, sink: &PeerSink) {
+    read_lines(stdout, &shared.exited, |line| receive(line, shared, sink));
+}
+
 fn receive(line: &[u8], shared: &Shared, sink: &PeerSink) {
-    // A process the agent left behind may keep writing after its exit was reported.
-    if shared.exited.load(Ordering::SeqCst) {
-        return;
-    }
     let Some(message) = soprano_agents::json::parse_value(line) else { return };
     if !message.is_object() {
         return;
@@ -480,29 +495,41 @@ fn receive(line: &[u8], shared: &Shared, sink: &PeerSink) {
     sink.send(PeerEvent::Response { id: request_id, result });
 }
 
-/// Waits for the child, sending SIGTERM when asked and SIGKILL once the grace period passed.
-/// Returns the exit code, or the signal number for a process a signal ended (what
-/// `Process.terminationStatus` reports).
-fn wait_child(child: &mut Child, shared: &Shared, grace: Duration) -> i32 {
-    let mut signalled = false;
-    let mut killed = false;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return exit_code(status),
-            Ok(None) => {}
-            Err(_) => return -1,
-        }
-        let requested = *lock(&shared.terminate_requested);
-        if let Some(at) = requested {
-            if !signalled {
-                signalled = true;
-                platform::terminate(child);
-            } else if !killed && at.elapsed() >= grace {
-                killed = true;
-                platform::kill(child);
+/// A single-use shutdown handle. The ordinary waiter blocks in the OS, even when
+/// descendants inherit a pipe. Only a stop request needs a grace-period timer.
+pub(crate) struct Shutdown {
+    child: Arc<shared_child::SharedChild>,
+    finished: mpsc::Receiver<()>,
+    grace: Duration,
+}
+
+pub(crate) fn supervise(
+    child: shared_child::SharedChild,
+    grace: Duration,
+) -> (Shutdown, impl FnOnce() -> i32) {
+    let child = Arc::new(child);
+    let (done, finished) = mpsc::channel();
+    let shutdown = Shutdown { child: child.clone(), finished, grace };
+    (shutdown, move || {
+        let status = child.wait().map(exit_code).unwrap_or(-1);
+        let _ = done.send(());
+        status
+    })
+}
+
+impl Shutdown {
+    pub(crate) fn terminate(self) {
+        let deadline = Instant::now() + self.grace;
+        // taskkill can block on Windows. Do not run it or wait for the grace period on the UI.
+        std::thread::spawn(move || {
+            if matches!(self.child.try_wait(), Ok(None)) {
+                platform::terminate(&self.child);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if let Err(mpsc::RecvTimeoutError::Timeout) = self.finished.recv_timeout(remaining) {
+                    let _ = self.child.kill();
+                }
             }
-        }
-        std::thread::sleep(Duration::from_millis(10));
+        });
     }
 }
 
@@ -517,38 +544,18 @@ pub(crate) fn configure_child(command: &mut Command) {
     platform::configure(command);
 }
 
-pub(crate) fn terminate_child(child: &mut Child) {
-    platform::terminate(child);
-}
-
-pub(crate) fn kill_child(child: &mut Child) {
-    platform::kill(child);
-}
-
-pub(crate) fn child_exit_code(status: std::process::ExitStatus) -> i32 {
-    exit_code(status)
-}
-
 #[cfg(unix)]
 mod platform {
+    use shared_child::unix::SharedChildExt;
     use std::os::unix::process::ExitStatusExt;
-    use std::process::{Child, Command};
+    use std::process::Command;
 
     pub fn configure(_command: &mut Command) {}
 
     /// SIGTERM, which lets the agent save its session before it exits.
-    pub fn terminate(child: &mut Child) {
-        if let Ok(pid) = libc::pid_t::try_from(child.id()) {
-            // SAFETY: `kill` takes a pid and a signal number and touches no memory.
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
-        }
-    }
-
-    /// SIGKILL once the grace period passed.
-    pub fn kill(child: &mut Child) {
-        let _ = child.kill();
+    pub fn terminate(child: &shared_child::SharedChild) {
+        // SharedChild serializes signaling with reaping, preventing a PID reuse race.
+        let _ = child.send_signal(libc::SIGTERM);
     }
 
     pub fn signal_of(status: std::process::ExitStatus) -> Option<i32> {
@@ -559,7 +566,7 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use std::os::windows::process::CommandExt;
-    use std::process::{Child, Command, Stdio};
+    use std::process::{Command, Stdio};
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -571,7 +578,7 @@ mod platform {
     /// Windows has no SIGTERM for a console child. The agent runs under a shell
     /// (`pwsh -Command "& 'omp' …"`, no `exec`), so the whole tree is ended (`taskkill /T`), else
     /// an orphaned `omp acp` keeps the conversation open.
-    pub fn terminate(child: &mut Child) {
+    pub fn terminate(child: &shared_child::SharedChild) {
         let _ = Command::new("taskkill")
             .args(["/T", "/F", "/PID", &child.id().to_string()])
             .stdin(Stdio::null())
@@ -582,11 +589,34 @@ mod platform {
         let _ = child.kill();
     }
 
-    pub fn kill(child: &mut Child) {
-        terminate(child);
-    }
-
     pub fn signal_of(_status: std::process::ExitStatus) -> Option<i32> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_messages_release_their_scratch_space_and_the_next_line_stays_intact() {
+        let mut splitter = LineSplitter::default();
+        let data = vec![b'x'; 1024 * 1024];
+        assert!(splitter.append(&data).is_empty());
+        assert_eq!(splitter.append(b"\n\nnext\npart"), [data, b"next".to_vec()]);
+        assert!(splitter.buffer.capacity() < 1024);
+        assert_eq!(splitter.append(b"ial\n"), [b"partial".to_vec()]);
+    }
+
+    #[test]
+    fn complete_lines_are_borrowed_and_an_incomplete_final_line_is_not_delivered() {
+        let mut splitter = LineSplitter::default();
+        let chunk = b"one\ntwo\n";
+        splitter.for_each(chunk, |line| assert!(chunk.as_ptr_range().contains(&line.as_ptr())));
+        let mut lines = Vec::new();
+        read_lines(&b"first\nsecond\nunfinished"[..], &AtomicBool::new(false), |line| {
+            lines.push(line.to_vec())
+        });
+        assert_eq!(lines, [b"first".to_vec(), b"second".to_vec()]);
     }
 }

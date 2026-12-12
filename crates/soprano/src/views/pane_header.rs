@@ -8,12 +8,12 @@
 //! the pill, the symbol, the `+` menu) is pure logic in [`HeaderModel`] and the functions
 //! below; the element only lays it out.
 
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use gpui::{
-    App, ClickEvent, Context, ElementId, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Task, Window, div, prelude::*,
+    App, ClickEvent, ElementId, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div,
+    prelude::*,
 };
 use soprano_model::{
     PaneContentKind, PaneState, PaneTab, PaneType, SplitNode, Workspace, chat_supports, terminal_title,
@@ -464,26 +464,6 @@ struct TabStrip {
     revealed: Option<String>,
 }
 
-/// Redraws the window once a second while the header shows a live duration; dropped (and
-/// stopped) the first frame it is not rendered.
-struct LiveClock {
-    _task: Task<()>,
-}
-
-impl LiveClock {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let task = cx.spawn_in(window, async move |_, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                if cx.update(|window, _| window.refresh()).is_err() {
-                    break;
-                }
-            }
-        });
-        Self { _task: task }
-    }
-}
-
 impl RenderOnce for PaneHeader {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let home = soprano_platform::paths::home_dir().to_string_lossy().into_owned();
@@ -493,10 +473,10 @@ impl RenderOnce for PaneHeader {
         let model = HeaderModel::new(self.workspace.read(cx), &self.pane_id, &home, &mut clock, now);
         *cx.default_global::<StatusClock>() = clock;
         if model.has_live_time() {
-            window.use_keyed_state(
+            soprano_ui::live_time::tick_while_visible(
                 ElementId::Name(format!("pane-header-clock-{}", self.pane_id).into()),
+                window,
                 cx,
-                LiveClock::new,
             );
         }
         let leading = if model.tabs.is_empty() {

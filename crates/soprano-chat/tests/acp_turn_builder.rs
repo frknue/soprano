@@ -422,3 +422,40 @@ fn a_notice_can_be_rewritten_in_place_or_taken_back() {
     assert!(builder.thread().preamble.is_empty());
     assert_eq!(kinds(&builder.thread().turns[0]), vec![TurnItemKind::Notice { text: "After".into() }]);
 }
+
+#[test]
+fn command_output_survives_metadata_only_updates_and_can_be_replaced_or_cleared() {
+    let mut builder = AcpTurnBuilder::new(None, AcpToolStyle::Generic);
+    builder.add_prompt("Start", now());
+    builder.apply(
+        &update(r#"{"sessionUpdate":"tool_call","kind":"execute","toolCallId":"c","title":"cargo test"}"#),
+        now(),
+    );
+    builder.apply(&update(r#"{"sessionUpdate":"tool_call_update","toolCallId":"c","content":[{"type":"content","content":{"type":"text","text":"old"}}]}"#), now());
+    builder.finish_turn(None, None, now());
+    builder.add_prompt("Follow up", now());
+    let revision = builder.history_revision();
+    builder.apply(
+        &update(r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"new"}}"#),
+        now(),
+    );
+    assert_eq!(builder.history_revision(), revision);
+    for (json, expected) in [
+        (
+            r#"{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"completed","rawOutput":{"exitCode":0}}"#,
+            "old",
+        ),
+        (
+            r#"{"sessionUpdate":"tool_call_update","toolCallId":"c","content":[{"type":"content","content":{"type":"text","text":"new"}}]}"#,
+            "new",
+        ),
+        (r#"{"sessionUpdate":"tool_call_update","toolCallId":"c","content":[]}"#, ""),
+        (r#"{"sessionUpdate":"tool_call_update","toolCallId":"c","title":"updated"}"#, ""),
+    ] {
+        assert!(builder.apply(&update(json), now()));
+        assert_ne!(builder.history_revision(), revision);
+        let TurnItemKind::Command(command) = &builder.thread().turns[0].items[0].kind else { panic!() };
+        assert_eq!(command.output, expected);
+        assert_eq!(command.exit_code, Some(0));
+    }
+}

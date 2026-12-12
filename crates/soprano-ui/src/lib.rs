@@ -16,6 +16,7 @@ pub mod fonts;
 pub mod icons;
 pub mod identity;
 pub mod keycaps;
+pub mod live_time;
 pub mod menu;
 pub mod motion;
 pub mod picker;

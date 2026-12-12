@@ -50,6 +50,19 @@ fn requests_still_waiting_when_the_agent_exits_fail_as_closed_before_the_exit() 
 }
 
 #[test]
+fn stopping_twice_immediately_after_start_reports_one_exit() {
+    let mut connection = JsonRpcConnection::new(vec!["/bin/cat".into()], None, None);
+    let (sender, events) = mpsc::channel();
+    connection.start(PeerSink::new(1, sender)).expect("start");
+    connection.terminate();
+    connection.terminate();
+    assert!(matches!(next(&events), PeerEvent::Exit { status: libc::SIGTERM, .. }));
+    connection.wait_for_exit();
+    assert!(connection.has_exited());
+    assert!(events.try_recv().is_err());
+}
+
+#[test]
 fn an_agent_that_ignores_termination_is_killed_after_the_grace_period() {
     let mut connection = JsonRpcConnection::with_grace_period(
         vec!["/bin/sh".into(), "-c".into(), "trap '' TERM; while :; do sleep 1; done".into()],

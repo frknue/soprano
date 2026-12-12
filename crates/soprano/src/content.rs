@@ -421,6 +421,13 @@ impl ContentHost {
         }
     }
 
+    #[cfg(feature = "visual-snapshot")]
+    pub fn prepare_snapshot(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for chat in self.contents.values().filter_map(PaneContent::chat) {
+            chat.update(cx, |chat, cx| chat.refresh_pending(window, cx));
+        }
+    }
+
     /// The Chat UI view hosted for `target`, when the tab runs in Chat UI.
     pub fn chat_for(&self, target: &TerminalTarget) -> Option<Entity<ChatView>> {
         match self.contents.get(target)? {
@@ -563,7 +570,7 @@ impl ContentHost {
         }
         self.prune_orphans(cx);
         self.sync_visible_contents(window, cx);
-        self.sync_diff_visibility(cx);
+        self.sync_content_visibility(window, cx);
         self.refresh_unsaved(cx);
         cx.notify();
     }
@@ -598,8 +605,8 @@ impl ContentHost {
         }
     }
 
-    /// Diffs stop watching while their tab is hidden and reload when it shows again.
-    fn sync_diff_visibility(&mut self, cx: &mut Context<Self>) {
+    /// Hidden diffs stop watching and hidden chats defer timeline work until revealed.
+    fn sync_content_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown: HashSet<TerminalTarget> = {
             let workspace = self.workspace.read(cx);
             workspace
@@ -613,10 +620,18 @@ impl ContentHost {
                 })
                 .collect()
         };
+        let maximized = self.workspace.read(cx).maximized_pane_id().map(str::to_owned);
         for (target, content) in &self.contents {
-            if let PaneContent::Diff(view) = content {
-                let visible = shown.contains(target);
-                view.update(cx, |view, cx| view.set_shown(visible, cx));
+            match content {
+                PaneContent::Diff(view) => {
+                    view.update(cx, |view, cx| view.set_shown(shown.contains(target), cx))
+                }
+                PaneContent::Chat(view) => {
+                    let visible =
+                        shown.contains(target) && maximized.as_ref().is_none_or(|id| id == &target.pane_id);
+                    view.update(cx, |view, cx| view.set_shown(visible, window, cx));
+                }
+                _ => {}
             }
         }
     }
@@ -848,6 +863,17 @@ impl ContentHost {
                 if starts { self.make_terminal(tab, &target, window, cx) } else { PaneContent::Stopped }
             }
         };
+        if let PaneContent::Chat(view) = &content {
+            // A dashboard or automation can start a thread directly in a background tab.
+            let ws = self.workspace.read(cx);
+            let visible = ws.maximized_pane_id().is_none_or(|id| id == pane_id)
+                && ws.layout().is_some_and(|layout| layout.leaf_ids().iter().any(|id| id == pane_id))
+                && ws
+                    .pane(pane_id)
+                    .and_then(|pane| pane.active_tab())
+                    .is_some_and(|active| active.id == tab.id);
+            view.update(cx, |view, cx| view.set_shown(visible, window, cx));
+        }
         self.contents.insert(target.clone(), content.clone());
         if matches!(content, PaneContent::Terminal(_)) {
             self.schedule_readiness(&target, cx);

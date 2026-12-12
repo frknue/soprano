@@ -92,8 +92,6 @@ pub struct ComposerView {
     pub(crate) available_agents: Vec<AvailableChatAgent>,
     pub(crate) editor: Entity<TextareaState>,
     history: ComposerHistory,
-    /// How many messages `history` was built from: it is rebuilt only when one is added.
-    history_len: usize,
     /// Answers drafted per question set.
     answers: HashMap<String, AnswerDraft>,
     /// The question set the editor is answering, if any.
@@ -219,7 +217,6 @@ impl ComposerView {
             available_agents: Vec::new(),
             editor,
             history: ComposerHistory::default(),
-            history_len: 0,
             answers: HashMap::new(),
             question_request_id: None,
             stashed_text: None,
@@ -292,7 +289,7 @@ impl ComposerView {
         self.question_request_id = None;
         self.shown_question = None;
         self.plan_expanded = false;
-        self.history_len = usize::MAX;
+        self.history = ComposerHistory::default();
         self.refresh_context_info();
         self.refresh(window, cx);
     }
@@ -594,17 +591,6 @@ impl ComposerView {
 
     /// Re-reads the session.
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.history.position().is_none() {
-            // Runs on every streamed update: count first, copy the messages only when one was
-            // added, and read the builder's thread rather than a copy of it.
-            let session = self.session.borrow();
-            let thread = session.builder().thread();
-            let count = thread.turns.iter().map(|turn| 1 + turn.steers.len()).sum();
-            if count != self.history_len {
-                self.history = ComposerHistory::new(ComposerHistory::entries_of(thread));
-                self.history_len = count;
-            }
-        }
         self.update_question(window, cx);
         self.sync_placeholder(window, cx);
         if self.permission().is_some() || self.question_request_id.is_some() {
@@ -679,7 +665,7 @@ impl ComposerView {
         if let Some(current) = self.history.current()
             && text != current
         {
-            self.history.reset();
+            self.history = ComposerHistory::default();
         }
         if let Some((request, mut draft)) = self.draft()
             && let Some(question) = draft.current_question(&request)
@@ -910,6 +896,12 @@ impl ComposerView {
             if !(text.is_empty() || Some(text.as_str()) == self.history.current()) {
                 return false;
             }
+            // Keep a stable snapshot only while browsing. Streaming updates
+            // need neither a scan of all turns nor a second copy of each prompt.
+            if self.history.position().is_none() {
+                let session = self.session.borrow();
+                self.history = ComposerHistory::new(ComposerHistory::entries_of(session.builder().thread()));
+            }
             return match self.history.older() {
                 Some(entry) => {
                     self.set_text(&entry, window, cx);
@@ -923,6 +915,9 @@ impl ComposerView {
         }
         match self.history.newer() {
             Some(entry) => {
+                if self.history.position().is_none() {
+                    self.history = ComposerHistory::default();
+                }
                 self.set_text(&entry, window, cx);
                 true
             }
@@ -978,7 +973,7 @@ impl ComposerView {
         self.attachments.clear();
         self.attach_error = None;
         self.set_text("", window, cx);
-        self.history.reset();
+        self.history = ComposerHistory::default();
         cx.emit(ComposerEvent::Submitted);
         cx.notify();
     }

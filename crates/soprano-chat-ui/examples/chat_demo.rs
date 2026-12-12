@@ -69,6 +69,7 @@ async fn write_snapshots(
     std::fs::create_dir_all(&directory)?;
     let mut number = 0;
     let mut shot = async |name: &str, cx: &mut AsyncWindowContext| -> anyhow::Result<()> {
+        cx.update(|window, cx| chat.update(cx, |chat, cx| chat.refresh_pending(window, cx)))?;
         snapshot::redraw(cx).await;
         number += 1;
         let path = directory.join(format!("{number:02}-{name}.png"));

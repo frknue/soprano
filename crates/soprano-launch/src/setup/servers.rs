@@ -154,6 +154,10 @@ pub fn run_stdio(root: &Path, cwd: &Path, name: &str) -> Result<i32> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        if let Some(mut direct) = super::npx::direct(&command) {
+            // Fall back to the configured npx invocation if exec itself fails.
+            let _ = direct.exec();
+        }
         Err(command.exec()).with_context(|| format!("Starting shared MCP server {name}"))
     }
     #[cfg(not(unix))]

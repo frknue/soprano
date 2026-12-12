@@ -17,8 +17,6 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-use futures::StreamExt;
-use futures::channel::mpsc;
 use gpui::{
     App, Bounds, ClickEvent, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
     FontWeight, IntoElement, KeyDownEvent, ModifiersChangedEvent, MouseButton, ParentElement, Pixels, Render,
@@ -69,15 +67,13 @@ struct OpenSubagent {
     timeline: Entity<TimelineView>,
     /// The last transcript applied to `source`, so unrelated refreshes skip re-layout.
     last_timeline: Option<AgentTimeline>,
-    /// Redraws the header's Working pill every second while the subagent runs.
-    clock: Option<Task<()>>,
 }
 
 pub struct ChatView {
     session: SharedSession,
     source: Rc<SessionSource>,
     agent_name: String,
-    wake: mpsc::UnboundedSender<()>,
+    wake: async_channel::Sender<()>,
     timeline: Entity<TimelineView>,
     composer: Entity<ComposerView>,
     find_input: Entity<InputState>,
@@ -86,6 +82,10 @@ pub struct ChatView {
     /// What the session reported, emitted once the session is no longer borrowed.
     reported: Rc<RefCell<Vec<AgentChatEvent>>>,
     render_scheduled: Option<Task<()>>,
+    tab_shown: bool,
+    window_visible: bool,
+    render_pending: bool,
+    subagent_pending: bool,
     bounds: Rc<Cell<Bounds<Pixels>>>,
     subagents: Entity<SubagentsPanel>,
     open_subagent: Option<OpenSubagent>,
@@ -120,22 +120,24 @@ impl ChatView {
         let agent_name = agent_name.into();
         let session: SharedSession = Rc::new(RefCell::new(session));
         let reported = Rc::new(RefCell::new(Vec::new()));
-        let (wake, mut woken) = mpsc::unbounded::<()>();
+        // These carry no data. One pending wake covers all queued RPC events,
+        // session changes and host notifications, even during a large replay.
+        let (wake, woken) = async_channel::bounded::<()>(1);
         {
             let mut session = session.borrow_mut();
             let on_change = wake.clone();
             session.set_on_change(move || {
-                on_change.unbounded_send(()).ok();
+                on_change.try_send(()).ok();
             });
             let on_event = wake.clone();
             let events = reported.clone();
             session.set_on_event(move |event| {
                 events.borrow_mut().push(event.clone());
-                on_event.unbounded_send(()).ok();
+                on_event.try_send(()).ok();
             });
             let waker = wake.clone();
             session.set_waker(move || {
-                waker.unbounded_send(()).ok();
+                waker.try_send(()).ok();
             });
         }
         let source = Rc::new(SessionSource::new(session.clone()));
@@ -144,10 +146,12 @@ impl ChatView {
         let subagents = cx.new(|_| SubagentsPanel::new());
         let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in chat…"));
         let pump = cx.spawn_in(window, async move |this, cx| {
-            while woken.next().await.is_some() {
-                while woken.try_recv().is_ok() {}
-                if this.update_in(cx, |this, window, cx| this.pump(window, cx)).is_err() {
+            while woken.recv().await.is_ok() {
+                let Ok(yield_ui) = this.update_in(cx, |this, window, cx| this.pump(window, cx)) else {
                     break;
+                };
+                if yield_ui {
+                    cx.background_executor().timer(Duration::from_millis(1)).await;
                 }
             }
         });
@@ -196,6 +200,9 @@ impl ChatView {
                     _ => {}
                 },
             ),
+            cx.observe_window_visibility(window, |this, _, window, cx| {
+                this.sync_visibility(window, cx);
+            }),
             cx.observe_global::<SopranoTheme>(|_, cx| cx.notify()),
         ];
         Self {
@@ -210,6 +217,10 @@ impl ChatView {
             focus_handle: cx.focus_handle(),
             reported,
             render_scheduled: None,
+            tab_shown: true,
+            window_visible: window.is_visible(),
+            render_pending: false,
+            subagent_pending: false,
             bounds: Rc::new(Cell::new(Bounds::default())),
             subagents,
             open_subagent: None,
@@ -230,7 +241,7 @@ impl ChatView {
         let session = self.session.borrow();
         let composer = self.composer.read(cx);
         *session.phase() == ChatPhase::Working
-            || !session.queued_prompts().is_empty()
+            || !session.queued_messages().is_empty()
             || !composer.text(cx).is_empty()
             || !composer.attachments().is_empty()
     }
@@ -278,17 +289,17 @@ impl ChatView {
         }
         let on_change = self.wake.clone();
         next_session.set_on_change(move || {
-            on_change.unbounded_send(()).ok();
+            on_change.try_send(()).ok();
         });
         let on_event = self.wake.clone();
         let events = self.reported.clone();
         next_session.set_on_event(move |event| {
             events.borrow_mut().push(event.clone());
-            on_event.unbounded_send(()).ok();
+            on_event.try_send(()).ok();
         });
         let waker = self.wake.clone();
         next_session.set_waker(move || {
-            waker.unbounded_send(()).ok();
+            waker.try_send(()).ok();
         });
         let mut old = std::mem::replace(&mut *self.session.borrow_mut(), next_session);
         old.set_on_change(|| {});
@@ -346,18 +357,11 @@ impl ChatView {
         {
             let changed = self.open_subagent.as_ref().is_some_and(|open| open.snapshot != updated);
             if changed {
-                let running = updated.state.is_running();
                 let name = updated.name.clone();
                 if let Some(open) = &mut self.open_subagent {
-                    let was_running = open.snapshot.state.is_running();
                     open.snapshot = updated;
                     if open.timeline.read(cx).agent_name() != name {
                         open.timeline.update(cx, |timeline, cx| timeline.set_agent_name(name, cx));
-                    }
-                    if running && !was_running {
-                        open.clock = Some(spawn_subagent_clock(cx));
-                    } else if !running {
-                        open.clock = None;
                     }
                 }
                 self.sync_open_subagent_timeline(cx);
@@ -388,9 +392,8 @@ impl ChatView {
         let source = TranscriptSource::new();
         source.set(ChatThread::default(), subagent_empty_text(&snapshot, false));
         let timeline = cx.new(|cx| TimelineView::new(source.clone(), snapshot.name.clone(), window, cx));
-        let clock = snapshot.state.is_running().then(|| spawn_subagent_clock(cx));
         let handle = timeline.focus_handle(cx);
-        self.open_subagent = Some(OpenSubagent { snapshot, source, timeline, last_timeline: None, clock });
+        self.open_subagent = Some(OpenSubagent { snapshot, source, timeline, last_timeline: None });
         window.focus(&handle, cx);
         cx.emit(ChatViewEvent::FocusRequested);
         cx.emit(ChatViewEvent::SubagentOpened(Some(id.to_owned())));
@@ -431,6 +434,15 @@ impl ChatView {
     }
 
     fn sync_open_subagent_timeline(&mut self, cx: &mut Context<Self>) {
+        if !self.tab_shown || !self.window_visible {
+            self.subagent_pending = true;
+            return;
+        }
+        self.refresh_open_subagent(cx);
+    }
+
+    fn refresh_open_subagent(&mut self, cx: &mut Context<Self>) {
+        self.subagent_pending = false;
         let Some(open) = &self.open_subagent else {
             return;
         };
@@ -519,6 +531,8 @@ impl ChatView {
         }
         self.reported.borrow_mut().clear();
         self.render_scheduled = None;
+        self.render_pending = false;
+        self.subagent_pending = false;
         self.return_armed = false;
         self.return_arm_timer = None;
     }
@@ -664,12 +678,58 @@ impl ChatView {
         cx.notify();
     }
 
-    /// Applies what the agent said and batches the redraw.
-    fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.session.borrow_mut().process_events();
-        self.flush_events(cx);
-        if self.render_scheduled.is_some() {
+    /// Keep processing messages and delivering events even while the pane is offscreen.
+    pub fn set_shown(&mut self, shown: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab_shown != shown {
+            self.tab_shown = shown;
+            self.sync_visibility(window, cx);
+        }
+    }
+
+    fn sync_visibility(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.window_visible = window.is_visible();
+        if !self.tab_shown || !self.window_visible {
+            self.timeline.update(cx, |timeline, _| timeline.release_diff_cache());
+            if let Some(open) = &self.open_subagent {
+                open.timeline.update(cx, |timeline, _| timeline.release_diff_cache());
+            }
+            if self.render_scheduled.take().is_some() {
+                self.render_pending = true;
+            }
             return;
+        }
+        self.refresh_pending(window, cx);
+    }
+
+    /// Flush deferred changes before an explicit offscreen snapshot or on reveal.
+    /// Background tabs remain deferred even when their window is captured.
+    pub fn refresh_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tab_shown || !(self.render_pending || self.subagent_pending) {
+            return;
+        }
+        if self.subagent_pending {
+            self.refresh_open_subagent(cx);
+        }
+        if std::mem::take(&mut self.render_pending) {
+            self.timeline.update(cx, |timeline, cx| timeline.refresh_session(&self.source, cx));
+            self.composer.update(cx, |composer, cx| composer.refresh(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Applies what the agent said and batches the redraw.
+    fn pump(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let yield_ui = self.session.borrow_mut().process_event_batch();
+        if yield_ui {
+            let _ = self.wake.try_send(());
+        }
+        self.flush_events(cx);
+        if !self.tab_shown || !window.is_visible() {
+            self.render_pending = true;
+            return yield_ui;
+        }
+        if self.render_scheduled.is_some() {
+            return yield_ui;
         }
         self.render_scheduled = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(RENDER_DELAY).await;
@@ -679,6 +739,7 @@ impl ChatView {
             })
             .ok();
         }));
+        yield_ui
     }
 
     fn flush_events(&mut self, cx: &mut Context<Self>) {
@@ -690,9 +751,10 @@ impl ChatView {
 
     fn render_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.flush_events(cx);
-        self.timeline.update(cx, |timeline, cx| timeline.reload(false, cx));
-        self.composer.update(cx, |composer, cx| composer.refresh(window, cx));
-        cx.notify();
+        self.render_pending = true;
+        if window.is_visible() {
+            self.refresh_pending(window, cx);
+        }
     }
 
     fn arm_return(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1048,17 +1110,6 @@ fn is_ctrl_c(event: &KeyDownEvent) -> bool {
     keystroke.key.eq_ignore_ascii_case("c") && m.control && !m.alt && !m.platform && !m.shift && !m.function
 }
 
-fn spawn_subagent_clock(cx: &mut Context<ChatView>) -> Task<()> {
-    cx.spawn(async move |this, cx| {
-        loop {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
-            if this.update(cx, |_, cx| cx.notify()).is_err() {
-                break;
-            }
-        }
-    })
-}
-
 fn subagent_empty_text(snapshot: &SubagentSnapshot, loaded: bool) -> String {
     if !snapshot.steps_recorded {
         "Its own transcript isn't recorded; only its call and result in the parent conversation.".into()
@@ -1078,7 +1129,10 @@ fn subagent_empty_text(snapshot: &SubagentSnapshot, loaded: bool) -> String {
 }
 
 impl Render for ChatView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.open_subagent.as_ref().is_some_and(|open| open.snapshot.state.is_running()) {
+            soprano_ui::live_time::tick_while_visible(("subagent-header-time", cx.entity_id()), window, cx);
+        }
         let t = cx.soprano_theme().clone();
         let zoom = t.chat_zoom();
         let width = f32::from(self.bounds.get().size.width) / zoom;

@@ -276,10 +276,8 @@ struct Worker {
     shared: Arc<Mutex<Shared>>,
     on_change: Arc<Mutex<Option<ChangeCallback>>>,
     readers: HashMap<String, Box<dyn AgentTranscriptReader>>,
-    watcher: Option<RecommendedWatcher>,
-    /// Directories watched, with the files in them whose changes matter.
-    watched: HashMap<PathBuf, HashSet<PathBuf>>,
-    sender: Option<Sender<Command>>,
+    watches: Option<DirectoryWatches>,
+    sender: Sender<Command>,
     /// Set when the store is dropped; checked between reads.
     stopped: Arc<AtomicBool>,
 }
@@ -299,17 +297,13 @@ impl Worker {
             shared,
             on_change,
             readers: HashMap::new(),
-            watcher: None,
-            watched: HashMap::new(),
-            sender: Some(sender),
+            watches: None,
+            sender,
             stopped,
         }
     }
 
     fn run(mut self, receiver: Receiver<Command>) {
-        if let Some(sender) = self.sender.take() {
-            self.watcher = make_watcher(sender);
-        }
         while let Ok(first) = receiver.recv() {
             let batch = std::iter::once(first).chain(std::iter::from_fn(|| receiver.try_recv().ok()));
             let Some(steps) = plan(batch) else { return };
@@ -331,11 +325,8 @@ impl Worker {
                             })
                             .map(|(id, _)| id.clone())
                             .collect();
-                        for id in ids {
-                            if self.stopped.load(Ordering::SeqCst) {
-                                return;
-                            }
-                            self.read(&id);
+                        if !ids.is_empty() {
+                            self.read_batch(ids);
                         }
                     }
                 }
@@ -356,32 +347,34 @@ impl Worker {
             );
             started.push(id);
         }
-        for id in started {
+        // Even a removal-only change needs to retire unused watches.
+        self.read_batch(started);
+    }
+
+    fn read_batch(&mut self, ids: Vec<String>) {
+        for id in ids {
+            if self.stopped.load(Ordering::SeqCst) {
+                return;
+            }
             self.read(&id);
         }
+        // Each read may discover a new path. Reconcile once for the whole
+        // refresh, after publishing the results, so N readers cost one scan.
         self.update_watches();
     }
 
     fn read(&mut self, entry_id: &str) {
         let Some(reader) = self.readers.get_mut(entry_id) else { return };
-        let timeline = reader.read_appended();
-        let source = reader.source().clone();
-        let watch = reader.watched_path();
-        let Some(timeline) = timeline else {
-            if watch.is_some() {
-                self.update_watches();
-            }
-            return;
-        };
+        let Some(timeline) = reader.read_appended() else { return };
+        let source = reader.source();
         {
             let mut shared = lock(&self.shared);
             // A follower replaced while it was reading reports nothing.
-            if shared.sources.get(entry_id) != Some(&source) {
+            if shared.sources.get(entry_id) != Some(source) {
                 return;
             }
             shared.timelines.insert(entry_id.to_owned(), timeline);
         }
-        self.update_watches();
         let callback = lock(&self.on_change).clone();
         if let Some(callback) = callback {
             callback(entry_id);
@@ -389,43 +382,91 @@ impl Worker {
     }
 
     fn update_watches(&mut self) {
-        let Some(watcher) = self.watcher.as_mut() else { return };
-        let mut wanted: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
-        for reader in self.readers.values() {
-            if let Some(path) = reader.watched_path()
-                && let Some(parent) = path.parent()
-            {
-                wanted.entry(parent.to_path_buf()).or_default().insert(path);
-            }
+        let wanted: HashSet<_> = self
+            .readers
+            .values()
+            .filter_map(|reader| reader.watched_path())
+            .filter_map(|mut path| path.pop().then_some(path))
+            .collect();
+        if wanted.is_empty() {
+            self.watches = None;
+            return;
         }
-        for directory in self.watched.keys() {
-            if !wanted.contains_key(directory) {
-                let _ = watcher.unwatch(directory);
-            }
+        if self.watches.is_none() {
+            self.watches = DirectoryWatches::start(self.sender.clone(), self.stopped.clone());
         }
-        let mut watched = HashMap::new();
-        for (directory, files) in wanted {
-            // Only directories watched successfully count, so a failed watch (a folder that
-            // does not exist yet) is tried again on the next read; the refresh covers it
-            // meanwhile.
-            if self.watched.contains_key(&directory) {
-                watched.insert(directory, files);
-                continue;
-            }
-            match watcher.watch(&directory, RecursiveMode::NonRecursive) {
-                Ok(()) => {
-                    watched.insert(directory, files);
+        if let Some(watches) = &self.watches {
+            watches.update(wanted);
+        }
+    }
+}
+
+/// Registering a directory can block for seconds on macOS. Leave the transcript
+/// reader free to service refreshes. Only the latest set of directories matters.
+struct DirectoryWatches {
+    wanted: Arc<Mutex<HashSet<PathBuf>>>,
+    wake: mpsc::SyncSender<()>,
+}
+
+impl DirectoryWatches {
+    fn start(sender: Sender<Command>, stopped: Arc<AtomicBool>) -> Option<Self> {
+        let (wake, requests) = mpsc::sync_channel(1);
+        let wanted = Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
+        let latest = wanted.clone();
+        std::thread::Builder::new()
+            .name("soprano-transcript-watches".into())
+            .spawn(move || {
+                let Some(mut watcher) = make_watcher(sender.clone()) else { return };
+                let mut watched = HashSet::new();
+                while requests.recv().is_ok() {
+                    let directories = lock(&latest).clone();
+                    watched.retain(|directory: &PathBuf| {
+                        if directories.contains(directory) {
+                            return true;
+                        }
+                        let _ = watcher.unwatch(directory);
+                        false
+                    });
+                    let mut added = false;
+                    for directory in directories {
+                        if stopped.load(Ordering::SeqCst) {
+                            return;
+                        }
+                        if watched.contains(&directory) {
+                            continue;
+                        }
+                        match watcher.watch(&directory, RecursiveMode::NonRecursive) {
+                            Ok(()) => {
+                                watched.insert(directory);
+                                added = true;
+                            }
+                            Err(error) => {
+                                // A missing directory can appear later. Retry on refresh.
+                                lock(&latest).remove(&directory);
+                                tracing::debug!(
+                                    ?error,
+                                    ?directory,
+                                    "cannot watch transcript directory; polling covers it"
+                                );
+                            }
+                        }
+                    }
+                    // Appends between the first read and registration have no event.
+                    if added {
+                        let _ = sender.send(Command::Read(None));
+                    }
                 }
-                Err(error) => {
-                    tracing::debug!(
-                        ?error,
-                        ?directory,
-                        "cannot watch transcript directory; polling covers it"
-                    );
-                }
-            }
+            })
+            .ok()?;
+        Some(Self { wanted, wake })
+    }
+
+    fn update(&self, directories: HashSet<PathBuf>) {
+        let mut wanted = lock(&self.wanted);
+        if *wanted != directories {
+            *wanted = directories;
+            let _ = self.wake.try_send(());
         }
-        self.watched = watched;
     }
 }
 

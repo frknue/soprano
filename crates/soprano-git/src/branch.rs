@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak, mpsc};
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -10,23 +10,25 @@ type ChangeHandler = Arc<dyn Fn() + Send + Sync>;
 
 /// Resolves and watches git branch names for pane working directories.
 ///
-/// Thread-safe. `on_change` fires on the file watcher's thread whenever a watched HEAD
-/// changes on disk; UI callers hop to their main thread themselves (the Swift class ran
-/// its watchers on the main queue).
-///
-/// Watchers live outside the state the watcher callbacks lock, and are only ever dropped
-/// with no lock held: notify's FSEvents backend joins its run-loop thread on drop, so
-/// dropping a watcher while its callback waits on a lock (or from inside its own
-/// callback) would hang forever.
+/// Watch creation and teardown can block for seconds on macOS. A single worker owns
+/// the watchers and never starts or drops one under the cache lock. Callbacks run on
+/// background threads, so UI callers hop back to their main thread.
 #[derive(Default)]
 pub struct GitBranchMonitor {
     inner: Arc<Mutex<Inner>>,
-    /// HEAD path -> active file watcher.
-    watchers: Mutex<HashMap<PathBuf, RecommendedWatcher>>,
+    worker: OnceLock<WatchWorker>,
+}
+
+struct WatchWorker {
+    wake: mpsc::SyncSender<()>,
+    // Dropping the handle detaches the worker. Closing the sender tells it to stop.
+    _thread: std::thread::JoinHandle<()>,
 }
 
 #[derive(Default)]
 struct Inner {
+    /// Only the latest set matters when the sidebar changes during registration.
+    pending: Option<HashSet<PathBuf>>,
     on_change: Option<ChangeHandler>,
     /// cwd -> resolved HEAD file path (`None` resolutions are re-derived on each call).
     head_path_by_cwd: HashMap<String, Option<PathBuf>>,
@@ -78,62 +80,73 @@ impl GitBranchMonitor {
         (!is_default).then_some(branch)
     }
 
-    /// Reconcile watchers with the current set of pane working directories.
+    /// Update the cache synchronously, then let the worker reconcile the watches.
     pub fn set_watched_paths(&self, paths: &[String]) {
-        // Held for the whole reconciliation so concurrent calls don't interleave; watcher
-        // callbacks never take this lock.
-        let mut watchers = self.watchers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut needed = HashSet::new();
-        let stale: Vec<RecommendedWatcher> = {
+        {
             let mut inner = lock(&self.inner);
-            let mut new_head_path_by_cwd = HashMap::new();
+            let mut needed = HashSet::new();
+            let mut by_cwd = HashMap::new();
             for cwd in paths.iter().collect::<HashSet<_>>() {
-                let head_path = match inner.head_path_by_cwd.get(cwd.as_str()) {
-                    Some(Some(cached)) => Some(cached.clone()),
-                    _ => resolve_head_path(cwd),
-                };
-                if let Some(head_path) = &head_path {
-                    needed.insert(head_path.clone());
+                let head =
+                    inner.head_path_by_cwd.get(cwd).cloned().flatten().or_else(|| resolve_head_path(cwd));
+                if let Some(path) = &head {
+                    needed.insert(path.clone());
                 }
-                new_head_path_by_cwd.insert(cwd.clone(), head_path);
+                by_cwd.insert(cwd.clone(), head);
             }
-            inner.head_path_by_cwd = new_head_path_by_cwd;
+            inner.head_path_by_cwd = by_cwd;
+            inner.branch_by_head_path.retain(|head, _| needed.contains(head));
+            inner.default_branch_by_head_path.retain(|head, _| needed.contains(head));
+            if needed.is_empty() && self.worker.get().is_none() && inner.pending.is_none() {
+                return;
+            }
+            inner.pending = Some(needed);
+        }
+        let worker = self.worker.get_or_init(|| {
+            let inner = Arc::downgrade(&self.inner);
+            let (wake, requests) = mpsc::sync_channel(1);
+            let thread = std::thread::spawn(move || watch_branches(inner, requests));
+            WatchWorker { wake, _thread: thread }
+        });
+        // A full channel already has a wake queued for the latest set.
+        let _ = worker.wake.try_send(());
+    }
+}
 
-            let stale_paths: Vec<PathBuf> =
-                watchers.keys().filter(|path| !needed.contains(*path)).cloned().collect();
-            stale_paths
-                .into_iter()
-                .filter_map(|head_path| {
-                    inner.branch_by_head_path.remove(&head_path);
-                    inner.default_branch_by_head_path.remove(&head_path);
-                    watchers.remove(&head_path)
-                })
-                .collect()
-        };
-        let mut failed = Vec::new();
-        for head_path in needed {
-            if watchers.contains_key(&head_path) {
+fn watch_branches(inner: Weak<Mutex<Inner>>, requests: mpsc::Receiver<()>) {
+    let mut watchers = HashMap::new();
+    while requests.recv().is_ok() {
+        let Some(state) = inner.upgrade() else { return };
+        let Some(needed) = lock(&state).pending.take() else { continue };
+        drop(state);
+        watchers.retain(|head, _| needed.contains(head));
+        for head in needed {
+            let Some(state) = inner.upgrade() else { return };
+            if lock(&state).pending.is_some() {
+                break;
+            }
+            drop(state);
+            if watchers.contains_key(&head) {
                 continue;
             }
-            match make_watcher(&head_path, Arc::downgrade(&self.inner)) {
-                Some(watcher) => {
-                    watchers.insert(head_path, watcher);
-                }
-                None => failed.push(head_path),
+            let watcher = make_watcher(&head, inner.clone());
+            let Some(state) = inner.upgrade() else { return };
+            // A checkout between the sidebar's first read and watch registration
+            // produces no event. Invalidate that first read and check for a change.
+            let (cached, handler) = {
+                let mut state = lock(&state);
+                state.default_branch_by_head_path.remove(&head);
+                (state.branch_by_head_path.remove(&head), state.on_change.clone())
+            };
+            if let (Some(cached), Some(handler)) = (cached, handler)
+                && parse_head(&head).as_ref() != Some(&cached)
+            {
+                handler();
+            }
+            if let Some(watcher) = watcher {
+                watchers.insert(head, watcher);
             }
         }
-        drop(watchers);
-        if !failed.is_empty() {
-            let mut inner = lock(&self.inner);
-            for head_path in failed {
-                // Watcher couldn't be established (unreadable HEAD, exhausted
-                // fds): drop the cache so each rebuild re-reads instead of
-                // serving a stale branch forever.
-                inner.branch_by_head_path.remove(&head_path);
-            }
-        }
-        // Dropped with no lock held (see the type's doc comment).
-        drop(stale);
     }
 }
 
@@ -463,7 +476,10 @@ mod tests {
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = writer.join();
             monitor.set_watched_paths(std::slice::from_ref(&repo_path));
-            drop(monitor);
+            // Include teardown in the deadline even though the UI never waits for it.
+            let worker = monitor.worker.into_inner().expect("watch worker");
+            drop(worker.wake);
+            worker._thread.join().expect("watcher stopped");
             let _ = done_sender.send(());
         });
 

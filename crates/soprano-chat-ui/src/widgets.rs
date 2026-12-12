@@ -4,11 +4,11 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui::{Animation, AnimationExt as _, HighlightStyle, StyledText};
 use gpui::{
     AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, IntoElement, MouseButton, ParentElement,
     RenderOnce, SharedString, Styled, Window, div, prelude::*, px,
 };
-use gpui_component::shimmer::ShimmerText;
 use soprano_ui::fonts::{MONO_FONT_FAMILY, TERMINAL_FONT_FAMILY, UI_FONT_FAMILY};
 use soprano_ui::{ActiveSopranoTheme, IconName, SopranoTheme, icon};
 
@@ -95,15 +95,41 @@ pub fn shimmer_label(
             .child(text)
             .into_any_element();
     }
-    ShimmerText::new(text)
-        .id(id)
-        .duration(Duration::from_millis(2_200))
-        .highlight_color(highlight)
-        .spread(t.cz(36.0))
+    // One capped sweep for every active label. Only color the handful of
+    // characters inside the highlight, keeping one text layout for truncation.
+    let len = text.chars().count() as f32;
+    div()
         .font_family(UI_FONT_FAMILY)
         .text_size(t.cz(text_size::BODY))
         .text_color(color)
         .truncate()
+        .child(StyledText::new(text.clone()).with_animation(
+            id,
+            Animation::new(Duration::from_millis(2_200)).repeat_synced().with_max_fps(20.0),
+            move |label, phase| {
+                // Roughly 36 logical pixels either side at the 14 px body size.
+                let radius = 5.0;
+                let center = phase * (len + 2.0 * radius) - radius;
+                let highlights = text
+                    .char_indices()
+                    .enumerate()
+                    .skip((center - radius).max(0.0) as usize)
+                    .take(11)
+                    .filter_map(|(i, (start, ch))| {
+                        let amount = 1.0 - (i as f32 - center).abs() / radius;
+                        (amount > 0.0).then(|| {
+                            (
+                                start..start + ch.len_utf8(),
+                                HighlightStyle {
+                                    color: Some(color.blend(highlight.opacity(amount))),
+                                    ..Default::default()
+                                },
+                            )
+                        })
+                    });
+                label.with_highlights(highlights)
+            },
+        ))
         .into_any_element()
 }
 

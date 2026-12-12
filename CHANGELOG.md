@@ -284,6 +284,9 @@ the single source of truth for the version shown in **Settings ▸ About**.
   the command palette. Terminals and agents keep running while they move.
 
 ### Changed
+- Long chats reuse earlier messages during streaming, batch bursts of Codex output and keep less duplicate data in memory.
+- The sidebar stays responsive while Git branch watchers start or stop when you switch projects. The Agent Dashboard scans transcript folders once per refresh batch.
+- Chat tabs use less background CPU while waiting or hidden. On macOS and Linux, supported shared MCP servers can run without keeping an extra npm process open.
 - **History resumes in a new tab by default**: double-clicking a session, pressing `Return`,
   or choosing **Resume**, **Resume in Chat**, or **Resume in Terminal** in **History** (`⇧⌘H`)
   now opens the resumed session in a new tab instead of a split pane; **Resume in Split Pane**

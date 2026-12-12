@@ -76,6 +76,7 @@ pub struct TimelineView {
     agent_name: String,
     pub(crate) expansion: TimelineExpansion,
     pub(crate) rows: Vec<TimelineRow>,
+    live_prefix: Option<crate::rows::LivePrefix>,
     pub(crate) list: ListState,
     focus_handle: FocusHandle,
     bottom_inset: f32,
@@ -85,7 +86,7 @@ pub struct TimelineView {
     /// A row opened while the timeline follows its end: once laid out, it is scrolled to the
     /// top if the opened content pushed its header out of view.
     pending_reveal: Option<String>,
-    clock: Option<Task<()>>,
+    running: bool,
     /// The row whose Copy button shows its check for a moment.
     pub(crate) copied: Option<String>,
     copy_reset: Option<Task<()>>,
@@ -140,13 +141,14 @@ impl TimelineView {
             agent_name: agent_name.into(),
             expansion: TimelineExpansion::default(),
             rows: Vec::new(),
+            live_prefix: None,
             list,
             focus_handle: cx.focus_handle(),
             bottom_inset: 0.0,
             top_inset: 0.0,
             was_following: true,
             pending_reveal: None,
-            clock: None,
+            running: false,
             copied: None,
             copy_reset: None,
             menu: None,
@@ -206,6 +208,21 @@ impl TimelineView {
         self.top_inset
     }
 
+    /// The chat pump can reuse earlier turns. Explicit changes to expansion,
+    /// handoffs and searches go through a full reload and invalidate this prefix.
+    pub(crate) fn refresh_session(&mut self, source: &crate::source::SessionSource, cx: &mut Context<Self>) {
+        if self.find_query.is_empty()
+            && let Some((start, rows, running)) = source.updated_rows(&mut self.live_prefix, &self.expansion)
+        {
+            self.set_rows(start, rows);
+            self.running = running;
+            self.scrolled(cx);
+            cx.notify();
+        } else {
+            self.reload(false, cx);
+        }
+    }
+
     /// Re-reads the source. `scroll_to_end` follows the newest row again.
     pub fn reload(&mut self, scroll_to_end: bool, cx: &mut Context<Self>) {
         let current_match_id = self.current_find_row_id();
@@ -213,14 +230,15 @@ impl TimelineView {
         let empty = self.source.empty_timeline_text(&self.agent_name);
         let dividers = self.source.dividers();
         let rows = timeline_rows_with_dividers(&thread, &empty, &self.expansion, &dividers);
-        self.set_rows(rows);
+        self.live_prefix = None;
+        self.set_rows(0, rows);
         if !self.find_query.is_empty() {
             self.recompute_find_matches(&thread, current_match_id.as_deref());
         }
         if scroll_to_end {
             self.list.set_follow_mode(FollowMode::Tail);
         }
-        self.update_clock(thread.is_running(), cx);
+        self.running = thread.is_running();
         self.scrolled(cx);
         cx.notify();
     }
@@ -345,8 +363,16 @@ impl TimelineView {
     /// is re-measured in place, which keeps the list's scroll anchor: splicing it would reset an
     /// anchor inside it to the row's top, so reading a streaming answer scrolled up would snap to
     /// its first line on every chunk. Only rows that came or went are spliced.
-    fn set_rows(&mut self, rows: Vec<TimelineRow>) {
-        let old = &self.rows;
+    fn set_rows(&mut self, start: usize, rows: Vec<TimelineRow>) {
+        if start > 0 {
+            let previous = &mut self.rows[start - 1];
+            let spacing = crate::rows::spacing_after(previous, rows.first());
+            if spacing != previous.bottom_spacing {
+                previous.bottom_spacing = spacing;
+                self.list.remeasure_items(start - 1..start);
+            }
+        }
+        let old = &self.rows[start..];
         let prefix = old.iter().zip(&rows).take_while(|(a, b)| a == b).count();
         let max_suffix = old.len().min(rows.len()) - prefix;
         let suffix =
@@ -362,31 +388,35 @@ impl TimelineView {
             .take(max_tail)
             .take_while(|(a, b)| a.id == b.id)
             .count();
-        let spliced = prefix + same_head..old_end - same_tail;
+        let spliced = start + prefix + same_head..start + old_end - same_tail;
         let inserted = new_end - same_tail - (prefix + same_head);
         // The top row by id, should the splice take it: a row that only moved keeps its place.
         let top = self.list.logical_scroll_top();
         let saved_top = (!self.list.is_following_tail() && spliced.contains(&top.item_ix))
-            .then(|| old.get(top.item_ix).map(|row| (row.id.clone(), top.offset_in_item)))
+            .then(|| self.rows.get(top.item_ix).map(|row| (row.id.clone(), top.offset_in_item)))
             .flatten();
         if same_head > 0 {
-            self.list.remeasure_items(prefix..prefix + same_head);
+            self.list.remeasure_items(start + prefix..start + prefix + same_head);
         }
         if !spliced.is_empty() || inserted > 0 {
             self.list.splice(spliced, inserted);
         }
         if same_tail > 0 {
-            let start = prefix + same_head + inserted;
+            let start = start + prefix + same_head + inserted;
             self.list.remeasure_items(start..start + same_tail);
         }
+        let removed = old_end - same_tail > prefix + same_head;
+        self.rows.truncate(start + prefix);
+        self.rows.extend(rows.into_iter().skip(prefix));
         if let Some((id, offset_in_item)) = saved_top
-            && let Some(item_ix) = rows.iter().position(|row| row.id == id)
+            && let Some(item_ix) = self.rows.iter().position(|row| row.id == id)
         {
             self.list.scroll_to(ListOffset { item_ix, offset_in_item });
         }
-        let live: std::collections::HashSet<&str> = rows.iter().map(|r| r.id.as_str()).collect();
-        self.diff_scrolls.retain(|key, _| key.split('|').next().is_some_and(|id| live.contains(id)));
-        self.rows = rows;
+        if removed && !self.diff_scrolls.is_empty() {
+            let live: std::collections::HashSet<&str> = self.rows.iter().map(|r| r.id.as_str()).collect();
+            self.diff_scrolls.retain(|key, _| key.split('|').next().is_some_and(|id| live.contains(id)));
+        }
     }
 
     /// Whether the timeline sticks to its newest row as rows arrive.
@@ -503,27 +533,15 @@ impl TimelineView {
         self.scrolled(cx);
     }
 
-    fn update_clock(&mut self, running: bool, cx: &mut Context<Self>) {
-        if !running {
-            self.clock = None;
-            return;
-        }
-        if self.clock.is_some() {
-            return;
-        }
-        self.clock = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
-                    break;
-                }
-            }
-        }));
+    /// Parsed and highlighted diffs can be regenerated from the original rows.
+    /// Keep expansion, selection and scroll state across tab switches.
+    pub(crate) fn release_diff_cache(&mut self) {
+        self.diffs = HashMap::new();
     }
 
     /// Stops the clock (the tab is closing).
     pub fn close(&mut self) {
-        self.clock = None;
+        self.running = false;
         self.copy_reset = None;
         self.menu = None;
     }
@@ -795,7 +813,10 @@ impl TimelineView {
 }
 
 impl Render for TimelineView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.running {
+            soprano_ui::live_time::tick_while_visible(("timeline-time", cx.entity_id()), window, cx);
+        }
         let t = cx.soprano_theme().clone();
         let chat_zoom = t.chat_zoom();
         let chat_full_width = t.chat_full_width();

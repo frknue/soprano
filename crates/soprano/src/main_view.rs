@@ -2361,6 +2361,9 @@ impl MainView {
                 let Some(target) = target else {
                     return respond(Response::failure("The Agents window is not open."));
                 };
+                if !agents {
+                    self.content.update(cx, |host, cx| host.prepare_snapshot(window, cx));
+                }
                 // Drawing renders this view, so it waits until this update is over.
                 cx.defer(move |cx| {
                     let written =

@@ -11,7 +11,7 @@ pub use model::{agent_target, watched_cwds};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
 
 use gpui::{
     AnyElement, App, Bounds, Context, Div, ElementId, Entity, FontWeight, Hsla, IntoElement, MouseButton,
@@ -86,8 +86,6 @@ pub struct Sidebar {
     /// The working directories the branch monitor watches.
     watched: Vec<String>,
     home: String,
-    /// Ticks live durations ("Working 2m", "5m") once a second while a row shows one.
-    clock_task: Option<Task<()>>,
     _branch_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -135,28 +133,9 @@ impl Sidebar {
             folded_subagents: HashSet::new(),
             watched: Vec::new(),
             home: soprano_platform::paths::home_dir().to_string_lossy().into_owned(),
-            clock_task: None,
             _branch_task: branch_task,
             _subscriptions: subscriptions,
         }
-    }
-
-    fn update_clock(&mut self, live: bool, cx: &mut Context<Self>) {
-        if !live {
-            self.clock_task = None;
-            return;
-        }
-        if self.clock_task.is_some() {
-            return;
-        }
-        self.clock_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
-                    break;
-                }
-            }
-        }));
     }
 
     // MARK: - Menus
@@ -1136,7 +1115,9 @@ impl Render for Sidebar {
         }) || groups.iter().flat_map(|(_, rows)| rows).any(|row| {
             row.since.is_some() || row.subagents.iter().any(|subagent| subagent.pill.since.is_some())
         });
-        self.update_clock(live, cx);
+        if live {
+            soprano_ui::live_time::tick_while_visible("sidebar-time", window, cx);
+        }
         let divider = self.agents_divider(cx);
         let split = self.agents_split.0;
         let split_bounds = self.split_bounds.clone();
@@ -1502,7 +1483,8 @@ mod tests {
 
     #[gpui::test]
     fn a_click_on_a_row_selects_it_and_one_on_its_disclosure_does_not(cx: &mut TestAppContext) {
-        let mut h = harness(cx, 600., |_| {});
+        // Keep both window headers and all three pane rows in the scroll viewport.
+        let mut h = harness(cx, 900., |_| {});
         let first = h.read(|ws| ws.active_pane_id().to_owned());
         h.update(|ws| ws.create_layout_tab(None, None).expect("tab"));
         let second = h.read(|ws| ws.active_pane_id().to_owned());
@@ -1519,6 +1501,7 @@ mod tests {
         // A click on the disclosure button is the button's, not a row select.
         let window = h.update(|ws| ws.create_window(None, None).expect("window"));
         h.update(|ws| ws.activate_previous_window());
+        assert!(h.is_visible(&format!("sidebar-window-{window}")));
         h.click(&format!("sidebar-window-disclosure-{window}"));
         assert_ne!(h.read(|ws| ws.active_window_id().to_owned()), window);
         assert!(h.read(|ws| ws.window(&window).expect("window").is_sidebar_collapsed));

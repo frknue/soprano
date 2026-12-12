@@ -21,6 +21,7 @@ gpui-component.workspace = true
 serde_json.workspace = true
 chrono = { version = "0.4.42", default-features = false, features = ["std", "clock"] }
 futures = "0.3"
+async-channel = "2"
 fancy-regex = "0.14"
 # Pasted TIFF and BMP images are kept as PNG.
 image = { version = "0.25", default-features = false, features = ["png", "tiff", "bmp"] }

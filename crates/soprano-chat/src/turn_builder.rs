@@ -1,6 +1,12 @@
 //! Folding an ACP session's `session/update`s into the chat's turns (`ACPTurnBuilder.swift`).
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn new_history_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 use serde_json::Value;
 use soprano_agents::{
@@ -55,6 +61,7 @@ pub struct AcpTurnBuilder {
     pub tool_style: AcpToolStyle,
     is_replaying: bool,
     thread: ChatThread,
+    history_revision: u64,
     tools: HashMap<String, Tool>,
     /// The streamed item the next chunk of the same kind and message continues.
     open_chunk: Option<OpenChunk>,
@@ -74,6 +81,7 @@ impl AcpTurnBuilder {
             tool_style,
             is_replaying: false,
             thread: ChatThread::default(),
+            history_revision: new_history_revision(),
             tools: HashMap::new(),
             open_chunk: None,
             next_local_id: 1,
@@ -82,6 +90,13 @@ impl AcpTurnBuilder {
 
     pub fn thread(&self) -> &ChatThread {
         &self.thread
+    }
+
+    /// Identifies the immutable prefix before the last turn. Appending turns is
+    /// safe for an incremental reader that always rebuilds its former last turn.
+    /// Edits farther back, including late tool updates, invalidate that prefix.
+    pub fn history_revision(&self) -> u64 {
+        self.history_revision
     }
 
     pub fn is_replaying(&self) -> bool {
@@ -124,6 +139,7 @@ impl AcpTurnBuilder {
 
     /// Takes back a steer the agent did not take into its turn.
     pub fn remove_steer(&mut self, id: &str) {
+        self.history_revision = new_history_revision();
         for turn in &mut self.thread.turns {
             turn.steers.retain(|steer| steer.id != id);
         }
@@ -191,6 +207,7 @@ impl AcpTurnBuilder {
 
     /// Rewrites a notice where it stands: a progress notice that now says how it ended.
     pub fn replace_notice(&mut self, id: &str, text: &str, is_error: bool, date: Option<Date>) {
+        self.history_revision = new_history_revision();
         let thread = &mut self.thread;
         let mut items = thread.preamble.iter_mut().chain(thread.turns.iter_mut().flat_map(|t| &mut t.items));
         if let Some(item) = items.find(|i| i.id == id) {
@@ -202,6 +219,7 @@ impl AcpTurnBuilder {
     /// Takes an item out of the conversation: a progress notice for something that did not
     /// happen after all.
     pub fn remove_item(&mut self, id: &str) {
+        self.history_revision = new_history_revision();
         self.thread.preamble.retain(|i| i.id != id);
         for turn in &mut self.thread.turns {
             turn.items.retain(|i| i.id != id);
@@ -379,12 +397,50 @@ impl AcpTurnBuilder {
 
     // MARK: - Tool calls
 
+    /// A stopped peer cannot send more updates. The visible tool results live
+    /// in the thread independently of the raw protocol payloads.
+    pub(crate) fn release_tool_payloads(&mut self) {
+        self.tools = HashMap::new();
+    }
+
+    /// A generic command's plain text already lives in its turn. Restore the
+    /// block only for a later metadata-only update that needs the old output.
+    fn take_tool(&mut self, id: &str, update: &Value) -> Option<Tool> {
+        let mut tool = self.tools.remove(id)?;
+        if self.tool_style == AcpToolStyle::Generic
+            && tool.kind.as_deref() == Some("execute")
+            && tool.content.is_empty()
+            && !update.get("content").is_some_and(Value::is_array)
+            && let Some(TurnItemKind::Command(command)) = self.item(id).map(|item| &item.kind)
+            && !command.output.is_empty()
+        {
+            tool.content.push(serde_json::json!({
+                "type": "content", "content": {"type": "text", "text": command.output}
+            }));
+        }
+        Some(tool)
+    }
+
+    fn store_tool(&mut self, id: &str, mut tool: Tool, status: TurnItemStatus) -> Option<TurnItemKind> {
+        let kind = self.item_kind(&tool, status);
+        if self.tool_style == AcpToolStyle::Generic
+            && matches!(kind, Some(TurnItemKind::Command(_)))
+            && let [block] = tool.content.as_slice()
+            && block.get("type").and_then(Value::as_str) == Some("content")
+            && block.pointer("/content/type").and_then(Value::as_str) == Some("text")
+        {
+            tool.content.clear();
+        }
+        self.tools.insert(id.to_owned(), tool);
+        kind
+    }
+
     fn start_tool(&mut self, update: &Value, date: Option<Date>) -> bool {
         let Some(id) = update.get("toolCallId").and_then(Value::as_str).map(str::to_owned) else {
             return false;
         };
         self.close_chunk(date);
-        let mut tool = self.tools.get(&id).cloned().unwrap_or_default();
+        let mut tool = self.take_tool(&id, update).unwrap_or_default();
         if let Some(name) = update.get("name").and_then(Value::as_str) {
             tool.name = Some(name.to_owned());
         }
@@ -395,10 +451,9 @@ impl AcpTurnBuilder {
             tool.title = Some(title.to_owned());
         }
         merge_tool_payload(&mut tool, update);
-        self.tools.insert(id.clone(), tool.clone());
         let status =
             status_of(update.get("status").and_then(Value::as_str)).unwrap_or(TurnItemStatus::Running);
-        let Some(kind) = self.item_kind(&tool, status) else { return false };
+        let Some(kind) = self.store_tool(&id, tool, status) else { return false };
         if self.item(&id).is_some() {
             self.update_item(&id, |item| {
                 item.kind = kind;
@@ -421,16 +476,15 @@ impl AcpTurnBuilder {
         let Some(id) = update.get("toolCallId").and_then(Value::as_str).map(str::to_owned) else {
             return false;
         };
-        let Some(mut tool) = self.tools.get(&id).cloned() else { return false };
         let Some(current_status) = self.item(&id).map(|i| i.status) else { return false };
+        let Some(mut tool) = self.take_tool(&id, update) else { return false };
         self.close_chunk(date);
         if let Some(title) = update.get("title").and_then(Value::non_empty_string) {
             tool.title = Some(title.to_owned());
         }
         merge_tool_payload(&mut tool, update);
-        self.tools.insert(id.clone(), tool.clone());
         let status = status_of(update.get("status").and_then(Value::as_str)).unwrap_or(current_status);
-        let Some(kind) = self.item_kind(&tool, status) else { return false };
+        let Some(kind) = self.store_tool(&id, tool, status) else { return false };
         self.update_item(&id, |item| {
             item.kind = kind;
             item.status = status;
@@ -616,14 +670,14 @@ impl AcpTurnBuilder {
             .filter(|t| !t.is_empty())
             .collect::<Vec<_>>()
             .join("\n");
-        let optional_output = (!output.is_empty()).then(|| output.clone());
+        let optional_output = (!output.is_empty()).then_some(output);
         match tool.kind.as_deref() {
             Some("execute") => {
                 let exit_code =
                     tool.raw_output.as_ref().and_then(|o| o.get("exitCode")).and_then(JsonValueExt::int);
                 TurnItemKind::Command(TurnCommand::new(
                     tool.args.get("command").and_then(Value::as_str).map(str::to_owned).unwrap_or(title),
-                    output,
+                    optional_output.unwrap_or_default(),
                     exit_code,
                 ))
             }
@@ -733,8 +787,11 @@ impl AcpTurnBuilder {
     }
 
     fn update_item(&mut self, id: &str, change: impl FnOnce(&mut TurnItem)) {
-        for turn in self.thread.turns.iter_mut().rev() {
+        for (distance, turn) in self.thread.turns.iter_mut().rev().enumerate() {
             if let Some(item) = turn.items.iter_mut().rev().find(|i| i.id == id) {
+                if distance != 0 {
+                    self.history_revision = new_history_revision();
+                }
                 change(item);
                 return;
             }

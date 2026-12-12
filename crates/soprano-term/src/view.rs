@@ -191,7 +191,7 @@ pub struct TerminalView {
     /// The pending wake-up at a synchronized-output hold's deadline.
     render_hold: Option<(Instant, Task<()>)>,
     _reader: Task<()>,
-    _blink: Task<()>,
+    blink_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -275,6 +275,12 @@ impl TerminalView {
         }));
         let focus = cx.focus_handle();
         let subscriptions = vec![
+            cx.observe_window_visibility(window, |this, visibility, _, cx| {
+                this.sync_blink(visibility.is_visible(), cx);
+                if visibility.is_visible() && this.focus_tracker.last() == Some(true) {
+                    cx.notify();
+                }
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 this.sync_focus(window, cx);
                 cx.notify();
@@ -320,7 +326,7 @@ impl TerminalView {
             ignore_ctrl_c_timer: None,
             render_hold: None,
             _reader: Self::read_output(rx, cx),
-            _blink: Self::blink(cx),
+            blink_task: None,
             _subscriptions: subscriptions,
         }
     }
@@ -352,14 +358,28 @@ impl TerminalView {
         })
     }
 
+    /// Cursor mode can change with PTY output, independently of focus. Check it
+    /// after painting the fresh VT frame and cancel immediately on blur or hide.
+    fn sync_blink(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let needed = visible
+            && !self.destroyed
+            && self.focus_tracker.last() == Some(true)
+            && self.grid.borrow().cursor_blinks;
+        if !needed {
+            self.blink_task = None;
+            self.blink_visible = true;
+        } else if self.blink_task.is_none() {
+            self.blink_task = Some(Self::blink(cx));
+        }
+    }
+
     fn blink(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(BLINK_INTERVAL).await;
                 let alive = this.update(cx, |this, cx| {
-                    let blinks = this.grid.borrow().cursor_blinks && this.focus_tracker.last() == Some(true);
                     let typed_recently = this.typed_at.is_some_and(|t| t.elapsed() < BLINK_INTERVAL);
-                    let visible = !blinks || typed_recently || !this.blink_visible;
+                    let visible = typed_recently || !this.blink_visible;
                     if visible != this.blink_visible {
                         this.blink_visible = visible;
                         cx.notify();
@@ -874,6 +894,7 @@ impl TerminalView {
         self.suppressed_copy_mode_key_ups.clear();
         self.clear_ignore_ctrl_c();
         self.focus_tracker.reset();
+        self.blink_task = None;
         self.render_hold = None;
         if self.destroyed {
             return;
@@ -930,6 +951,7 @@ impl TerminalView {
         let bytes = self.grid.borrow().terminal.vt().focus_bytes(focused);
         self.grid.borrow().terminal.write(&bytes);
         self.blink_visible = true;
+        self.sync_blink(window.is_visible(), cx);
         if focused {
             cx.set_cursor_hide_mode(if self.settings.mouse_hide_while_typing {
                 CursorHideMode::OnTyping
@@ -2303,7 +2325,11 @@ impl Render for TerminalView {
                         let _ = fit_view.update(cx, |this, cx| this.fit(bounds, cell, scale, cx));
                     },
                     move |bounds, _, window, cx| {
+                        let blinking = grid_paint.borrow().cursor_blinks;
                         paint_grid(bounds, &grid_paint, &state, window, cx);
+                        if blinking != grid_paint.borrow().cursor_blinks {
+                            let _ = view.update(cx, |this, cx| this.sync_blink(window.is_visible(), cx));
+                        }
                         let move_view = view.clone();
                         window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
                             if phase != DispatchPhase::Capture {

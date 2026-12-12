@@ -1517,3 +1517,114 @@ fn escape_closes_find_before_leaving_an_entered_subagent(cx: &mut TestAppContext
         "second Escape returns to the parent conversation"
     );
 }
+
+#[gpui::test]
+fn a_hidden_chat_reports_events_and_rebuilds_its_timeline_on_reveal(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    let initial = chat.rows(cx);
+    cx.update(|window, cx| {
+        chat.view.update(cx, |view, cx| {
+            view.set_shown(false, window, cx);
+            assert!(view.submit_prompt("background", window, cx));
+        })
+    });
+    settle(cx);
+    chat.agent.send(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}));
+    chat.agent.send(json!({"sessionUpdate":"session_info_update","title":"Background title"}));
+    settle(cx);
+    chat.agent.end_turn();
+    settle(cx);
+    assert_eq!(chat.phase(cx), ChatPhase::Ready);
+    assert!(
+        chat.events
+            .borrow()
+            .contains(&ChatViewEvent::Agent(AgentChatEvent::Title("Background title".into())))
+    );
+    assert_eq!(chat.rows(cx), initial);
+    cx.update(|window, cx| chat.view.update(cx, |view, cx| view.set_shown(true, window, cx)));
+    assert!(
+        chat.rows(cx)
+            .iter()
+            .any(|row| matches!(row, TimelineRowContent::Assistant(answer) if answer.text == "done"))
+    );
+}
+
+#[gpui::test]
+fn hiding_the_window_cancels_an_already_scheduled_chat_refresh(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    chat.type_text("First", cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    let initial = chat.rows(cx);
+    chat.agent.send(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hidden"}}));
+    cx.run_until_parked();
+    cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    settle(cx);
+    assert_eq!(chat.rows(cx), initial);
+    cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+    settle(cx);
+    assert!(
+        chat.rows(cx)
+            .iter()
+            .any(|row| matches!(row, TimelineRowContent::Assistant(answer) if answer.text == "hidden"))
+    );
+}
+
+#[gpui::test]
+fn a_burst_larger_than_one_ui_batch_drains_without_another_wake(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    chat.type_text("Stream", cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    for _ in 0..600 {
+        chat.agent.send(json!({"sessionUpdate":"agent_message_chunk","messageId":"m","content":{"type":"text","text":"x"}}));
+    }
+    chat.agent.end_turn();
+    for _ in 0..8 {
+        settle(cx);
+    }
+    assert_eq!(chat.phase(cx), ChatPhase::Ready);
+    assert!(
+        chat.rows(cx).iter().any(
+            |row| matches!(row, TimelineRowContent::Assistant(answer) if answer.text == "x".repeat(600))
+        )
+    );
+}
+
+#[gpui::test]
+fn incremental_rows_match_a_full_rebuild_through_queued_turns_and_late_results(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    let check = |cx: &mut VisualTestContext| {
+        settle(cx);
+        cx.update(|_, cx| {
+            let view = chat.view.read(cx);
+            let timeline = view.timeline().read(cx);
+            let thread = view.session().borrow().thread();
+            let expected = crate::rows::timeline_rows(&thread, "", timeline.expansion());
+            assert_eq!(timeline.rows(), expected);
+        });
+    };
+    chat.type_text("First", cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    chat.agent
+        .send(json!({"sessionUpdate":"tool_call","toolCallId":"tool","kind":"execute","title":"build"}));
+    check(cx);
+    chat.type_text("Next", cx);
+    cx.simulate_keystrokes("enter");
+    check(cx);
+    chat.agent.end_turn();
+    check(cx);
+    chat.agent.send(json!({"sessionUpdate":"agent_message_chunk","messageId":"m","content":{"type":"text","text":"second"}}));
+    check(cx);
+    chat.agent.send(
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"tool","status":"completed","title":"built"}),
+    );
+    check(cx);
+    chat.agent.end_turn();
+    check(cx);
+}

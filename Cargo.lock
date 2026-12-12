@@ -7685,6 +7685,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "shared_child"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "607549934f6cc26b89cfecfdc46fa90f1e5d1536a68349b0c3a4f9d1c0d37959"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "shared_library"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8018,6 +8028,7 @@ dependencies = [
  "chrono",
  "libc",
  "serde_json",
+ "shared_child",
  "soprano-agents",
  "soprano-platform",
  "soprano-types",
@@ -8029,6 +8040,7 @@ name = "soprano-chat-ui"
 version = "0.6.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "chrono",
  "fancy-regex 0.14.0",
  "futures",

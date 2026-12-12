@@ -190,3 +190,26 @@ fn a_transcript_folder_that_appears_later_is_watched_once_it_exists() {
     assert_eq!(changes.recv_timeout(Duration::from_secs(10)).ok().as_deref(), Some("pane:tab"));
     assert_eq!(store.timeline("pane:tab").map(|t| t.items.len()), Some(2));
 }
+
+#[test]
+fn an_append_during_the_first_callback_is_picked_up_even_before_the_watch_starts() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let file = directory.path().join("session.jsonl");
+    std::fs::write(&file, "{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"One\"}}\n").expect("write");
+    let source = AgentTranscriptSource::new("omp", Some(&conversation("sess-5", &file))).expect("source");
+    let store = AgentTranscriptStore::with_home(directory.path().to_path_buf());
+    let (changed, changes) = mpsc::channel();
+    let append = std::sync::Once::new();
+    store.set_on_change(move |_| {
+        append.call_once(|| {
+            use std::io::Write;
+            let mut handle = std::fs::OpenOptions::new().append(true).open(&file).expect("open");
+            handle.write_all(b"{\"type\":\"message\",\"id\":\"u2\",\"parentId\":\"u1\",\"message\":{\"role\":\"user\",\"content\":\"Two\"}}\n").expect("append");
+        });
+        let _ = changed.send(());
+    });
+    store.track(HashMap::from([("pane:tab".to_owned(), source)]));
+    changes.recv_timeout(Duration::from_secs(5)).expect("first read");
+    changes.recv_timeout(Duration::from_secs(10)).expect("catch-up read");
+    assert_eq!(store.timeline("pane:tab").map(|t| t.items.len()), Some(2));
+}

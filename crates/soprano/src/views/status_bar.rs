@@ -173,8 +173,9 @@ fn styled(runs: Vec<(String, Run)>, theme: &Tokens) -> StyledText {
     StyledText::new(text).with_highlights(highlights)
 }
 
-fn minute_number(now: SystemTime) -> u64 {
-    now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs() / 60
+fn until_next_minute(now: SystemTime) -> Duration {
+    let elapsed = now.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+    Duration::from_secs(60 - elapsed.as_secs() % 60) - Duration::from_nanos(elapsed.subsec_nanos() as u64)
 }
 
 pub struct StatusBar {
@@ -182,8 +183,6 @@ pub struct StatusBar {
     shell: Entity<Shell>,
     services: Services,
     observer_id: String,
-    /// The minute the usage countdowns were last drawn in.
-    usage_minute: u64,
     /// Where the usage segment was painted (the card opens above it).
     usage_bounds: Rc<Cell<Bounds<Pixels>>>,
     usage_card: Option<WeakEntity<UsagePopup>>,
@@ -220,8 +219,14 @@ impl StatusBar {
         });
         let clock = cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update(cx, |bar, cx| bar.tick(cx)).is_err() {
+                cx.background_executor().timer(until_next_minute(SystemTime::now())).await;
+                if this
+                    .update(cx, |bar, cx| {
+                        bar.services.accounts.refresh_due(chrono::Utc::now());
+                        cx.notify();
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -237,25 +242,12 @@ impl StatusBar {
             shell,
             services,
             observer_id,
-            usage_minute: minute_number(SystemTime::now()),
             usage_bounds: Rc::new(Cell::new(Bounds::default())),
             usage_card: None,
             usage_card_closed_at: None,
             _accounts: accounts,
             _clock: clock,
             _subscriptions: subscriptions,
-        }
-    }
-
-    /// Once a second: the uptime moves, and on a new minute the usage countdowns advance and
-    /// due background usage refreshes kick off.
-    fn tick(&mut self, cx: &mut Context<Self>) {
-        let minute_changed = minute_number(SystemTime::now()) != self.usage_minute;
-        if minute_changed {
-            self.services.accounts.refresh_due(chrono::Utc::now());
-        }
-        if self.shell.read(cx).settings.status_bar_uptime || minute_changed {
-            cx.notify();
         }
     }
 
@@ -328,11 +320,13 @@ impl StatusBar {
 }
 
 impl Render for StatusBar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.soprano_theme().clone();
         let z = |designed: f32| theme.z(designed);
         let now = SystemTime::now();
-        self.usage_minute = minute_number(now);
+        if self.shell.read(cx).settings.status_bar_uptime {
+            soprano_ui::live_time::tick_while_visible("status-bar-time", window, cx);
+        }
 
         let shell = self.shell.read(cx);
         let mode = shell.keybinding_mode;
@@ -475,6 +469,13 @@ mod tests {
 
     fn text(runs: &[(String, Run)]) -> String {
         runs.iter().map(|(piece, _)| piece.as_str()).collect()
+    }
+
+    #[test]
+    fn the_usage_timer_waits_until_the_next_minute_boundary() {
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(120);
+        assert_eq!(until_next_minute(start), Duration::from_secs(60));
+        assert_eq!(until_next_minute(start + Duration::from_millis(59_900)), Duration::from_millis(100));
     }
 
     // MARK: StatusBarViewTests

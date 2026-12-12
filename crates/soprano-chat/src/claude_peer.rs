@@ -8,14 +8,14 @@
 //! `soprano-agents` so switching from Terminal CLI to Chat UI preserves the conversation history.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 use soprano_agents::{
@@ -24,8 +24,8 @@ use soprano_agents::{
 };
 
 use crate::rpc::{
-    JsonRpcConnection, JsonRpcError, JsonRpcPeer, LineSplitter, PeerEvent, PeerSink, StderrTail,
-    child_exit_code, configure_child, kill_child, terminate_child,
+    JsonRpcConnection, JsonRpcError, JsonRpcPeer, PeerEvent, PeerSink, Shutdown, StderrTail, configure_child,
+    read_lines, supervise,
 };
 
 /// Claude Code's model aliases, shown until its `initialize` reply lists the real models.
@@ -767,7 +767,6 @@ impl ClaudeStreamTranslator {
 struct ChildState {
     stdin: Mutex<Option<ChildStdin>>,
     exited: AtomicBool,
-    terminate_requested: Mutex<Option<Instant>>,
 }
 
 impl ChildState {
@@ -795,6 +794,7 @@ pub struct ClaudeStreamJsonPeer {
     child: Arc<ChildState>,
     started: bool,
     spawned: bool,
+    shutdown: Option<Shutdown>,
     next_acp_id: u64,
     next_control_out_id: u64,
     threads: Vec<JoinHandle<()>>,
@@ -808,13 +808,10 @@ impl ClaudeStreamJsonPeer {
             env,
             sink: None,
             translator: Arc::new(Mutex::new(ClaudeStreamTranslator::new(""))),
-            child: Arc::new(ChildState {
-                stdin: Mutex::new(None),
-                exited: AtomicBool::new(false),
-                terminate_requested: Mutex::new(None),
-            }),
+            child: Arc::new(ChildState { stdin: Mutex::new(None), exited: AtomicBool::new(false) }),
             started: false,
             spawned: false,
+            shutdown: None,
             next_acp_id: 0,
             next_control_out_id: 0,
             threads: Vec::new(),
@@ -857,11 +854,11 @@ impl ClaudeStreamJsonPeer {
         }
         command.envs(env_pairs.iter().map(|(k, v)| (k, v)));
 
-        let mut child = command.spawn()?;
+        let child = shared_child::SharedChild::new(command.spawn()?)?;
         self.spawned = true;
-        *lock(&self.child.stdin) = child.stdin.take();
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
+        *lock(&self.child.stdin) = child.take_stdin();
+        let stdout = child.take_stdout();
+        let stderr = child.take_stderr();
         let tail = Arc::new(StderrTail::new(JsonRpcConnection::STDERR_LIMIT));
         let sink = self.sink.clone().expect("started");
 
@@ -899,9 +896,10 @@ impl ClaudeStreamJsonPeer {
 
         let child_state = Arc::clone(&self.child);
         let translator = Arc::clone(&self.translator);
+        let (shutdown, wait) = supervise(child, JsonRpcConnection::DEFAULT_EXIT_GRACE_PERIOD);
+        self.shutdown = Some(shutdown);
         let waiter = std::thread::spawn(move || {
-            let status =
-                wait_claude_child(&mut child, &child_state, JsonRpcConnection::DEFAULT_EXIT_GRACE_PERIOD);
+            let status = wait();
             let deadline = Instant::now() + JsonRpcConnection::OUTPUT_DRAIN_TIMEOUT;
             for _ in 0..readers {
                 let left = deadline.saturating_duration_since(Instant::now());
@@ -1097,9 +1095,8 @@ impl JsonRpcPeer for ClaudeStreamJsonPeer {
             return;
         }
         *lock(&self.child.stdin) = None;
-        let mut requested = lock(&self.child.terminate_requested);
-        if requested.is_none() {
-            *requested = Some(Instant::now());
+        if let Some(shutdown) = self.shutdown.take() {
+            shutdown.terminate();
         }
     }
 
@@ -1120,56 +1117,20 @@ fn read_claude_stdout(
     translator: &Arc<Mutex<ClaudeStreamTranslator>>,
     sink: &PeerSink,
 ) {
-    let mut reader = BufReader::new(stdout);
-    let mut splitter = LineSplitter::default();
-    loop {
-        let chunk = match reader.fill_buf() {
-            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-            Ok([]) | Err(_) => return,
-            Ok(chunk) => chunk.to_vec(),
+    read_lines(stdout, &child.exited, |line| {
+        let Some(message) = soprano_agents::json::parse_value(line) else { return };
+        let (events, outgoing) = {
+            let mut translator = lock(translator);
+            let events = translator.handle_message(&message);
+            (events, std::mem::take(&mut translator.outgoing))
         };
-        reader.consume(chunk.len());
-        for line in splitter.append(&chunk) {
-            if child.exited.load(Ordering::SeqCst) {
-                return;
-            }
-            let Some(message) = soprano_agents::json::parse_value(&line) else { continue };
-            let (events, outgoing) = {
-                let mut translator = lock(translator);
-                let events = translator.handle_message(&message);
-                (events, std::mem::take(&mut translator.outgoing))
-            };
-            for request in &outgoing {
-                child.write_json(request);
-            }
-            for event in events {
-                sink.send(event);
-            }
+        for request in &outgoing {
+            child.write_json(request);
         }
-    }
-}
-
-fn wait_claude_child(child: &mut Child, state: &ChildState, grace: Duration) -> i32 {
-    let mut signalled = false;
-    let mut killed = false;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return child_exit_code(status),
-            Ok(None) => {}
-            Err(_) => return -1,
+        for event in events {
+            sink.send(event);
         }
-        let requested = *lock(&state.terminate_requested);
-        if let Some(at) = requested {
-            if !signalled {
-                signalled = true;
-                terminate_child(child);
-            } else if !killed && at.elapsed() >= grace {
-                killed = true;
-                kill_child(child);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    });
 }
 
 /// Replays an existing Claude Code transcript from disk into ACP `session/update` notifications so
