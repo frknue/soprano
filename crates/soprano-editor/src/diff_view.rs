@@ -20,7 +20,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Task, TouchPhase, Window, actions, canvas, div, list,
     prelude::FluentBuilder, px,
 };
-use soprano_files::watcher::{DEFAULT_LATENCY, FileSystemWatcher};
+use soprano_files::{BackgroundWatch, FileSystemWatcher};
 use soprano_git::changes::GitDiffRowKind;
 use soprano_platform::state::StateStore;
 use soprano_text::diff::{
@@ -105,8 +105,8 @@ pub struct DiffView {
     file_exists: bool,
     location: Option<DiffLocation>,
     external_git_directory: Option<PathBuf>,
-    /// The listening task drops before the watcher (tuple fields drop in order).
-    watcher: Option<(Task<()>, FileSystemWatcher)>,
+    watch_task: Option<Task<()>>,
+    watcher: BackgroundWatch<FileSystemWatcher>,
     shown: bool,
     was_hidden: bool,
     has_loaded: bool,
@@ -179,7 +179,8 @@ impl DiffView {
             file_exists,
             location: None,
             external_git_directory: None,
-            watcher: None,
+            watch_task: None,
+            watcher: BackgroundWatch::default(),
             shown: true,
             was_hidden: false,
             has_loaded: false,
@@ -242,7 +243,8 @@ impl DiffView {
         }
         self.shown = shown;
         if !shown {
-            self.watcher = None;
+            self.watch_task = None;
+            self.watcher.stop();
             self.was_hidden = true;
             return;
         }
@@ -357,28 +359,23 @@ impl DiffView {
             .as_ref()
             .and_then(|location| soprano_files::root::external_git_directory(&location.root));
         self.location = location;
-        self.watcher = None;
+        self.watch_task = None;
+        self.watcher.stop();
         if self.shown {
             self.start_watching(cx);
         }
     }
 
     fn start_watching(&mut self, cx: &mut Context<Self>) {
-        if self.watcher.is_some() {
+        if self.watch_task.is_some() {
             return;
         }
         let Some(location) = self.location.clone() else { return };
         let external = self.external_git_directory.clone();
         let (sender, receiver) = async_channel::unbounded::<(Vec<PathBuf>, bool)>();
-        let Some(watcher) = FileSystemWatcher::new(
-            location.watched_paths(external.as_deref()),
-            DEFAULT_LATENCY,
-            move |paths, needs_rescan| {
-                let _ = sender.try_send((paths, needs_rescan));
-            },
-        ) else {
-            return;
-        };
+        self.watcher.watch_tree(location.watched_paths(external.as_deref()), move |paths, needs_rescan| {
+            let _ = sender.try_send((paths, needs_rescan));
+        });
         let task = cx.spawn(async move |this, cx| {
             while let Ok((paths, needs_rescan)) = receiver.recv().await {
                 // Only the file itself and git's own state can change its diff.
@@ -388,7 +385,7 @@ impl DiffView {
                 }
             }
         });
-        self.watcher = Some((task, watcher));
+        self.watch_task = Some(task);
     }
 
     // MARK: - Selection

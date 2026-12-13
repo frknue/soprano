@@ -9,6 +9,10 @@ the single source of truth for the version shown in **Settings ▸ About**.
 
 ## [Unreleased]
 
+### Fixed
+- Switching projects and opening or closing files and diffs no longer waits for file watchers.
+  The left sidebar skips drawing offscreen rows.
+
 ## [0.7.1] - 2026-12-12
 
 ### Fixed

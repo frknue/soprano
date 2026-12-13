@@ -12,8 +12,6 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use futures::StreamExt;
-use futures::channel::mpsc;
 use gpui::{
     AnyWindowHandle, App, ClickEvent, ClipboardItem, Context, DragMoveEvent, Entity, ExternalDragPayload,
     ExternalPaths, FileDragPaths, FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, MouseButton,
@@ -31,8 +29,8 @@ use soprano_files::tree::{
     drop_operation, enumerate_files, route_events, top_level_selection,
 };
 use soprano_files::{
-    ExplorerPreferences, ExplorerRoot, FileExplorerOperations, FileExplorerTree, FileSystemWatcher,
-    VisibilityRules, explorer_root,
+    ExplorerPreferences, ExplorerRoot, FileExplorerOperations, FileExplorerTree, VisibilityRules,
+    explorer_root,
 };
 use soprano_git::GitStatusSnapshot;
 use soprano_platform::StateStore;
@@ -44,6 +42,7 @@ use soprano_ui::{
 use crate::chords::{self, Chord};
 use crate::refresh::RefreshGate;
 use crate::selection::Selection;
+use crate::watch::PanelWatcher;
 use crate::{ExplorerDrag, SidebarEvent, file_clipboard, open_in, ui};
 
 /// What an inline new-item row creates.
@@ -151,8 +150,7 @@ pub struct FilesPanel {
     git_status: GitStatusSnapshot,
     git_gate: RefreshGate,
     git_timer: Option<Task<()>>,
-    watcher: Option<FileSystemWatcher>,
-    _watch_task: Option<Task<()>>,
+    watcher: PanelWatcher,
     pending_reloads: BTreeSet<String>,
     pending_selection: Vec<String>,
     pending_reveal: Option<(String, EntryKind)>,
@@ -224,8 +222,7 @@ impl FilesPanel {
             git_status: GitStatusSnapshot::empty(),
             git_gate: RefreshGate::default(),
             git_timer: None,
-            watcher: None,
-            _watch_task: None,
+            watcher: PanelWatcher::default(),
             pending_reloads: BTreeSet::new(),
             pending_selection: Vec::new(),
             pending_reveal: None,
@@ -332,8 +329,7 @@ impl FilesPanel {
             if self.editing.is_some() {
                 self.finish_editing(true, cx);
             }
-            self.watcher = None;
-            self._watch_task = None;
+            self.watcher.stop();
             self.git_timer = None;
             self.git_gate.cancel();
         }
@@ -634,18 +630,7 @@ impl FilesPanel {
         let Some(state) = self.state.as_ref() else { return };
         let mut paths = vec![state.root.path.clone()];
         paths.extend(state.external_git_directory.clone());
-        let (sender, mut receiver) = mpsc::unbounded::<(Vec<PathBuf>, bool)>();
-        self.watcher =
-            FileSystemWatcher::new(paths, soprano_files::watcher::DEFAULT_LATENCY, move |paths, rescan| {
-                sender.unbounded_send((paths, rescan)).ok();
-            });
-        self._watch_task = Some(cx.spawn(async move |this, cx| {
-            while let Some((paths, rescan)) = receiver.next().await {
-                if this.update(cx, |this, cx| this.handle_file_system_events(&paths, rescan, cx)).is_err() {
-                    break;
-                }
-            }
-        }));
+        self.watcher.start(paths, cx, Self::handle_file_system_events);
     }
 
     fn handle_file_system_events(&mut self, paths: &[PathBuf], needs_rescan: bool, cx: &mut Context<Self>) {

@@ -518,3 +518,22 @@ fn a_name_that_is_not_valid_utf8_can_be_renamed(cx: &mut TestAppContext) {
     wait_until(cx, |cx| shown(&panel, cx) == ["cafe.txt"]);
     assert!(!odd.exists());
 }
+
+#[gpui::test]
+fn switching_projects_while_the_first_is_loading_watches_the_latest_folder(cx: &mut TestAppContext) {
+    let first = tempfile::tempdir().unwrap();
+    let last = tempfile::tempdir().unwrap();
+    fs::write(first.path().join("old"), "").unwrap();
+    fs::write(last.path().join("current"), "").unwrap();
+    let (panel, cx) = panel(cx);
+    panel.update(cx, |panel, cx| {
+        panel.set_working_directory(first.path().to_str(), cx);
+        panel.set_active(true, cx);
+        panel.set_working_directory(last.path().to_str(), cx);
+    });
+    wait_until(cx, |cx| shown(&panel, cx) == ["current"]);
+
+    // Whether the watch has started yet or not, the new root must follow disk.
+    fs::write(last.path().join("new"), "").unwrap();
+    wait_until(cx, |cx| shown(&panel, cx) == ["current", "new"]);
+}

@@ -10,14 +10,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use futures::StreamExt;
-use futures::channel::mpsc;
 use gpui::{
     App, ClickEvent, ClipboardItem, Context, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollStrategy, SharedString, Styled,
     Subscription, Task, UniformListScrollHandle, Window, div, prelude::*, uniform_list,
 };
-use soprano_files::FileSystemWatcher;
 use soprano_files::root::{external_git_directory, real_path, relative_path_in_roots};
 use soprano_git::branch::repository_root;
 use soprano_git::{GitChange, GitChangeArea, GitChangeList, GitFileStatus, GitStatusSnapshot};
@@ -26,6 +23,7 @@ use soprano_ui::{ActiveSopranoTheme, ContextMenu, IconName, MenuItem, SopranoThe
 
 use crate::chords;
 use crate::refresh::RefreshGate;
+use crate::watch::PanelWatcher;
 use crate::{SidebarEvent, ui};
 
 /// What the focused pane asks the panel to show.
@@ -78,8 +76,7 @@ pub struct ChangesPanel {
     generation: u64,
     gate: RefreshGate,
     timer: Option<Task<()>>,
-    watcher: Option<FileSystemWatcher>,
-    _watch_task: Option<Task<()>>,
+    watcher: PanelWatcher,
     collapsed: HashSet<GitChangeArea>,
     rows: Vec<Row>,
     selected: Option<Entry>,
@@ -115,8 +112,7 @@ impl ChangesPanel {
             generation: 0,
             gate: RefreshGate::default(),
             timer: None,
-            watcher: None,
-            _watch_task: None,
+            watcher: PanelWatcher::default(),
             collapsed: HashSet::new(),
             rows: Vec::new(),
             selected: None,
@@ -170,8 +166,7 @@ impl ChangesPanel {
                 _ => {}
             }
         } else {
-            self.watcher = None;
-            self._watch_task = None;
+            self.watcher.stop();
             self.timer = None;
             self.gate.cancel();
         }
@@ -223,8 +218,6 @@ impl ChangesPanel {
         self.last_read_succeeded = None;
         self.timer = None;
         self.gate.cancel();
-        self.watcher = None;
-        self._watch_task = None;
         self.show(GitChangeList::empty(), false);
         // Outside a repository the folder is watched so `git init` there shows up.
         self.start_watching(cx);
@@ -242,25 +235,14 @@ impl ChangesPanel {
             (None, None) => return,
         };
         paths.extend(self.external_git_directory.clone());
-        let (sender, mut receiver) = mpsc::unbounded::<(Vec<PathBuf>, bool)>();
-        self.watcher =
-            FileSystemWatcher::new(paths, soprano_files::watcher::DEFAULT_LATENCY, move |paths, rescan| {
-                sender.unbounded_send((paths, rescan)).ok();
-            });
-        self._watch_task = Some(cx.spawn(async move |this, cx| {
-            while let Some((paths, rescan)) = receiver.next().await {
-                if this.update(cx, |this, cx| this.handle_file_system_events(&paths, rescan, cx)).is_err() {
-                    break;
-                }
-            }
-        }));
+        self.watcher.start(paths, cx, Self::handle_file_system_events);
     }
 
     fn handle_file_system_events(&mut self, paths: &[PathBuf], needs_rescan: bool, cx: &mut Context<Self>) {
         if !self.is_active {
             return;
         }
-        if self.git_entry_changed(paths) {
+        if self.git_entry_changed(paths, needs_rescan) {
             self.resolve_again(cx);
             return;
         }
@@ -274,16 +256,17 @@ impl ChangesPanel {
 
     /// Whether `.git` appeared in the watched folder outside a repository, or vanished
     /// from the repository's root.
-    fn git_entry_changed(&self, paths: &[PathBuf]) -> bool {
+    fn git_entry_changed(&self, paths: &[PathBuf], needs_rescan: bool) -> bool {
         let Some(folder) = self.root.as_ref().or(self.working_directory.as_ref()) else { return false };
         let folders: Vec<&Path> = std::iter::once(folder.as_path())
             .chain(self.real_root.as_deref())
             .chain(self.real_working_directory.as_deref())
             .collect();
-        let touches = paths.iter().any(|path| {
-            relative_path_in_roots(path, &folders)
-                .is_some_and(|relative| relative == ".git" || relative.starts_with(".git/"))
-        });
+        let touches = needs_rescan
+            || paths.iter().any(|path| {
+                relative_path_in_roots(path, &folders)
+                    .is_some_and(|relative| relative == ".git" || relative.starts_with(".git/"))
+            });
         touches && folder.join(".git").exists() != self.root.is_some()
     }
 

@@ -17,6 +17,7 @@ use gpui::{
     MouseButton, ParentElement, Render, ScrollHandle, SharedString, Styled, Task, Window, actions, div,
     point, px,
 };
+use soprano_files::BackgroundWatch;
 use soprano_text::markdown::{self as model, LinkTarget, MarkdownBlock, ReaderHistory, opens_linked_file};
 use soprano_text::watch::FileWatcher;
 use soprano_ui::IconName;
@@ -169,7 +170,7 @@ pub struct MarkdownReaderView {
     loaded: bool,
     history: ReaderHistory,
     /// The listening task drops before the watcher (tuple fields drop in order).
-    watcher: Option<(Task<()>, FileWatcher)>,
+    watcher: Option<(Task<()>, BackgroundWatch<FileWatcher>)>,
     scroll: ScrollHandle,
     anchors: Rc<AnchorTracker>,
     focus: FocusHandle,
@@ -287,9 +288,7 @@ impl MarkdownReaderView {
 
     fn watch(&mut self, cx: &mut Context<Self>) {
         let (sender, receiver) = async_channel::unbounded::<()>();
-        let watcher = FileWatcher::new(&self.path, Duration::from_millis(WATCH_DEBOUNCE_MS), move || {
-            let _ = sender.try_send(());
-        });
+        let watcher = crate::watch_file(self.path.clone(), Duration::from_millis(WATCH_DEBOUNCE_MS), sender);
         let task = cx.spawn(async move |this, cx| {
             while receiver.recv().await.is_ok() {
                 if this.update(cx, |this, cx| this.reload(cx)).is_err() {

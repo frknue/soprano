@@ -14,9 +14,10 @@ use std::rc::Rc;
 use std::time::SystemTime;
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, ElementId, Entity, FontWeight, Hsla, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollHandle,
-    SharedString, Styled, Subscription, Task, WeakEntity, Window, canvas, div, img, prelude::*, px,
+    AnyElement, App, AvailableSpace, Bounds, Context, Div, ElementId, Entity, FontWeight, Hsla, IntoElement,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    ScrollHandle, SharedString, Styled, Subscription, Task, WeakEntity, Window, canvas, div, img, prelude::*,
+    px,
 };
 use gpui_component::scroll::ScrollbarMode;
 use soprano_agents::SubagentSnapshot;
@@ -372,7 +373,40 @@ impl Sidebar {
             .child(header)
     }
 
-    fn window_row(&self, row: &WindowRow, gap: f32, cx: &App) -> AnyElement {
+    /// Keep a fixed slot per row so ScrollHandle can reveal any window. Build the
+    /// interactive subtree only after scrolling and layout have set the visible area.
+    fn row_slot(
+        &self,
+        height: Pixels,
+        gap: Pixels,
+        render: impl FnOnce(&Self, &App) -> AnyElement + 'static,
+    ) -> AnyElement {
+        let this = self.this.clone();
+        canvas(
+            move |bounds, window, cx| {
+                let viewport = window.content_mask().bounds;
+                // A pane's vertical guide extends into the gap above it.
+                if bounds.bottom() <= viewport.top() || bounds.top() - gap >= viewport.bottom() {
+                    return None;
+                }
+                let mut row = this.read_with(cx, render).ok()?;
+                row.prepaint_as_root(bounds.origin, bounds.size.map(AvailableSpace::Definite), window, cx);
+                Some(row)
+            },
+            |_, row, window, cx| {
+                if let Some(mut row) = row {
+                    row.paint(window, cx);
+                }
+            },
+        )
+        .flex_none()
+        .w_full()
+        .h(height)
+        .mt(gap)
+        .into_any_element()
+    }
+
+    fn window_row(&self, row: &WindowRow, cx: &App) -> AnyElement {
         let theme = cx.soprano_theme();
         let z = |v: f32| theme.z(v);
         let group: SharedString = format!("sidebar-window-{}", row.id).into();
@@ -447,8 +481,8 @@ impl Sidebar {
         let (tab_target, pane_target) = (row.id.clone(), row.id.clone());
         let (tab_workspace, pane_workspace) = (self.workspace.clone(), self.workspace.clone());
         drop_highlight(div(), cx)
+            .when(row.active, |row| row.debug_selector(|| "sidebar-active-window".into()))
             .group(group)
-            .mt(z(gap))
             .on_drop(move |drag: &LayoutTabDrag, _, cx| {
                 tab_workspace.update(cx, |ws| ws.move_layout_tab(&drag.layout_tab_id, &tab_target, None));
             })
@@ -588,7 +622,6 @@ impl Sidebar {
         let guide_bottom = if row.last_in_window { GUIDE_INSET } else { 0.0 };
         div()
             .relative()
-            .mt(z(gap))
             .child(
                 div()
                     .absolute()
@@ -710,7 +743,6 @@ impl Sidebar {
         let line = |div: Div| div.absolute().bg(theme.border);
         div()
             .relative()
-            .mt(z(gap))
             .when(in_window, |container| {
                 let bottom = if row.last_in_window { GUIDE_INSET } else { 0.0 };
                 container.child(line(div()).left(z(GUIDE_X)).w(px(1.)).top(z(-gap)).bottom(z(bottom)))
@@ -803,7 +835,7 @@ impl Sidebar {
 
     fn agents_block(
         &self,
-        groups: &[(AgentDashboardSection, Vec<AgentRow>)],
+        groups: Vec<(AgentDashboardSection, Vec<AgentRow>)>,
         platform: KeyPlatform,
         now: SystemTime,
         cx: &App,
@@ -847,16 +879,25 @@ impl Sidebar {
                         .px(z(8.))
                         .text_size(z(11.))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(section_color(*section, cx))
+                        .text_color(section_color(section, cx))
                         .child(section.title())
                         .child(div().text_color(theme.dim).child(rows.len().to_string()))
                         .into_any_element(),
                 );
-                for row in rows {
-                    children.push(self.agent_row(row, platform, now, cx));
-                    children.extend(row.subagents.iter().map(|child| {
-                        self.subagent_row(child, model::ROW_GAP, SubagentParent::Agent, now, cx)
+                for mut row in rows {
+                    let subagents = std::mem::take(&mut row.subagents);
+                    children.push(self.row_slot(z(ONE_LINE_ROW), px(0.), move |sidebar, cx| {
+                        sidebar.agent_row(&row, platform, now, cx)
                     }));
+                    for child in subagents {
+                        children.push(self.row_slot(
+                            z(SUBAGENT_ROW),
+                            z(model::ROW_GAP),
+                            move |sidebar, cx| {
+                                sidebar.subagent_row(&child, model::ROW_GAP, SubagentParent::Agent, now, cx)
+                            },
+                        ));
+                    }
                 }
             }
             ScrollList::new("sidebar-agents", &self.agents_scroll)
@@ -1125,16 +1166,18 @@ impl Render for Sidebar {
         let inset = window_chrome::traffic_light_inset(window, hide_window_bar).unwrap_or(BRAND_INSET);
         let theme = cx.soprano_theme();
         let z = |v: f32| theme.z(v);
-        let list: Vec<AnyElement> = rows
-            .iter()
-            .map(|ListRow { gap, row }| match row {
-                RowModel::Window(window_row) => self.window_row(window_row, *gap, cx),
-                RowModel::Pane(pane_row) => self.pane_row(pane_row, *gap, now, cx),
-                RowModel::Subagent(subagent_row) => {
-                    self.subagent_row(subagent_row, *gap, SubagentParent::Pane, now, cx)
-                }
+        let list = rows.into_iter().map(|ListRow { gap, row }| {
+            let height = match &row {
+                RowModel::Pane(pane) if !pane.meta.is_empty() => TWO_LINE_ROW,
+                RowModel::Subagent(_) => SUBAGENT_ROW,
+                _ => ONE_LINE_ROW,
+            };
+            self.row_slot(z(height), z(gap), move |sidebar, cx| match row {
+                RowModel::Window(row) => sidebar.window_row(&row, cx),
+                RowModel::Pane(row) => sidebar.pane_row(&row, gap, now, cx),
+                RowModel::Subagent(row) => sidebar.subagent_row(&row, gap, SubagentParent::Pane, now, cx),
             })
-            .collect();
+        });
         div()
             .flex()
             .flex_col()
@@ -1171,7 +1214,7 @@ impl Render for Sidebar {
                     )
                     .child(
                         grow(div().relative().flex().flex_col().flex_1().min_h(z(SECTION_MIN_HEIGHT)), split)
-                            .child(self.agents_block(&groups, platform, now, cx))
+                            .child(self.agents_block(groups, platform, now, cx))
                             .child(divider),
                     ),
             )
@@ -1398,6 +1441,22 @@ mod tests {
             let first = windows(ws)[0].clone();
             ws.activate_window(&first);
         }
+    }
+
+    #[gpui::test]
+    fn offscreen_windows_keep_their_scroll_slots_without_drawing_their_rows(cx: &mut TestAppContext) {
+        let mut h = harness(cx, 520., twenty_windows(false));
+        let ids = h.read(windows);
+        let first = format!("sidebar-window-{}", ids.first().unwrap());
+        let last = format!("sidebar-window-{}", ids.last().unwrap());
+        assert!(h.cx.debug_bounds("sidebar-active-window").is_some());
+        h.list().set_offset(-h.list().max_offset());
+        h.redraw();
+        assert!(h.bounds(&first).is_some());
+        assert!(h.cx.debug_bounds("sidebar-active-window").is_none());
+        h.click(&last);
+        assert!(h.cx.debug_bounds("sidebar-active-window").is_some());
+        assert_eq!(h.read(|ws| ws.active_window_id().to_owned()), *ids.last().unwrap());
     }
 
     // SidebarSelectionScrollTests

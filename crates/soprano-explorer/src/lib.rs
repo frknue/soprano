@@ -24,6 +24,7 @@ pub mod sidebar;
 #[cfg(test)]
 mod test_support;
 mod ui;
+mod watch;
 
 use std::path::PathBuf;
 

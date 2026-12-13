@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{Context, EntityId, EventEmitter, Task};
+use soprano_files::BackgroundWatch;
 use soprano_text::editor::{DocumentChange, HIGHLIGHT_DELAY_MS, WATCH_DEBOUNCE_MS};
 use soprano_text::editor_store::{CloseResolution, SaveChoice, SaveOutcome};
 use soprano_text::watch::FileWatcher;
@@ -65,7 +66,7 @@ impl TextEdit {
 /// the watcher's thread never wakes a task that is being dropped.
 struct Upkeep {
     _watch_task: Task<()>,
-    _watcher: Option<FileWatcher>,
+    _watcher: Option<BackgroundWatch<FileWatcher>>,
     highlight: Option<Task<()>>,
 }
 
@@ -220,9 +221,7 @@ impl<T: Clone + Eq + Hash + 'static> EditorDocuments<T> {
     fn watch(&mut self, id: DocumentId, cx: &mut Context<Self>) {
         let Some(path) = self.store.get(id).map(|document| document.path().to_path_buf()) else { return };
         let (sender, receiver) = async_channel::unbounded::<()>();
-        let watcher = Some(FileWatcher::new(&path, Duration::from_millis(WATCH_DEBOUNCE_MS), move || {
-            let _ = sender.try_send(());
-        }));
+        let watcher = Some(crate::watch_file(path, Duration::from_millis(WATCH_DEBOUNCE_MS), sender));
         let task = cx.spawn(async move |this, cx| {
             while receiver.recv().await.is_ok() {
                 let alive = this.update(cx, |this, cx| {

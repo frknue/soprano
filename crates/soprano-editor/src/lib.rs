@@ -22,3 +22,22 @@ pub use documents::{DocumentsEvent, EditorDocuments, TextEdit};
 pub use editor::{EditorEvent, EditorView, VimMode};
 pub use http::install_http_client;
 pub use reader::{MarkdownReaderView, ReaderEvent};
+
+/// Watch a document without blocking the UI on native watcher setup or teardown.
+fn watch_file(
+    path: std::path::PathBuf,
+    debounce: std::time::Duration,
+    sender: async_channel::Sender<()>,
+) -> soprano_files::BackgroundWatch<soprano_text::watch::FileWatcher> {
+    let mut watch = soprano_files::BackgroundWatch::default();
+    watch.replace(move || {
+        let notify = move || {
+            let _ = sender.try_send(());
+        };
+        let watcher = soprano_text::watch::FileWatcher::new(&path, debounce, notify.clone());
+        // Catch a save between the initial read and registration.
+        notify();
+        Some(watcher)
+    });
+    watch
+}
