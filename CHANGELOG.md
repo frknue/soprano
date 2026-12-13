@@ -10,6 +10,7 @@ the single source of truth for the version shown in **Settings ▸ About**.
 ## [Unreleased]
 
 ### Fixed
+- Agent rows again highlight and respond to clicks across the full width of the sidebar.
 - Switching projects and opening or closing files and diffs no longer waits for file watchers.
   The left sidebar skips drawing offscreen rows.
 
