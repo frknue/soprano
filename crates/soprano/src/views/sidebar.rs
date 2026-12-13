@@ -1025,6 +1025,7 @@ impl Sidebar {
             StatusPill::new(row.pill).relative_to(row.since).now(now).into_any_element()
         };
         SidebarRow::new(ElementId::Name(format!("sidebar-agent-{}:{}", row.pane_id, row.tab_id).into()))
+            .w_full()
             .selected(row.focused)
             .tooltip(row.location.clone())
             .child(kind_icon(&row.kind, true, theme.foreground, theme.muted).size(16.))
@@ -1444,12 +1445,37 @@ mod tests {
     }
 
     #[gpui::test]
+    fn agent_rows_fill_the_sidebar_even_with_a_short_label(cx: &mut TestAppContext) {
+        let mut h = harness(cx, 600., |ws| {
+            ws.spawn_agent("codex", Some("/tmp/soprano"), false).expect("agent");
+        });
+        let agent = h.read(|ws| ws.active_pane_id().to_owned());
+        h.cx.simulate_resize(size(px(340.), px(600.)));
+        h.redraw();
+
+        let list = h.view.read_with(h.cx, |sidebar, _| sidebar.agents_scroll.clone());
+        let row = list.bounds_for_item(1).expect("agent after section header");
+        h.cx.update(|window, cx| {
+            let selected = cx.soprano_theme().selected.into();
+            let bounds = row.scale(window.scale_factor());
+            assert!(window.painted_quads().iter().any(|q| q.bounds == bounds && q.background == selected));
+        });
+
+        h.update(|ws| ws.create_window(None, None).expect("window"));
+        assert_ne!(h.read(|ws| ws.active_pane_id().to_owned()), agent);
+        h.cx.simulate_click(point(row.right() - px(6.), row.center().y), Modifiers::none());
+        h.redraw();
+        assert_eq!(h.read(|ws| ws.active_pane_id().to_owned()), agent);
+    }
+
+    #[gpui::test]
     fn offscreen_windows_keep_their_scroll_slots_without_drawing_their_rows(cx: &mut TestAppContext) {
         let mut h = harness(cx, 520., twenty_windows(false));
         let ids = h.read(windows);
         let first = format!("sidebar-window-{}", ids.first().unwrap());
         let last = format!("sidebar-window-{}", ids.last().unwrap());
-        assert!(h.cx.debug_bounds("sidebar-active-window").is_some());
+        let window = h.cx.debug_bounds("sidebar-active-window").unwrap();
+        assert_eq!(window.size.width, h.bounds(&first).unwrap().size.width);
         h.list().set_offset(-h.list().max_offset());
         h.redraw();
         assert!(h.bounds(&first).is_some());
