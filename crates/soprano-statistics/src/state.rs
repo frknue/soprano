@@ -107,7 +107,11 @@ pub struct ModelRow {
 /// Every model of the period, the largest first by the shown metric.
 pub fn model_rows(summary: &UsageSummary, metric: UsageMetric) -> Vec<ModelRow> {
     let mut models: Vec<_> = summary.models.iter().collect();
-    models.sort_by(|a, b| descending(a.totals.value(metric), b.totals.value(metric)));
+    models.sort_by(|a, b| {
+        descending(a.totals.value(metric), b.totals.value(metric))
+            .then_with(|| b.totals.tokens().cmp(&a.totals.tokens()))
+            .then_with(|| a.key.model.cmp(&b.key.model))
+    });
     let total: f64 = models.iter().map(|row| row.totals.value(metric)).sum();
     models
         .into_iter()
@@ -147,7 +151,11 @@ pub fn project_rows(
         merged.entry(title).or_default().add(&folder.totals);
     }
     let mut ranked: Vec<(String, UsageTotals)> = merged.into_iter().collect();
-    ranked.sort_by(|a, b| descending(a.1.value(metric), b.1.value(metric)).then_with(|| a.0.cmp(&b.0)));
+    ranked.sort_by(|a, b| {
+        descending(a.1.value(metric), b.1.value(metric))
+            .then_with(|| b.1.tokens().cmp(&a.1.tokens()))
+            .then_with(|| a.0.cmp(&b.0))
+    });
     let total: f64 = ranked.iter().map(|(_, totals)| totals.value(metric)).sum();
     if ranked.len() > PROJECT_LIMIT {
         let hidden = ranked.len() - PROJECT_LIMIT;
@@ -163,7 +171,11 @@ pub fn project_rows(
 /// omp's agent kinds, the largest first.
 pub fn agent_rows(summary: &UsageSummary, metric: UsageMetric) -> Vec<BreakdownRow> {
     let mut agents: Vec<_> = summary.agents.iter().collect();
-    agents.sort_by(|a, b| descending(a.totals.value(metric), b.totals.value(metric)));
+    agents.sort_by(|a, b| {
+        descending(a.totals.value(metric), b.totals.value(metric))
+            .then_with(|| b.totals.tokens().cmp(&a.totals.tokens()))
+            .then_with(|| a.key.cmp(&b.key))
+    });
     let total: f64 = agents.iter().map(|row| row.totals.value(metric)).sum();
     agents
         .into_iter()
@@ -199,8 +211,8 @@ pub fn readout(
 /// The line under the board: what the numbers are, and when they were read.
 pub fn footnote(updated_at: Option<NaiveDateTime>) -> String {
     let mut text =
-        "Estimated from omp, Antigravity and Hermes usage records at API prices, not your subscription bill. \
-        Counts every session on this computer, not only the ones in Soprano."
+        "Estimated from Claude Code, Codex, Antigravity, omp, OpenCode and Hermes usage records at API prices, \
+        not your subscription bill. Counts every session on this computer, not only the ones in Soprano."
             .to_owned();
     if let Some(updated_at) = updated_at {
         text.push_str(&format!(" Updated {}.", format::time(updated_at)));

@@ -70,9 +70,11 @@ pub fn value(totals: &UsageTotals, metric: UsageMetric) -> String {
     }
 }
 
-/// Axis value for the chart: `$0`, `$2.50`, `$5`, `$100`, `$1,500`; tokens compact.
+/// Axis value for the chart: `$0`, `$0.005`, `$2.50`, `$5`, `$100`, `$1,500`; tokens compact.
 pub fn axis_value(value: f64, metric: UsageMetric) -> String {
     match metric {
+        UsageMetric::Cost if value <= 0.0 => "$0".into(),
+        UsageMetric::Cost if value < 0.01 => format!("${value:.3}"),
         UsageMetric::Cost if value >= 10.0 || value == value.round() => {
             format!("${}", grouped(value.round() as u64))
         }
@@ -107,12 +109,18 @@ pub fn bucket_title(date: NaiveDateTime, unit: UsageBucketUnit) -> String {
     date.format(pattern).to_string()
 }
 
-/// omp's agent kinds: `main` → Main agent, `subagent` → Subagents, `advisor` → Advisor.
+/// Agent display titles: omp's agent kinds (`main` → Main agent, `subagent` → Subagents,
+/// `advisor` → Advisor) and CLI agents (`claude-code` → Claude Code, `codex` → Codex, …).
 pub fn agent_title(agent: &str) -> String {
     match agent {
         "main" => "Main agent".into(),
         "subagent" => "Subagents".into(),
         "advisor" => "Advisor".into(),
+        "claude-code" => "Claude Code".into(),
+        "codex" => "Codex".into(),
+        "opencode" => "OpenCode".into(),
+        "antigravity" => "Antigravity".into(),
+        "hermes" => "Hermes".into(),
         other => {
             let mut letters = other.chars();
             match letters.next() {
@@ -169,6 +177,7 @@ mod tests {
         assert_eq!(cost(701.644), "$701.64");
         assert_eq!(cost(12_345.6), "$12,346");
         assert_eq!(axis_value(0.0, UsageMetric::Cost), "$0");
+        assert_eq!(axis_value(0.005, UsageMetric::Cost), "$0.005");
         assert_eq!(axis_value(2.5, UsageMetric::Cost), "$2.50");
         assert_eq!(axis_value(1500.0, UsageMetric::Cost), "$1,500");
         assert_eq!(axis_value(2_500_000.0, UsageMetric::Tokens), "2.5M");
@@ -210,6 +219,11 @@ mod tests {
         assert_eq!(agent_title("main"), "Main agent");
         assert_eq!(agent_title("subagent"), "Subagents");
         assert_eq!(agent_title("advisor"), "Advisor");
+        assert_eq!(agent_title("claude-code"), "Claude Code");
+        assert_eq!(agent_title("codex"), "Codex");
+        assert_eq!(agent_title("opencode"), "OpenCode");
+        assert_eq!(agent_title("antigravity"), "Antigravity");
+        assert_eq!(agent_title("hermes"), "Hermes");
         assert_eq!(agent_title("reviewer"), "Reviewer");
         assert_eq!(agent_title(""), "");
     }

@@ -12,6 +12,7 @@ use crate::history::short_model_name;
 
 use super::agy::bucket_start;
 use super::folder_name;
+use super::pricing::{PricingCatalog, is_explicitly_free_model};
 use super::statistics::{
     UsageDate, UsageGranularity, UsageGroup, UsageStatisticsError, UsageStatisticsService, UsageTotals,
 };
@@ -73,11 +74,12 @@ impl HermesUsageStatistics {
         granularity: UsageGranularity,
         tz: &Tz,
     ) -> Result<Vec<UsageGroup>, UsageStatisticsError> {
+        let catalog = PricingCatalog::from_home(&self.home);
         let mut merged: HashMap<(UsageDate, String, String, String), UsageTotals> = HashMap::new();
         let mut first_error = None;
         let mut succeeded = 0usize;
         for path in (self.databases)() {
-            match read_database(&path) {
+            match read_database(&path, &catalog) {
                 Ok(records) => {
                     succeeded += 1;
                     for record in records {
@@ -143,7 +145,7 @@ struct Record {
     totals: UsageTotals,
 }
 
-fn read_database(path: &Path) -> Result<Vec<Record>, String> {
+fn read_database(path: &Path, catalog: &PricingCatalog) -> Result<Vec<Record>, String> {
     let database = open_read_only(path).ok_or_else(|| format!("cannot open {}", path.display()))?;
     let sessions = table_columns(&database, "sessions");
     if sessions.is_empty() {
@@ -151,9 +153,9 @@ fn read_database(path: &Path) -> Result<Vec<Record>, String> {
     }
     let usage = table_columns(&database, "session_model_usage");
     if usage.contains("session_id") && usage.contains("model") {
-        read_model_usage(&database, &usage, &sessions)
+        read_model_usage(&database, &usage, &sessions, catalog)
     } else {
-        read_session_totals(&database, &sessions)
+        read_session_totals(&database, &sessions, catalog)
     }
 }
 
@@ -161,6 +163,7 @@ fn read_model_usage(
     database: &Connection,
     usage: &std::collections::HashSet<String>,
     sessions: &std::collections::HashSet<String>,
+    catalog: &PricingCatalog,
 ) -> Result<Vec<Record>, String> {
     let u = |column: &'static str, fallback: &'static str| -> String {
         if usage.contains(column) { format!("u.{column}") } else { fallback.to_owned() }
@@ -189,13 +192,14 @@ fn read_model_usage(
         actual = u("actual_cost_usd", "0"),
         estimated = u("estimated_cost_usd", "0"),
     );
-    records(database, &sql)
+    records(database, &sql, catalog)
 }
 
 /// Hermes versions before `session_model_usage`: each session's totals under its model.
 fn read_session_totals(
     database: &Connection,
     sessions: &std::collections::HashSet<String>,
+    catalog: &PricingCatalog,
 ) -> Result<Vec<Record>, String> {
     let s = |column: &'static str, fallback: &'static str| column_or(sessions, column, fallback).to_owned();
     let sql = format!(
@@ -216,10 +220,10 @@ fn read_session_totals(
         actual = s("actual_cost_usd", "0"),
         estimated = s("estimated_cost_usd", "0"),
     );
-    records(database, &sql)
+    records(database, &sql, catalog)
 }
 
-fn records(database: &Connection, sql: &str) -> Result<Vec<Record>, String> {
+fn records(database: &Connection, sql: &str, catalog: &PricingCatalog) -> Result<Vec<Record>, String> {
     let mut statement = database.prepare(sql).map_err(|e| e.to_string())?;
     let mut rows = statement.query([]).map_err(|e| e.to_string())?;
     let mut records = Vec::new();
@@ -230,6 +234,10 @@ fn records(database: &Connection, sql: &str) -> Result<Vec<Record>, String> {
         if calls == 0 && tokens.iter().all(|t| *t == 0) {
             continue;
         }
+        let model = text(row, 2)
+            .filter(|m| !m.is_empty())
+            .map(|m| short_model_name(&m))
+            .unwrap_or_else(|| AGENT.to_owned());
         let actual = real(row, 9).unwrap_or(0.0).max(0.0);
         let estimated = real(row, 10).unwrap_or(0.0).max(0.0);
         let cost = if actual > 0.0 { actual } else { estimated };
@@ -240,23 +248,50 @@ fn records(database: &Connection, sql: &str) -> Result<Vec<Record>, String> {
             output_tokens: tokens[1],
             cache_read_tokens: tokens[2],
             cache_write_tokens: tokens[3],
-            unpriced_requests: if cost > 0.0 || tokens.iter().all(|t| *t == 0) { 0 } else { requests },
             ..UsageTotals::default()
         };
-        let [input, output, cache_read, cache_write] = split_cost(cost, tokens);
-        totals.input_cost = input;
-        totals.output_cost = output;
-        totals.cache_read_cost = cache_read;
-        totals.cache_write_cost = cache_write;
+        let prompt_tokens = tokens[0] + tokens[2] + tokens[3];
+        let avg_prompt = prompt_tokens.checked_div(requests).unwrap_or(prompt_tokens);
+        if cost > 0.0 {
+            let [input, output, cache_read, cache_write] = split_cost(cost, tokens);
+            totals.input_cost = input;
+            totals.output_cost = output;
+            totals.cache_read_cost = cache_read;
+            totals.cache_write_cost = cache_write;
+            if prompt_tokens > 0
+                && let Some(pricing) = catalog.lookup(&model)
+            {
+                let rates = pricing.rates_for_prompt(avg_prompt);
+                if rates.input > 0.0 {
+                    totals.cached_prompt_cost = input + cache_read + cache_write;
+                    totals.uncached_prompt_cost = prompt_tokens as f64 * rates.input / 1_000_000.0;
+                }
+            }
+        } else if tokens.iter().any(|t| *t > 0) {
+            if let Some(pricing) = catalog.lookup(&model) {
+                let rates = pricing.rates_for_prompt(avg_prompt);
+                let input_cost = tokens[0] as f64 * rates.input / 1_000_000.0;
+                let output_cost = tokens[1] as f64 * rates.output / 1_000_000.0;
+                let cache_read_cost = tokens[2] as f64 * rates.cache_read / 1_000_000.0;
+                let cache_write_cost = tokens[3] as f64 * rates.cache_write_5m / 1_000_000.0;
+                totals.input_cost = input_cost;
+                totals.output_cost = output_cost;
+                totals.cache_read_cost = cache_read_cost;
+                totals.cache_write_cost = cache_write_cost;
+                if prompt_tokens > 0 && rates.input > 0.0 {
+                    totals.cached_prompt_cost = input_cost + cache_read_cost + cache_write_cost;
+                    totals.uncached_prompt_cost = prompt_tokens as f64 * rates.input / 1_000_000.0;
+                }
+            } else if !is_explicitly_free_model(&model) {
+                totals.unpriced_requests = requests;
+            }
+        }
         let seen =
             real(row, 0).and_then(|seconds| DateTime::from_timestamp_millis((seconds * 1000.0) as i64));
         records.push(Record {
             seen,
             provider: text(row, 1).filter(|p| !p.is_empty()).unwrap_or_else(|| AGENT.to_owned()),
-            model: text(row, 2)
-                .filter(|m| !m.is_empty())
-                .map(|m| short_model_name(&m))
-                .unwrap_or_else(|| AGENT.to_owned()),
+            model,
             cwd: text(row, 3).filter(|c| !c.is_empty()),
             totals,
         });

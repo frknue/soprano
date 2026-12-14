@@ -16,6 +16,7 @@ use crate::json::{number_int, objects_at, parse_object, str_at};
 use crate::timeline::date_from_value;
 
 use super::folder_name;
+use super::pricing::PricingCatalog;
 use super::statistics::{
     UsageDate, UsageGranularity, UsageGroup, UsageStatisticsError, UsageStatisticsService, UsageTotals,
     hour_start, local_instant,
@@ -26,9 +27,9 @@ const MTIME_SKIP_MARGIN: Duration = Duration::from_secs(3600);
 
 /// Antigravity's usage history: each `PLANNER_RESPONSE` step in
 /// `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl` records the
-/// model and token counts (`input_tokens`, `output_tokens`, `cache_read_tokens`). Antigravity
-/// bills via subscription quota rather than per-token API rates, so requests with tokens are
-/// counted as unpriced (full token, cache, and request tracking; `"Unpriced"` in Cost mode).
+/// model and token counts (`input_tokens`, `output_tokens`, `cache_read_tokens`). Costs and
+/// prompt cache savings are estimated at API rates via [`PricingCatalog`]; models not in the
+/// catalog count as unpriced.
 pub struct AgyUsageStatistics {
     home: PathBuf,
     temporary_directory: PathBuf,
@@ -50,7 +51,8 @@ impl UsageStatisticsService for AgyUsageStatistics {
         since: Option<UsageDate>,
         granularity: UsageGranularity,
     ) -> Result<Vec<UsageGroup>, UsageStatisticsError> {
-        Ok(read_agy_groups(&self.home, &self.temporary_directory, since, granularity, &Local))
+        let catalog = PricingCatalog::from_home(&self.home);
+        Ok(read_agy_groups(&self.home, &self.temporary_directory, since, granularity, &Local, &catalog))
     }
 }
 
@@ -149,6 +151,7 @@ fn read_agy_groups<Tz: TimeZone>(
     since: Option<UsageDate>,
     granularity: UsageGranularity,
     tz: &Tz,
+    catalog: &PricingCatalog,
 ) -> Vec<UsageGroup> {
     let mut merged: HashMap<GroupKey, UsageTotals> = HashMap::new();
     for path in discover_agy_transcript_paths(home) {
@@ -158,7 +161,7 @@ fn read_agy_groups<Tz: TimeZone>(
         {
             continue;
         }
-        collect_transcript(&path, home, temporary_directory, since, granularity, tz, &mut merged);
+        collect_transcript(&path, home, temporary_directory, since, granularity, tz, catalog, &mut merged);
     }
     merged
         .into_iter()
@@ -173,6 +176,7 @@ fn read_agy_groups<Tz: TimeZone>(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_transcript<Tz: TimeZone>(
     path: &Path,
     home: &Path,
@@ -180,6 +184,7 @@ fn collect_transcript<Tz: TimeZone>(
     since: Option<UsageDate>,
     granularity: UsageGranularity,
     tz: &Tz,
+    catalog: &PricingCatalog,
     merged: &mut HashMap<GroupKey, UsageTotals>,
 ) {
     let mut explicit_cwd: Option<String> = None;
@@ -232,17 +237,15 @@ fn collect_transcript<Tz: TimeZone>(
         let cache_write_tokens = token_count(record.get("cache_write_tokens"));
         let failed = matches!(str_at(&record, "status"), Some("ERROR" | "FAILED"))
             || str_at(&record, "error").is_some_and(|e| !e.trim().is_empty());
-        let total_tokens = input_tokens + output_tokens + cache_read_tokens + cache_write_tokens;
-        let totals = UsageTotals {
-            requests: 1,
-            failed_requests: u64::from(failed),
+        let totals = catalog.build_request_totals(
+            &model,
+            failed,
             input_tokens,
             output_tokens,
             cache_read_tokens,
             cache_write_tokens,
-            unpriced_requests: u64::from(total_tokens > 0),
-            ..UsageTotals::default()
-        };
+            0,
+        );
         records.push((timestamp, model, totals));
     });
 
@@ -329,7 +332,8 @@ mod tests {
         );
         std::fs::write(log_dir.join("transcript.jsonl"), transcript).unwrap();
 
-        let groups = read_agy_groups(&home, &temp, None, UsageGranularity::Day, &zone());
+        let catalog = PricingCatalog::builtin();
+        let groups = read_agy_groups(&home, &temp, None, UsageGranularity::Day, &zone(), &catalog);
         assert_eq!(groups.len(), 1);
         let group = &groups[0];
         assert_eq!(group.provider, "antigravity");
@@ -341,12 +345,14 @@ mod tests {
         assert_eq!(group.totals.input_tokens, 1_500);
         assert_eq!(group.totals.cache_read_tokens, 250);
         assert_eq!(group.totals.output_tokens, 250);
-        assert_eq!(group.totals.unpriced_requests, 2);
+        assert_eq!(group.totals.unpriced_requests, 0);
         assert_eq!(group.totals.tokens(), 2_000);
-        assert_eq!(group.totals.cost(), 0.0);
+        // gemini-4-neon: 1500*$3 + 250*$15 + 250*$0.15 = 0.0045 + 0.00375 + 0.0000375 = 0.0082875
+        assert!((group.totals.cost() - 0.0082875).abs() < 1e-9);
+        assert!(group.totals.cache_savings() > 0.0);
 
         let cutoff = DateTime::parse_from_rfc3339("2026-11-25T11:00:00Z").unwrap().to_utc();
-        let filtered = read_agy_groups(&home, &temp, Some(cutoff), UsageGranularity::Hour, &zone());
+        let filtered = read_agy_groups(&home, &temp, Some(cutoff), UsageGranularity::Hour, &zone(), &catalog);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].totals.requests, 1);
         assert_eq!(filtered[0].totals.input_tokens, 500);

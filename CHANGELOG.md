@@ -10,6 +10,11 @@ the single source of truth for the version shown in **Settings ▸ About**.
 ## [Unreleased]
 
 ### Fixed
+- **Statistics** (`⇧⌘U`) now tracks Claude Code, Codex, and OpenCode alongside Antigravity,
+  omp, and Hermes, estimates API-equivalent costs and prompt cache savings for models whose
+  transcripts only record token counts (including Antigravity's `gemini-4-neon`, Codex
+  context tiers, and Claude Code advisor iterations), and formats sub-cent chart axis ticks
+  without duplicate `$0.01` labels.
 - Agent rows again highlight and respond to clicks across the full width of the sidebar.
 - Switching projects and opening or closing files and diffs no longer waits for file watchers.
   The left sidebar skips drawing offscreen rows.

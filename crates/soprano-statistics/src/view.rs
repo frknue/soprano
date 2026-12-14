@@ -421,7 +421,7 @@ impl StatisticsBoard {
         let subtitle = if self.is_loading && self.pending_sync {
             "Updating usage…"
         } else {
-            "Tokens and estimated cost across omp, Antigravity and Hermes"
+            "Tokens and estimated cost across all agents"
         };
         div()
             .flex()
