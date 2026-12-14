@@ -66,12 +66,20 @@ const CONTEXT_INFO_TTL: Duration = Duration::from_secs(5);
 /// What the composer tells the chat.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ComposerEvent {
+    Delegate {
+        agent: String,
+        task: String,
+        worktree: bool,
+    },
     /// A message went out (or was queued): the timeline follows its end again.
     Submitted,
     /// The person asked to start the stopped agent again.
     RestartRequested,
     /// The person picked another agent (and optionally `(option_id, model_value)` on it).
-    SwitchAgent { profile_id: String, model: Option<(String, String)> },
+    SwitchAgent {
+        profile_id: String,
+        model: Option<(String, String)>,
+    },
     /// The editor took (`true`) or lost the keyboard.
     FocusChanged(bool),
 }
@@ -296,7 +304,9 @@ impl ComposerView {
 
     /// Whether the person can switch agents right now (multiple available agents, not mid-turn).
     pub(crate) fn can_switch_agent(&self) -> bool {
-        self.available_agents.len() > 1 && *self.session.borrow().phase() != ChatPhase::Working
+        self.remote_machine.is_none()
+            && self.available_agents.len() > 1
+            && *self.session.borrow().phase() != ChatPhase::Working
     }
 
     /// Emits a request to switch the chat tab to `profile_id` (optionally opening on `model`).
@@ -388,7 +398,7 @@ impl ComposerView {
     }
 
     pub fn can_attach(&self) -> bool {
-        !self.is_stopped() && self.question_request_id.is_none()
+        self.remote_machine.is_none() && !self.is_stopped() && self.question_request_id.is_none()
     }
 
     /// Adds files to the message, each once (a drop onto the chat or composer, copied files
@@ -709,7 +719,8 @@ impl ComposerView {
             let editor = self.editor.read(cx);
             (editor.value().to_string(), editor.selected_range())
         };
-        let token = (self.slash.is_none()
+        let token = (self.remote_machine.is_none()
+            && self.slash.is_none()
             && self.question_request_id.is_none()
             && self.permission().is_none()
             && selection.is_empty())
@@ -829,7 +840,7 @@ impl ComposerView {
             self.slash = None;
             return;
         }
-        let matches = matching_commands(self.session.borrow().commands(), &token.query);
+        let matches = self.slash_commands(&token.query);
         let kept = match &self.slash {
             Some(menu) if menu.token == token => menu.highlighted_insert.clone(),
             _ => None,
@@ -956,7 +967,26 @@ impl ComposerView {
         let Some(text) = attachments::message_text(&self.text(cx), &self.attachments) else {
             return;
         };
-        let sent = {
+        let sent = if text.split_whitespace().next() == Some("/delegate") && self.permission().is_none() {
+            if self.remote_machine.is_some() {
+                self.attach_error = Some("Start delegation from a local chat.".into());
+                cx.notify();
+                return;
+            }
+            let args = text["/delegate".len()..].trim_start();
+            let worktree = args.split_whitespace().next() == Some("--worktree");
+            let args = if worktree { args["--worktree".len()..].trim_start() } else { args };
+            let Some((agent, task)) = args
+                .split_once(char::is_whitespace)
+                .filter(|(agent, task)| !agent.starts_with('-') && !task.trim().is_empty())
+            else {
+                self.attach_error = Some("Use /delegate [--worktree] <agent> <task>".into());
+                cx.notify();
+                return;
+            };
+            cx.emit(ComposerEvent::Delegate { agent: agent.into(), task: task.trim().into(), worktree });
+            true
+        } else {
             let declinable = self.permission().is_some_and(|p| p.options.decline_option().is_some());
             let mut session = self.session.borrow_mut();
             if !declinable && alternate && *session.phase() == ChatPhase::Working {
@@ -1313,9 +1343,26 @@ impl ComposerView {
         }
     }
 
+    fn slash_commands(&self, query: &str) -> Vec<soprano_chat::AgentChatCommand> {
+        let session = self.session.borrow();
+        let mut commands = matching_commands(session.commands(), query);
+        if self.remote_machine.is_none()
+            && (!self.available_agents.is_empty() || !query.is_empty())
+            && "delegate".starts_with(&query.to_lowercase())
+        {
+            commands.retain(|c| c.name != "delegate");
+            commands.push(soprano_chat::AgentChatCommand {
+                name: "delegate".into(),
+                description: Some("Ask another agent and bring its answer back".into()),
+                hint: Some("[--worktree] <agent> <task>".into()),
+            });
+        }
+        commands
+    }
+
     pub(crate) fn shown_commands(&self) -> Vec<soprano_chat::AgentChatCommand> {
         match &self.slash {
-            Some(menu) => matching_commands(self.session.borrow().commands(), &menu.token.query),
+            Some(menu) => self.slash_commands(&menu.token.query),
             None => Vec::new(),
         }
     }

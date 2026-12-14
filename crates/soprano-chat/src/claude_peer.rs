@@ -828,7 +828,7 @@ impl ClaudeStreamJsonPeer {
             return Err(std::io::Error::new(ErrorKind::InvalidInput, "empty command line"));
         };
         let mut command = Command::new(program);
-        command.args(arguments).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         configure_child(&mut command);
         if let Some(cwd) = &self.cwd {
             command.current_dir(cwd);
@@ -851,6 +851,25 @@ impl ClaudeStreamJsonPeer {
         }
         if self.env.is_some() {
             command.env_clear();
+        }
+        if program == "ssh" {
+            // SSH does not forward the variables the Claude launch script reads.
+            // Send only the three per-session values, quoted for the remote shell.
+            let (script, options) = arguments
+                .split_last()
+                .ok_or_else(|| std::io::Error::other("Missing remote Claude command"))?;
+            let mut prefix = String::new();
+            for (key, value) in &env_pairs {
+                if matches!(
+                    key.as_str(),
+                    "SOPRANO_CLAUDE_RESUME_ID" | "SOPRANO_CLAUDE_SESSION_ID" | "SOPRANO_CLAUDE_MODEL"
+                ) {
+                    prefix.push_str(&format!("export {key}='{}'; ", value.replace('\'', "'\\''")));
+                }
+            }
+            command.args(options).arg(format!("{prefix}{script}"));
+        } else {
+            command.args(arguments);
         }
         command.envs(env_pairs.iter().map(|(k, v)| (k, v)));
 
@@ -972,7 +991,10 @@ impl JsonRpcPeer for ClaudeStreamJsonPeer {
                     tr.session_id = session_id.clone();
                     tr.pending_open = Some(acp_id);
                 }
-                if resume && let Some(home) = soprano_platform::paths::home_dir().to_str().map(Path::new) {
+                if resume
+                    && !self.argv.first().is_some_and(|s| s == "ssh")
+                    && let Some(home) = soprano_platform::paths::home_dir().to_str().map(Path::new)
+                {
                     replay_claude_transcript(&sink, &session_id, home);
                 }
                 let spawned = if resume {

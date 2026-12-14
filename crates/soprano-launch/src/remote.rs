@@ -130,6 +130,27 @@ pub fn ssh_arguments(machine: &Machine, interactive: bool) -> Vec<String> {
     arguments
 }
 
+/// Run a built-in chat server over SSH's stdio. The remote login owns its
+/// tools and credentials. Never embed local profile overrides or account paths.
+pub fn chat_arguments(machine: &Machine, profile_id: &str, cwd: &str) -> Option<Vec<String>> {
+    if !cwd.starts_with('/') {
+        return None;
+    }
+    let profile = soprano_types::DefaultAgents::profile(profile_id)?;
+    let server = crate::ChatLaunch::for_profile(
+        &profile,
+        Some("/"),
+        "/bin/sh",
+        &Default::default(),
+        &BTreeMap::new(),
+        std::path::Path::new("/"),
+    )?;
+    let script = format!("cd {} && {}", shell_quoted(cwd), server.arguments.last()?);
+    let mut argv = ssh_arguments(machine, false);
+    argv.push(format!("exec {REMOTE_SHELL} -lc {}", shell_quoted(&script)));
+    Some(argv)
+}
+
 /// Where shared ssh connections keep their sockets: a short private folder (socket paths are
 /// limited to about 100 bytes), created on first use. `None` where ssh cannot share
 /// connections (Windows) or when the folder belongs to someone else.
@@ -603,5 +624,23 @@ mod tests {
         assert!(changed.contains("ssh-keygen -R"), "{changed}");
         let denied = unreachable_message("me@vps: Permission denied (publickey).\n");
         assert!(denied.contains("ssh-copy-id"), "{denied}");
+    }
+}
+
+#[cfg(test)]
+mod delegated_chat_tests {
+    use super::*;
+    #[test]
+    fn delegated_agents_run_in_the_quoted_remote_directory_without_local_account_overrides() {
+        for profile in ["codex", "claude-code", "omp", "opencode", "agy", "hermes"] {
+            let argv = chat_arguments(&Machine::new("build"), profile, "/tmp/it's $(echo hello)").unwrap();
+            assert_eq!(argv[0], "ssh");
+            assert!(argv.iter().any(|a| a == "BatchMode=yes"));
+            let command = argv.last().unwrap();
+            assert!(command.contains(shell_quoted("cd '/tmp/it'\\''s $(echo hello)' &&").trim_matches('\'')));
+            assert!(!command.contains("CODEX_HOME"));
+            assert!(!command.contains("agent-setup"));
+            assert!(!command.contains("SOPRANO_SOCKET"));
+        }
     }
 }

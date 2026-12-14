@@ -9,6 +9,11 @@ the single source of truth for the version shown in **Settings ▸ About**.
 
 ## [Unreleased]
 
+### Added
+- Use `/delegate` in chat or `soprano delegate` to give another agent a task and get its
+  answer back. Follow progress in Agent Dashboard, use `--worktree` for an isolated
+  checkout, or choose an SSH machine with the CLI's `--machine` option.
+
 ### Fixed
 - Agent rows again highlight and respond to clicks across the full width of the sidebar.
 - Switching projects and opening or closing files and diffs no longer waits for file watchers.

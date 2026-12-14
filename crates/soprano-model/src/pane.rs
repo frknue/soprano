@@ -25,6 +25,8 @@ impl PaneContentKind {
     /// a `PaneType` so older builds decode the workspace and reopen the conversation in the
     /// agent's terminal.
     pub const CHAT: &'static str = "chat";
+    /// Explicitly delegated chats use a stdio protocol over SSH, separate from tmux terminals.
+    pub const SSH_CHAT: &'static str = "ssh-chat";
 
     /// The tab title for `file` shown as `content_kind`, after Orca's "name (diff)" and
     /// "name (staged diff)".
@@ -153,7 +155,9 @@ impl PaneTab {
 
     /// An agent driven over the Agent Client Protocol and shown as a chat.
     pub fn is_chat(&self) -> bool {
-        self.pane_type == PaneType::Agent && self.content_kind_is(PaneContentKind::CHAT)
+        self.pane_type == PaneType::Agent
+            && (self.content_kind_is(PaneContentKind::CHAT)
+                || self.content_kind_is(PaneContentKind::SSH_CHAT))
     }
 
     /// A local chat-capable agent that can switch between Chat UI and its terminal CLI: an

@@ -711,6 +711,42 @@ keeps the CLI in the terminal. The same applies to scripts, shells with backgrou
 remote terminals, Hermes, agents set to **CLI**, and shells that use a different account
 through `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, or an API key.
 
+### Delegating to another agent
+
+In a local chat, type `/delegate claude Review the changes in src/parser.rs`. The current
+agent stays in its tab. Claude gets a new background chat with just your task and the
+same working directory. Follow the helper in **Agent Dashboard** (`⇧⌘D`), answer
+questions there, or stop it. Its first answer goes back to the original agent for a
+summary. If that agent is busy, the report waits in its queue.
+
+Use `/delegate --worktree codex Add tests for the parser` to give the helper a
+separate branch from the current commit. The new checkout keeps your relative
+subfolder. Uncommitted edits and ignored files stay behind. The report includes the
+branch and worktree path so you can review or merge the changes yourself.
+
+Agents with a shell tool can delegate directly. For example, ask Codex to run
+the following command and check Claude's findings.
+
+```sh
+"$SOPRANO_BIN" delegate claude "Review the current diff for regressions"
+```
+
+The command also works in a local Soprano terminal as `soprano delegate`. It waits up
+to one hour, prints the answer on standard output and exits with a nonzero status
+on failure. Interrupting the command stops the pending task. The chat stays
+available for follow-up. Supported agents are `claude`, `codex`, `omp`, `opencode`,
+`agy` and `hermes`. Each uses its usual chat permissions.
+
+```sh
+soprano delegate --worktree codex "Add parser tests"
+soprano delegate --machine build /srv/project omp "Run the test suite and explain failures"
+```
+
+The CLI's `--machine` option takes a [configured SSH machine](#terminals-on-other-machines)
+and an absolute directory on that machine. It uses the remote installation and login
+of the requested agent. SSH must work without interactive prompts. The directory
+must already exist. Automatic worktrees are local only.
+
 ### Starting and finding conversations
 
 Click the pencil icon in the chat header or choose **New Chat in This Tab** from the

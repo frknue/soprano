@@ -575,3 +575,73 @@ fn bare_soprano_and_soprano_chat_open_chat_ui_in_the_calling_terminal() {
         vec![expected(None), expected(None), expected(Some("claude"))]
     );
 }
+
+#[test]
+fn delegation_returns_the_other_agents_answer_to_the_calling_pane() {
+    let (server, incoming) = IpcServer::start(unique_endpoint()).expect("server");
+    let env = pane_env(server.endpoint());
+    let app = thread::spawn(move || {
+        let message = incoming.recv_timeout(Duration::from_secs(3)).expect("delegation");
+        let request = serde_json::to_value(message.request).unwrap();
+        assert_eq!(request["type"], "delegate");
+        assert_eq!(request["paneId"], "pane-1");
+        assert_eq!(request["tabId"], "tab-2");
+        assert_eq!(request["profileId"], "claude");
+        assert_eq!(request["worktree"], true);
+        assert_eq!(request["prompt"], "Read this\n$(echo hello)");
+        message.reply.unwrap().send(&Response::success("Found two issues.")).unwrap();
+    });
+    let mut caller = host();
+    assert_eq!(
+        run_cli_with(
+            &args(&["soprano", "delegate", "--worktree", "claude", "Read this\n$(echo hello)"]),
+            &env,
+            &mut caller
+        ),
+        CliOutcome::Exit(0)
+    );
+    assert_eq!(caller.stdout, "Found two issues.\n");
+    app.join().unwrap();
+}
+
+#[test]
+fn the_app_can_stop_delegated_work_when_the_caller_disconnects() {
+    let (server, incoming) = IpcServer::start(unique_endpoint()).unwrap();
+    let endpoint = server.endpoint().clone();
+    let client =
+        thread::spawn(move || send_with_timeout(&endpoint, &browser_request(), Duration::from_millis(250)));
+    let reply = incoming.recv_timeout(Duration::from_secs(3)).unwrap().reply.unwrap();
+    assert!(reply.is_connected());
+    assert!(client.join().unwrap().is_err());
+    assert!(!reply.is_connected());
+}
+
+#[test]
+fn remote_delegation_uses_an_explicit_machine_and_remote_folder_and_reports_errors() {
+    let (server, incoming) = IpcServer::start(unique_endpoint()).unwrap();
+    let mut env = pane_env(server.endpoint());
+    env.remove("SOPRANO_PANE_ID");
+    env.remove("SOPRANO_TAB_ID");
+    env.insert("SOPRANO_CHAT_PANE".into(), "pane-6".into());
+    env.insert("SOPRANO_CHAT_TAB".into(), "tab-7".into());
+    let app = thread::spawn(move || {
+        let message = incoming.recv_timeout(Duration::from_secs(3)).unwrap();
+        let data = serde_json::to_value(message.request).unwrap();
+        assert_eq!(data["paneId"], "pane-6");
+        assert_eq!(data["machine"], "build");
+        assert_eq!(data["cwd"], "/work/my repo");
+        assert_eq!(data["profileId"], "codex");
+        message.reply.unwrap().send(&Response::failure("Agent unavailable")).unwrap();
+    });
+    let mut caller = host();
+    assert_eq!(
+        run_cli_with(
+            &args(&["soprano", "delegate", "--machine", "build", "/work/my repo", "codex", "Review"]),
+            &env,
+            &mut caller
+        ),
+        CliOutcome::Exit(1)
+    );
+    assert_eq!(caller.stderr, "Agent unavailable\n");
+    app.join().unwrap();
+}

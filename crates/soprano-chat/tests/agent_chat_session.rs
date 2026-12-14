@@ -1451,3 +1451,61 @@ fn handoff_context_prepends_only_to_the_first_wire_prompt_and_keeps_the_user_bub
         "handoff context is consumed after the first prompt"
     );
 }
+
+#[test]
+fn delegation_returns_only_the_complete_opening_answer_even_with_a_follow_up() {
+    let (mut child, agent, _) = started();
+    assert!(child.send("Audit the patch"));
+    assert!(child.send("Unrelated question"));
+    assert_eq!(child.delegated_result(), None);
+    let answer = "A".repeat(5000);
+    agent.send(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":answer}}));
+    settle(&mut child);
+    assert_eq!(child.delegated_result(), None);
+    agent.end_turn("end_turn");
+    settle(&mut child);
+    assert_eq!(child.delegated_result(), Some(Ok(answer)));
+}
+
+#[test]
+fn delegation_reports_cancellation_failures_and_startup_errors() {
+    let (mut child, agent, _) = started();
+    child.send("Start");
+    agent.end_turn("cancelled");
+    settle(&mut child);
+    assert!(child.delegated_result().unwrap().unwrap_err().contains("cancelled"));
+
+    let (mut child, agent, _) = started();
+    child.send("Start");
+    agent.end_turn("max_tokens");
+    settle(&mut child);
+    assert!(child.delegated_result().unwrap().unwrap_err().contains("limit"));
+
+    let (mut child, _, _) = make_session();
+    child.stop();
+    assert!(child.delegated_result().unwrap().is_err());
+}
+
+#[test]
+fn the_delegated_answer_waits_for_the_original_chat_without_steering_it() {
+    let (mut parent, agent, _) = started();
+    parent.send("Keep working");
+    let run = parent.run_id();
+    let (mut child, helper, _) = started();
+    child.send("Review my change");
+    helper
+        .send(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Looks good."}}));
+    helper.end_turn("end_turn");
+    settle(&mut child);
+    let result = child.delegated_result().unwrap().unwrap();
+    assert!(parent.accept_delegation(run, "claude", "Review my change", &result));
+    assert_eq!(agent.waiting_prompts(), 1);
+    agent.end_turn("end_turn");
+    settle(&mut parent);
+    let prompts = agent.sent_prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].as_str().unwrap().contains("Looks good."));
+    parent.stop();
+    parent.start(None);
+    assert!(!parent.accept_delegation(run, "claude", "Review my change", "late answer"));
+}

@@ -4,6 +4,8 @@
 //! content sees it, answers the CLI, hosts the overlays (palette, dialogs, Settings, toasts,
 //! popups), and owns the Agents window beside it.
 
+mod delegation;
+
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -1956,6 +1958,23 @@ impl MainView {
             }
             ContentEvent::TerminalDestroyed(id) => self.clipboard.cancel_requests(*id),
             ContentEvent::ShowError(message) => self.toast(ToastLevel::Error, message.clone(), cx),
+            ContentEvent::Delegate { parent, agent, task, worktree } => {
+                let Some(view) = self.content.read(cx).chat_for(parent) else { return };
+                let cwd = view.read(cx).session().borrow().launch.spec.cwd.clone();
+                self.delegate(
+                    delegation::TaskRequest {
+                        parent: parent.clone(),
+                        agent: agent.clone(),
+                        task: task.clone(),
+                        cwd,
+                        worktree: *worktree,
+                        machine: None,
+                        reply: None,
+                    },
+                    window,
+                    cx,
+                );
+            }
             ContentEvent::ChatHistory(summary) => {
                 let history = self.right_sidebar.read(cx).history().clone();
                 history.update(cx, |panel, cx| panel.remember_chat(*summary.clone(), cx));
@@ -2346,6 +2365,21 @@ impl MainView {
 
     fn handle_request(&mut self, incoming: Incoming, window: &mut Window, cx: &mut Context<Self>) {
         let Incoming { request, reply } = incoming;
+        if let Request::Delegate { pane_id, tab_id, profile_id, prompt, cwd, worktree, machine } = request {
+            return self.delegate(
+                delegation::TaskRequest {
+                    parent: TerminalTarget::new(pane_id, tab_id),
+                    agent: profile_id,
+                    task: prompt,
+                    cwd,
+                    worktree,
+                    machine,
+                    reply,
+                },
+                window,
+                cx,
+            );
+        }
         let respond = move |response: Response| {
             if let Some(reply) = reply
                 && let Err(error) = reply.send(&response)
@@ -2354,6 +2388,7 @@ impl MainView {
             }
         };
         match request {
+            Request::Delegate { .. } => unreachable!("handled with the open reply channel"),
             Request::AgentEvent(event) => {
                 let notifications = self.notifications.clone();
                 self.workspace.update(cx, |ws| notifications.borrow_mut().handle_agent_event(ws, event));

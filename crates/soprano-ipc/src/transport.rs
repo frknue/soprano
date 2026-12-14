@@ -239,6 +239,18 @@ pub struct Replier {
 }
 
 impl Replier {
+    /// A client sends exactly one line and then only reads. EOF while the agent
+    /// is working means the caller cancelled, timed out or exited.
+    pub fn is_connected(&self) -> bool {
+        if self.stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let result = (&self.stream).read(&mut [0]);
+        self.stream.set_nonblocking(false).is_ok()
+            && matches!(result,
+            Err(ref error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted))
+    }
+
     pub fn send(mut self, response: &Response) -> io::Result<()> {
         write_line(&mut self.stream, response)
     }
@@ -402,10 +414,12 @@ fn read_line(stream: &Stream, cap: usize, deadline: Instant) -> io::Result<Line>
 }
 
 /// Sends `request` to the app at `endpoint`. Returns the app's response for requests that expect
-/// one (waiting at most [`REPLY_TIMEOUT`]); `Ok(None)` for one-way requests, or when the app
+/// one (up to an hour for delegated work, otherwise [`REPLY_TIMEOUT`]); `Ok(None)` for one-way requests, or when the app
 /// closed the connection without answering.
 pub fn send(endpoint: &Endpoint, request: &Request) -> io::Result<Option<Response>> {
-    send_with_timeout(endpoint, request, REPLY_TIMEOUT)
+    let timeout =
+        if matches!(request, Request::Delegate { .. }) { Duration::from_secs(3600) } else { REPLY_TIMEOUT };
+    send_with_timeout(endpoint, request, timeout)
 }
 
 pub fn send_with_timeout(

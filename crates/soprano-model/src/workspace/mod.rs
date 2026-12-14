@@ -588,16 +588,15 @@ impl Workspace {
                 spec.profile_id.as_deref().and_then(|id| AgentCatalog::shared().profile(id))
         {
             let title = spec.title.unwrap_or_else(|| Self::agent_title(&profile.name, spec.cwd.as_deref()));
-            // A chat for an agent that cannot serve one opens its terminal, and so does a chat
-            // on a machine: a chat speaks to an agent on this computer, and the content host
-            // runs a remote agent in a terminal there, which must look like one.
-            let is_chat = spec.content_kind.as_deref() == Some(PaneContentKind::CHAT)
-                && chat_supports(&profile.id)
-                && spec.remote.is_none();
+            // Ordinary splits on machines stay tmux terminals. Only explicit SSH
+            // chats speak a remote protocol, including after workspace restore.
+            let expected =
+                if spec.remote.is_some() { PaneContentKind::SSH_CHAT } else { PaneContentKind::CHAT };
+            let is_chat = spec.content_kind.as_deref() == Some(expected) && chat_supports(&profile.id);
             let mut tab = PaneTab::new(id.clone(), PaneType::Agent, title);
             tab.agent = Some(AgentInstance::new(id, profile.id));
             tab.cwd = spec.cwd;
-            tab.content_kind = is_chat.then(|| PaneContentKind::CHAT.to_owned());
+            tab.content_kind = is_chat.then(|| expected.to_owned());
             tab.remote = spec.remote;
             return tab;
         }

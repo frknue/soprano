@@ -1628,3 +1628,19 @@ fn incremental_rows_match_a_full_rebuild_through_queued_turns_and_late_results(c
     chat.agent.end_turn();
     check(cx);
 }
+
+#[gpui::test]
+fn delegation_routes_the_task_to_the_host_without_sending_it_to_the_current_agent(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    chat.type_text("/delegate --worktree claude Review my change", cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert!(chat.agent.sent_prompts().is_empty());
+    assert!(chat.events.borrow().contains(&ChatViewEvent::Delegate {
+        agent: "claude".into(),
+        task: "Review my change".into(),
+        worktree: true
+    }));
+    assert_eq!(chat.composer_text(cx), "");
+}

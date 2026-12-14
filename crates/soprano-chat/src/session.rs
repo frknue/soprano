@@ -95,12 +95,13 @@ impl AgentChatLaunch {
         self.spec.cwd.to_string_lossy().into_owned()
     }
 
+    // A remote directory belongs in the protocol, never in the local SSH client's chdir.
+    fn process_directory(&self) -> Option<PathBuf> {
+        (!self.spec.argv.first().is_some_and(|program| program == "ssh")).then(|| self.spec.cwd.clone())
+    }
+
     pub fn make_connection(&self) -> JsonRpcConnection {
-        JsonRpcConnection::new(
-            self.spec.argv.clone(),
-            Some(self.spec.cwd.clone()),
-            Some(self.spec.env.clone()),
-        )
+        JsonRpcConnection::new(self.spec.argv.clone(), self.process_directory(), Some(self.spec.env.clone()))
     }
 
     /// Creates the [`JsonRpcPeer`] appropriate for this agent's protocol.
@@ -109,12 +110,12 @@ impl AgentChatLaunch {
             ChatProtocol::Acp => Box::new(self.make_connection()),
             ChatProtocol::CodexAppServer => Box::new(crate::codex_peer::CodexAppServerPeer::new(
                 self.spec.argv.clone(),
-                Some(self.spec.cwd.clone()),
+                self.process_directory(),
                 Some(self.spec.env.clone()),
             )),
             ChatProtocol::ClaudeStreamJson => Box::new(crate::claude_peer::ClaudeStreamJsonPeer::new(
                 self.spec.argv.clone(),
-                Some(self.spec.cwd.clone()),
+                self.process_directory(),
                 Some(self.spec.env.clone()),
             )),
         }
@@ -635,6 +636,7 @@ type Waker = crate::rpc::WakerSlot;
 /// main actor with `async` requests.
 pub struct AgentChatSession {
     pub launch: AgentChatLaunch,
+    run_id: u64,
     phase: ChatPhase,
     builder: AcpTurnBuilder,
     interaction: Option<ChatInteraction>,
@@ -701,6 +703,7 @@ impl AgentChatSession {
         let (sender, events) = mpsc::channel();
         Self {
             launch,
+            run_id: 0,
             // Stopped until `start`, which a tab stopped before a relaunch skips.
             phase: ChatPhase::Stopped(None),
             builder,
@@ -823,6 +826,52 @@ impl AgentChatSession {
         !matches!(self.phase, ChatPhase::Stopped(_))
     }
 
+    /// Identifies this particular start of a chat. A tab can be reused for a different agent.
+    pub fn run_id(&self) -> u64 {
+        self.run_id
+    }
+
+    /// Deliver only to the requesting chat. Sending queues behind work or an open
+    /// question, unlike a dashboard reply which can redirect a pending approval.
+    pub fn accept_delegation(&mut self, run: u64, agent: &str, task: &str, answer: &str) -> bool {
+        self.run_id == run && self.send(&format!("I delegated this task to {agent}:\n{task}\n\nHere is {agent}'s report. Summarize the result for me.\n\n{answer}"))
+    }
+
+    /// Only the opening turn belongs to the caller. A follow-up in the dashboard may
+    /// already be running, and the notification preview truncates long answers.
+    pub fn delegated_result(&self) -> Option<Result<String, String>> {
+        use soprano_agents::TurnStatus;
+        let Some(turn) = self.builder.thread().turns.first() else {
+            return match &self.phase {
+                ChatPhase::Stopped(reason) => Some(Err(reason
+                    .clone()
+                    .unwrap_or_else(|| "The delegated agent stopped before starting.".into()))),
+                _ => None,
+            };
+        };
+        match turn.status {
+            TurnStatus::Running => None,
+            TurnStatus::Completed => Some(
+                turn.items
+                    .iter()
+                    .rev()
+                    .find_map(|item| match &item.kind {
+                        TurnItemKind::AssistantMessage { text, is_final: true }
+                            if !text.trim().is_empty() =>
+                        {
+                            Some(text.clone())
+                        }
+                        _ => None,
+                    })
+                    .ok_or_else(|| "The delegated agent finished without an answer.".into()),
+            ),
+            TurnStatus::Failed => {
+                Some(Err(turn.failure_message.clone().unwrap_or_else(|| "The delegated task failed.".into())))
+            }
+            TurnStatus::Interrupted => Some(Err("The delegated task was cancelled.".into())),
+        }
+    }
+
     // MARK: - Events
 
     /// Applies everything the agent said since the last call. Returns whether anything arrived.
@@ -899,6 +948,9 @@ impl AgentChatSession {
     /// first for every process this session ended to exit: one may still hold the
     /// conversation, and a load it blocks would open a new one instead.
     pub fn start(&mut self, resuming: Option<&str>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
+        self.run_id = NEXT_RUN.fetch_add(1, Ordering::Relaxed);
         self.phase = ChatPhase::Starting;
         self.open_failure = None;
         self.report(AgentChatEvent::status(AgentStatus::Starting));
