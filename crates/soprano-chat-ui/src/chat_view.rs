@@ -45,6 +45,11 @@ pub(crate) const RETURN_TO_TERMINAL_WINDOW: Duration = Duration::from_millis(150
 /// What the chat tells the tab that hosts it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ChatViewEvent {
+    Delegate {
+        agent: String,
+        task: String,
+        worktree: bool,
+    },
     /// The session's status, conversation and title, for the tab's agent (the host turns them
     /// into the workspace's agent status, conversation record and tab title).
     Agent(AgentChatEvent),
@@ -55,7 +60,10 @@ pub enum ChatViewEvent {
     /// Stop the chat agent and turn the tab back into a plain shell terminal (double `Ctrl+C`).
     ReturnToTerminalRequested,
     /// Switch the chat tab in-place to another agent (and optionally `(option_id, model_value)`).
-    SwitchAgent { profile_id: String, model: Option<(String, String)> },
+    SwitchAgent {
+        profile_id: String,
+        model: Option<(String, String)>,
+    },
     /// The person entered (`Some(id)`) or left (`None`) a subagent's conversation.
     SubagentOpened(Option<String>),
 }
@@ -157,6 +165,11 @@ impl ChatView {
         });
         let subscriptions = vec![
             cx.subscribe_in(&composer, window, |this, _, event: &ComposerEvent, _window, cx| match event {
+                ComposerEvent::Delegate { agent, task, worktree } => cx.emit(ChatViewEvent::Delegate {
+                    agent: agent.clone(),
+                    task: task.clone(),
+                    worktree: *worktree,
+                }),
                 ComposerEvent::Submitted => {
                     this.timeline.update(cx, |timeline, cx| timeline.jump_to_latest(cx))
                 }

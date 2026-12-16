@@ -146,6 +146,11 @@ where
 }
 
 pub fn run_cli_with(args: &[String], env: &HashMap<String, String>, host: &mut dyn CliHost) -> CliOutcome {
+    if let [_, command, rest @ ..] = args
+        && command == "delegate"
+    {
+        return CliOutcome::Exit(run_delegate(rest, env, host));
+    }
     if let Some(code) = run_markdown(args, env, host) {
         return CliOutcome::Exit(code);
     }
@@ -448,4 +453,49 @@ fn run_navigation(args: &[String], env: &HashMap<String, String>, host: &mut dyn
         let _ = host.send(&endpoint, &request);
     }
     handled
+}
+
+fn run_delegate(args: &[String], env: &HashMap<String, String>, host: &mut dyn CliHost) -> i32 {
+    const USAGE: &str = "Usage: soprano delegate [--worktree] <agent> <task>
+       soprano delegate --machine <name> <absolute-directory> <agent> <task>
+Run a chat in this directory and print its final answer. Follow it in Agent Dashboard.
+Agents: claude, codex, omp, opencode, agy, hermes. Use --worktree for a new checkout of HEAD.";
+    if matches!(args, [flag] if matches!(flag.as_str(), "-h" | "--help")) {
+        write_line(host, Stream::Out, USAGE);
+        return 0;
+    }
+    let worktree = args.first().is_some_and(|s| s == "--worktree");
+    let (machine, cwd, args) = match args {
+        [flag, machine, directory, rest @ ..]
+            if flag == "--machine" && !machine.is_empty() && directory.starts_with('/') =>
+        {
+            (Some(machine.clone()), PathBuf::from(directory), rest)
+        }
+        _ => (None, host.current_directory(), &args[usize::from(worktree)..]),
+    };
+    let Some((agent, task)) = args.split_first().filter(|(agent, task)| {
+        !agent.starts_with('-') && !agent.trim().is_empty() && task.iter().any(|s| !s.trim().is_empty())
+    }) else {
+        write_line(host, Stream::Err, USAGE);
+        return 2;
+    };
+    let get = |key| env.get(key).filter(|s| !s.is_empty()).cloned();
+    // Chat processes get a separate identity so CLI hooks cannot report status for the chat.
+    let caller = get("SOPRANO_CHAT_PANE")
+        .zip(get("SOPRANO_CHAT_TAB"))
+        .or_else(|| get("SOPRANO_PANE_ID").zip(get("SOPRANO_TAB_ID")));
+    let (Some((pane_id, tab_id)), Some(endpoint)) = (caller, endpoint_from_environment(env)) else {
+        write_line(host, Stream::Err, "Run soprano delegate inside a local Soprano chat or terminal.");
+        return 1;
+    };
+    let request = Request::Delegate {
+        pane_id,
+        tab_id,
+        profile_id: agent.clone(),
+        prompt: task.join(" "),
+        cwd,
+        machine,
+        worktree,
+    };
+    exchange(host, &endpoint, &request, "Soprano did not return a delegation result.")
 }

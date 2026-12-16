@@ -67,6 +67,22 @@ pub fn create(
     zone: Tz,
     directory: &Path,
 ) -> Result<Checkout, WorktreeFailure> {
+    create_branch(folder, branch_name(automation_id, date, zone), base_branch, directory)
+}
+
+/// Isolated agent tasks start from the caller's commit, even if origin/HEAD differs.
+/// The branch stays available for inspection when the chat finishes.
+pub fn for_delegation(folder: &str, directory: &Path) -> Result<Checkout, WorktreeFailure> {
+    let branch = format!("delegate/task-{}", Utc::now().format("%Y%m%d-%H%M%S-%f"));
+    create_branch(folder, branch, Some("HEAD"), directory)
+}
+
+fn create_branch(
+    folder: &str,
+    first: String,
+    base_branch: Option<&str>,
+    directory: &Path,
+) -> Result<Checkout, WorktreeFailure> {
     if soprano_git::reader::executable().is_none() {
         return Err(WorktreeFailure::GitUnavailable);
     }
@@ -80,7 +96,6 @@ pub fn create(
         .filter(|commit| !commit.is_empty())
         .ok_or_else(|| WorktreeFailure::UnknownBase(base.clone()))?;
 
-    let first = branch_name(automation_id, date, zone);
     let mut branch = first.clone();
     let mut suffix = 2;
     while git(&["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")], &root).is_ok() {
@@ -299,5 +314,20 @@ mod tests {
     fn branch_names_carry_the_automation_and_the_local_minute() {
         let date = DateTime::from_timestamp(1_793_260_800, 0).expect("date");
         assert_eq!(branch_name("audit", date, chrono_tz::Europe::Berlin), "automation/audit-20261029-0900");
+    }
+
+    #[test]
+    fn delegated_work_uses_the_callers_commit_and_subfolder_without_dirty_files() {
+        if !has_git() {
+            return;
+        }
+        let repo = make_repository();
+        let folder = repo.root.join("theme");
+        std::fs::write(folder.join("index.liquid"), "unfinished").unwrap();
+        let checkout = for_delegation(&folder.to_string_lossy(), &repo.worktrees).unwrap();
+        assert!(checkout.worktree.branch.starts_with("delegate/"));
+        let work = Path::new(&checkout.working_directory);
+        assert_eq!(std::fs::read_to_string(work.join("index.liquid")).unwrap(), "theme\n");
+        assert_eq!(git(&["rev-parse", "HEAD"], work), git(&["rev-parse", "HEAD"], &repo.root));
     }
 }

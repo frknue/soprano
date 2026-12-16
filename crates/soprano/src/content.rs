@@ -209,18 +209,37 @@ impl TerminalFactory for PtyTerminals {
 /// What the main view handles for the content layer.
 #[derive(Clone, Debug)]
 pub enum ContentEvent {
+    Delegate {
+        parent: TerminalTarget,
+        agent: String,
+        task: String,
+        worktree: bool,
+    },
     /// A terminal entered or left copy mode (the status bar's mode).
     CopyModeChanged(KeybindingState),
     /// A terminal needs a clipboard confirmation.
-    ClipboardConfirmation { terminal: Entity<TerminalView>, request: ClipboardRequest },
+    ClipboardConfirmation {
+        terminal: Entity<TerminalView>,
+        request: ClipboardRequest,
+    },
     /// A program posted a desktop notification (OSC 9 / 777).
-    DesktopNotification { target: TerminalTarget, title: String, body: String },
+    DesktopNotification {
+        target: TerminalTarget,
+        title: String,
+        body: String,
+    },
     /// A program reported its status (OSC 7501): agents on a remote machine, through
     /// Soprano's helper there, and programs that speak the protocol.
-    ProgramStatus { target: TerminalTarget, status: soprano_types::program_status::ProgramStatus },
+    ProgramStatus {
+        target: TerminalTarget,
+        status: soprano_types::program_status::ProgramStatus,
+    },
     /// A program reported, signed with its pane's token, the command that resumes it
     /// (OSC 7577): see [`record_program_resume`].
-    ProgramResume { target: TerminalTarget, resume: ProgramResume },
+    ProgramResume {
+        target: TerminalTarget,
+        resume: ProgramResume,
+    },
     /// A chat tab's agent reported a status the way a hook does (`AgentEventPayload`).
     ChatStatus(soprano_ipc::AgentEvent),
     /// A chat is moving on to another session. Keep the last one available in History.
@@ -767,7 +786,11 @@ impl ContentHost {
 
     /// The machine and tmux session of a tab whose program runs on a machine.
     fn remote_session_of(&self, target: &TerminalTarget, cx: &App) -> Option<(Machine, String)> {
-        let remote = self.workspace.read(cx).remote_of_tab(&target.pane_id, &target.tab_id)?;
+        let tab = self.workspace.read(cx).tab(&target.pane_id, &target.tab_id)?;
+        if tab.is_chat() {
+            return None;
+        }
+        let remote = tab.remote.as_ref()?;
         Some((self.machine_named(&remote.machine, cx), remote_session_name(&remote.key, &target.tab_id)))
     }
 
@@ -784,6 +807,9 @@ impl ContentHost {
             .values()
             .flat_map(|pane| pane.tabs.iter())
             .filter_map(|tab| {
+                if tab.is_chat() {
+                    return None;
+                }
                 let remote = tab.remote.as_ref()?;
                 Some((remote_session_name(&remote.key, &tab.id), self.machine_named(&remote.machine, cx)))
             })
@@ -843,16 +869,20 @@ impl ContentHost {
         if let Some(existing) = self.contents.get(&target) {
             return existing.clone();
         }
-        // A chat speaks ACP to an agent on this computer; on a machine its agent runs in a
-        // terminal there instead.
         let remote = tab.remote.is_some();
         let content = match tab.pane_type {
             PaneType::Browser if tab.is_editor() || tab.is_diff() || tab.is_markdown() => {
                 self.make_file_view(tab, &target, window, cx)
             }
             PaneType::Browser => self.make_browser(tab, &target, window, cx),
-            PaneType::Agent if tab.is_chat() && !remote => match self.make_chat(tab, &target, window, cx) {
+            PaneType::Agent if tab.is_chat() => match self.make_chat(tab, &target, window, cx) {
                 Some(chat) => chat,
+                None if remote => {
+                    cx.emit(ContentEvent::ShowError(
+                        "Cannot connect this chat. Check Settings → Machines.".into(),
+                    ));
+                    PaneContent::Stopped
+                }
                 None => self.make_terminal(tab, &target, window, cx),
             },
             PaneType::Terminal | PaneType::Agent => {
@@ -1003,7 +1033,24 @@ impl ContentHost {
         let agent = tab.agent.as_ref()?;
         let profile = AgentCatalog::shared().profile(&agent.profile_id)?;
         let cwd = agent.conversation.as_ref().and_then(|c| c.cwd.clone()).or_else(|| tab.cwd.clone());
-        let chat_launch = self.chat_launch(&profile, cwd.as_deref())?;
+        let chat_launch = if let Some(remote) = &tab.remote {
+            let machine = self.shell.read(cx).machines.iter().find(|m| m.name == remote.machine)?;
+            let cwd = cwd.as_deref()?;
+            let argv = soprano_launch::remote::chat_arguments(machine, &profile.id, cwd)?;
+            let env = self
+                .launch_context
+                .base_env
+                .iter()
+                .filter(|(k, _)| !k.starts_with("SOPRANO_"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            soprano_chat::AgentChatLaunch::new(
+                &profile,
+                soprano_chat::LaunchSpec { argv, cwd: cwd.into(), env },
+            )?
+        } else {
+            self.chat_launch(&profile, cwd.as_deref(), Some(target))?
+        };
         let session = soprano_chat::session::AgentChatSession::new(chat_launch);
         let agent_name = profile.name.clone();
         let attachments = soprano_platform::paths::data_dir(&soprano_platform::AppIdentity::current())
@@ -1240,7 +1287,7 @@ impl ContentHost {
                 .and_then(|agent| agent.conversation.as_ref().and_then(|c| c.cwd.clone()))
                 .or_else(|| tab.cwd.clone())
         });
-        let Some(chat_launch) = self.chat_launch(&profile, cwd.as_deref()) else { return };
+        let Some(chat_launch) = self.chat_launch(&profile, cwd.as_deref(), Some(target)) else { return };
         let switched =
             self.workspace.update(cx, |ws| ws.switch_chat_agent(&target.pane_id, &target.tab_id, profile_id));
         if !switched {
@@ -1259,6 +1306,7 @@ impl ContentHost {
         &self,
         profile: &soprano_types::AgentProfile,
         cwd: Option<&str>,
+        target: Option<&TerminalTarget>,
     ) -> Option<soprano_chat::session::AgentChatLaunch> {
         let adjustments = soprano_accounts::AccountLaunchState::shared().adjustments(&profile.id);
         let accounts = soprano_launch::AccountAdjustments {
@@ -1266,7 +1314,19 @@ impl ContentHost {
             arguments: adjustments.arguments,
         };
         let ctx = &self.launch_context;
-        let launch = soprano_launch::ChatLaunch::in_context(profile, cwd, &accounts, ctx)?;
+        let mut launch = soprano_launch::ChatLaunch::in_context(profile, cwd, &accounts, ctx)?;
+        if let Some(target) = target {
+            // Keep terminal hook routing disabled for chats and throwaway probes.
+            launch.environment.extend([
+                ("SOPRANO_BIN".into(), ctx.soprano_bin.clone()),
+                ("SOPRANO_APP_PID".into(), ctx.app_pid.to_string()),
+                ("SOPRANO_CHAT_PANE".into(), target.pane_id.clone()),
+                ("SOPRANO_CHAT_TAB".into(), target.tab_id.clone()),
+            ]);
+            if let Some(socket) = &ctx.socket {
+                launch.environment.insert("SOPRANO_SOCKET".into(), socket.clone());
+            }
+        }
         let mut argv = vec![launch.shell.clone()];
         argv.extend(launch.arguments.iter().cloned());
         let spec = soprano_chat::session::LaunchSpec {
@@ -1304,7 +1364,7 @@ impl ContentHost {
         ));
         let launch = AgentCatalog::shared().profile(profile_id).and_then(|mut profile| {
             profile.args.extend(soprano_launch::ChatLaunch::throwaway_arguments_for(profile_id, &folder));
-            self.chat_launch(&profile, Some(&folder.to_string_lossy()))
+            self.chat_launch(&profile, Some(&folder.to_string_lossy()), None)
         });
         let Some(launch) = launch else { return Task::ready(Vec::new()) };
         cx.background_executor().spawn(async move {
@@ -1380,6 +1440,12 @@ impl ContentHost {
             ChatViewEvent::ReturnToTerminalRequested => {
                 self.workspace.update(cx, |ws| ws.return_chat_to_terminal(pane, tab));
             }
+            ChatViewEvent::Delegate { agent, task, worktree } => cx.emit(ContentEvent::Delegate {
+                parent: target.clone(),
+                agent: agent.clone(),
+                task: task.clone(),
+                worktree: *worktree,
+            }),
             ChatViewEvent::SwitchAgent { .. } => {}
             ChatViewEvent::SubagentOpened(id) => {
                 if let Some((feed, _)) = &self.subagents {

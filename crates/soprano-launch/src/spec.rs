@@ -21,7 +21,9 @@ use crate::shell_integration::{
 /// never pass through: every pane sets its own, and a plain shell must not look like an agent.
 /// `OSC7577_TOKEN` is the pane's OSC 7577 (Program Resume) secret: a parent pane's would let
 /// a child forge resume reports for that pane.
-const PANE_IDENTITY_KEYS: [&str; 9] = [
+const PANE_IDENTITY_KEYS: [&str; 11] = [
+    "SOPRANO_CHAT_PANE",
+    "SOPRANO_CHAT_TAB",
     "SOPRANO_BIN",
     "SOPRANO_PANE_ID",
     "SOPRANO_TAB_ID",

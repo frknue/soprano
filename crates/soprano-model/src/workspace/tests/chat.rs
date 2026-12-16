@@ -350,3 +350,18 @@ fn new_chat_in_tab_ignores_a_tab_that_already_switched_to_cli() {
     assert!(workspace.take_events().is_empty());
     assert_eq!(active_tab(&workspace), before);
 }
+
+#[test]
+fn a_delegated_ssh_chat_stays_on_its_machine_when_restored() {
+    let mut workspace = Workspace::new();
+    let parent = workspace.active_pane_id().to_owned();
+    let child = workspace.open_delegated_chat("codex", "/srv/repo", Some("build")).unwrap();
+    assert_eq!(workspace.active_pane_id(), parent);
+    let mut restored = Workspace::new();
+    restored.restore_workspace(workspace.snapshot_workspace());
+    let tab = restored.tab(&child.pane_id, &child.tab_id).unwrap();
+    assert!(tab.is_chat());
+    assert_eq!(tab.remote.as_ref().unwrap().machine, "build");
+    assert_eq!(tab.cwd.as_deref(), Some("/srv/repo"));
+    assert!(!tab.can_toggle_chat());
+}

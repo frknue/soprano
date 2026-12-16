@@ -9,6 +9,11 @@ the single source of truth for the version shown in **Settings ▸ About**.
 
 ## [Unreleased]
 
+### Added
+- Use `/delegate` in chat or `soprano delegate` to give another agent a task and get its
+  answer back. Follow progress in Agent Dashboard, use `--worktree` for an isolated
+  checkout, or choose an SSH machine with the CLI's `--machine` option.
+
 ### Fixed
 - **Statistics** (`⇧⌘U`) now tracks Claude Code, Codex, and OpenCode alongside Antigravity,
   omp, and Hermes, estimates API-equivalent costs and prompt cache savings for models whose

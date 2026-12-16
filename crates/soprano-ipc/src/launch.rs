@@ -15,6 +15,7 @@ pub enum LaunchDispatch {
 pub const USAGE: &str = "Usage:
   soprano <file.md> [--new]            open a Markdown reader in this pane
   soprano markdown|md [--new] <file>
+  soprano delegate [--worktree] <agent> <task>    run a background chat and print its answer
   soprano browser [--pane pane-id] <command> ...   (soprano browser --help)
   soprano navigate-pane left|right|up|down
   soprano navigation-passthrough enable|disable <source>

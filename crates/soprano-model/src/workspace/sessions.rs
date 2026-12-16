@@ -320,6 +320,29 @@ impl Workspace {
         prompt: Option<&str>,
         as_chat: bool,
     ) -> Option<TerminalTarget> {
+        self.open_thread_at(profile_id, cwd, prompt, as_chat, None)
+    }
+
+    pub fn open_delegated_chat(
+        &mut self,
+        profile_id: &str,
+        cwd: &str,
+        machine: Option<&str>,
+    ) -> Option<TerminalTarget> {
+        if !chat_supports(profile_id) {
+            return None;
+        }
+        self.open_thread_at(profile_id, cwd, None, true, machine)
+    }
+
+    fn open_thread_at(
+        &mut self,
+        profile_id: &str,
+        cwd: &str,
+        prompt: Option<&str>,
+        as_chat: bool,
+        machine: Option<&str>,
+    ) -> Option<TerminalTarget> {
         let profile =
             AgentCatalog::shared().profile(profile_id).filter(|profile| profile.id != "terminal")?;
         let is_chat = as_chat && chat_supports(&profile.id);
@@ -332,7 +355,11 @@ impl Workspace {
                 pane_type: PaneType::Agent,
                 profile_id: Some(profile.id.clone()),
                 cwd: Some(cwd.to_owned()),
-                content_kind: is_chat.then(|| PaneContentKind::CHAT.to_owned()),
+                content_kind: is_chat.then(|| {
+                    if machine.is_some() { PaneContentKind::SSH_CHAT } else { PaneContentKind::CHAT }
+                        .to_owned()
+                }),
+                remote: machine.map(Remote::on),
                 ..TabSpec::default()
             },
         );
@@ -346,7 +373,9 @@ impl Workspace {
             layout: Some(SplitNode::leaf(&pane_id)),
             active_pane_id: pane_id.clone(),
         };
-        match self.window_working_on(&Self::project_root(cwd)) {
+        let existing =
+            if machine.is_none() { self.window_working_on(&Self::project_root(cwd)) } else { None };
+        match existing {
             Some(window_id) => self.windows.get_mut(&window_id)?.add_tab(layout_tab),
             None => {
                 let session_id = self.active_session_id().to_owned();

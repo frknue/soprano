@@ -137,6 +137,18 @@ pub enum Request {
     /// as a shell on that `machines` entry; answered with a [`Response`].
     #[serde(rename_all = "camelCase")]
     OpenOnMachine { pane_id: String, tab_id: String, machine: String },
+    /// A background chat. The reply is the result of its opening turn.
+    #[serde(rename_all = "camelCase")]
+    Delegate {
+        pane_id: String,
+        tab_id: String,
+        profile_id: String,
+        prompt: String,
+        cwd: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+        worktree: bool,
+    },
     /// Bare `soprano` or `soprano chat [agent]` inside a Soprano terminal: the calling terminal
     /// tab turns into a Chat UI tab in `cwd`; answered with a [`Response`].
     #[serde(rename_all = "camelCase")]
@@ -179,6 +191,7 @@ impl Request {
                 | Self::Browser { .. }
                 | Self::OpenOnMachine { .. }
                 | Self::OpenChat { .. }
+                | Self::Delegate { .. }
         )
     }
 }
