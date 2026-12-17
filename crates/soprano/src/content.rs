@@ -16,7 +16,9 @@ use gpui::{
     AnyView, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, SharedString,
     Subscription, Task, Window,
 };
+use soprano_accounts::AccountProvider;
 use soprano_browser::{BrowserEvent, BrowserView};
+use soprano_chat::ChatPhase;
 use soprano_chat::session::{AgentChatConfigOption, AgentChatEvent, ConfigOptionValue};
 use soprano_chat_ui::{AvailableChatAgent, ChatView, ChatViewEvent};
 use soprano_editor::{
@@ -290,6 +292,8 @@ pub struct ContentHost {
     remote_sessions: HashMap<String, Machine>,
     /// Tabs whose next launch is a restart.
     restarting: HashSet<TerminalTarget>,
+    /// Running chat tabs waiting to restart with newly selected provider credentials once idle.
+    pending_account_restarts: HashSet<TerminalTarget>,
     /// Tabs whose `Chat` view is being replaced by a plain shell after double `Ctrl+C`.
     returning_from_chat: HashSet<TerminalTarget>,
     last_restore_generation: u64,
@@ -353,6 +357,7 @@ impl ContentHost {
             subscriptions: HashMap::new(),
             remote_sessions: HashMap::new(),
             restarting: HashSet::new(),
+            pending_account_restarts: HashSet::new(),
             returning_from_chat: HashSet::new(),
             last_restore_generation,
             copy_mode_target: None,
@@ -644,6 +649,7 @@ impl ContentHost {
     ) {
         match action {
             TerminalLifecycleAction::Stop(target) => {
+                self.pending_account_restarts.remove(target);
                 match self.contents.get(target) {
                     Some(PaneContent::Terminal(view)) => view.update(cx, |view, cx| view.destroy(cx)),
                     Some(PaneContent::Chat(view)) => view.update(cx, |view, cx| view.stop(window, cx)),
@@ -659,6 +665,7 @@ impl ContentHost {
                     MODE_CATEGORY, MODEL_CATEGORY, THINKING_CATEGORY, option_of,
                 };
 
+                self.pending_account_restarts.remove(target);
                 let Some(tab) = self.workspace.read(cx).tab(&target.pane_id, &target.tab_id).cloned() else {
                     return;
                 };
@@ -678,6 +685,7 @@ impl ContentHost {
                 }
             }
             TerminalLifecycleAction::Restart(target) => {
+                self.pending_account_restarts.remove(target);
                 let Some(tab) = self.workspace.read(cx).tab(&target.pane_id, &target.tab_id).cloned() else {
                     return;
                 };
@@ -810,6 +818,7 @@ impl ContentHost {
     }
 
     fn remove_content(&mut self, target: &TerminalTarget, cx: &mut Context<Self>) {
+        self.pending_account_restarts.remove(target);
         self.subscriptions.remove(target);
         match self.contents.remove(target) {
             Some(PaneContent::Terminal(view)) => view.update(cx, |view, cx| view.destroy(cx)),
@@ -1030,6 +1039,11 @@ impl ContentHost {
                 ChatViewEvent::SwitchAgent { profile_id, model } => {
                     host.switch_chat_agent(&target_for_events, view, profile_id, model.clone(), window, cx);
                 }
+                ChatViewEvent::Agent(AgentChatEvent::Status { status, .. }) => {
+                    let agent_name = view.read(cx).agent_name().to_owned();
+                    host.handle_chat_event(&target_for_events, &agent_name, event, cx);
+                    host.maybe_finish_pending_account_restart(&target_for_events, view, *status, window, cx);
+                }
                 _ => {
                     let agent_name = view.read(cx).agent_name().to_owned();
                     host.handle_chat_event(&target_for_events, &agent_name, event, cx);
@@ -1246,6 +1260,7 @@ impl ContentHost {
         if !switched {
             return;
         }
+        self.pending_account_restarts.remove(target);
         self.remember_chat(target, cx);
         self.shell.read(cx).record_last_chat_agent(profile_id);
         let next_session = soprano_chat::session::AgentChatSession::new(chat_launch);
@@ -1316,6 +1331,99 @@ impl ContentHost {
             let _ = std::fs::remove_dir_all(&folder);
             options
         })
+    }
+
+    /// Restarts live chat sessions for `provider` after its credentials switched in the OS
+    /// keyring so long-lived agent servers (such as `agy acp`) stop using cached tokens from the
+    /// previous account and stop overwriting the live keyring when refreshing them.
+    ///
+    /// Idle sessions restart immediately and resume their conversation; sessions currently in a
+    /// turn or starting restart as soon as they settle to idle. Codex uses per-launch isolated
+    /// `CODEX_HOME` folders, so existing Codex chats keep their own account.
+    pub fn handle_account_switch(
+        &mut self,
+        provider: AccountProvider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile_id) = chat_profile_for_provider(provider) else {
+            return;
+        };
+        let matching: Vec<(TerminalTarget, Entity<ChatView>)> = self
+            .contents
+            .iter()
+            .filter_map(|(target, content)| match content {
+                PaneContent::Chat(view)
+                    if view.read(cx).session().borrow().launch.profile_id == profile_id =>
+                {
+                    Some((target.clone(), view.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (target, view) in matching {
+            let (is_stopped, ready_to_restart) = {
+                let session = view.read(cx).session();
+                let session = session.borrow();
+                (
+                    matches!(session.phase(), ChatPhase::Stopped(_)),
+                    *session.phase() == ChatPhase::Ready
+                        && session.queued_messages().is_empty()
+                        && session.interaction().is_none(),
+                )
+            };
+            if is_stopped {
+                self.pending_account_restarts.remove(&target);
+            } else if ready_to_restart {
+                self.restart_chat_for_account_switch(&target, &view, window, cx);
+            } else {
+                self.pending_account_restarts.insert(target);
+            }
+        }
+    }
+
+    fn maybe_finish_pending_account_restart(
+        &mut self,
+        target: &TerminalTarget,
+        view: &Entity<ChatView>,
+        status: AgentStatus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.pending_account_restarts.contains(target) {
+            return;
+        }
+        if status == AgentStatus::Stopped {
+            self.pending_account_restarts.remove(target);
+            return;
+        }
+        let ready = {
+            let session = view.read(cx).session();
+            let session = session.borrow();
+            *session.phase() == ChatPhase::Ready
+                && session.queued_messages().is_empty()
+                && session.interaction().is_none()
+        };
+        if ready {
+            self.restart_chat_for_account_switch(target, view, window, cx);
+        }
+    }
+
+    fn restart_chat_for_account_switch(
+        &mut self,
+        target: &TerminalTarget,
+        view: &Entity<ChatView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_account_restarts.remove(target);
+        let conversation = self
+            .workspace
+            .read(cx)
+            .tab(&target.pane_id, &target.tab_id)
+            .and_then(|tab| tab.agent.as_ref()?.conversation.as_ref())
+            .map(|c| c.id.clone());
+        view.update(cx, |view, cx| view.restart(conversation.as_deref(), window, cx));
     }
 
     /// What a chat session reports turns into the tab's status, conversation and title
@@ -2003,6 +2111,14 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Fast, shell-free check for which chat-capable agents are on `ctx`'s `PATH` (or bundled via
 /// `ctx.agent_command`), preserving catalog order.
+fn chat_profile_for_provider(provider: AccountProvider) -> Option<&'static str> {
+    match provider {
+        AccountProvider::Antigravity => Some("agy"),
+        AccountProvider::Claude => Some("claude-code"),
+        AccountProvider::Codex => None,
+    }
+}
+
 fn discover_installed_on_path(ctx: &LaunchContext) -> Vec<String> {
     let profiles = soprano_launch::ChatLaunch::chat_profiles();
     profiles.into_iter().filter(|profile| is_agent_on_path(ctx, profile)).map(|profile| profile.id).collect()
@@ -3228,5 +3344,232 @@ pub(crate) mod tests {
         assert_eq!(palette.background, theme.terminal.background);
         assert_eq!(palette.palette, theme.terminal.ansi);
         assert_eq!(palette.cursor_text, theme.terminal.cursor_accent);
+    }
+
+    #[derive(Clone, Default)]
+    struct SwitchTestPeerState {
+        starts: Arc<Mutex<usize>>,
+        loaded_sessions: Arc<Mutex<Vec<String>>>,
+        pending_prompt: Arc<Mutex<Option<(soprano_chat::PeerSink, u64)>>>,
+        next_id: Arc<Mutex<u64>>,
+    }
+
+    struct SwitchTestPeer {
+        state: SwitchTestPeerState,
+        sink: Option<soprano_chat::PeerSink>,
+        exited: bool,
+    }
+
+    impl soprano_chat::JsonRpcPeer for SwitchTestPeer {
+        fn start(&mut self, sink: soprano_chat::PeerSink) -> std::io::Result<()> {
+            *self.state.starts.lock().unwrap() += 1;
+            self.sink = Some(sink);
+            self.exited = false;
+            Ok(())
+        }
+
+        fn request(
+            &mut self,
+            method: &str,
+            params: serde_json::Value,
+        ) -> Result<u64, soprano_chat::JsonRpcError> {
+            let mut next = self.state.next_id.lock().unwrap();
+            *next += 1;
+            let id = *next;
+            let sink = self.sink.clone().expect("started");
+            match method {
+                "initialize" => {
+                    sink.send(soprano_chat::PeerEvent::Response {
+                        id,
+                        result: Ok(serde_json::json!({
+                            "protocolVersion": 1,
+                            "agentCapabilities": { "loadSession": true }
+                        })),
+                    });
+                }
+                "session/new" => {
+                    sink.send(soprano_chat::PeerEvent::Response {
+                        id,
+                        result: Ok(serde_json::json!({ "sessionId": "conv-1" })),
+                    });
+                }
+                "session/load" => {
+                    if let Some(session_id) = params.get("sessionId").and_then(|v| v.as_str()) {
+                        self.state.loaded_sessions.lock().unwrap().push(session_id.to_owned());
+                    }
+                    sink.send(soprano_chat::PeerEvent::Response { id, result: Ok(serde_json::json!({})) });
+                }
+                "session/prompt" => {
+                    *self.state.pending_prompt.lock().unwrap() = Some((sink, id));
+                }
+                _ => {
+                    sink.send(soprano_chat::PeerEvent::Response { id, result: Ok(serde_json::json!({})) });
+                }
+            }
+            Ok(id)
+        }
+
+        fn notify(&mut self, _: &str, _: serde_json::Value) {}
+
+        fn reply(&mut self, _: serde_json::Value, _: Result<serde_json::Value, soprano_chat::JsonRpcError>) {}
+
+        fn terminate(&mut self) {
+            self.exited = true;
+        }
+
+        fn has_exited(&self) -> bool {
+            self.exited
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attach_test_chat(
+        host: &Entity<ContentHost>,
+        target: &TerminalTarget,
+        profile_id: &str,
+        agent_name: &str,
+        state: SwitchTestPeerState,
+        start_now: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Entity<ChatView> {
+        let launch = soprano_chat::AgentChatLaunch {
+            profile_id: profile_id.into(),
+            agent_name: agent_name.into(),
+            spec: soprano_chat::LaunchSpec {
+                argv: vec![profile_id.into(), "acp".into()],
+                cwd: "/work/repo".into(),
+                env: Vec::new(),
+            },
+            tool_style: soprano_chat::AcpToolStyle::Generic,
+            mcp_servers: Vec::new(),
+        };
+        let session = soprano_chat::AgentChatSession::with_peer_factory(
+            launch,
+            Box::new(move |_| {
+                Box::new(SwitchTestPeer { state: state.clone(), sink: None, exited: true })
+                    as Box<dyn soprano_chat::JsonRpcPeer>
+            }),
+        );
+        let view = cx.new(|cx| ChatView::new(session, agent_name, window, cx));
+        let target_clone = target.clone();
+        host.update(cx, |host, cx| {
+            let sub = cx.subscribe_in(&view, window, move |host, view, event: &ChatViewEvent, window, cx| {
+                if let ChatViewEvent::Agent(AgentChatEvent::Status { status, .. }) = event {
+                    let name = view.read(cx).agent_name().to_owned();
+                    host.handle_chat_event(&target_clone, &name, event, cx);
+                    host.maybe_finish_pending_account_restart(&target_clone, view, *status, window, cx);
+                }
+            });
+            host.subscriptions.insert(target.clone(), sub);
+            host.contents.insert(target.clone(), PaneContent::Chat(view.clone()));
+            if start_now {
+                view.update(cx, |view, cx| view.start(None, window, cx));
+            }
+        });
+        view
+    }
+
+    fn settle_chat(cx: &mut gpui::VisualTestContext) {
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_millis(60));
+        }
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn switching_antigravity_account_restarts_idle_agy_chats_and_defers_working_ones(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(soprano_ui::init_for_tests);
+        let mut model = Workspace::new();
+        let pane = model.active_pane_id().to_owned();
+        let agy_idle_tab = model.add_tab_to_pane(&pane, PaneType::Agent, Some("agy"), None).expect("agy");
+        let agy_working_tab =
+            model.add_tab_to_pane(&pane, PaneType::Agent, Some("agy"), None).expect("agy working");
+        let agy_stopped_tab =
+            model.add_tab_to_pane(&pane, PaneType::Agent, Some("agy"), None).expect("agy stopped");
+        let omp_tab = model.add_tab_to_pane(&pane, PaneType::Agent, Some("omp"), None).expect("omp");
+        for tab in [&agy_idle_tab, &agy_working_tab, &agy_stopped_tab, &omp_tab] {
+            model.stop_agent(&TerminalTarget::new(&pane, tab));
+        }
+        model.take_changes();
+        model.take_events();
+        let (_, host, _, cx) = host(model, cx);
+
+        let idle_target = TerminalTarget::new(&pane, &agy_idle_tab);
+        let working_target = TerminalTarget::new(&pane, &agy_working_tab);
+        let stopped_target = TerminalTarget::new(&pane, &agy_stopped_tab);
+        let omp_target = TerminalTarget::new(&pane, &omp_tab);
+
+        let idle_state = SwitchTestPeerState::default();
+        let working_state = SwitchTestPeerState::default();
+        let stopped_state = SwitchTestPeerState::default();
+        let omp_state = SwitchTestPeerState::default();
+
+        let working_view = cx.update(|window, cx| {
+            attach_test_chat(&host, &idle_target, "agy", "Antigravity", idle_state.clone(), true, window, cx);
+            let working_view = attach_test_chat(
+                &host,
+                &working_target,
+                "agy",
+                "Antigravity",
+                working_state.clone(),
+                true,
+                window,
+                cx,
+            );
+            attach_test_chat(
+                &host,
+                &stopped_target,
+                "agy",
+                "Antigravity",
+                stopped_state.clone(),
+                false,
+                window,
+                cx,
+            );
+            attach_test_chat(&host, &omp_target, "omp", "omp", omp_state.clone(), true, window, cx);
+            working_view
+        });
+        settle_chat(cx);
+
+        // Start a turn on `working_view` so it is actively `Working` during the account switch.
+        cx.update(|window, cx| {
+            working_view.update(cx, |view, cx| {
+                assert_eq!(view.session().borrow().phase(), &ChatPhase::Ready, "expected working_view ready");
+                assert!(view.submit_prompt("still working", window, cx));
+            });
+        });
+        settle_chat(cx);
+        assert_eq!(*idle_state.starts.lock().unwrap(), 1);
+        assert_eq!(*working_state.starts.lock().unwrap(), 1);
+        assert_eq!(*stopped_state.starts.lock().unwrap(), 0);
+        assert_eq!(*omp_state.starts.lock().unwrap(), 1);
+
+        // Switching Antigravity restarts the idle `agy` chat immediately (resuming `conv-1`),
+        // leaves the working `agy` chat alive until its turn finishes, and leaves stopped & `omp` untouched.
+        cx.update(|window, cx| {
+            host.update(cx, |host, cx| host.handle_account_switch(AccountProvider::Antigravity, window, cx));
+        });
+        settle_chat(cx);
+
+        assert_eq!(*idle_state.starts.lock().unwrap(), 2, "idle agy chat must restart immediately");
+        assert_eq!(*idle_state.loaded_sessions.lock().unwrap(), vec!["conv-1".to_owned()]);
+        assert_eq!(*working_state.starts.lock().unwrap(), 1, "working agy chat must finish its turn first");
+        assert_eq!(*stopped_state.starts.lock().unwrap(), 0, "stopped agy chat must stay stopped");
+        assert_eq!(*omp_state.starts.lock().unwrap(), 1, "unrelated omp chat must not restart");
+
+        // Once the working turn finishes, the deferred account restart runs automatically.
+        let (sink, prompt_id) = working_state.pending_prompt.lock().unwrap().take().expect("pending prompt");
+        sink.send(soprano_chat::PeerEvent::Response {
+            id: prompt_id,
+            result: Ok(serde_json::json!({ "stopReason": "end_turn" })),
+        });
+        settle_chat(cx);
+
+        assert_eq!(*working_state.starts.lock().unwrap(), 2, "working agy chat must restart once idle");
+        assert_eq!(*working_state.loaded_sessions.lock().unwrap(), vec!["conv-1".to_owned()]);
     }
 }

@@ -417,12 +417,14 @@ impl AccountsPage {
 
 fn provider_note(provider: AccountProvider) -> &'static str {
     match provider {
-        AccountProvider::Claude => "Switching updates Claude Code's active login for this computer.",
+        AccountProvider::Claude => {
+            "Switching updates Claude Code's active login for this computer and restarts open Claude chats."
+        }
         AccountProvider::Codex => {
             "Added accounts use isolated CODEX_HOME folders for new Codex panes and chats while sharing config, skills, and sessions with ~/.codex."
         }
         AccountProvider::Antigravity => {
-            "Switching updates the Antigravity CLI (agy) login in your OS keyring."
+            "Switching updates the Antigravity CLI (agy) login in your OS keyring and restarts open Antigravity chats."
         }
     }
 }

@@ -10,6 +10,10 @@ the single source of truth for the version shown in **Settings ▸ About**.
 ## [Unreleased]
 
 ### Fixed
+- Switching Antigravity (`agy`) or Claude Code accounts now updates `agy`'s unified keyring slot
+  (`antigravity-unified` and `~/.gemini/antigravity-unified-session`) alongside the legacy slot,
+  and automatically restarts open Antigravity and Claude Code chat sessions (once idle) so they
+  stop using cached tokens from the previous account or overwriting the active keyring on refresh.
 - **Statistics** (`⇧⌘U`) now tracks Claude Code, Codex, and OpenCode alongside Antigravity,
   omp, and Hermes, estimates API-equivalent costs and prompt cache savings for models whose
   transcripts only record token counts (including Antigravity's `gemini-4-neon`, Codex
