@@ -24,12 +24,13 @@ pub mod usage_api;
 
 pub use agy::{
     LIVE_ACCOUNT as AGY_LIVE_ACCOUNT, LIVE_SERVICE as AGY_LIVE_SERVICE,
-    MANAGED_SERVICE as AGY_MANAGED_SERVICE,
+    LIVE_UNIFIED_ACCOUNT as AGY_LIVE_UNIFIED_ACCOUNT, MANAGED_SERVICE as AGY_MANAGED_SERVICE,
 };
 pub use claude::{LIVE_SERVICE, MANAGED_SERVICE, keychain_user, scoped_service};
 pub use codex::{CODEX_HOME_ROW_ID, CodexAuth, CodexHomeLinker};
 pub use controller::{
     AccountsController, MINIMUM_REFRESH_INTERVAL_SECONDS, POLL_INTERVAL_SECONDS, SnapshotObserver,
+    SwitchObserver,
 };
 pub use error::{AccountError, AccountResult, AgyAccountError, ClaudeAccountError, CodexAccountError};
 pub use files::AccountFileError;

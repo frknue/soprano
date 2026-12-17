@@ -1,15 +1,25 @@
 //! Antigravity CLI (`agy`) logins: a flat list of accounts stored by Soprano,
-//! one active in the OS keyring (`service = "gemini"`, `account = "antigravity"`).
+//! one active in the OS keyring (`service = "gemini"`).
 //!
-//! `agy` stores its Google OAuth login encoded with `zalando/go-keyring`'s
-//! `go-keyring-base64:` prefix around a JSON document:
-//! `{"token": {"access_token": …, "refresh_token": …, "expiry": …}, "auth_method": …, "id_token_email": …}`.
+//! `agy` uses two mutually exclusive keyring slots controlled by the marker file
+//! `~/.gemini/antigravity-unified-session`:
+//! - unified OAuth (`"unified": true`): `account = "antigravity-unified"` with
+//!   the marker file present;
+//! - legacy OAuth: `account = "antigravity"` with the marker file absent.
 //!
-//! Whatever login `agy` already has in the keyring is automatically imported into
-//! Soprano's list on first sight. Before every switch, Soprano copies rotated
-//! refresh tokens from the live keyring back to the account they belong to.
+//! Each slot holds a `zalando/go-keyring` `go-keyring-base64:`-encoded JSON
+//! document:
+//! `{"token": {"access_token": …, "refresh_token": …, "expiry": …}, "auth_method": …, "unified": …, "id_token_email": …}`.
+//!
+//! Whatever login `agy` already has in the active keyring slot is automatically
+//! imported into Soprano's list on first sight. Before every switch, Soprano
+//! copies rotated refresh tokens from the live keyring back to the account they
+//! belong to, then writes the target account to its matching slot and updates
+//! the unified-session marker file so `agy` reads that exact slot.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -24,13 +34,15 @@ use crate::error::{AccountResult, AgyAccountError};
 use crate::files::{self, json_object};
 use crate::models::{AccountIdentity, AccountList, AccountProvider, AccountRow, Timestamp};
 use crate::secrets::SecretStore;
-use crate::state::{AccountStateStore, ManagedAccountRecord, ManagedAccountsState};
+use crate::state::{AccountPaths, AccountStateStore, ManagedAccountRecord, ManagedAccountsState};
 use crate::usage_api::{self, UsageCredential};
 
 /// `agy`'s own keyring service (`zalando/go-keyring`).
 pub const LIVE_SERVICE: &str = "gemini";
-/// `agy`'s own keyring account name.
+/// `agy`'s legacy keyring account name (used when `~/.gemini/antigravity-unified-session` is absent).
 pub const LIVE_ACCOUNT: &str = "antigravity";
+/// `agy`'s unified-OAuth keyring account name (used when `~/.gemini/antigravity-unified-session` exists).
+pub const LIVE_UNIFIED_ACCOUNT: &str = "antigravity-unified";
 /// Soprano's secret-store service: one item per saved Antigravity account.
 pub const MANAGED_SERVICE: &str = "Soprano Antigravity Accounts";
 const LEGACY_DEFAULT_SLOT: &str = "system-default";
@@ -43,9 +55,19 @@ pub(crate) struct AgyKeyringLogin {
     pub raw_secret: String,
     pub identity: AccountIdentity,
     pub plan: Option<String>,
+    pub unified: bool,
     pub access_token: Option<String>,
     pub refresh_token: Option<String>,
     pub expiry: Option<Timestamp>,
+}
+
+/// Complete snapshot of `agy`'s live credential slots and marker file, for restoring on
+/// cancelled sign-ins or after temporary inactive-account token refreshes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveSnapshot {
+    unified_secret: Option<String>,
+    legacy_secret: Option<String>,
+    unified_flag: bool,
 }
 
 impl AgyKeyringLogin {
@@ -66,10 +88,12 @@ impl AgyKeyringLogin {
         let refresh_token = files::string(token, "refresh_token").map(str::to_owned);
         let expiry = token.and_then(|token| token.get("expiry")).and_then(usage_api::date);
         let plan = files::string(Some(&object), "auth_method").filter(|m| !m.is_empty()).map(str::to_owned);
+        let unified = object.get("unified").and_then(serde_json::Value::as_bool).unwrap_or(false);
         Some(Self {
             raw_secret: raw.to_owned(),
             identity: AccountIdentity::new(email, None),
             plan,
+            unified,
             access_token,
             refresh_token,
             expiry,
@@ -89,17 +113,20 @@ impl AgyKeyringLogin {
     }
 
     fn same_tokens(&self, other: &Self) -> bool {
-        self.access_token == other.access_token && self.refresh_token == other.refresh_token
+        self.access_token == other.access_token
+            && self.refresh_token == other.refresh_token
+            && self.unified == other.unified
     }
 }
 
 pub(crate) struct AgyAccountManager {
     store: AccountStateStore,
-    /// Where `agy` keeps its live login (`service = "gemini"`, `account = "antigravity"`).
+    /// Where `agy` keeps its live login (`service = "gemini"`, `antigravity` / `antigravity-unified`).
     live_keyring: Arc<dyn SecretStore>,
     /// Soprano's stored Antigravity logins (`MANAGED_SERVICE`).
     managed: Arc<dyn SecretStore>,
     runner: CommandRunner,
+    paths: AccountPaths,
     queue: Mutex<()>,
 }
 
@@ -109,8 +136,9 @@ impl AgyAccountManager {
         live_keyring: Arc<dyn SecretStore>,
         managed: Arc<dyn SecretStore>,
         runner: CommandRunner,
+        paths: AccountPaths,
     ) -> Self {
-        Self { store, live_keyring, managed, runner, queue: Mutex::new(()) }
+        Self { store, live_keyring, managed, runner, paths, queue: Mutex::new(()) }
     }
 
     fn serial(&self) -> MutexGuard<'_, ()> {
@@ -224,23 +252,24 @@ impl AgyAccountManager {
         credentials
     }
 
-    /// Temporarily loads `stored` into the live keyring, runs `agy models` to let the
-    /// official CLI refresh its expired 1-hour Google access token, saves the refreshed
-    /// secret back into `slot`, and unconditionally restores the previous live keyring.
+    /// Temporarily loads `stored` into the live keyring (matching its unified/legacy slot),
+    /// runs `agy models` to let the official CLI refresh its expired 1-hour Google access token,
+    /// saves the refreshed secret back into `slot`, and unconditionally restores the previous live
+    /// keyring and marker file.
     fn refresh_inactive_slot(&self, slot: &str, stored: &AgyKeyringLogin) -> Option<AgyKeyringLogin> {
         struct RestoreGuard<'a> {
             manager: &'a AgyAccountManager,
-            previous: Option<String>,
+            previous: LiveSnapshot,
         }
         impl Drop for RestoreGuard<'_> {
             fn drop(&mut self) {
-                self.manager.restore_live(self.previous.as_deref());
+                self.manager.restore_live(&self.previous);
             }
         }
 
-        let previous = self.live_keyring.read(LIVE_SERVICE, LIVE_ACCOUNT).ok()?;
+        let previous = self.snapshot_live().ok()?;
         let _guard = RestoreGuard { manager: self, previous };
-        self.live_keyring.write(LIVE_SERVICE, LIVE_ACCOUNT, &stored.raw_secret).ok()?;
+        self.write_live_login(stored).ok()?;
         self.refresh_live_token();
         let refreshed = self.read_live().ok()??;
         if !refreshed.identity.matches(&stored.identity) {
@@ -271,7 +300,7 @@ impl AgyAccountManager {
         let login = match self.run_sign_in(on_sign_in_url, stdin, cancel) {
             Ok(login) => login,
             Err(error) => {
-                self.restore_live(previous.as_deref());
+                self.restore_live(&previous);
                 return Err(error);
             }
         };
@@ -279,7 +308,7 @@ impl AgyAccountManager {
         match self.commit_new_account(login) {
             Ok(record) => Ok(record),
             Err(error) => {
-                self.restore_live(previous.as_deref());
+                self.restore_live(&previous);
                 Err(error)
             }
         }
@@ -299,15 +328,15 @@ impl AgyAccountManager {
         let login = match self.run_sign_in(on_sign_in_url, stdin, cancel) {
             Ok(login) => login,
             Err(error) => {
-                self.restore_live(previous.as_deref());
+                self.restore_live(&previous);
                 return Err(error);
             }
         };
         let _serial = self.serial();
-        match self.commit_reauthentication(account_id, login, previous.as_deref()) {
+        match self.commit_reauthentication(account_id, login, &previous) {
             Ok(()) => Ok(()),
             Err(error) => {
-                self.restore_live(previous.as_deref());
+                self.restore_live(&previous);
                 Err(error)
             }
         }
@@ -343,17 +372,84 @@ impl AgyAccountManager {
         Ok(())
     }
 
-    fn prepare_live_for_sign_in(&self) -> AccountResult<Option<String>> {
+    fn prepare_live_for_sign_in(&self) -> AccountResult<LiveSnapshot> {
         let _serial = self.serial();
         let _ = self.migrate_legacy_default_and_dedupe();
-        let raw = self.live_keyring.read(LIVE_SERVICE, LIVE_ACCOUNT)?;
-        let parsed = raw.as_deref().and_then(AgyKeyringLogin::parse);
-        self.sync_live(parsed.as_ref())?;
-        Ok(raw)
+        let snapshot = self.snapshot_live()?;
+        let live = self.parse_snapshot(&snapshot);
+        self.sync_live(live.as_ref())?;
+        Ok(snapshot)
     }
 
-    fn restore_live(&self, previous: Option<&str>) {
-        match previous {
+    fn snapshot_live(&self) -> AccountResult<LiveSnapshot> {
+        let unified_secret = self.live_keyring.read(LIVE_SERVICE, LIVE_UNIFIED_ACCOUNT)?;
+        let legacy_secret = self.live_keyring.read(LIVE_SERVICE, LIVE_ACCOUNT)?;
+        let unified_flag = self.paths.agy_unified_session_flag().exists();
+        Ok(LiveSnapshot { unified_secret, legacy_secret, unified_flag })
+    }
+
+    fn parse_snapshot(&self, snapshot: &LiveSnapshot) -> Option<AgyKeyringLogin> {
+        let parse_unified = || {
+            let mut login = AgyKeyringLogin::parse(snapshot.unified_secret.as_deref()?)?;
+            login.unified = true;
+            Some(login)
+        };
+        let parse_legacy = || AgyKeyringLogin::parse(snapshot.legacy_secret.as_deref()?);
+        if snapshot.unified_flag {
+            parse_unified().or_else(parse_legacy)
+        } else {
+            parse_legacy().or_else(parse_unified)
+        }
+    }
+
+    fn set_unified_flag(&self, present: bool) -> AccountResult<()> {
+        let flag = self.paths.agy_unified_session_flag();
+        if present {
+            if let Some(parent) = flag.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&flag, b"")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = fs::set_permissions(&flag, fs::Permissions::from_mode(0o600));
+            }
+        } else {
+            match fs::remove_file(&flag) {
+                Ok(()) => {}
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Mirrors `agy`'s `slottedTokenStorage.SaveToken`: writes `login` into the slot
+    /// matching `login.unified`, updates `~/.gemini/antigravity-unified-session`, and
+    /// clears the opposite slot so `agy` unambiguously loads `login`.
+    fn write_live_login(&self, login: &AgyKeyringLogin) -> AccountResult<()> {
+        if login.unified {
+            self.live_keyring.write(LIVE_SERVICE, LIVE_UNIFIED_ACCOUNT, &login.raw_secret)?;
+            self.set_unified_flag(true)?;
+            let _ = self.live_keyring.delete(LIVE_SERVICE, LIVE_ACCOUNT);
+        } else {
+            self.live_keyring.write(LIVE_SERVICE, LIVE_ACCOUNT, &login.raw_secret)?;
+            self.set_unified_flag(false)?;
+            let _ = self.live_keyring.delete(LIVE_SERVICE, LIVE_UNIFIED_ACCOUNT);
+        }
+        Ok(())
+    }
+
+    fn restore_live(&self, previous: &LiveSnapshot) {
+        match previous.unified_secret.as_deref() {
+            Some(secret) => {
+                let _ = self.live_keyring.write(LIVE_SERVICE, LIVE_UNIFIED_ACCOUNT, secret);
+            }
+            None => {
+                let _ = self.live_keyring.delete(LIVE_SERVICE, LIVE_UNIFIED_ACCOUNT);
+            }
+        }
+        match previous.legacy_secret.as_deref() {
             Some(secret) => {
                 let _ = self.live_keyring.write(LIVE_SERVICE, LIVE_ACCOUNT, secret);
             }
@@ -361,6 +457,7 @@ impl AgyAccountManager {
                 let _ = self.live_keyring.delete(LIVE_SERVICE, LIVE_ACCOUNT);
             }
         }
+        let _ = self.set_unified_flag(previous.unified_flag);
     }
 
     fn run_sign_in(
@@ -385,9 +482,11 @@ impl AgyAccountManager {
         if !result.succeeded() {
             return Err(AgyAccountError::LoginFailed(result.failure_message_running("agy")).into());
         }
-        let secret =
-            self.live_keyring.read(LIVE_SERVICE, LIVE_ACCOUNT)?.ok_or(AgyAccountError::NoCredentials)?;
-        AgyKeyringLogin::parse(&secret).ok_or_else(|| AgyAccountError::NoIdentity.into())
+        let snapshot = self.snapshot_live()?;
+        if snapshot.unified_secret.is_none() && snapshot.legacy_secret.is_none() {
+            return Err(AgyAccountError::NoCredentials.into());
+        }
+        self.parse_snapshot(&snapshot).ok_or_else(|| AgyAccountError::NoIdentity.into())
     }
 
     fn commit_new_account(&self, login: AgyKeyringLogin) -> AccountResult<ManagedAccountRecord> {
@@ -416,7 +515,7 @@ impl AgyAccountManager {
         &self,
         account_id: &str,
         login: AgyKeyringLogin,
-        previous_raw: Option<&str>,
+        previous: &LiveSnapshot,
     ) -> AccountResult<()> {
         let Some(record) = self.state().accounts.into_iter().find(|record| record.id == account_id) else {
             return Err(AgyAccountError::UnknownAccount.into());
@@ -438,27 +537,35 @@ impl AgyAccountManager {
             }
         });
         if self.state().active_account_id.as_deref() != Some(account_id) {
-            self.restore_live(previous_raw);
+            self.restore_live(previous);
         }
         Ok(())
     }
 
     fn select_now(&self, account_id: &str) -> AccountResult<()> {
-        let live = self.read_live()?;
+        let snapshot = self.snapshot_live()?;
+        let live = self.parse_snapshot(&snapshot);
         self.sync_live(live.as_ref())?;
         let state = self.state();
         let Some(record) = state.accounts.iter().find(|record| record.id == account_id) else {
             return Err(AgyAccountError::UnknownAccount.into());
         };
-        if state.active_account_id.as_deref() == Some(account_id)
-            && live.as_ref().is_some_and(|l| l.identity.matches(&record.identity))
-        {
+        let live_slot_aligned = live.as_ref().is_some_and(|l| {
+            l.identity.matches(&record.identity)
+                && l.unified == snapshot.unified_flag
+                && if l.unified {
+                    snapshot.unified_secret.is_some() && snapshot.legacy_secret.is_none()
+                } else {
+                    snapshot.legacy_secret.is_some() && snapshot.unified_secret.is_none()
+                }
+        });
+        if state.active_account_id.as_deref() == Some(account_id) && live_slot_aligned {
             return Ok(());
         }
         let Some(stored) = self.read_stored(account_id)? else {
             return Err(AgyAccountError::MissingCredentials(record.identity.email.clone()).into());
         };
-        self.live_keyring.write(LIVE_SERVICE, LIVE_ACCOUNT, &stored.raw_secret)?;
+        self.write_live_login(&stored)?;
         self.update(|state| state.active_account_id = Some(account_id.to_owned()));
         Ok(())
     }
@@ -466,8 +573,8 @@ impl AgyAccountManager {
     // MARK: - Keyring, Migration & Reconciliation
 
     fn read_live(&self) -> AccountResult<Option<AgyKeyringLogin>> {
-        let Some(secret) = self.live_keyring.read(LIVE_SERVICE, LIVE_ACCOUNT)? else { return Ok(None) };
-        Ok(AgyKeyringLogin::parse(&secret))
+        let snapshot = self.snapshot_live()?;
+        Ok(self.parse_snapshot(&snapshot))
     }
 
     fn read_stored(&self, slot: &str) -> AccountResult<Option<AgyKeyringLogin>> {
@@ -593,7 +700,17 @@ mod tests {
     use soprano_platform::StateStore;
 
     fn keyring_blob(email: &str, access: &str, refresh: &str, expiry: &str) -> String {
-        let obj = json!({
+        keyring_blob_with_unified(email, access, refresh, expiry, false)
+    }
+
+    fn keyring_blob_with_unified(
+        email: &str,
+        access: &str,
+        refresh: &str,
+        expiry: &str,
+        unified: bool,
+    ) -> String {
+        let mut obj = json!({
             "token": {
                 "access_token": access,
                 "token_type": "Bearer",
@@ -604,7 +721,14 @@ mod tests {
             "auth_method": "consumer",
             "id_token_email": email
         });
+        if unified {
+            obj.as_object_mut().unwrap().insert("unified".into(), json!(true));
+        }
         encode_go_keyring(obj.as_object().unwrap())
+    }
+
+    fn test_paths(dir: &tempfile::TempDir) -> AccountPaths {
+        AccountPaths::new(dir.path().join("home"), dir.path().join("support"))
     }
 
     #[test]
@@ -613,9 +737,15 @@ mod tests {
         let parsed = AgyKeyringLogin::parse(&blob).expect("parsed");
         assert_eq!(parsed.identity.email, "ada@example.com");
         assert_eq!(parsed.plan.as_deref(), Some("consumer"));
+        assert!(!parsed.unified);
         assert_eq!(parsed.access_token.as_deref(), Some("ya29.tok"));
         assert_eq!(parsed.refresh_token.as_deref(), Some("1//ref"));
         assert!(parsed.valid_access_token(&Utc::now()).is_some());
+
+        let unified_blob =
+            keyring_blob_with_unified("ada@example.com", "ya29.uni", "1//ref", "2099-01-01T00:00:00Z", true);
+        let parsed_unified = AgyKeyringLogin::parse(&unified_blob).expect("unified");
+        assert!(parsed_unified.unified);
 
         let expired = keyring_blob("ada@example.com", "ya29.old", "1//ref", "2020-01-01T00:00:00Z");
         let parsed_expired = AgyKeyringLogin::parse(&expired).expect("expired");
@@ -624,6 +754,8 @@ mod tests {
 
     #[test]
     fn imports_live_login_switches_between_flat_accounts_and_reconciles_rotated_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
         let store = AccountStateStore::new(StateStore::in_memory());
         let keyring = Arc::new(MemorySecretStore::default());
         let managed = Arc::new(MemorySecretStore::default());
@@ -635,6 +767,7 @@ mod tests {
             Arc::clone(&keyring) as Arc<dyn SecretStore>,
             Arc::clone(&managed) as Arc<dyn SecretStore>,
             CommandRunner::new("/bin/sh"),
+            paths,
         );
 
         let initial = manager.list();
@@ -679,7 +812,185 @@ mod tests {
     }
 
     #[test]
+    fn switches_between_unified_and_legacy_slots_and_updates_the_session_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let flag = paths.agy_unified_session_flag();
+        let store = AccountStateStore::new(StateStore::in_memory());
+        let keyring = Arc::new(MemorySecretStore::default());
+        let managed = Arc::new(MemorySecretStore::default());
+
+        // Start with a unified login (what `agy` 1.5.32+ writes): `antigravity-unified` + flag file.
+        let unified_blob = keyring_blob_with_unified(
+            "furkan@gmail.com",
+            "tok-furkan",
+            "ref-furkan",
+            "2099-01-01T00:00:00Z",
+            true,
+        );
+        keyring.write(LIVE_SERVICE, LIVE_UNIFIED_ACCOUNT, &unified_blob).unwrap();
+        fs::create_dir_all(flag.parent().unwrap()).unwrap();
+        fs::write(&flag, b"").unwrap();
+
+        // Pre-existing legacy account in Soprano's managed store.
+        let legacy_blob = keyring_blob("qzen@gmail.com", "tok-qzen", "ref-qzen", "2099-01-01T00:00:00Z");
+        managed.write(MANAGED_SERVICE, "qzen-id", &legacy_blob).unwrap();
+        let now = Utc::now();
+        store.update(|state| {
+            state.agy_cli.accounts.push(ManagedAccountRecord {
+                id: "qzen-id".into(),
+                identity: AccountIdentity::new("qzen@gmail.com", None),
+                organization_name: None,
+                plan: Some("consumer".into()),
+                created_at: now,
+                last_authenticated_at: now,
+            });
+        });
+
+        let manager = AgyAccountManager::new(
+            store,
+            Arc::clone(&keyring) as Arc<dyn SecretStore>,
+            Arc::clone(&managed) as Arc<dyn SecretStore>,
+            CommandRunner::new("/bin/sh"),
+            paths,
+        );
+
+        // Listing imports the unified live account even though `gemini / antigravity` is absent.
+        let list = manager.list();
+        assert_eq!(list.accounts.len(), 2);
+        let furkan_id = list
+            .accounts
+            .iter()
+            .find(|r| r.identity.email == "furkan@gmail.com")
+            .expect("unified account imported")
+            .id
+            .clone();
+        assert_eq!(list.selected_account_id.as_deref(), Some(furkan_id.as_str()));
+
+        // Switching to the legacy account writes `antigravity`, removes `antigravity-unified` and the flag.
+        manager.select("qzen-id").unwrap();
+        assert_eq!(keyring.read(LIVE_SERVICE, LIVE_ACCOUNT).unwrap().as_deref(), Some(legacy_blob.as_str()));
+        assert_eq!(keyring.read(LIVE_SERVICE, LIVE_UNIFIED_ACCOUNT).unwrap(), None);
+        assert!(!flag.exists());
+        assert_eq!(manager.list().selected_account_id.as_deref(), Some("qzen-id"));
+
+        // Switching back to the unified account writes `antigravity-unified`, recreates the flag, and clears legacy.
+        manager.select(&furkan_id).unwrap();
+        assert_eq!(
+            keyring.read(LIVE_SERVICE, LIVE_UNIFIED_ACCOUNT).unwrap().as_deref(),
+            Some(unified_blob.as_str())
+        );
+        assert_eq!(keyring.read(LIVE_SERVICE, LIVE_ACCOUNT).unwrap(), None);
+        assert!(flag.exists());
+        assert_eq!(manager.list().selected_account_id.as_deref(), Some(furkan_id.as_str()));
+    }
+
+    #[test]
+    fn upgrades_an_existing_legacy_account_when_agy_replaces_it_with_a_unified_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let flag = paths.agy_unified_session_flag();
+        let store = AccountStateStore::new(StateStore::in_memory());
+        let keyring = Arc::new(MemorySecretStore::default());
+        let managed = Arc::new(MemorySecretStore::default());
+
+        let old_legacy = keyring_blob("furkan@gmail.com", "tok-same", "ref-same", "2099-01-01T00:00:00Z");
+        managed.write(MANAGED_SERVICE, "furkan-id", &old_legacy).unwrap();
+        let now = Utc::now();
+        store.update(|state| {
+            state.agy_cli.accounts.push(ManagedAccountRecord {
+                id: "furkan-id".into(),
+                identity: AccountIdentity::new("furkan@gmail.com", None),
+                organization_name: None,
+                plan: Some("consumer".into()),
+                created_at: now,
+                last_authenticated_at: now,
+            });
+            state.agy_cli.active_account_id = Some("furkan-id".into());
+        });
+
+        let new_unified = keyring_blob_with_unified(
+            "furkan@gmail.com",
+            "tok-same",
+            "ref-same",
+            "2099-01-01T00:00:00Z",
+            true,
+        );
+        keyring.write(LIVE_SERVICE, LIVE_UNIFIED_ACCOUNT, &new_unified).unwrap();
+        fs::create_dir_all(flag.parent().unwrap()).unwrap();
+        fs::write(&flag, b"").unwrap();
+
+        let manager = AgyAccountManager::new(
+            store,
+            Arc::clone(&keyring) as Arc<dyn SecretStore>,
+            Arc::clone(&managed) as Arc<dyn SecretStore>,
+            CommandRunner::new("/bin/sh"),
+            paths,
+        );
+
+        let _ = manager.list();
+        assert_eq!(
+            managed.read(MANAGED_SERVICE, "furkan-id").unwrap().as_deref(),
+            Some(new_unified.as_str())
+        );
+    }
+
+    #[test]
+    fn restores_unified_slot_and_flag_after_refreshing_an_inactive_legacy_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let flag = paths.agy_unified_session_flag();
+        let store = AccountStateStore::new(StateStore::in_memory());
+        let keyring = Arc::new(MemorySecretStore::default());
+        let managed = Arc::new(MemorySecretStore::default());
+
+        let active_unified = keyring_blob_with_unified(
+            "furkan@gmail.com",
+            "tok-furkan",
+            "ref-furkan",
+            "2099-01-01T00:00:00Z",
+            true,
+        );
+        keyring.write(LIVE_SERVICE, LIVE_UNIFIED_ACCOUNT, &active_unified).unwrap();
+        fs::create_dir_all(flag.parent().unwrap()).unwrap();
+        fs::write(&flag, b"").unwrap();
+
+        let expired_legacy = keyring_blob("qzen@gmail.com", "tok-old", "ref-qzen", "2020-01-01T00:00:00Z");
+        managed.write(MANAGED_SERVICE, "qzen-id", &expired_legacy).unwrap();
+        let now = Utc::now();
+        store.update(|state| {
+            state.agy_cli.accounts.push(ManagedAccountRecord {
+                id: "qzen-id".into(),
+                identity: AccountIdentity::new("qzen@gmail.com", None),
+                organization_name: None,
+                plan: Some("consumer".into()),
+                created_at: now,
+                last_authenticated_at: now,
+            });
+        });
+
+        let manager = AgyAccountManager::new(
+            store,
+            Arc::clone(&keyring) as Arc<dyn SecretStore>,
+            Arc::clone(&managed) as Arc<dyn SecretStore>,
+            CommandRunner::new("/bin/sh"),
+            paths,
+        );
+
+        let _ = manager.usage_credentials();
+        // After refreshing the inactive legacy account, the active unified slot and flag remain intact.
+        assert_eq!(
+            keyring.read(LIVE_SERVICE, LIVE_UNIFIED_ACCOUNT).unwrap().as_deref(),
+            Some(active_unified.as_str())
+        );
+        assert_eq!(keyring.read(LIVE_SERVICE, LIVE_ACCOUNT).unwrap(), None);
+        assert!(flag.exists());
+    }
+
+    #[test]
     fn migrates_legacy_system_default_and_deduplicates_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
         let store = AccountStateStore::new(StateStore::in_memory());
         let keyring = Arc::new(MemorySecretStore::default());
         let managed = Arc::new(MemorySecretStore::default());
@@ -713,6 +1024,7 @@ mod tests {
             Arc::clone(&keyring) as Arc<dyn SecretStore>,
             Arc::clone(&managed) as Arc<dyn SecretStore>,
             CommandRunner::new("/bin/sh"),
+            paths,
         );
         let list = manager.list();
         let emails: Vec<&str> = list.accounts.iter().map(|r| r.identity.email.as_str()).collect();

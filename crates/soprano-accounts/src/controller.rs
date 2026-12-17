@@ -41,6 +41,11 @@ const MAX_RATE_LIMIT_BACKOFF_SECONDS: u64 = 600;
 /// forwards it to its own thread.
 pub type SnapshotObserver = Arc<dyn Fn(&AccountsSnapshot) + Send + Sync>;
 
+/// Called after a provider's active credentials have been committed to disk/keyring
+/// (never on the optimistic UI update before the switch writes, and never on the
+/// initial startup refresh).
+pub type SwitchObserver = Arc<dyn Fn(AccountProvider) + Send + Sync>;
+
 /// Asks a provider for one account's usage.
 pub(crate) type UsageFetcher =
     Arc<dyn Fn(AccountProvider, &UsageCredential) -> Result<AccountUsage, UsageApiError> + Send + Sync>;
@@ -62,6 +67,7 @@ struct Inner {
     shared: Mutex<Shared>,
     idle: Condvar,
     observers: Mutex<BTreeMap<String, SnapshotObserver>>,
+    switch_observers: Mutex<BTreeMap<String, SwitchObserver>>,
     /// Runs actions one after another in the order requested, so rapid clicks
     /// never apply out of order.
     actions: Mutex<Option<mpsc::Sender<Action>>>,
@@ -95,6 +101,9 @@ struct Shared {
     is_notifying: bool,
     /// Background jobs still running.
     jobs: usize,
+    /// Last active account id observed on disk/keyring per provider, so startup never
+    /// spuriously fires switch observers and external switches are detected on refresh.
+    committed_active: HashMap<AccountProvider, Option<String>>,
 }
 
 #[cfg(test)]
@@ -186,11 +195,12 @@ impl AccountsController {
         .with_token_refresher(refresh_claude);
         let codex = CodexAccountManager::new(store.clone(), runner.clone(), paths.clone())
             .with_token_refresher(refresh_codex);
-        let agy = AgyAccountManager::new(store, agy_keyring, secrets, runner);
+        let agy = AgyAccountManager::new(store, agy_keyring, secrets, runner, paths.clone());
         let inner = Arc::new(Inner {
             shared: Mutex::new(Shared::default()),
             idle: Condvar::new(),
             observers: Mutex::new(BTreeMap::new()),
+            switch_observers: Mutex::new(BTreeMap::new()),
             actions: Mutex::new(None),
             paths,
             launch_state,
@@ -227,6 +237,14 @@ impl AccountsController {
 
     pub fn remove_observer(&self, id: &str) {
         lock(&self.inner.observers).remove(id);
+    }
+
+    pub fn add_switch_observer(&self, id: &str, handler: SwitchObserver) {
+        lock(&self.inner.switch_observers).insert(id.to_owned(), handler);
+    }
+
+    pub fn remove_switch_observer(&self, id: &str) {
+        lock(&self.inner.switch_observers).remove(id);
     }
 
     // MARK: - Refresh
@@ -303,7 +321,7 @@ impl AccountsController {
             snapshot.errors.remove(&provider);
         });
         let account_id = account_id.to_owned();
-        Inner::perform(&self.inner, provider, move |inner| match provider {
+        Inner::perform(&self.inner, provider, true, move |inner| match provider {
             AccountProvider::Claude => inner.claude.select(&account_id),
             AccountProvider::Codex => inner.codex.select(&account_id),
             AccountProvider::Antigravity => inner.agy.select(&account_id),
@@ -312,7 +330,7 @@ impl AccountsController {
 
     pub fn remove(&self, provider: AccountProvider, account_id: &str) {
         let account_id = account_id.to_owned();
-        Inner::perform(&self.inner, provider, move |inner| match provider {
+        Inner::perform(&self.inner, provider, false, move |inner| match provider {
             AccountProvider::Claude => inner.claude.remove(&account_id),
             AccountProvider::Codex => inner.codex.remove(&account_id),
             AccountProvider::Antigravity => inner.agy.remove(&account_id),
@@ -376,7 +394,7 @@ impl AccountsController {
             // Invalidate only this login, including on ambiguous transport errors.
             // Never retry the POST or derive new quotas from the old report.
             inner.lock().direct_usage.remove(&(provider, request.identity.key()));
-            inner.refresh_lists_keeping_cached_usage();
+            inner.refresh_lists_keeping_cached_usage(None);
             let again = inner.mutate_shared(|shared| {
                 shared.snapshot.redeeming = None;
                 match result {
@@ -496,6 +514,50 @@ impl Inner {
         }
     }
 
+    fn notify_switch(&self, providers: &[AccountProvider]) {
+        if providers.is_empty() {
+            return;
+        }
+        let observers: Vec<SwitchObserver> = lock(&self.switch_observers).values().cloned().collect();
+        for &provider in providers {
+            for observer in &observers {
+                observer(provider);
+            }
+        }
+    }
+
+    /// Updates `committed_active` from freshly read provider lists and returns every
+    /// provider whose active account changed after startup (plus `always_notify` if set).
+    fn record_committed_lists(
+        &self,
+        lists: &BTreeMap<AccountProvider, AccountList>,
+        always_notify: Option<AccountProvider>,
+    ) -> Vec<AccountProvider> {
+        let mut switched = Vec::new();
+        let mut shared = self.lock();
+        for (&provider, list) in lists {
+            let next = list.selected_account_id.clone();
+            match shared.committed_active.get(&provider) {
+                None => {
+                    shared.committed_active.insert(provider, next);
+                    if always_notify == Some(provider) {
+                        switched.push(provider);
+                    }
+                }
+                Some(previous) => {
+                    let changed = *previous != next && next.is_some();
+                    if *previous != next {
+                        shared.committed_active.insert(provider, next);
+                    }
+                    if changed || always_notify == Some(provider) {
+                        switched.push(provider);
+                    }
+                }
+            }
+        }
+        switched
+    }
+
     fn spawn(self: &Arc<Self>, job: impl FnOnce(&Arc<Inner>) + Send + 'static) {
         self.lock().jobs += 1;
         let inner = Arc::clone(self);
@@ -578,6 +640,7 @@ impl Inner {
         ]);
         self.attach_usage(&mut lists, force);
 
+        let switched = self.record_committed_lists(&lists, None);
         let again = self.mutate_shared(|shared| {
             shared.snapshot.lists = lists;
             shared.snapshot.last_refresh = Some(Utc::now());
@@ -587,6 +650,7 @@ impl Inner {
             std::mem::take(&mut shared.refresh_again)
         });
         self.publish_launch_state();
+        self.notify_switch(&switched);
         if again {
             self.refresh(true);
         }
@@ -594,7 +658,7 @@ impl Inner {
 
     /// Refreshes lists after an action (select/remove), reusing cached usage so
     /// switching stays fast without waiting for provider HTTP calls.
-    fn refresh_lists_keeping_cached_usage(self: &Arc<Self>) {
+    fn refresh_lists_keeping_cached_usage(self: &Arc<Self>, always_notify: Option<AccountProvider>) {
         let (claude_list, codex_list, agy_list) = thread::scope(|scope| {
             let claude = scope.spawn(|| self.claude.list());
             let codex = scope.spawn(|| self.codex.list());
@@ -611,10 +675,12 @@ impl Inner {
             (AccountProvider::Antigravity, agy_list),
         ]);
         self.attach_usage(&mut lists, false);
+        let switched = self.record_committed_lists(&lists, always_notify);
         self.mutate(|snapshot| {
             snapshot.lists = lists;
         });
         self.publish_launch_state();
+        self.notify_switch(&switched);
     }
 
     /// Queries each provider's usage endpoint in parallel for every row with a
@@ -831,6 +897,7 @@ impl Inner {
             });
             inner.publish_launch_state();
             if result.is_ok() {
+                inner.refresh_lists_keeping_cached_usage(Some(provider));
                 inner.refresh(true);
             }
         });
@@ -839,6 +906,7 @@ impl Inner {
     fn perform(
         self: &Arc<Self>,
         provider: AccountProvider,
+        notify_on_ok: bool,
         work: impl FnOnce(&Arc<Inner>) -> AccountResult<()> + Send + 'static,
     ) {
         self.enqueue(Box::new(move |inner| {
@@ -851,7 +919,8 @@ impl Inner {
                     snapshot.errors.insert(provider, error.to_string());
                 }
             });
-            inner.refresh_lists_keeping_cached_usage();
+            let always_notify = (notify_on_ok && result.is_ok()).then_some(provider);
+            inner.refresh_lists_keeping_cached_usage(always_notify);
         }));
     }
 }
@@ -1499,5 +1568,104 @@ mod tests {
                 .used_fraction,
             0.42
         );
+    }
+
+    #[test]
+    fn switch_observers_fire_only_after_live_credentials_are_committed_and_on_external_switches() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AccountPaths::new(dir.path().join("home"), dir.path().join("support"));
+        let flag = paths.agy_unified_session_flag();
+        let store = AccountStateStore::new(StateStore::in_memory());
+        let keyring = Arc::new(MemorySecretStore::default());
+
+        let qzen_blob = crate::agy::encode_go_keyring(
+            serde_json::json!({
+                "token": { "access_token": "tok-qzen", "refresh_token": "ref-qzen", "expiry": "2099-01-01T00:00:00Z" },
+                "auth_method": "consumer",
+                "id_token_email": "qzen@gmail.com"
+            })
+            .as_object()
+            .unwrap(),
+        );
+        let furkan_blob = crate::agy::encode_go_keyring(
+            serde_json::json!({
+                "token": { "access_token": "tok-furkan", "refresh_token": "ref-furkan", "expiry": "2099-01-01T00:00:00Z" },
+                "auth_method": "consumer",
+                "unified": true,
+                "id_token_email": "furkan@gmail.com"
+            })
+            .as_object()
+            .unwrap(),
+        );
+        keyring.write(crate::agy::LIVE_SERVICE, crate::agy::LIVE_ACCOUNT, &qzen_blob).unwrap();
+        keyring.write(crate::agy::MANAGED_SERVICE, "furkan-id", &furkan_blob).unwrap();
+        let now = Utc::now();
+        store.update(|state| {
+            state.agy_cli.accounts.push(ManagedAccountRecord {
+                id: "furkan-id".into(),
+                identity: AccountIdentity::new("furkan@gmail.com", None),
+                organization_name: None,
+                plan: Some("consumer".into()),
+                created_at: now,
+                last_authenticated_at: now,
+            });
+        });
+
+        let controller = AccountsController::with_parts(ControllerParts {
+            store,
+            paths,
+            runner: CommandRunner::new("/bin/sh"),
+            claude_keychain: Some(Arc::clone(&keyring) as Arc<dyn SecretStore>),
+            secrets: Arc::clone(&keyring) as Arc<dyn SecretStore>,
+            launch_state: Arc::new(AccountLaunchState::new()),
+            profile: Arc::new(|_| None),
+            usage: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
+            open_url: Arc::new(|_| {}),
+            refresh_claude: Arc::new(|_, _| None),
+        });
+
+        type SwitchEvent = (AccountProvider, bool, Option<String>);
+        let events: Arc<Mutex<Vec<SwitchEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_ref = Arc::clone(&events);
+        let keyring_ref = Arc::clone(&keyring);
+        let flag_ref = flag.clone();
+        controller.add_switch_observer(
+            "test",
+            Arc::new(move |provider| {
+                let unified =
+                    keyring_ref.read(crate::agy::LIVE_SERVICE, crate::agy::LIVE_UNIFIED_ACCOUNT).unwrap();
+                events_ref.lock().unwrap().push((provider, flag_ref.exists(), unified));
+            }),
+        );
+
+        // Startup refresh records initial active accounts without firing a switch event.
+        controller.start();
+        assert!(controller.wait_until_idle(Duration::from_secs(5)));
+        assert!(events.lock().unwrap().is_empty());
+
+        // Selecting the unified account fires strictly after the unified keyring slot + flag are written.
+        controller.select(AccountProvider::Antigravity, "furkan-id");
+        assert!(controller.wait_until_idle(Duration::from_secs(5)));
+        {
+            let recorded = events.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].0, AccountProvider::Antigravity);
+            assert!(recorded[0].1, "unified session flag must exist before switch observer fires");
+            assert_eq!(recorded[0].2.as_deref(), Some(furkan_blob.as_str()));
+        }
+
+        // An external switch (`agy login` outside Soprano) also notifies on the next refresh.
+        keyring.write(crate::agy::LIVE_SERVICE, crate::agy::LIVE_ACCOUNT, &qzen_blob).unwrap();
+        keyring.delete(crate::agy::LIVE_SERVICE, crate::agy::LIVE_UNIFIED_ACCOUNT).unwrap();
+        fs::remove_file(&flag).unwrap();
+        controller.refresh(true);
+        assert!(controller.wait_until_idle(Duration::from_secs(5)));
+        {
+            let recorded = events.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(recorded[1].0, AccountProvider::Antigravity);
+            assert!(!recorded[1].1);
+            assert_eq!(recorded[1].2, None);
+        }
     }
 }
