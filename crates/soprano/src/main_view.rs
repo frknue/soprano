@@ -37,8 +37,9 @@ use soprano_term::{
 use soprano_types::AgentCatalog;
 use soprano_types::TerminalTarget;
 use soprano_ui::{
-    ActiveSopranoTheme, Dialog, DialogButton, DialogContent, DialogResult, Picker, PickerEvent, SopranoTheme,
-    Toast, ToastLevel, ToastStack,
+    ActiveSopranoTheme, Dialog, DialogButton, DialogContent, DialogResult, Picker, PickerEvent,
+    STATUS_BAR_HEIGHT, SopranoTheme, Toast, ToastLevel, ToastStack, fill_style, fixed_height_row_style,
+    fixed_width_column_style,
 };
 
 use crate::agents_window::{self, AgentsWindowHandle};
@@ -51,7 +52,7 @@ use crate::views::pane_header::chat_toggle_hint;
 use crate::views::sidebar::Sidebar;
 use crate::views::split_tree::SplitTree;
 use crate::views::status_bar::StatusBar;
-use crate::views::tab_rows::{LayoutTabRow, WindowTabRow};
+use crate::views::tab_rows::{LayoutTabRow, TAB_ROW_HEIGHT, WindowTabRow};
 use crate::workspace::{WorkspaceHandle, WorkspaceUpdate};
 use crate::{menus, sizing, window_chrome};
 use soprano_automations::AutomationController;
@@ -2557,7 +2558,14 @@ impl MainView {
             .h_full()
             .w(width)
             .flex()
-            .child(div().flex_1().min_w_0().h_full().bg(theme.chrome).child(self.sidebar.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(theme.chrome)
+                    .child(self.sidebar.clone().cached(fill_style())),
+            )
             .child(div().w(px(1.)).h_full().flex_none().bg(border))
             .child(
                 div()
@@ -2672,6 +2680,9 @@ impl MainView {
         let page = shell.page;
         let show_window_tabs = !shell.settings.hide_window_tabs;
         let _ = window;
+        let tab_row_height = theme.z(TAB_ROW_HEIGHT);
+        let status_bar_height = theme.z(STATUS_BAR_HEIGHT);
+        let right_sidebar_width = theme.z(self.right_sidebar.read(cx).width());
         let body: AnyElement = match page {
             Some(page) => div()
                 .flex()
@@ -2686,8 +2697,10 @@ impl MainView {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .when(show_window_tabs, |work| work.child(self.window_tabs.clone()))
-                .child(self.layout_tabs.clone())
+                .when(show_window_tabs, |work| {
+                    work.child(self.window_tabs.clone().cached(fixed_height_row_style(tab_row_height)))
+                })
+                .child(self.layout_tabs.clone().cached(fixed_height_row_style(tab_row_height)))
                 .child(
                     div()
                         .flex()
@@ -2695,9 +2708,19 @@ impl MainView {
                         .min_h_0()
                         .p(gap)
                         .gap(gap)
-                        .child(div().flex_1().min_w_0().h_full().child(self.split_tree.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .child(self.split_tree.clone().cached(fill_style())),
+                        )
                         .when(self.right_sidebar.read(cx).is_open(), |body| {
-                            body.child(self.right_sidebar.clone())
+                            body.child(
+                                self.right_sidebar
+                                    .clone()
+                                    .cached(fixed_width_column_style(right_sidebar_width)),
+                            )
                         }),
                 )
                 .into_any_element(),
@@ -2709,7 +2732,7 @@ impl MainView {
             .min_w_0()
             .h_full()
             .child(body)
-            .child(self.status_bar.clone())
+            .child(self.status_bar.clone().cached(fixed_height_row_style(status_bar_height)))
             .into_any_element()
     }
 
@@ -2719,7 +2742,12 @@ impl MainView {
             Page::Statistics => self.statistics.clone().map(Into::into),
         };
         let theme = cx.soprano_theme();
-        div().flex_1().min_h_0().bg(theme.canvas).children(view).into_any_element()
+        div()
+            .flex_1()
+            .min_h_0()
+            .bg(theme.canvas)
+            .children(view.map(|view| view.cached(fill_style())))
+            .into_any_element()
     }
 }
 

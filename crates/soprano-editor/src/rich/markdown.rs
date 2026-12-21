@@ -167,12 +167,13 @@ impl AnchorTracker {
 
 // MARK: - Parse cache
 
-/// Parsed documents per text and style; a streaming message keeps only its latest parse
-/// (each delta is a new, longer text). Emptied past 600 entries, as in Swift.
+/// Parsed documents per text and style; streaming messages keep a small rolling cache so
+/// concurrent streams (e.g. a thought and an answer, or split chat panes) do not evict each
+/// other on every redraw. Emptied past 600 completed entries, as in Swift.
 #[derive(Default)]
 struct MarkdownCache {
     entries: HashMap<CacheKey, Arc<[MarkdownBlock]>>,
-    streaming: Option<(CacheKey, Arc<[MarkdownBlock]>)>,
+    streaming: HashMap<CacheKey, Arc<[MarkdownBlock]>>,
 }
 
 /// The source text and whether soft breaks were hard.
@@ -181,6 +182,7 @@ type CacheKey = (SharedString, bool);
 impl Global for MarkdownCache {}
 
 const CACHE_LIMIT: usize = 600;
+const STREAMING_CACHE_LIMIT: usize = 16;
 
 /// The blocks of `text`, from the cache when it was parsed before.
 pub fn parsed(text: &SharedString, line_breaks: bool, streaming: bool, cx: &mut App) -> Arc<[MarkdownBlock]> {
@@ -189,15 +191,15 @@ pub fn parsed(text: &SharedString, line_breaks: bool, streaming: bool, cx: &mut 
     if let Some(blocks) = cache.entries.get(&key) {
         return blocks.clone();
     }
-    if streaming
-        && let Some((latest, blocks)) = &cache.streaming
-        && *latest == key
-    {
+    if streaming && let Some(blocks) = cache.streaming.get(&key) {
         return blocks.clone();
     }
     let blocks: Arc<[MarkdownBlock]> = model::parse(text, line_breaks).into();
     if streaming {
-        cache.streaming = Some((key, blocks.clone()));
+        if cache.streaming.len() >= STREAMING_CACHE_LIMIT {
+            cache.streaming.clear();
+        }
+        cache.streaming.insert(key, blocks.clone());
     } else {
         if cache.entries.len() > CACHE_LIMIT {
             cache.entries.clear();
@@ -1235,20 +1237,30 @@ mod tests {
     }
 
     #[gpui::test]
-    fn parsed_text_is_cached_and_streaming_keeps_only_the_latest(cx: &mut gpui::TestAppContext) {
+    fn parsed_text_is_cached_and_streaming_uses_a_bounded_cache(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| {
             let text = SharedString::from("# Title\n\nbody");
             let first = parsed(&text, false, false, cx);
             let again = parsed(&text, false, false, cx);
             assert!(Arc::ptr_eq(&first, &again));
+
+            // Concurrent streaming texts stay cached without evicting each other.
             let streamed = SharedString::from("partial **bo");
             let one = parsed(&streamed, false, true, cx);
             let two = parsed(&streamed, false, true, cx);
             assert!(Arc::ptr_eq(&one, &two));
             let longer = SharedString::from("partial **bold**");
             let _ = parsed(&longer, false, true, cx);
-            let three = parsed(&streamed, false, true, cx);
-            assert!(!Arc::ptr_eq(&one, &three));
+            let still_cached = parsed(&streamed, false, true, cx);
+            assert!(Arc::ptr_eq(&one, &still_cached));
+
+            // Filling past the rolling limit clears the streaming cache so it stays bounded.
+            for i in 0..STREAMING_CACHE_LIMIT {
+                let extra = SharedString::from(format!("stream chunk {i}"));
+                let _ = parsed(&extra, false, true, cx);
+            }
+            let after_eviction = parsed(&streamed, false, true, cx);
+            assert!(!Arc::ptr_eq(&one, &after_eviction));
         });
     }
 

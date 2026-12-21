@@ -9,7 +9,7 @@ use std::rc::Rc;
 use gpui::{
     AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Point, Refineable, RenderOnce, ScrollHandle, SharedString,
-    StatefulInteractiveElement, StyleRefinement, Styled, Window, div, prelude::*,
+    StatefulInteractiveElement, StyleRefinement, Styled, Window, div, prelude::*, relative,
 };
 use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
 
@@ -605,6 +605,33 @@ impl RenderOnce for PanelToggle {
     }
 }
 
+/// Designed height of [`StatusBar`] in logical pixels (HERDR-UI §10).
+pub const STATUS_BAR_HEIGHT: f32 = 28.0;
+
+/// Style refinement filling a parent with definite bounds, for `Entity::cached` / `AnyView::cached`.
+pub fn fill_style() -> StyleRefinement {
+    let mut style = StyleRefinement::default();
+    style.size.width = Some(relative(1.0).into());
+    style.size.height = Some(relative(1.0).into());
+    style
+}
+
+/// Style refinement for a cached full-width row with fixed `height` inside a flex column.
+pub fn fixed_height_row_style(height: Pixels) -> StyleRefinement {
+    let mut style = StyleRefinement { flex_shrink: Some(0.0), ..Default::default() };
+    style.size.width = Some(relative(1.0).into());
+    style.size.height = Some(height.into());
+    style
+}
+
+/// Style refinement for a cached full-height column with fixed `width` inside a flex row.
+pub fn fixed_width_column_style(width: Pixels) -> StyleRefinement {
+    let mut style = StyleRefinement { flex_shrink: Some(0.0), ..Default::default() };
+    style.size.width = Some(width.into());
+    style.size.height = Some(relative(1.0).into());
+    style
+}
+
 /// The status bar: h28, px14, gap16, `chrome`, top border, 11.8 px `muted`. Items go in as
 /// children; [`StatusBar::end`] children sit at the right.
 #[derive(IntoElement)]
@@ -643,7 +670,7 @@ impl RenderOnce for StatusBar {
             .flex_none()
             .items_center()
             .w_full()
-            .h(theme.z(28.))
+            .h(theme.z(STATUS_BAR_HEIGHT))
             .px(theme.z(14.))
             .gap(theme.z(16.))
             .bg(theme.chrome)

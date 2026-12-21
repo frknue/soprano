@@ -69,7 +69,7 @@ impl AgentDashboard {
                         .min_h_0()
                         .w_full()
                         .overflow_hidden()
-                        .child(self.timeline.clone()),
+                        .child(self.timeline.clone().cached(soprano_ui::fill_style())),
                 )
                 .child(
                     div()

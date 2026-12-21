@@ -10,7 +10,7 @@ use gpui::{
     ParentElement, Pixels, Render, Styled, Subscription, Window, canvas, div, prelude::*, px,
 };
 use soprano_platform::StateStore;
-use soprano_ui::ActiveSopranoTheme;
+use soprano_ui::{ActiveSopranoTheme, fill_style};
 
 use crate::sidebar::{PanelToggle, RightSidebarState, RightSidebarTab};
 use crate::{ChangesPanel, FilesPanel, HistoryPanel, SidebarEvent};
@@ -248,9 +248,11 @@ impl Render for RightSidebar {
                     .child(crate::ui::empty_state(&t, &note))
                     .into_any_element()
             }
-            (None, RightSidebarTab::Explorer) => self.files.clone().into_any_element(),
-            (None, RightSidebarTab::SourceControl) => self.changes.clone().into_any_element(),
-            (None, RightSidebarTab::History) => self.history.clone().into_any_element(),
+            (None, RightSidebarTab::Explorer) => self.files.clone().cached(fill_style()).into_any_element(),
+            (None, RightSidebarTab::SourceControl) => {
+                self.changes.clone().cached(fill_style()).into_any_element()
+            }
+            (None, RightSidebarTab::History) => self.history.clone().cached(fill_style()).into_any_element(),
         };
         let highlight = if self.resize_highlighted { t.input } else { gpui::transparent_black() };
         let entity = cx.entity().downgrade();

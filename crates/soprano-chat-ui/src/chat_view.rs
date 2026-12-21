@@ -27,7 +27,9 @@ use soprano_agents::{AgentTimeline, ChatThread, SubagentSnapshot};
 use soprano_chat::{AgentChatEvent, AgentChatSession, ChatPhase};
 use soprano_ui::button::{IconButton, IconButtonSize};
 use soprano_ui::fonts::UI_FONT_FAMILY;
-use soprano_ui::{ActiveSopranoTheme, IconName, Keycaps, SopranoTheme, StatusPill, StatusPillSpec, icon};
+use soprano_ui::{
+    ActiveSopranoTheme, IconName, Keycaps, SopranoTheme, StatusPill, StatusPillSpec, fill_style, icon,
+};
 
 use crate::composer::{ComposerEvent, ComposerView};
 use crate::composer_logic::AvailableChatAgent;
@@ -1189,7 +1191,7 @@ impl Render for ChatView {
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .child(active_timeline)
+                    .child(active_timeline.cached(fill_style()))
                     .when(self.find_open, |view| view.child(self.render_find_bar(&t, cx)))
                     .when(self.return_armed, |view| view.child(self.render_return_hint(&t))),
             )

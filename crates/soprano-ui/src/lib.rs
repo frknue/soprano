@@ -31,7 +31,8 @@ pub mod tooltip;
 pub use assets::SopranoAssets;
 pub use button::{Button, ButtonSize, ButtonVariant, IconButton, IconButtonSize};
 pub use chrome::{
-    Card, CardHeader, PanelToggle, ScrollList, SectionHeader, SidebarRow, StatusBar, StatusBarItem, TabPill,
+    Card, CardHeader, PanelToggle, STATUS_BAR_HEIGHT, ScrollList, SectionHeader, SidebarRow, StatusBar,
+    StatusBarItem, TabPill, fill_style, fixed_height_row_style, fixed_width_column_style,
 };
 pub use controls::{InputSize, SegmentedControl, Switch, TextInput, text_input};
 pub use dialog::{Dialog, DialogButton, DialogContent, DialogResult};
