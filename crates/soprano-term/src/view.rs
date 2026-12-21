@@ -69,6 +69,10 @@ pub fn default_key_bindings() -> Vec<KeyBinding> {
         ]
     } else {
         vec![
+            // Cancel gpui-component Root's non-macOS `ctrl-c` -> `Copy` binding so `Ctrl+C`
+            // reaches `TerminalView::key_down` (and the PTY as `^C` / SIGINT); terminal copy
+            // uses `Ctrl+Shift+C`.
+            KeyBinding::new("ctrl-c", NoAction, c),
             KeyBinding::new("ctrl-shift-c", Copy, c),
             KeyBinding::new("ctrl-shift-v", Paste, c),
             KeyBinding::new("ctrl-shift-a", SelectAll, c),

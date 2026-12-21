@@ -10,6 +10,8 @@ the single source of truth for the version shown in **Settings ▸ About**.
 ## [Unreleased]
 
 ### Fixed
+- On Linux and Windows, `Ctrl+C` in terminal panes now reaches the running program (`^C` / `SIGINT`) instead of being intercepted by the window's `Copy` shortcut (`Ctrl+Shift+C` remains terminal copy).
+- On Linux and Windows, `Ctrl+-` and `Ctrl+0` now zoom out and reset zoom alongside `Ctrl+=` and the `Ctrl+Shift` variants.
 - **Statistics** (`⇧⌘U`) now tracks Claude Code, Codex, and OpenCode alongside Antigravity,
   omp, and Hermes, estimates API-equivalent costs and prompt cache savings for models whose
   transcripts only record token counts (including Antigravity's `gemini-4-neon`, Codex

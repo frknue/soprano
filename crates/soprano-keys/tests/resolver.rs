@@ -399,11 +399,30 @@ fn command_bindings_are_control_shift_on_linux_and_windows() {
 }
 
 #[test]
-fn control_equal_and_control_plus_zoom_in_on_linux() {
-    let mut keys = resolver(Platform::Linux);
-    assert_eq!(press(&mut keys, key("=").with_ctrl()), action("zoom-in"));
-    assert_eq!(press(&mut keys, key("+").with_base_key("=").with_ctrl().with_shift()), action("zoom-in"));
-    assert_eq!(press(&mut keys, key("_").with_base_key("-").with_ctrl().with_shift()), action("zoom-out"));
+fn control_zoom_chords_work_with_or_without_shift_on_linux_and_windows() {
+    for platform in [Platform::Linux, Platform::Windows] {
+        let mut keys = resolver(platform);
+        assert_eq!(press(&mut keys, key("=").with_ctrl()), action("zoom-in"));
+        assert_eq!(press(&mut keys, key("+").with_base_key("=").with_ctrl().with_shift()), action("zoom-in"));
+        assert_eq!(press(&mut keys, key("-").with_ctrl()), action("zoom-out"));
+        assert_eq!(
+            press(&mut keys, key("_").with_base_key("-").with_ctrl().with_shift()),
+            action("zoom-out")
+        );
+        assert_eq!(press(&mut keys, key("0").with_ctrl()), action("zoom-reset"));
+        assert_eq!(
+            press(&mut keys, key(")").with_base_key("0").with_ctrl().with_shift()),
+            action("zoom-reset")
+        );
+        // Adding Alt does not trigger zoom.
+        assert_eq!(press(&mut keys, key("-").with_ctrl().with_alt()), KeyOutcome::PassThrough);
+        assert_eq!(press(&mut keys, key("0").with_ctrl().with_alt()), KeyOutcome::PassThrough);
+    }
+
+    // macOS keeps strict Shift matching for zoom-out and zoom-reset.
+    let mut mac = resolver(Platform::MacOs);
+    assert_eq!(press(&mut mac, key("-").with_cmd().with_shift()), KeyOutcome::PassThrough);
+    assert_eq!(press(&mut mac, key("0").with_cmd().with_shift()), KeyOutcome::PassThrough);
 }
 
 #[test]

@@ -249,8 +249,16 @@ impl KeybindingResolver {
             return false;
         }
 
+        // On Linux and Windows, `cmd` maps to Ctrl+Shift, but users expect plain Ctrl+= / Ctrl+- /
+        // Ctrl+0 to zoom alongside the Ctrl+Shift variants (matching `is_zoom_in_alias` for `=`).
+        let is_plain_ctrl_zoom = self.platform != Platform::MacOs
+            && binding.meta == Some(true)
+            && binding.ctrl != Some(true)
+            && binding.shift != Some(true)
+            && matches!((binding.id.as_str(), binding.key.as_str()), ("zoom-out", "-") | ("zoom-reset", "0"));
+
         let required = self.platform.required_modifiers(binding);
-        self.platform.modifiers_match(event.modifiers(), required, is_zoom_in_alias)
+        self.platform.modifiers_match(event.modifiers(), required, is_zoom_in_alias || is_plain_ctrl_zoom)
     }
 
     /// The macOS-style flags `binding` was pressed with, for [`FocusedContent::owns_chord`]. On
