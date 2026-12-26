@@ -185,6 +185,10 @@ pub struct AgentRequest<'a> {
     pub launch: Option<&'a AgentLaunch>,
     /// Account-derived environment and arguments (e.g. `CODEX_HOME`).
     pub accounts: &'a AccountAdjustments,
+    /// When set (real Soprano terminal panes), injects Soprano's built-in `soprano-orchestrator`
+    /// MCP server into terminal-mode agents (`claude-code`, `codex`, `opencode`), writing any
+    /// per-tab MCP config files under this directory.
+    pub orchestrator_mcp_dir: Option<&'a std::path::Path>,
 }
 
 impl<'a> AgentRequest<'a> {
@@ -197,6 +201,7 @@ impl<'a> AgentRequest<'a> {
             conversation: None,
             launch: None,
             accounts: &NO_ACCOUNT_ADJUSTMENTS,
+            orchestrator_mcp_dir: None,
         }
     }
 }
@@ -315,6 +320,26 @@ impl LaunchSpec {
                 }
             }
             _ => {}
+        }
+
+        if let (Some(mcp_dir), Some(socket)) = (request.orchestrator_mcp_dir, ctx.socket.as_deref()) {
+            let mcp = crate::chat::OrchestratorMcp {
+                soprano_bin: ctx.soprano_bin.clone(),
+                socket: socket.to_owned(),
+                parent_pane_id: request.pane_id.to_owned(),
+                parent_tab_id: request.tab_id.to_owned(),
+                parent_cwd: cwd.as_deref().map(path_string),
+                parent_profile_id: profile.id.clone(),
+            };
+            match profile.id.as_str() {
+                "claude-code" | "codex" => mcp.apply_to_arguments(&profile.id, &mut arguments, mcp_dir),
+                "opencode" => {
+                    let merged =
+                        mcp.merge_opencode_config(env.get("OPENCODE_CONFIG_CONTENT").map(String::as_str));
+                    env.insert("OPENCODE_CONFIG_CONTENT".into(), merged);
+                }
+                _ => {}
+            }
         }
 
         // Before the prompt, which follows the end of options.

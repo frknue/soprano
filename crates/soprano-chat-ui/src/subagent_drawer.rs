@@ -100,6 +100,8 @@ pub struct SubagentDrawer {
     delegate_draft: DelegateDraft,
     width: f32,
     expanded: bool,
+    /// When embedded inside `RightSidebar`'s card frame, the host owns width, border, and resize.
+    embedded: bool,
     resizing: Option<(Pixels, f32)>,
     resize_highlighted: bool,
     bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -130,6 +132,7 @@ impl SubagentDrawer {
             },
             width: DEFAULT_DRAWER_WIDTH,
             expanded: false,
+            embedded: false,
             resizing: None,
             resize_highlighted: false,
             bounds: Rc::new(Cell::new(Bounds::default())),
@@ -139,6 +142,12 @@ impl SubagentDrawer {
     /// Current drawer width in logical pixels.
     pub fn width(&self) -> f32 {
         self.width
+    }
+
+    /// Marks the drawer as embedded inside a host card (such as the main window's `RightSidebar`),
+    /// filling its parent's size without drawing a second left border or resize handle.
+    pub fn set_embedded(&mut self, embedded: bool) {
+        self.embedded = embedded;
     }
 
     /// Currently viewed subagent id, if a detail tab is active.
@@ -552,7 +561,7 @@ impl SubagentDrawer {
                     .flex_none()
                     .items_center()
                     .gap(t.z(2.))
-                    .child(expand_button)
+                    .when(!self.embedded, |bar| bar.child(expand_button))
                     .child(close_button),
             )
     }
@@ -1447,6 +1456,28 @@ impl Render for SubagentDrawer {
             DrawerTab::NewDelegate => self.render_delegate_form(&t, cx),
         };
 
+        let content = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(self.render_tab_bar(&t, cx))
+            .child(body);
+
+        if self.embedded {
+            return div()
+                .id("subagent-drawer")
+                .debug_selector(|| "subagent-drawer".into())
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(t.background)
+                .font_family(UI_FONT_FAMILY)
+                .child(content)
+                .into_any_element();
+        }
+
         div()
             .id("subagent-drawer")
             .debug_selector(|| "subagent-drawer".into())
@@ -1501,16 +1532,8 @@ impl Render for SubagentDrawer {
                     }
                 }),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(self.render_tab_bar(&t, cx))
-                    .child(body),
-            )
+            .child(content)
+            .into_any_element()
     }
 }
 

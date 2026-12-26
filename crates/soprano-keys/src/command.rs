@@ -63,6 +63,7 @@ pub enum BindingCommand {
     ToggleExplorer,
     ToggleSourceControl,
     ToggleSessionHistory,
+    ToggleSubagents,
     OpenSettings,
     OpenAgentDashboard,
     /// `statistics`: show omp's usage statistics, or return from them to the workspace.
@@ -135,6 +136,7 @@ impl BindingCommand {
             "toggle-explorer" => Self::ToggleExplorer,
             "toggle-source-control" => Self::ToggleSourceControl,
             "toggle-session-history" => Self::ToggleSessionHistory,
+            "toggle-subagents" => Self::ToggleSubagents,
             "open-settings" => Self::OpenSettings,
             "agent-dashboard" => Self::OpenAgentDashboard,
             "statistics" => Self::ToggleStatistics,

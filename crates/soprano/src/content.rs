@@ -2060,11 +2060,13 @@ pub fn launch_spec(ctx: &LaunchContext, tab: &PaneTab, pane_id: &str) -> LaunchS
             environment: adjustments.environment,
             arguments: adjustments.arguments,
         };
+        let mcp_dir = std::env::temp_dir().join("soprano-orch-mcp");
         let mut request = AgentRequest::new(&profile, pane_id, &tab.id);
         request.cwd = cwd;
         request.conversation = agent.conversation.as_ref();
         request.launch = agent.launch.as_ref();
         request.accounts = &accounts;
+        request.orchestrator_mcp_dir = Some(&mcp_dir);
         return LaunchSpec::for_agent(ctx, &request);
     }
     LaunchSpec::default_shell(ctx, cwd, pane_id, &tab.id)

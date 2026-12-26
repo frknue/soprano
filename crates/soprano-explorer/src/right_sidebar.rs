@@ -6,8 +6,8 @@
 //! A panel only reads and watches the disk while the sidebar is open and showing it.
 
 use gpui::{
-    App, Context, Entity, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Render, Styled, Subscription, Window, canvas, div, prelude::*, px,
+    AnyView, App, Context, Entity, InteractiveElement, IntoElement, MouseButton, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Render, Styled, Subscription, Window, canvas, div, prelude::*, px,
 };
 use soprano_platform::StateStore;
 use soprano_ui::{ActiveSopranoTheme, fill_style};
@@ -23,6 +23,9 @@ pub struct RightSidebar {
     files: Entity<FilesPanel>,
     changes: Entity<ChangesPanel>,
     history: Entity<HistoryPanel>,
+    /// Host-supplied Subagents & Orchestration drawer rendered when [`RightSidebarTab::Subagents`]
+    /// is selected.
+    subagents_view: Option<AnyView>,
     /// Window width minus the left sidebar: what a drag may share with the panes.
     available_width: Option<f32>,
     /// The sidebar's right edge in window coordinates while the edge is dragged.
@@ -49,6 +52,7 @@ impl RightSidebar {
             files,
             changes,
             history,
+            subagents_view: None,
             available_width: None,
             resizing: None,
             resize_highlighted: false,
@@ -69,6 +73,12 @@ impl RightSidebar {
 
     pub fn history(&self) -> &Entity<HistoryPanel> {
         &self.history
+    }
+
+    /// Installs the host-owned Subagents & Orchestration drawer shown on [`RightSidebarTab::Subagents`].
+    pub fn set_subagents_view(&mut self, view: AnyView, cx: &mut Context<Self>) {
+        self.subagents_view = Some(view);
+        cx.notify();
     }
 
     pub fn tab(&self) -> RightSidebarTab {
@@ -166,6 +176,16 @@ impl RightSidebar {
         self.toggle_tab(RightSidebarTab::History, window, cx);
     }
 
+    /// ⇧⌘B: opens the Subagents & Orchestration panel, or hides the sidebar when it is already shown.
+    pub fn toggle_subagents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.is_open() && self.state.tab() == RightSidebarTab::Subagents {
+            self.set_open(false, window, cx);
+        } else {
+            self.select_tab(RightSidebarTab::Subagents, window, cx);
+            self.set_open(true, window, cx);
+        }
+    }
+
     fn toggle_tab(&mut self, tab: RightSidebarTab, window: &mut Window, cx: &mut Context<Self>) {
         let had_focus = self.contains_focus(window, cx);
         match self.state.toggle_tab(tab, had_focus) {
@@ -191,6 +211,7 @@ impl RightSidebar {
             RightSidebarTab::History => {
                 self.history.update(cx, |history, cx| history.focus_search(window, cx))
             }
+            RightSidebarTab::Subagents => {}
         }
     }
 
@@ -234,6 +255,13 @@ impl Render for RightSidebar {
             return div().into_any_element();
         }
         let panel = match (&self.remote_machine, self.state.tab()) {
+            (_, RightSidebarTab::Subagents) => match &self.subagents_view {
+                Some(view) => crate::ui::card(&t).child(view.clone()).into_any_element(),
+                None => crate::ui::card(&t)
+                    .child(crate::ui::header(&t, "Subagents"))
+                    .child(crate::ui::empty_state(&t, "No subagents panel attached."))
+                    .into_any_element(),
+            },
             (Some(machine), tab) => {
                 let title = tab.card_title();
                 let note = if tab == RightSidebarTab::History {

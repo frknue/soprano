@@ -950,14 +950,14 @@ mod tests {
 
     #[test]
     fn a_chord_override_retargets_the_binding_and_marks_it_customized() {
-        let resolved = resolve(r#"{ "keybindings": { "bindings": { "new-browser": "cmd+shift+b" } } }"#);
+        let resolved = resolve(r#"{ "keybindings": { "bindings": { "new-browser": "cmd+shift+y" } } }"#);
         let binding = find(&resolved, "new-browser").expect("binding");
-        assert_eq!(binding.key, "b");
+        assert_eq!(binding.key, "y");
         assert_eq!(binding.meta, Some(true));
         assert_eq!(binding.shift, Some(true));
         assert_eq!(binding.default_keys, KeyChord::from_binding(binding).display_string());
         if KeyPlatform::current() == KeyPlatform::Mac {
-            assert_eq!(binding.default_keys, "⇧⌘B");
+            assert_eq!(binding.default_keys, "⇧⌘Y");
         }
         assert_eq!(resolved.customized_binding_ids, BTreeSet::from(["new-browser".to_string()]));
         assert!(resolved.issues.is_empty());

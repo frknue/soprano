@@ -56,8 +56,15 @@ impl OrchestratorMcp {
     /// reads MCP configuration from CLI flags (`claude-code` via `--mcp-config`, `codex` via
     /// `-c mcp_servers.soprano_orchestrator=...`).
     pub fn apply_to_profile(&self, profile: &mut AgentProfile, config_dir: &Path) {
+        self.apply_to_arguments(&profile.id, &mut profile.args, config_dir);
+    }
+
+    /// Appends CLI MCP injection flags onto `arguments` for `profile_id` (`claude-code` via
+    /// `--mcp-config`, `codex` via `-c mcp_servers.soprano_orchestrator=...`). Used by both
+    /// Chat UI and terminal-mode agent launches.
+    pub fn apply_to_arguments(&self, profile_id: &str, arguments: &mut Vec<String>, config_dir: &Path) {
         let args = self.args();
-        match profile.id.as_str() {
+        match profile_id {
             "claude-code" => {
                 if std::fs::create_dir_all(config_dir).is_err() {
                     return;
@@ -80,7 +87,7 @@ impl OrchestratorMcp {
                 if let Ok(bytes) = serde_json::to_vec(&payload)
                     && std::fs::write(&path, bytes).is_ok()
                 {
-                    profile.args.extend(["--mcp-config".into(), path_string(&path)]);
+                    arguments.extend(["--mcp-config".into(), path_string(&path)]);
                 }
             }
             "codex" => {
@@ -90,13 +97,33 @@ impl OrchestratorMcp {
                     "args".into(),
                     toml::Value::Array(args.into_iter().map(toml::Value::String).collect()),
                 );
-                profile.args.extend([
+                arguments.extend([
                     "-c".into(),
                     format!("mcp_servers.soprano_orchestrator={}", toml::Value::Table(table)),
                 ]);
             }
             _ => {}
         }
+    }
+
+    /// Merges the `soprano-orchestrator` local MCP server into an OpenCode JSON config string
+    /// (`OPENCODE_CONFIG_CONTENT`), preserving any existing plugins, models, or MCP servers.
+    pub fn merge_opencode_config(&self, existing: Option<&str>) -> String {
+        let mut config: Value = existing
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|raw| serde_json::from_str(&crate::integrations::strict_json(raw)).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        let mut command = vec![json!(self.soprano_bin)];
+        command.extend(self.args().into_iter().map(Value::String));
+        if !config["mcp"].is_object() {
+            config["mcp"] = json!({});
+        }
+        config["mcp"]["soprano-orchestrator"] = json!({
+            "type": "local",
+            "command": command
+        });
+        config.to_string()
     }
 }
 

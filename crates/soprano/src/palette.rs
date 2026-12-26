@@ -820,6 +820,19 @@ pub fn command_items(
             command(shell, Command::ToggleSessionHistory),
         ),
         entry(
+            searchable(
+                spec(
+                    "toggle-subagents",
+                    IconName::SUBAGENT,
+                    "Toggle Subagents",
+                    "Show the Subagents & Orchestration sidebar for the active tab, or hide it",
+                    short(&["toggle-subagents"]),
+                ),
+                "subagents orchestration delegate claude codex agy omp opencode hermes worktree",
+            ),
+            command(shell, Command::ToggleSubagents),
+        ),
+        entry(
             spec(
                 "open-settings",
                 IconName::Settings,
