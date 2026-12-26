@@ -759,6 +759,11 @@ The composer floats at the bottom:
   declines and redirects the agent.
 - **Questions:** omp's questions show their choices with `1`–`9`; type your own answer
   instead, or close the question.
+- **Voice input:** the microphone beside the send button (macOS 26 and later) records until
+  you click it again and types the transcript at the caret. `Return` sends the message once
+  the transcript is in, `Esc` discards the recording. Everything stays on the Mac: Apple's
+  speech model transcribes, in whichever of your macOS languages fits best, and downloads
+  once per language. The [Agent Dashboard](#agent-dashboard) composer has it too.
 - **Footer:** the model picker, thinking level, and mode omp offers, a ring showing how
   much of the context window is in use (click it to compact the conversation), and omp's
   plan above the composer while it has one.

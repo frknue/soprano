@@ -7,6 +7,7 @@ use soprano_chat::{AgentChatConfigOption, ConfigOptionValue, PeerEvent};
 
 use crate::composer::ComposerView;
 use crate::composer_logic::ComposerPrimaryAction;
+use crate::dictation::{Phase, RecorderEvent, tests::FakeRecorder};
 #[allow(unused_imports)]
 use crate::view_tests::*;
 use crate::{AvailableChatAgent, ChatViewEvent, PopoverKind, TimelineRowContent};
@@ -709,4 +710,125 @@ fn effort_only_agent_still_shows_standalone_effort_chip(cx: &mut TestAppContext)
         composer(&chat, cx).read_with(cx, |c, _| c.popover.as_ref().map(|p| p.kind)),
         Some(PopoverKind::Traits)
     );
+}
+
+/// A started chat whose composer records with a fake.
+fn open_dictating(cx: &mut TestAppContext) -> (Chat, std::rc::Rc<FakeRecorder>, &mut VisualTestContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+    let recorder = std::rc::Rc::new(FakeRecorder::default());
+    let composer = composer(&chat, cx);
+    let start = recorder.start();
+    cx.update(|_, cx| {
+        composer.read(cx).dictation().clone().update(cx, |dictation, cx| dictation.set_recorder(start, cx))
+    });
+    settle(cx);
+    (chat, recorder, cx)
+}
+
+fn click_microphone(cx: &mut VisualTestContext) {
+    let button = cx.debug_bounds("composer-dictation").expect("the microphone");
+    cx.simulate_click(button.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn dictation_phase(chat: &Chat, cx: &mut VisualTestContext) -> Phase {
+    composer(chat, cx).read_with(cx, |c, cx| c.dictation().read(cx).phase.clone())
+}
+
+#[gpui::test]
+fn without_the_voice_input_helper_there_is_no_microphone(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+    assert!(cx.debug_bounds("composer-dictation").is_none());
+}
+
+#[gpui::test]
+fn the_microphone_records_until_it_is_clicked_again_and_types_the_transcript(cx: &mut TestAppContext) {
+    let (chat, recorder, cx) = open_dictating(cx);
+    chat.type_text("Please", cx);
+    click_microphone(cx);
+    assert_eq!(dictation_phase(&chat, cx), Phase::Starting);
+    recorder.send(RecorderEvent::Recording);
+    recorder.send(RecorderEvent::Level(0.4));
+    settle(cx);
+    assert_eq!(dictation_phase(&chat, cx), Phase::Recording);
+    let meter = cx.debug_bounds("composer-dictation-meter").expect("the level meter");
+    let card = cx.debug_bounds("chat-composer-card").expect("card");
+    assert!(inside(meter, card));
+
+    click_microphone(cx);
+    assert_eq!(*recorder.log.borrow(), ["start", "finish"]);
+    recorder.send(RecorderEvent::Text("fix the redirect.".into()));
+    settle(cx);
+    assert_eq!(chat.composer_text(cx), "Please fix the redirect.");
+    assert_eq!(dictation_phase(&chat, cx), Phase::Idle);
+    assert!(chat.agent.sent_prompts().is_empty(), "it is not sent by itself");
+}
+
+#[gpui::test]
+fn return_while_recording_sends_the_message_with_its_transcript(cx: &mut TestAppContext) {
+    let (chat, recorder, cx) = open_dictating(cx);
+    click_microphone(cx);
+    recorder.send(RecorderEvent::Recording);
+    settle(cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert!(chat.agent.sent_prompts().is_empty(), "the transcript is not there yet");
+    recorder.send(RecorderEvent::Text("Run the tests.".into()));
+    settle(cx);
+    assert_eq!(chat.agent.sent_prompts(), ["session/prompt: Run the tests."]);
+    assert_eq!(chat.composer_text(cx), "");
+}
+
+#[gpui::test]
+fn escape_discards_a_recording_before_it_would_stop_the_turn(cx: &mut TestAppContext) {
+    let (chat, recorder, cx) = open_dictating(cx);
+    chat.type_text("Go", cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    click_microphone(cx);
+    recorder.send(RecorderEvent::Recording);
+    settle(cx);
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert_eq!(dictation_phase(&chat, cx), Phase::Idle);
+    assert_eq!(*recorder.log.borrow(), ["start", "drop"]);
+    assert_eq!(chat.phase(cx), soprano_chat::ChatPhase::Working, "the turn goes on");
+}
+
+#[gpui::test]
+fn a_recording_without_speech_or_with_a_failure_says_so_and_can_start_again(cx: &mut TestAppContext) {
+    let (chat, recorder, cx) = open_dictating(cx);
+    click_microphone(cx);
+    recorder.send(RecorderEvent::Recording);
+    settle(cx);
+    click_microphone(cx);
+    recorder.send(RecorderEvent::Text(" ".into()));
+    settle(cx);
+    assert_eq!(dictation_phase(&chat, cx), Phase::Failed("No speech heard".into()));
+    cx.executor().advance_clock(std::time::Duration::from_secs(3));
+    settle(cx);
+    assert_eq!(dictation_phase(&chat, cx), Phase::Idle, "the note goes away");
+
+    click_microphone(cx);
+    recorder.send(RecorderEvent::Failed("Allow the microphone.".into()));
+    settle(cx);
+    assert_eq!(dictation_phase(&chat, cx), Phase::Failed("Allow the microphone.".into()));
+    click_microphone(cx);
+    recorder.events.borrow_mut().take();
+    settle(cx);
+    assert!(matches!(dictation_phase(&chat, cx), Phase::Failed(_)), "a helper that vanished is a failure");
+}
+
+#[gpui::test]
+fn closing_the_chat_discards_its_recording(cx: &mut TestAppContext) {
+    let (chat, recorder, cx) = open_dictating(cx);
+    click_microphone(cx);
+    recorder.send(RecorderEvent::Recording);
+    settle(cx);
+    cx.update(|_, cx| chat.view.update(cx, |view, cx| view.close(cx)));
+    assert_eq!(*recorder.log.borrow(), ["start", "drop"]);
 }

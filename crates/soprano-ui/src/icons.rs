@@ -123,6 +123,7 @@ icon_names! {
     ListPlus => "list-plus",
     LoaderCircle => "loader-circle",
     Lock => "lock",
+    Mic => "mic",
     Maximize2 => "maximize-2",
     MessageCircleQuestionMark => "message-circle-question-mark",
     MessageSquare => "message-square",

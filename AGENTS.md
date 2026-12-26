@@ -84,6 +84,12 @@ an app) and GPUI UI crates built on `soprano-ui`. Key non-obvious boundaries:
   `$SOPRANO_BIN`), then starts the GPUI shell. The Agent Dashboard lives in a second OS
   window (`agents_window.rs`) whose keys bypass the keybinding resolver.
 
+Voice input: `native/dictation` is a Swift helper (Apple's on-device speech, macOS 26+) built by
+`scripts/build-dictation.sh` into `Contents/MacOS/SopranoDictation`; `soprano-chat-ui`'s
+`dictation.rs` runs one process per recording. Test it with `SopranoDictation transcribe <file>`
+(`record` opens the microphone). `cargo run` has no microphone button unless
+`SOPRANO_DICTATION_HELPER` names a built helper.
+
 Packaged assets: `resources/` (agent hooks, OpenCode/omp plugins, zsh integration, `bin/omp`,
 fonts, icons) and `web/` (Next.js standalone `omp web` app built by `scripts/build-web.sh`)
 ship in every release package.

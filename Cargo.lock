@@ -8082,6 +8082,7 @@ name = "soprano-dashboard"
 version = "0.7.1"
 dependencies = [
  "anyhow",
+ "async-channel",
  "chrono",
  "futures",
  "gpui-component",

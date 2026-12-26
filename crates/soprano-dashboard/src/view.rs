@@ -26,6 +26,7 @@ use soprano_agents::{
 };
 use soprano_chat::AgentChatConfigOption;
 use soprano_chat_ui::composer_logic::{AvailableChatAgent, option_title};
+use soprano_chat_ui::dictation::{Dictation, DictationEvent, spaced_transcript};
 use soprano_chat_ui::mentions::{
     ComposerContextInfo, MENTION_ROW_LIMIT, MentionMenu, MentionToken, list_project_files, matching_files,
 };
@@ -292,6 +293,8 @@ pub struct AgentDashboard {
     focus: FocusHandle,
     search: Entity<InputState>,
     editor: Entity<TextareaState>,
+    /// The microphone beside the send button.
+    dictation: Entity<Dictation>,
     /// The files and pasted images the composer's message brings along.
     attachments: Vec<Attachment>,
     /// Why the last pasted image is not among them.
@@ -382,8 +385,25 @@ impl AgentDashboard {
             let _ = changes.unbounded_send(id.to_owned());
         });
 
+        let dictation = cx.new(|_| Dictation::new(false));
         let entity = cx.entity().downgrade();
         let subscriptions = vec![
+            // Its error is the composer's hint.
+            cx.observe(&dictation, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&dictation, window, |this, _, event: &DictationEvent, window, cx| match event {
+                DictationEvent::Started => this.focus_composer(window, cx),
+                DictationEvent::Transcript { text, send } => {
+                    let (typed, range) = {
+                        let editor = this.editor.read(cx);
+                        (editor.value().to_string(), editor.selected_range())
+                    };
+                    let insert = spaced_transcript(&typed, &range, text);
+                    this.editor.update(cx, |editor, cx| editor.replace(insert, window, cx));
+                    if send.is_some() {
+                        this.send(window, cx);
+                    }
+                }
+            }),
             cx.observe_in(&workspace, window, |this, _, window, cx| this.refresh(window, cx)),
             cx.subscribe_in(&subagent_drawer, window, |this, _, event: &SubagentDrawerEvent, window, cx| {
                 this.handle_drawer_event(event, window, cx);
@@ -449,6 +469,7 @@ impl AgentDashboard {
             focus: cx.focus_handle(),
             search,
             editor,
+            dictation,
             attachments: Vec::new(),
             attach_error: None,
             mention: None,
@@ -933,6 +954,11 @@ impl AgentDashboard {
     /// Sends what the composer holds: the first message of the drafted thread, or a message to
     /// the open one.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // What is being said belongs to the message: it goes out once the transcript is in.
+        if self.dictation.read(cx).is_active() {
+            self.dictation.update(cx, |dictation, cx| dictation.finish(Some(false), cx));
+            return;
+        }
         let Some(text) = attachments::message_text(&self.editor.read(cx).value(), &self.attachments) else {
             return;
         };
@@ -1063,9 +1089,11 @@ impl AgentDashboard {
         }
     }
 
-    /// Gives up what the composer holds unsent: its text and its attachments.
+    /// Gives up what the composer holds unsent: its text, its attachments
+    /// and a recording.
     fn clear_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |editor, cx| editor.set_value("", window, cx));
+        self.dictation.update(cx, |dictation, cx| dictation.cancel(cx));
         self.attachments.drain(..).for_each(Attachment::discard);
         self.attach_error = None;
         self.mention = None;
@@ -1736,6 +1764,8 @@ impl AgentDashboard {
             KeyAction::Move(delta) => self.move_selection(delta, window, cx),
             KeyAction::Activate => self.emit_for_selection(DashboardEvent::Open, cx),
             KeyAction::FocusComposer => self.focus_composer(window, cx),
+            // Esc in the composer first discards a recording.
+            KeyAction::FocusList if self.dictation.update(cx, |d, cx| d.cancel(cx)) => {}
             KeyAction::FocusList => {
                 window.focus(&self.focus, cx);
                 cx.notify();

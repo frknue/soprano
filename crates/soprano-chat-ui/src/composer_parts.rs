@@ -526,6 +526,8 @@ impl ComposerView {
         let options = self.session.borrow().config_options().to_vec();
         let profile_id = self.session.borrow().launch.profile_id.clone();
         let anchors = self.anchors.clone();
+        let footer_error =
+            self.attach_error.clone().or_else(|| self.dictation.read(cx).error().map(str::to_owned));
 
         let attach_button = div()
             .id("composer-attach")
@@ -729,7 +731,7 @@ impl ComposerView {
                     .child(attach_button)
                     .children(agent_chip)
                     .children(permissions_chip)
-                    .child(div().flex_1().min_w_0().when_some(self.attach_error.clone(), |slot, error| {
+                    .child(div().flex_1().min_w_0().when_some(footer_error, |slot, error| {
                         slot.pl(t.cz(6.0))
                             .truncate()
                             .font_family(UI_FONT_FAMILY)
@@ -804,6 +806,7 @@ impl ComposerView {
                     .into_any_element(),
             );
             actions.extend(self.render_meter(cx));
+            actions.extend(self.render_dictation(cx));
             if *self.session.borrow().phase() == ChatPhase::Working {
                 let stopping = self.is_stopping();
                 actions.push(primary_button(
@@ -818,10 +821,18 @@ impl ComposerView {
             return actions;
         }
         actions.extend(self.render_meter(cx));
+        actions.extend(self.render_dictation(cx));
         let action = self.primary_action(cx);
         let stopping = action == ComposerPrimaryAction::Stop && self.is_stopping();
         actions.push(primary_button(action, &agent_name, can_steer, stopping, &t, cx));
         actions
+    }
+
+    /// The microphone, where this computer has voice input.
+    fn render_dictation(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let compact = self.chip_compaction() >= 2;
+        self.dictation.update(cx, |dictation, _| dictation.set_layout(true, compact));
+        self.dictation.read(cx).is_available().then(|| self.dictation.clone().into_any_element())
     }
 
     /// The context ring: a 16 px ring in a 28 px ghost button, the full muted track under an arc

@@ -8,6 +8,7 @@
 //! the `/` menu and the model picker) as PNGs instead of opening a window to use.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -19,6 +20,7 @@ use soprano_chat::{
     AcpToolStyle, AgentChatLaunch, AgentChatSession, ConfigOptionValue, JsonRpcError, JsonRpcPeer,
     LaunchSpec, PeerEvent, PeerSink,
 };
+use soprano_chat_ui::dictation::{Recorder, RecorderEvent};
 use soprano_chat_ui::{AvailableChatAgent, ChatView, PopoverKind};
 use soprano_types::SubagentState;
 use soprano_ui::snapshot::{self, Args};
@@ -66,6 +68,24 @@ fn demo_subagents(now: chrono::DateTime<chrono::Utc>) -> Vec<SubagentSnapshot> {
         ),
         agent("c", "Checker", "Check the analytics script", SubagentState::Failed, minutes(6), minutes(5)),
     ]
+}
+
+struct DemoRecorder;
+
+impl Recorder for DemoRecorder {
+    fn finish(&mut self) {}
+}
+
+/// Voice input without a microphone: a recording that has been going on for a moment.
+fn demo_recording() -> std::io::Result<(async_channel::Receiver<RecorderEvent>, Box<dyn Recorder>)> {
+    let (events, received) = async_channel::unbounded();
+    let _ = events.try_send(RecorderEvent::Recording);
+    for step in 0..18 {
+        let _ = events.try_send(RecorderEvent::Level(0.45 + 0.4 * (step as f32 * 0.9).sin()));
+    }
+    // Keeps going until it is discarded.
+    std::mem::forget(events);
+    Ok((received, Box::new(DemoRecorder)))
 }
 
 /// Writes the chat before, during and after the recorded turn, and its menus.
@@ -189,6 +209,16 @@ async fn write_snapshots(
             composer.remove_attachment(1, cx);
             composer.remove_attachment(0, cx);
         });
+    })?;
+    cx.update(|_, cx| {
+        let dictation = chat.read(cx).composer().read(cx).dictation().clone();
+        dictation.update(cx, |dictation, cx| dictation.start(cx));
+    })?;
+    wait(200, cx).await;
+    shot("voice-recording", cx).await?;
+    cx.update(|_, cx| {
+        let dictation = chat.read(cx).composer().read(cx).dictation().clone();
+        dictation.update(cx, |dictation, cx| dictation.cancel(cx));
     })?;
     for (kind, name) in [
         (PopoverKind::Traits, "popover-thinking"),
@@ -462,6 +492,9 @@ fn main() {
                             ],
                             cx,
                         );
+                        let dictation = chat.composer().read(cx).dictation().clone();
+                        dictation
+                            .update(cx, |dictation, cx| dictation.set_recorder(Rc::new(demo_recording), cx));
                         chat.start(None, window, cx);
                         chat
                     });

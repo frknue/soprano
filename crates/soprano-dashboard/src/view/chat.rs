@@ -372,7 +372,13 @@ impl AgentDashboard {
         let enabled = self.composer_enabled();
         let can_send =
             enabled && attachments::message_text(&self.editor.read(cx).value(), &self.attachments).is_some();
-        let (hint, failed) = self.composer_hint();
+        let (hint, failed) = match self.dictation.read(cx).error() {
+            Some(error) => (error.to_owned(), true),
+            None => self.composer_hint(),
+        };
+        self.dictation.update(cx, |dictation, _| dictation.set_layout(enabled, false));
+        let microphone = self.dictation.read(cx).is_available().then(|| self.dictation.clone());
+        let can_send = can_send || self.dictation.read(cx).is_active();
         let dashboard = cx.entity().downgrade();
         let accent = theme.accent;
         let hover = theme.hover;
@@ -473,6 +479,7 @@ impl AgentDashboard {
                             .children(self.render_option_chip(ThreadOption::Model, theme, cx))
                             .children(self.render_option_chip(ThreadOption::Thinking, theme, cx)),
                     )
+                    .children(microphone)
                     .child(div().ml(theme.z(4.)).child(send_button(can_send, theme, cx))),
             );
         div()

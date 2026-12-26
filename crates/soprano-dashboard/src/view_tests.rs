@@ -12,6 +12,7 @@ use gpui_component::input::Paste;
 use soprano_agents::AgentDashboardSection;
 use soprano_chat::{AgentChatConfigOption, ConfigOptionValue};
 use soprano_chat_ui::TimelineRowContent;
+use soprano_chat_ui::dictation::{Recorder, RecorderEvent};
 use soprano_chat_ui::work_log::WorkLogKind;
 use soprano_model::Workspace;
 use soprano_platform::StateStore;
@@ -1333,4 +1334,89 @@ fn full_width_chat_expands_the_dashboard_composer_to_the_column_gutters(cx: &mut
             assert!(composer > soprano_chat_ui::timeline_view::CHAT_MAX_WIDTH + 100.0);
         }
     }
+}
+
+struct SilentRecorder;
+
+impl Recorder for SilentRecorder {
+    fn finish(&mut self) {}
+}
+
+/// Gives the dashboard a voice input the test speaks for: the sender of the latest recording.
+fn dictating(
+    cx: &mut VisualTestContext,
+    harness: &Harness,
+) -> Rc<RefCell<Option<async_channel::Sender<RecorderEvent>>>> {
+    let recording = Rc::new(RefCell::new(None));
+    let latest = recording.clone();
+    let dictation = harness.dashboard.read_with(cx, |dashboard, _| dashboard.dictation.clone());
+    dictation.update(cx, |dictation, cx| {
+        dictation.set_recorder(
+            Rc::new(move || {
+                let (events, received) = async_channel::unbounded();
+                let _ = events.try_send(RecorderEvent::Recording);
+                *latest.borrow_mut() = Some(events);
+                Ok((received, Box::new(SilentRecorder)))
+            }),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    recording
+}
+
+#[gpui::test]
+fn the_dashboards_microphone_types_into_the_message_and_return_sends_it(cx: &mut TestAppContext) {
+    let mut workspace = Workspace::new();
+    let target = spawn(&mut workspace, "codex", "/tmp/projects/storefront");
+    set_status(&mut workspace, &target, AgentStatus::Idle);
+    let (harness, cx) = open(cx, workspace, replying(), 1100., 720.);
+    let recording = dictating(cx, &harness);
+    let say = |cx: &mut VisualTestContext, text: &str| {
+        let events = recording.borrow().clone().expect("a recording");
+        events.try_send(RecorderEvent::Text(text.into())).expect("listening");
+        cx.run_until_parked();
+    };
+
+    click(cx, "composer-dictation");
+    click(cx, "composer-dictation");
+    say(cx, "Run the tests");
+    assert_eq!(composer_text(cx, &harness), "Run the tests");
+
+    click(cx, "composer-dictation");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(harness.events.borrow().is_empty(), "it waits for the transcript");
+    say(cx, "and commit.");
+    assert_eq!(
+        harness.events.borrow().last(),
+        Some(&DashboardEvent::Reply { target, text: "Run the tests and commit.".into() })
+    );
+}
+
+#[gpui::test]
+fn escape_or_another_thread_discards_the_dashboards_recording(cx: &mut TestAppContext) {
+    let mut workspace = Workspace::new();
+    let first = spawn(&mut workspace, "codex", "/tmp/projects/storefront");
+    let second = spawn(&mut workspace, "codex", "/tmp/projects/backend");
+    set_status(&mut workspace, &first, AgentStatus::Idle);
+    set_status(&mut workspace, &second, AgentStatus::Idle);
+    let (harness, cx) = open(cx, workspace, replying(), 1100., 720.);
+    dictating(cx, &harness);
+    let active = |cx: &mut VisualTestContext| {
+        harness.dashboard.read_with(cx, |dashboard, cx| dashboard.dictation.read(cx).is_active())
+    };
+
+    click(cx, "composer-dictation");
+    assert!(active(cx));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!active(cx));
+    assert!(!list_focused(cx, &harness), "the keyboard stays in the composer");
+
+    click(cx, "composer-dictation");
+    assert!(active(cx));
+    let other = if selected_target(cx, &harness).as_ref() == Some(&first) { second } else { first };
+    click_row(cx, &other);
+    assert!(!active(cx), "it was meant for the other thread");
 }

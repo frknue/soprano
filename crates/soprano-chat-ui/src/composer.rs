@@ -42,6 +42,7 @@ use crate::composer_logic::{
     MODE_CATEGORY, MODEL_CATEGORY, SlashToken, THINKING_CATEGORY, chip_compaction, matching_commands,
     option_of, placeholder,
 };
+use crate::dictation::{Dictation, DictationEvent, spaced_transcript};
 use crate::keys;
 use crate::mentions::{
     BranchTrigger, ComposerContextInfo, MENTION_ROW_LIMIT, MentionMenu, MentionToken, list_project_files,
@@ -147,6 +148,8 @@ pub struct ComposerView {
     pub(crate) attachments: Vec<Attachment>,
     /// Why the last pasted image is not among them.
     pub(crate) attach_error: Option<String>,
+    /// The microphone beside the send button.
+    pub(crate) dictation: Entity<Dictation>,
     width: f32,
     _subscriptions: Vec<Subscription>,
 }
@@ -209,6 +212,21 @@ impl ComposerView {
                 this.set_alternate_held(false, cx);
             }
         });
+        let dictation = cx.new(|_| Dictation::new(true));
+        let dictated =
+            cx.subscribe_in(&dictation, window, |this, _, event: &DictationEvent, window, cx| match event {
+                DictationEvent::Started => this.focus_editor(window, cx),
+                DictationEvent::Transcript { text, send } => {
+                    let range = this.editor.read(cx).selected_range();
+                    let insert = spaced_transcript(&this.text(cx), &range, text);
+                    this.replace_range(range, &insert, window, cx);
+                    if let Some(alternate) = send {
+                        this.submit(*alternate, window, cx);
+                    }
+                }
+            });
+        // Its error shows in the footer.
+        let dictation_changed = cx.observe(&dictation, |_, _, cx| cx.notify());
         let cwd = session.borrow().launch.spec.cwd.clone();
         let context_info = ComposerContextInfo::from_cwd(&cwd, None);
         let mut view = Self {
@@ -249,8 +267,9 @@ impl ComposerView {
             attachments_dir: std::env::temp_dir().join("soprano-attachments"),
             attachments: Vec::new(),
             attach_error: None,
+            dictation,
             width: CHAT_MAX_WIDTH,
-            _subscriptions: vec![subscription, activation],
+            _subscriptions: vec![subscription, activation, dictated, dictation_changed],
         };
         view.refresh(window, cx);
         view
@@ -264,9 +283,15 @@ impl ComposerView {
         self.mention = None;
         self.file_index_task = None;
         self.auto_advance = None;
+        self.dictation.update(cx, |dictation, cx| dictation.cancel(cx));
         self.attachments.drain(..).for_each(Attachment::discard);
         self.attach_error = None;
         cx.notify();
+    }
+
+    /// The composer's voice input.
+    pub fn dictation(&self) -> &Entity<Dictation> {
+        &self.dictation
     }
 
     /// Sets the chat-capable agents offered by the composer's agent chip and cross-agent
@@ -548,7 +573,8 @@ impl ComposerView {
         ComposerPrimaryAction::resolve(
             matches!(session.phase(), ChatPhase::Stopped(_)),
             *session.phase() == ChatPhase::Working,
-            self.has_content(cx),
+            // A recording becomes the message, or a part of it.
+            self.has_content(cx) || self.dictation.read(cx).is_active(),
             matches!(session.interaction(), Some(ChatInteraction::Permission(_))),
             session.supports_steering(),
             self.alternate_held,
@@ -951,6 +977,11 @@ impl ComposerView {
 
     /// Return / the send button. `alternate` (⌘) steers instead of queueing while a turn runs.
     pub fn submit(&mut self, alternate: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // What is being said belongs to the message: it goes out once the transcript is in.
+        if self.dictation.read(cx).is_active() {
+            self.dictation.update(cx, |dictation, cx| dictation.finish(Some(alternate), cx));
+            return;
+        }
         if self.is_stopped() {
             cx.emit(ComposerEvent::RestartRequested);
             return;
@@ -984,7 +1015,8 @@ impl ComposerView {
         cx.notify();
     }
 
-    /// Escape: closes the `/` or `@` menu or a popover, else stops the running turn.
+    /// Escape: closes the `/` or `@` menu or a popover, else discards a recording, else stops the
+    /// running turn.
     pub(crate) fn escape(&mut self, cx: &mut Context<Self>) -> bool {
         if self.slash.is_some() {
             self.dismiss_slash_menu(cx);
@@ -1004,6 +1036,9 @@ impl ComposerView {
                 self.branch_switcher = None;
                 cx.notify();
             }
+            return true;
+        }
+        if self.dictation.update(cx, |dictation, cx| dictation.cancel(cx)) {
             return true;
         }
         if !self.is_working() {

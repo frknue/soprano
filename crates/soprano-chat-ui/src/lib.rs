@@ -18,6 +18,7 @@ pub mod chat_view;
 pub mod composer;
 pub mod composer_logic;
 mod composer_parts;
+pub mod dictation;
 pub mod format;
 pub mod keys;
 pub mod mentions;
