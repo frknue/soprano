@@ -168,12 +168,56 @@ impl AgentDashboard {
         let button = |selector: &'static str, button: IconButton| {
             div().debug_selector(move || selector.into()).child(button)
         };
+        let (sub_total, sub_running) = self.subagent_counts(cx);
+        let subagents_button = {
+            let hover = theme.hover;
+            let open = self.drawer_open;
+            div()
+                .id("agent-dashboard-subagents-toggle")
+                .debug_selector(|| "agent-dashboard-subagents-toggle".into())
+                .flex()
+                .flex_row()
+                .flex_none()
+                .items_center()
+                .gap(theme.z(5.))
+                .h(theme.z(28.))
+                .px(theme.z(7.))
+                .rounded(theme.z(6.))
+                .bg(if open { theme.selected } else { gpui::transparent_black() })
+                .text_size(theme.z(11.5))
+                .text_color(if open { theme.foreground } else { theme.muted })
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .tooltip(tooltip("Toggle subagents & orchestration panel (⇧⌘B)"))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_subagent_drawer(cx)))
+                .child(icon(IconName::SUBAGENT).size(14.).color(if sub_running > 0 {
+                    theme.working
+                } else if open {
+                    theme.foreground
+                } else {
+                    theme.muted
+                }))
+                .when(sub_total > 0, |btn| {
+                    btn.child(
+                        div()
+                            .text_color(if sub_running > 0 { theme.working } else { theme.muted })
+                            .font_weight(if sub_running > 0 {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .child(sub_total.to_string()),
+                    )
+                })
+        };
         let buttons = div()
             .flex()
             .flex_row()
             .flex_none()
             .items_center()
             .gap(theme.z(4.))
+            .child(subagents_button)
             .child(button(
                 "agent-dashboard-details",
                 IconButton::new("agent-dashboard-details", IconName::ListChecks)

@@ -35,6 +35,7 @@ use crate::composer::{ComposerEvent, ComposerView};
 use crate::composer_logic::AvailableChatAgent;
 use crate::keys;
 use crate::source::{SessionSource, SharedSession, TranscriptSource};
+use crate::subagent_drawer::{SubagentDrawer, SubagentDrawerEvent};
 use crate::subagents::{SubagentsPanel, SubagentsPanelEvent};
 use crate::timeline_view::{TimelineView, gutter, lane_width_for};
 use crate::widgets::text_size;
@@ -60,6 +61,21 @@ pub enum ChatViewEvent {
     SwitchAgent { profile_id: String, model: Option<(String, String)> },
     /// The person entered (`Some(id)`) or left (`None`) a subagent's conversation.
     SubagentOpened(Option<String>),
+    /// User clicked a subagent inside the side-by-side drawer to inspect it.
+    DrawerOpenSubagent(String),
+    /// User delegated a new cross-provider subagent from the drawer's `+` form.
+    DelegateSubagent {
+        provider: String,
+        model: Option<String>,
+        thinking: Option<String>,
+        title: Option<String>,
+        task: String,
+        worktree: bool,
+    },
+    /// User sent a follow-up message in an orchestrated subagent's drawer composer.
+    SubagentFollowUp { task_id: String, message: String },
+    /// User stopped a running orchestrated subagent in the drawer.
+    CancelSubagent { task_id: String },
 }
 
 /// State while the chat shows one of its subagents' transcripts instead of the parent conversation.
@@ -90,6 +106,8 @@ pub struct ChatView {
     subagent_pending: bool,
     bounds: Rc<Cell<Bounds<Pixels>>>,
     subagents: Entity<SubagentsPanel>,
+    drawer: Entity<SubagentDrawer>,
+    drawer_open: bool,
     open_subagent: Option<OpenSubagent>,
     return_armed: bool,
     return_arm_timer: Option<Task<()>>,
@@ -146,6 +164,7 @@ impl ChatView {
         let timeline = cx.new(|cx| TimelineView::new(source.clone(), agent_name.clone(), window, cx));
         let composer = cx.new(|cx| ComposerView::new(session.clone(), agent_name.clone(), window, cx));
         let subagents = cx.new(|_| SubagentsPanel::new());
+        let drawer = cx.new(|cx| SubagentDrawer::new(window, cx));
         let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in chat…"));
         let pump = cx.spawn_in(window, async move |this, cx| {
             while woken.recv().await.is_ok() {
@@ -185,6 +204,38 @@ impl ChatView {
                     }
                 },
             ),
+            cx.subscribe_in(&drawer, window, |this, _, event: &SubagentDrawerEvent, _, cx| match event {
+                SubagentDrawerEvent::OpenRequested(id) => {
+                    cx.emit(ChatViewEvent::DrawerOpenSubagent(id.clone()));
+                    cx.emit(ChatViewEvent::SubagentOpened(Some(id.clone())));
+                }
+                SubagentDrawerEvent::InspectChanged(id) => {
+                    cx.emit(ChatViewEvent::SubagentOpened(id.clone()));
+                }
+                SubagentDrawerEvent::Delegate { provider, model, thinking, title, task, worktree } => {
+                    cx.emit(ChatViewEvent::DelegateSubagent {
+                        provider: provider.clone(),
+                        model: model.clone(),
+                        thinking: thinking.clone(),
+                        title: title.clone(),
+                        task: task.clone(),
+                        worktree: *worktree,
+                    });
+                }
+                SubagentDrawerEvent::SendFollowUp { task_id, message } => {
+                    cx.emit(ChatViewEvent::SubagentFollowUp {
+                        task_id: task_id.clone(),
+                        message: message.clone(),
+                    });
+                }
+                SubagentDrawerEvent::Cancel { task_id } => {
+                    cx.emit(ChatViewEvent::CancelSubagent { task_id: task_id.clone() });
+                }
+                SubagentDrawerEvent::CloseDrawer => {
+                    this.drawer_open = false;
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(
                 &find_input,
                 window,
@@ -225,6 +276,8 @@ impl ChatView {
             subagent_pending: false,
             bounds: Rc::new(Cell::new(Bounds::default())),
             subagents,
+            drawer,
+            drawer_open: false,
             open_subagent: None,
             return_armed: false,
             return_arm_timer: None,
@@ -268,7 +321,8 @@ impl ChatView {
     /// Supplies the available chat-capable agents for the composer's agent picker and cross-agent
     /// model search.
     pub fn set_available_agents(&mut self, agents: Vec<AvailableChatAgent>, cx: &mut Context<Self>) {
-        self.composer.update(cx, |composer, cx| composer.set_available_agents(agents, cx));
+        self.composer.update(cx, |composer, cx| composer.set_available_agents(agents.clone(), cx));
+        self.drawer.update(cx, |drawer, cx| drawer.set_available_agents(agents, cx));
     }
 
     /// Replaces the live agent session in-place: stops the previous agent, archives any earlier
@@ -333,9 +387,62 @@ impl ChatView {
         &self.subagents
     }
 
-    /// The id of the subagent currently entered, if any.
+    /// The id of the subagent currently entered, if any (either full-pane or inside the drawer).
     pub fn open_subagent_id(&self) -> Option<&str> {
         self.open_subagent.as_ref().map(|open| open.snapshot.id.as_str())
+    }
+
+    /// The id of the subagent currently active in the side-by-side drawer, if any.
+    pub fn drawer_detail_id(&self, cx: &App) -> Option<String> {
+        self.drawer.read(cx).active_detail_id().map(str::to_owned)
+    }
+
+    /// Toggles the side-by-side Subagents & Orchestration drawer.
+    pub fn toggle_subagent_drawer(&mut self, cx: &mut Context<Self>) {
+        self.drawer_open = !self.drawer_open;
+        cx.notify();
+    }
+
+    /// Opens subagent `id` inside the side-by-side drawer.
+    pub fn open_subagent_in_drawer(
+        &mut self,
+        id: &str,
+        live: Option<(SharedSession, Rc<SessionSource>)>,
+        native_timeline: Option<AgentTimeline>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drawer_open = true;
+        self.drawer.update(cx, |drawer, cx| drawer.open_subagent(id, live, native_timeline, window, cx));
+        cx.notify();
+    }
+
+    /// Reports a newly delegated subagent to the drawer so its live tab opens immediately.
+    pub fn subagent_delegated(
+        &mut self,
+        task_id: &str,
+        live: Option<(SharedSession, Rc<SessionSource>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drawer_open = true;
+        self.drawer.update(cx, |drawer, cx| drawer.delegate_succeeded(task_id, live, window, cx));
+        cx.notify();
+    }
+
+    /// Shows a delegation error in the drawer's inline form.
+    pub fn subagent_delegate_failed(&mut self, error: String, cx: &mut Context<Self>) {
+        self.drawer.update(cx, |drawer, cx| drawer.set_delegate_error(error, cx));
+    }
+
+    /// Updates a native CLI subagent's transcript inside the side-by-side drawer.
+    pub fn set_drawer_native_timeline(
+        &mut self,
+        id: &str,
+        timeline: Option<AgentTimeline>,
+        cx: &mut Context<Self>,
+    ) {
+        self.drawer.update(cx, |drawer, cx| drawer.set_native_timeline(id, timeline, cx));
     }
 
     /// The timeline shown while viewing an entered subagent.
@@ -352,6 +459,7 @@ impl ChatView {
     /// when the currently entered subagent's snapshot changes.
     pub fn set_subagents(&mut self, subagents: Vec<SubagentSnapshot>, cx: &mut Context<Self>) {
         let was_empty = self.subagents.read(cx).is_empty();
+        self.drawer.update(cx, |drawer, cx| drawer.set_subagents(subagents.clone(), cx));
         self.subagents.update(cx, |panel, cx| panel.set_subagents(subagents, cx));
         let mut notify = self.subagents.read(cx).is_empty() != was_empty;
         if let Some(open_id) = self.open_subagent.as_ref().map(|open| open.snapshot.id.clone())
@@ -1156,32 +1264,47 @@ impl Render for ChatView {
             self.open_subagent.as_ref().map(|open| self.render_subagent_header(&open.snapshot, &t, cx));
         let active_timeline = self.active_timeline().clone();
         let viewing_subagent = self.open_subagent.is_some();
-        div()
-            .id("agent-chat")
-            .key_context("AgentChat")
-            .track_focus(&self.focus_handle)
-            .capture_action(cx.listener(Self::escape_closes_find))
-            .capture_key_down(cx.listener(Self::capture_key_down))
-            .on_key_down(cx.listener(Self::key_down))
-            // ⌘ turns the composer's queue button into steer wherever the chat has the keyboard
-            // (the conversation, the find bar), not only while the composer has it.
-            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
-                let held = keys::holds_command(&event.modifiers);
-                this.composer.update(cx, |composer, cx| composer.set_alternate_held(held, cx));
+        let (sub_total, sub_running) = self.subagents.read(cx).counts();
+        let hover = t.hover;
+        let drawer_toggle_button = div()
+            .id("agent-chat-subagent-drawer-toggle")
+            .debug_selector(|| "agent-chat-subagent-drawer-toggle".into())
+            .absolute()
+            .top(t.cz(10.0))
+            .right(t.cz(12.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(t.cz(5.0))
+            .h(t.cz(28.0))
+            .px(t.cz(8.0))
+            .rounded(t.cz(7.0))
+            .border_1()
+            .border_color(t.border)
+            .bg(if self.drawer_open { t.selected } else { t.popover.opacity(0.92) })
+            .text_size(t.cz(11.5))
+            .text_color(if self.drawer_open { t.foreground } else { t.muted })
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .tooltip(soprano_ui::tooltip("Toggle subagents & orchestration panel"))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_subagent_drawer(cx)))
+            .child(icon(IconName::SUBAGENT).size(13.0 * zoom).color(if sub_running > 0 {
+                t.working
+            } else if self.drawer_open {
+                t.foreground
+            } else {
+                t.muted
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_, _, _, cx| cx.emit(ChatViewEvent::FocusRequested)),
-            )
-            .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
-                this.attach_files(dropped.paths().iter().cloned(), window, cx);
-            }))
+            .child(if sub_total > 0 { format!("Subagents {sub_total}") } else { "Subagents".into() });
+        let chat_column = div()
             .relative()
             .flex()
             .flex_col()
-            .size_full()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .overflow_hidden()
-            .bg(t.background)
             .child(canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {}).absolute().size_full())
             .children(open_header)
             .child(
@@ -1192,6 +1315,7 @@ impl Render for ChatView {
                     .w_full()
                     .overflow_hidden()
                     .child(active_timeline.cached(fill_style()))
+                    .when(!self.find_open && !viewing_subagent, |view| view.child(drawer_toggle_button))
                     .when(self.find_open, |view| view.child(self.render_find_bar(&t, cx)))
                     .when(self.return_armed, |view| view.child(self.render_return_hint(&t))),
             )
@@ -1219,7 +1343,7 @@ impl Render for ChatView {
                         .flex_col()
                         .items_center()
                         .gap(t.cz(8.0))
-                        .when(!self.subagents.read(cx).is_empty(), |area| {
+                        .when(!self.subagents.read(cx).is_empty() && !self.drawer_open, |area| {
                             area.child(
                                 div()
                                     .id("agent-chat-subagents")
@@ -1240,6 +1364,34 @@ impl Render for ChatView {
                                 .child(self.composer.clone()),
                         ),
                 )
-            })
+            });
+        div()
+            .id("agent-chat")
+            .key_context("AgentChat")
+            .track_focus(&self.focus_handle)
+            .capture_action(cx.listener(Self::escape_closes_find))
+            .capture_key_down(cx.listener(Self::capture_key_down))
+            .on_key_down(cx.listener(Self::key_down))
+            // ⌘ turns the composer's queue button into steer wherever the chat has the keyboard
+            // (the conversation, the find bar), not only while the composer has it.
+            .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
+                let held = keys::holds_command(&event.modifiers);
+                this.composer.update(cx, |composer, cx| composer.set_alternate_held(held, cx));
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.emit(ChatViewEvent::FocusRequested)),
+            )
+            .on_drop(cx.listener(|this, dropped: &ExternalPaths, window, cx| {
+                this.attach_files(dropped.paths().iter().cloned(), window, cx);
+            }))
+            .relative()
+            .flex()
+            .flex_row()
+            .size_full()
+            .overflow_hidden()
+            .bg(t.background)
+            .child(chat_column)
+            .when(self.drawer_open, |root| root.child(self.drawer.clone()))
     }
 }

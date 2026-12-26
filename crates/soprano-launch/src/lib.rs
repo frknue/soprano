@@ -20,7 +20,7 @@ pub mod spec;
 pub mod typed;
 
 pub use approvals::bypass_approvals;
-pub use chat::ChatLaunch;
+pub use chat::{ChatLaunch, OrchestratorMcp};
 pub use command_runner::{
     CancelToken, CommandError, CommandResult, CommandRunner, LineHandler, RunOptions, StdinChannel,
 };

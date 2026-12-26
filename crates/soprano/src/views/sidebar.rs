@@ -1126,7 +1126,8 @@ impl Render for Sidebar {
         }
         let branches = self.services.branches.clone();
         let branch = move |cwd: &str| branches.notable_branch(cwd);
-        let subagents: HashMap<String, Vec<SubagentSnapshot>> = self.services.subagents.read(cx).by_tab(now);
+        let subagents: HashMap<String, Vec<SubagentSnapshot>> =
+            self.services.subagents.read(cx).by_tab(now, cx);
         let input = ListInput {
             now,
             home: &self.home,
@@ -1413,6 +1414,9 @@ mod tests {
                     let home = std::env::temp_dir().join("soprano-sidebar-tests-home");
                     let monitor = SubagentMonitor::with_home(home, SubagentMonitor::DEFAULT_POLL_INTERVAL);
                     SubagentFeed::new(&handle, monitor, cx)
+                }),
+                orchestrator: cx.new(|_| {
+                    crate::orchestrator::Orchestrator::new(std::env::temp_dir().join("soprano-test-wt"))
                 }),
             };
             (handle, shell, services)

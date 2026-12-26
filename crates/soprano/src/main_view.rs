@@ -211,6 +211,7 @@ impl MainView {
         content.update(cx, |content, cx| {
             content.set_clipboard_coordinator(clipboard.clone(), cx);
             content.set_subagent_feed(services.subagents.clone(), cx);
+            content.set_orchestrator(services.orchestrator.clone(), cx);
         });
 
         let (quit_sender, quit_requests) = async_channel::unbounded::<()>();
@@ -247,6 +248,16 @@ impl MainView {
             }),
             cx.subscribe_in(&right_sidebar, window, |this, _, event: &SidebarEvent, window, cx| {
                 this.sidebar_event(event, window, cx)
+            }),
+            cx.subscribe_in(
+                &services.orchestrator,
+                window,
+                |this, _, event: &crate::orchestrator::OrchestratorEvent, window, cx| {
+                    this.orchestrator_event(event, window, cx);
+                },
+            ),
+            cx.observe(&services.subagents, |this, _, cx| {
+                this.with_dashboard(cx, |dashboard, _, cx| dashboard.refresh_subagents(cx));
             }),
             cx.observe(&shell, |_, _, cx| cx.notify()),
             cx.observe(&right_sidebar, |_, _, cx| cx.notify()),
@@ -1596,16 +1607,31 @@ impl MainView {
 
     fn open_agents_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let content = self.content.clone();
-        let (thread_content, draft_content) = (content.clone(), content.clone());
+        let (thread_content, draft_content, available_content) =
+            (content.clone(), content.clone(), content.clone());
         let branches = self.services.branches.clone();
         let workspace = self.workspace.clone();
         let shell = self.shell.clone();
+        let subagents_feed = self.services.subagents.clone();
+        let subagents_timeline_feed = self.services.subagents.clone();
+        let orchestrator = self.services.orchestrator.clone();
         let host = DashboardHost::new()
             .accepts_replies(move |target, cx| content.read(cx).accepts_prompt(target, cx))
             .thread_options(move |target, cx| thread_content.read(cx).chat_options(target, cx))
             .draft_options(move |profile_id, opening, cx| {
                 draft_content.read(cx).thread_options_probe(profile_id, opening, cx)
             })
+            .subagents(move |tab_id, cx| {
+                subagents_feed.read(cx).subagents(tab_id, std::time::SystemTime::now(), cx)
+            })
+            .subagent_session(move |task_id, cx| {
+                let orch = orchestrator.read(cx);
+                Some((orch.session(task_id)?, orch.source(task_id)?))
+            })
+            .subagent_timeline(move |tab_id, sub_id, cx| {
+                subagents_timeline_feed.read(cx).timeline(tab_id, sub_id)
+            })
+            .available_agents(move |cx| available_content.read(cx).available_chat_agents_snapshot(cx))
             .notable_branch(move |cwd, _| branches.notable_branch(cwd))
             .projects(move |cx| {
                 agents_window::project_choices(
@@ -1730,6 +1756,88 @@ impl MainView {
                     .ok();
                 })
                 .detach();
+            }
+            DashboardEvent::InspectSubagent { tab_id, subagent_id } => {
+                self.services.subagents.read(cx).pin(tab_id, subagent_id.as_deref());
+            }
+            DashboardEvent::DelegateSubagent { parent, provider, model, thinking, title, task, worktree } => {
+                let Some(profile_id) = crate::orchestrator::Orchestrator::resolve_profile_id(provider) else {
+                    self.with_dashboard(cx, |dashboard, _, cx| {
+                        dashboard.subagent_delegate_failed(format!("Unsupported provider {provider}."), cx)
+                    });
+                    return;
+                };
+                let Some(profile) = AgentCatalog::shared().profile(&profile_id) else {
+                    self.with_dashboard(cx, |dashboard, _, cx| {
+                        dashboard.subagent_delegate_failed(format!("Unknown agent profile {profile_id}."), cx)
+                    });
+                    return;
+                };
+                let parent_cwd = self
+                    .workspace
+                    .read(cx)
+                    .tab(&parent.pane_id, &parent.tab_id)
+                    .and_then(|t| t.effective_working_directory());
+                let available = self.content.read(cx).available_chat_agents_snapshot(cx);
+                let Some(launch) = self.content.read(cx).chat_launch(&profile, parent_cwd.as_deref()) else {
+                    self.with_dashboard(cx, |dashboard, _, cx| {
+                        dashboard.subagent_delegate_failed(
+                            format!("Could not prepare chat launch for {}.", profile.name),
+                            cx,
+                        )
+                    });
+                    return;
+                };
+                let opening = crate::orchestrator::Orchestrator::resolve_opening_options(
+                    &available,
+                    &profile_id,
+                    model.as_deref(),
+                    thinking.as_deref(),
+                );
+                let req = crate::orchestrator::DelegateRequest {
+                    parent_pane_id: Some(parent.pane_id.clone()),
+                    parent_tab_id: parent.tab_id.clone(),
+                    task: task.clone(),
+                    title: title.clone(),
+                    role: None,
+                    profile_id,
+                    model: model.clone(),
+                    thinking: thinking.clone(),
+                    isolation: if *worktree {
+                        crate::orchestrator::IsolationMode::Worktree
+                    } else {
+                        crate::orchestrator::IsolationMode::Shared
+                    },
+                    notify_parent_on_complete: false,
+                };
+                let result =
+                    self.services.orchestrator.update(cx, |orch, cx| orch.delegate(req, launch, opening, cx));
+                match result {
+                    Ok(task_id) => {
+                        self.with_dashboard(cx, |dashboard, window, cx| {
+                            dashboard.subagent_delegated(&task_id, window, cx);
+                        });
+                    }
+                    Err(err) => {
+                        self.with_dashboard(cx, |dashboard, _, cx| {
+                            dashboard.subagent_delegate_failed(err, cx);
+                        });
+                    }
+                }
+            }
+            DashboardEvent::SubagentFollowUp { task_id, message } => {
+                if let Err(err) = self
+                    .services
+                    .orchestrator
+                    .update(cx, |orch, cx| orch.send_follow_up(task_id, message, false, cx))
+                {
+                    self.toast(ToastLevel::Error, err, cx);
+                }
+            }
+            DashboardEvent::CancelSubagent { task_id } => {
+                if let Err(err) = self.services.orchestrator.update(cx, |orch, cx| orch.cancel(task_id, cx)) {
+                    self.toast(ToastLevel::Error, err, cx);
+                }
             }
             DashboardEvent::Close => {
                 self.close_agents_window(cx);
@@ -2483,6 +2591,40 @@ impl MainView {
                     respond(Response::failure(reason))
                 }
             }
+            Request::Orchestrator {
+                action,
+                arguments_json,
+                parent_pane_id,
+                parent_tab_id,
+                parent_cwd,
+                parent_profile_id,
+            } => {
+                let resolved_cwd = parent_cwd.or_else(|| {
+                    let ws = self.workspace.read(cx);
+                    match (parent_pane_id.as_deref(), parent_tab_id.as_deref()) {
+                        (Some(pane), Some(tab)) => {
+                            ws.tab(pane, tab).and_then(|t| t.effective_working_directory())
+                        }
+                        _ => None,
+                    }
+                });
+                let available = self.content.read(cx).available_chat_agents_snapshot(cx);
+                let content = self.content.clone();
+                let response = self.services.orchestrator.update(cx, |orch, cx| {
+                    orch.handle_ipc(
+                        &action,
+                        &arguments_json,
+                        parent_pane_id,
+                        parent_tab_id,
+                        resolved_cwd,
+                        parent_profile_id,
+                        &available,
+                        |profile, cwd, cx| content.read(cx).chat_launch(profile, cwd),
+                        cx,
+                    )
+                });
+                respond(response);
+            }
             Request::Browser { command, arguments, target_pane_id, .. } => {
                 if soprano_browser::is_open_command(&command) {
                     let response = self.workspace.update(cx, |ws| crate::ipc::open_browser(ws, &arguments));
@@ -2510,6 +2652,60 @@ impl MainView {
                     })
                     .detach();
                 });
+            }
+        }
+    }
+
+    fn orchestrator_event(
+        &mut self,
+        event: &crate::orchestrator::OrchestratorEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            crate::orchestrator::OrchestratorEvent::TaskCompleted {
+                parent_pane_id,
+                parent_tab_id,
+                task_id,
+                title,
+                state,
+                duration_secs,
+                summary,
+                error,
+            } => {
+                let target = parent_pane_id
+                    .as_deref()
+                    .map(|pane_id| TerminalTarget::new(pane_id, parent_tab_id))
+                    .or_else(|| {
+                        let ws = self.workspace.read(cx);
+                        ws.panes().values().find_map(|pane| {
+                            pane.tabs
+                                .iter()
+                                .any(|tab| tab.id == *parent_tab_id)
+                                .then(|| TerminalTarget::new(&pane.id, parent_tab_id))
+                        })
+                    });
+                let message = crate::orchestrator::Orchestrator::format_completion_notification(
+                    task_id,
+                    title,
+                    *state,
+                    *duration_secs,
+                    summary.as_deref(),
+                    error.as_deref(),
+                );
+                if let Some(target) = target {
+                    let delivered = self
+                        .content
+                        .update(cx, |content, cx| content.reply_to_agent(&message, &target, window, cx));
+                    if !delivered {
+                        let level = if *state == soprano_types::SubagentState::Failed {
+                            ToastLevel::Error
+                        } else {
+                            ToastLevel::Success
+                        };
+                        self.toast(level, format!("Subagent finished: {title}"), cx);
+                    }
+                }
             }
         }
     }

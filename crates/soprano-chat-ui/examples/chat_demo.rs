@@ -45,6 +45,14 @@ fn demo_subagents(now: chrono::DateTime<chrono::Utc>) -> Vec<SubagentSnapshot> {
         steps: Vec::new(),
         steps_recorded: true,
         has_transcript: true,
+        profile_id: Some("claude-code".into()),
+        model: Some("Opus 5.6".into()),
+        branch: Some("main".into()),
+        worktree_path: None,
+        is_orchestrated: true,
+        summary: Some(task.into()),
+        error: (state == SubagentState::Failed).then(|| "Timed out verifying script".into()),
+        context_usage: Some((48_200, 200_000)),
     };
     vec![
         agent("a", "RouteScout", "Find every caller of redirect()", SubagentState::Running, minutes(2), None),

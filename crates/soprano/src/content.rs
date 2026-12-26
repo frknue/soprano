@@ -296,6 +296,8 @@ pub struct ContentHost {
     copy_mode_target: Option<TerminalTarget>,
     /// The subagent monitor chat views show their tab agent's subagents from.
     subagents: Option<(Entity<SubagentFeed>, Subscription)>,
+    /// The app-wide cross-provider orchestrator for manual delegation and live subagent detail.
+    orchestrator: Option<Entity<crate::orchestrator::Orchestrator>>,
     /// Installed chat-capable agent profile ids in catalog order (`None` until discovered).
     installed_chat_agents: Option<Vec<String>>,
     /// Cached model option (`(option_id, values)`) per chat agent profile id, populated from
@@ -357,6 +359,7 @@ impl ContentHost {
             last_restore_generation,
             copy_mode_target: None,
             subagents: None,
+            orchestrator: None,
             installed_chat_agents: None,
             chat_model_cache: HashMap::new(),
             probing_chat_models: HashSet::new(),
@@ -403,18 +406,32 @@ impl ContentHost {
         self.push_subagents(cx);
     }
 
+    pub fn set_orchestrator(
+        &mut self,
+        orchestrator: Entity<crate::orchestrator::Orchestrator>,
+        _cx: &mut Context<Self>,
+    ) {
+        self.orchestrator = Some(orchestrator);
+    }
+
     fn push_subagents(&self, cx: &mut Context<Self>) {
         let Some((feed, _)) = &self.subagents else { return };
         let now = SystemTime::now();
         for (target, content) in &self.contents {
             if let PaneContent::Chat(view) = content {
-                let subagents = feed.read(cx).subagents(&target.tab_id, now);
+                let subagents = feed.read(cx).subagents(&target.tab_id, now, cx);
                 let open_id = view.read(cx).open_subagent_id().map(str::to_owned);
+                let drawer_id = view.read(cx).drawer_detail_id(cx);
                 let timeline = open_id.as_deref().and_then(|id| feed.read(cx).timeline(&target.tab_id, id));
+                let drawer_timeline =
+                    drawer_id.as_deref().and_then(|id| feed.read(cx).timeline(&target.tab_id, id));
                 view.update(cx, |view, cx| {
                     view.set_subagents(subagents, cx);
                     if let Some(id) = open_id.as_deref() {
                         view.set_subagent_timeline(id, timeline, cx);
+                    }
+                    if let Some(id) = drawer_id.as_deref() {
+                        view.set_drawer_native_timeline(id, drawer_timeline, cx);
                     }
                 });
             }
@@ -1003,7 +1020,7 @@ impl ContentHost {
         let agent = tab.agent.as_ref()?;
         let profile = AgentCatalog::shared().profile(&agent.profile_id)?;
         let cwd = agent.conversation.as_ref().and_then(|c| c.cwd.clone()).or_else(|| tab.cwd.clone());
-        let chat_launch = self.chat_launch(&profile, cwd.as_deref())?;
+        let chat_launch = self.chat_launch_for_parent(&profile, cwd.as_deref(), Some(target))?;
         let session = soprano_chat::session::AgentChatSession::new(chat_launch);
         let agent_name = profile.name.clone();
         let attachments = soprano_platform::paths::data_dir(&soprano_platform::AppIdentity::current())
@@ -1013,7 +1030,7 @@ impl ContentHost {
         let subagents = self
             .subagents
             .as_ref()
-            .map(|(feed, _)| feed.read(cx).subagents(&target.tab_id, SystemTime::now()))
+            .map(|(feed, _)| feed.read(cx).subagents(&target.tab_id, SystemTime::now(), cx))
             .unwrap_or_default();
         let available_agents = self.available_chat_agents(Some(&profile.id), cx);
         view.update(cx, |view, cx| {
@@ -1029,6 +1046,46 @@ impl ContentHost {
             move |host, view, event: &ChatViewEvent, window, cx| match event {
                 ChatViewEvent::SwitchAgent { profile_id, model } => {
                     host.switch_chat_agent(&target_for_events, view, profile_id, model.clone(), window, cx);
+                }
+                ChatViewEvent::DrawerOpenSubagent(id) => {
+                    let live = host.orchestrator.as_ref().and_then(|orch| {
+                        let o = orch.read(cx);
+                        Some((o.session(id)?, o.source(id)?))
+                    });
+                    let native = host
+                        .subagents
+                        .as_ref()
+                        .and_then(|(feed, _)| feed.read(cx).timeline(&target_for_events.tab_id, id));
+                    view.update(cx, |view, cx| view.open_subagent_in_drawer(id, live, native, window, cx));
+                }
+                ChatViewEvent::DelegateSubagent { provider, model, thinking, title, task, worktree } => {
+                    host.delegate_from_chat(
+                        &target_for_events,
+                        view,
+                        provider,
+                        model.as_deref(),
+                        thinking.as_deref(),
+                        title.as_deref(),
+                        task,
+                        *worktree,
+                        window,
+                        cx,
+                    );
+                }
+                ChatViewEvent::SubagentFollowUp { task_id, message } => {
+                    if let Some(orch) = host.orchestrator.clone()
+                        && let Err(err) =
+                            orch.update(cx, |o, cx| o.send_follow_up(task_id, message, false, cx))
+                    {
+                        cx.emit(ContentEvent::ShowError(err));
+                    }
+                }
+                ChatViewEvent::CancelSubagent { task_id } => {
+                    if let Some(orch) = host.orchestrator.clone()
+                        && let Err(err) = orch.update(cx, |o, cx| o.cancel(task_id, cx))
+                    {
+                        cx.emit(ContentEvent::ShowError(err));
+                    }
                 }
                 _ => {
                     let agent_name = view.read(cx).agent_name().to_owned();
@@ -1240,7 +1297,9 @@ impl ContentHost {
                 .and_then(|agent| agent.conversation.as_ref().and_then(|c| c.cwd.clone()))
                 .or_else(|| tab.cwd.clone())
         });
-        let Some(chat_launch) = self.chat_launch(&profile, cwd.as_deref()) else { return };
+        let Some(chat_launch) = self.chat_launch_for_parent(&profile, cwd.as_deref(), Some(target)) else {
+            return;
+        };
         let switched =
             self.workspace.update(cx, |ws| ws.switch_chat_agent(&target.pane_id, &target.tab_id, profile_id));
         if !switched {
@@ -1254,11 +1313,24 @@ impl ContentHost {
         self.ensure_chat_agents_discovered(cx);
     }
 
-    /// How `profile`'s chat server starts in `cwd`; `None` for an agent without one.
-    fn chat_launch(
+    /// How `profile`'s chat server starts in `cwd` as a standalone/child session (without
+    /// injecting the orchestrator MCP server, avoiding recursive delegation loops).
+    pub fn chat_launch(
         &self,
         profile: &soprano_types::AgentProfile,
         cwd: Option<&str>,
+    ) -> Option<soprano_chat::session::AgentChatLaunch> {
+        self.chat_launch_for_parent(profile, cwd, None)
+    }
+
+    /// How `profile`'s chat server starts in `cwd`; when `parent_target` is `Some`, injects
+    /// Soprano's built-in `soprano-orchestrator` MCP server so the agent can delegate tasks
+    /// across installed providers.
+    fn chat_launch_for_parent(
+        &self,
+        profile: &soprano_types::AgentProfile,
+        cwd: Option<&str>,
+        parent_target: Option<&TerminalTarget>,
     ) -> Option<soprano_chat::session::AgentChatLaunch> {
         let adjustments = soprano_accounts::AccountLaunchState::shared().adjustments(&profile.id);
         let accounts = soprano_launch::AccountAdjustments {
@@ -1266,7 +1338,23 @@ impl ContentHost {
             arguments: adjustments.arguments,
         };
         let ctx = &self.launch_context;
-        let launch = soprano_launch::ChatLaunch::in_context(profile, cwd, &accounts, ctx)?;
+        let orch_mcp = parent_target.and_then(|target| {
+            let socket = ctx.socket.clone()?;
+            Some(soprano_launch::OrchestratorMcp {
+                soprano_bin: ctx.soprano_bin.clone(),
+                socket,
+                parent_pane_id: target.pane_id.clone(),
+                parent_tab_id: target.tab_id.clone(),
+                parent_cwd: cwd.map(str::to_owned),
+                parent_profile_id: profile.id.clone(),
+            })
+        });
+        let mut launch_profile = profile.clone();
+        if let Some(mcp) = &orch_mcp {
+            let mcp_dir = std::env::temp_dir().join("soprano-orch-mcp");
+            mcp.apply_to_profile(&mut launch_profile, &mcp_dir);
+        }
+        let launch = soprano_launch::ChatLaunch::in_context(&launch_profile, cwd, &accounts, ctx)?;
         let mut argv = vec![launch.shell.clone()];
         argv.extend(launch.arguments.iter().cloned());
         let spec = soprano_chat::session::LaunchSpec {
@@ -1274,7 +1362,7 @@ impl ContentHost {
             cwd: PathBuf::from(&launch.working_directory),
             env: launch.environment.clone().into_iter().collect(),
         };
-        let mut chat = soprano_chat::session::AgentChatLaunch::new(profile, spec)?;
+        let mut chat = soprano_chat::session::AgentChatLaunch::new(&launch_profile, spec)?;
         if profile.id == "agy"
             && let Some(library) = &ctx.agent_setup
         {
@@ -1283,7 +1371,18 @@ impl ContentHost {
                 .acp_servers(std::path::Path::new(&ctx.soprano_bin), &chat.spec.cwd)
                 .unwrap_or_default();
         }
+        if let Some(mcp) = &orch_mcp
+            && chat.protocol() == soprano_chat::ChatProtocol::Acp
+        {
+            chat.mcp_servers.push(mcp.acp_server_value());
+        }
         Some(chat)
+    }
+
+    /// Snapshot of all installed chat-capable agents and their discovered models, for the
+    /// orchestrator's `orchestrator_capabilities` tool and manual delegation picker.
+    pub fn available_chat_agents_snapshot(&self, cx: &App) -> Vec<AvailableChatAgent> {
+        self.available_chat_agents(None, cx)
     }
 
     /// What a new thread of `profile_id` would offer (its models, its thinking levels) once
@@ -1380,7 +1479,11 @@ impl ContentHost {
             ChatViewEvent::ReturnToTerminalRequested => {
                 self.workspace.update(cx, |ws| ws.return_chat_to_terminal(pane, tab));
             }
-            ChatViewEvent::SwitchAgent { .. } => {}
+            ChatViewEvent::SwitchAgent { .. }
+            | ChatViewEvent::DrawerOpenSubagent(_)
+            | ChatViewEvent::DelegateSubagent { .. }
+            | ChatViewEvent::SubagentFollowUp { .. }
+            | ChatViewEvent::CancelSubagent { .. } => {}
             ChatViewEvent::SubagentOpened(id) => {
                 if let Some((feed, _)) = &self.subagents {
                     feed.read(cx).pin(tab, id.as_deref());
@@ -1388,9 +1491,90 @@ impl ContentHost {
                         && let Some(timeline) = feed.read(cx).timeline(tab, id)
                         && let Some(PaneContent::Chat(view)) = self.contents.get(target).cloned()
                     {
-                        view.update(cx, |view, cx| view.set_subagent_timeline(id, Some(timeline), cx));
+                        view.update(cx, |view, cx| {
+                            view.set_subagent_timeline(id, Some(timeline.clone()), cx);
+                            view.set_drawer_native_timeline(id, Some(timeline), cx);
+                        });
                     }
                 }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn delegate_from_chat(
+        &mut self,
+        target: &TerminalTarget,
+        view: &Entity<ChatView>,
+        provider: &str,
+        model: Option<&str>,
+        thinking: Option<&str>,
+        title: Option<&str>,
+        task: &str,
+        worktree: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(orch) = self.orchestrator.clone() else {
+            view.update(cx, |v, cx| v.subagent_delegate_failed("Orchestrator is unavailable.".into(), cx));
+            return;
+        };
+        let Some(profile_id) = crate::orchestrator::Orchestrator::resolve_profile_id(provider) else {
+            view.update(cx, |v, cx| {
+                v.subagent_delegate_failed(format!("Unsupported provider {provider}."), cx)
+            });
+            return;
+        };
+        let Some(profile) = AgentCatalog::shared().profile(&profile_id) else {
+            view.update(cx, |v, cx| {
+                v.subagent_delegate_failed(format!("Unknown agent profile {profile_id}."), cx)
+            });
+            return;
+        };
+        let parent_cwd = self
+            .workspace
+            .read(cx)
+            .tab(&target.pane_id, &target.tab_id)
+            .and_then(|t| t.effective_working_directory());
+        let available = self.available_chat_agents_snapshot(cx);
+        let Some(launch) = self.chat_launch(&profile, parent_cwd.as_deref()) else {
+            view.update(cx, |v, cx| {
+                v.subagent_delegate_failed(format!("Could not prepare chat launch for {}.", profile.name), cx)
+            });
+            return;
+        };
+        let opening = crate::orchestrator::Orchestrator::resolve_opening_options(
+            &available,
+            &profile_id,
+            model,
+            thinking,
+        );
+        let req = crate::orchestrator::DelegateRequest {
+            parent_pane_id: Some(target.pane_id.clone()),
+            parent_tab_id: target.tab_id.clone(),
+            task: task.to_owned(),
+            title: title.map(str::to_owned),
+            role: None,
+            profile_id,
+            model: model.map(str::to_owned),
+            thinking: thinking.map(str::to_owned),
+            isolation: if worktree {
+                crate::orchestrator::IsolationMode::Worktree
+            } else {
+                crate::orchestrator::IsolationMode::Shared
+            },
+            notify_parent_on_complete: false,
+        };
+        match orch.update(cx, |o, cx| o.delegate(req, launch, opening, cx)) {
+            Ok(task_id) => {
+                let live = {
+                    let o = orch.read(cx);
+                    o.session(&task_id).zip(o.source(&task_id))
+                };
+                view.update(cx, |v, cx| v.subagent_delegated(&task_id, live, window, cx));
+            }
+            Err(err) => {
+                view.update(cx, |v, cx| v.subagent_delegate_failed(err, cx));
             }
         }
     }

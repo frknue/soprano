@@ -1321,6 +1321,14 @@ pub(crate) fn subagent(
         steps: steps.iter().map(|s| AgentTimelineActivity::new(*s, ActivityTone::Idle)).collect(),
         steps_recorded: true,
         has_transcript: true,
+        profile_id: None,
+        model: None,
+        branch: None,
+        worktree_path: None,
+        is_orchestrated: false,
+        summary: None,
+        error: None,
+        context_usage: None,
     }
 }
 

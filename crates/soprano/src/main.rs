@@ -46,6 +46,7 @@ mod keyboard;
 mod main_view;
 mod menus;
 mod mobile;
+mod orchestrator;
 mod palette;
 mod power;
 mod services;

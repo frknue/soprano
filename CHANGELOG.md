@@ -9,6 +9,9 @@ the single source of truth for the version shown in **Settings ▸ About**.
 
 ## [Unreleased]
 
+### Added
+- **Cross-Provider Agent Orchestration & Subagents Drawer**: Top-level chat agents automatically receive Soprano's built-in `soprano-orchestrator` MCP server (`soprano orchestrator-mcp` / `soprano orchestrate`) with `orchestrator_capabilities`, `delegate_task` (supporting shared checkouts or isolated git worktrees, async auto-wake completion notifications, and synchronous wait mode), `task_status`, `task_list`, `task_send`, and `task_cancel` across Claude Code, Codex, Antigravity, omp, OpenCode, and Hermes. A resizable side-by-side **Subagents** drawer (`⇧⌘B` in the Agent Dashboard, or the **Subagents** toggle in Chat UI tabs) displays all orchestrated and native subagents with provider icons, status badges, model/branch/verdict/duration/age rows, footer status counts, a `+` manual delegation form, and multi-tab live detail views with interactive follow-up composers.
+
 ### Fixed
 - On Linux and Windows, `Ctrl+C` in terminal panes now reaches the running program (`^C` / `SIGINT`) instead of being intercepted by the window's `Copy` shortcut (`Ctrl+Shift+C` remains terminal copy).
 - On Linux and Windows, `Ctrl+-` and `Ctrl+0` now zoom out and reset zoom alongside `Ctrl+=` and the `Ctrl+Shift` variants.
