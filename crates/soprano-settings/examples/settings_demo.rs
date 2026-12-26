@@ -155,6 +155,7 @@ fn demo_accounts() -> Rc<dyn AccountsSource> {
         id: "claude-1".into(),
         identity: AccountIdentity::new("ada@example.com", None),
         plan: Some("max".into()),
+        removable: true,
         usage: Some(AccountUsage {
             windows: vec![UsageWindow { label: "5h".into(), used_fraction: 0.18, resets_at: None }],
             resets: None,
@@ -166,6 +167,16 @@ fn demo_accounts() -> Rc<dyn AccountsSource> {
         id: "claude-2".into(),
         identity: AccountIdentity::new("work@example.com", None),
         plan: Some("pro".into()),
+        removable: true,
+        usage_notice: Some("usage rate-limited".into()),
+        ..AccountRow::default()
+    });
+    claude.accounts.push(AccountRow {
+        id: "claude-3".into(),
+        identity: AccountIdentity::new("expired@example.com", None),
+        plan: Some("max".into()),
+        problem: Some("Session expired; re-authenticate".into()),
+        removable: true,
         ..AccountRow::default()
     });
     snapshot.lists.insert(AccountProvider::Claude, claude);

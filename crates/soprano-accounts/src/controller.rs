@@ -21,12 +21,12 @@ use crate::codex::{CodexAccountManager, CodexTokenRefresher};
 use crate::error::AccountResult;
 use crate::launch::AccountLaunchState;
 use crate::models::{
-    AccountList, AccountProvider, AccountUsage, AccountsSnapshot, CodexRedemption, PendingLogin, Timestamp,
-    seconds_between,
+    AccountList, AccountProvider, AccountUsage, AccountsSnapshot, CodexRedemption, PROBLEM_SESSION_EXPIRED,
+    PendingLogin, Timestamp, seconds_between,
 };
 use crate::secrets::{SecretStore, platform_stores};
 use crate::state::{AccountPaths, AccountStateStore};
-use crate::usage_api::{self, ResetResult, UsageApiError, UsageCredential};
+use crate::usage_api::{self, ResetResult, UsageApiError, UsageCredential, UsageCredentialsBatch};
 
 /// Background refresh cadence while Soprano is the active app (5 minutes).
 pub const POLL_INTERVAL_SECONDS: f64 = 300.0;
@@ -36,6 +36,8 @@ pub const MINIMUM_REFRESH_INTERVAL_SECONDS: f64 = 30.0;
 const DEFAULT_RATE_LIMIT_BACKOFF_SECONDS: u64 = 60;
 const MIN_RATE_LIMIT_BACKOFF_SECONDS: u64 = 30;
 const MAX_RATE_LIMIT_BACKOFF_SECONDS: u64 = 600;
+const NOTICE_RATE_LIMITED: &str = "usage rate-limited";
+const NOTICE_UNAVAILABLE: &str = "couldn’t load usage";
 
 /// Receives every new snapshot, on the thread that changed it; a UI host
 /// forwards it to its own thread.
@@ -89,6 +91,11 @@ struct Shared {
     /// Per-account rate-limit cooldowns after HTTP 429 responses so non-forced refreshes
     /// back off instead of extending the rate-limit window.
     rate_limited_until: HashMap<(AccountProvider, String), Timestamp>,
+    /// Per-account authentication problems detected at runtime (expired/revoked refresh
+    /// token or rejected 401), keyed by `(provider, identity key)`.
+    auth_problems: HashMap<(AccountProvider, String), String>,
+    /// Non-fatal reason why usage is currently unavailable for a connected account.
+    usage_notices: HashMap<(AccountProvider, String), String>,
     /// Snapshots changed since observers were last told.
     notify_pending: bool,
     /// A thread is telling observers; others leave the newest snapshot to it.
@@ -137,9 +144,9 @@ impl AccountsController {
                 let _ = soprano_platform::system::open_default(url);
             }),
             Arc::new(|token: &str, scopes: &[String]| {
-                usage_api::refresh_claude_token_with_scopes(token, scopes).ok()
+                usage_api::refresh_claude_token_with_scopes(token, scopes)
             }),
-            Arc::new(|token: &str| usage_api::refresh_codex_token(token).ok()),
+            Arc::new(|token: &str| usage_api::refresh_codex_token(token)),
         )
     }
 
@@ -156,7 +163,7 @@ impl AccountsController {
             parts.usage,
             parts.open_url,
             parts.refresh_claude,
-            Arc::new(|_| None),
+            Arc::new(|_| Err(UsageApiError::Unreadable)),
         )
     }
 
@@ -355,6 +362,7 @@ impl AccountsController {
             let credential = inner
                 .codex
                 .usage_credentials()
+                .ready
                 .into_iter()
                 .find(|c| c.row_id == request.row_id && c.identity.key() == request.identity.key());
             let result = match credential {
@@ -619,8 +627,9 @@ impl Inner {
 
     /// Queries each provider's usage endpoint in parallel for every row with a
     /// valid access token, reusing cached figures for 5 minutes unless `force`,
-    /// retrying Claude 401s after refreshing, backing off on 429s, and falling
-    /// back to the last known usage when a refresh fails transiently.
+    /// retrying Claude 401s after refreshing, surfacing expired/rejected sessions
+    /// as row problems, backing off on 429s, and falling back to the last known
+    /// usage when a refresh fails transiently.
     fn attach_usage(&self, lists: &mut BTreeMap<AccountProvider, AccountList>, force: bool) {
         let now = Utc::now();
         let mut resolved: HashMap<(AccountProvider, String), AccountUsage> = HashMap::new();
@@ -630,13 +639,24 @@ impl Inner {
         let mut needs_agy = false;
 
         {
-            let shared = self.lock();
+            let mut shared = self.lock();
             for (&provider, list) in lists.iter() {
                 for row in &list.accounts {
-                    if row.identity.email.is_empty() || row.problem.is_some() {
+                    if row.identity.email.is_empty() {
                         continue;
                     }
                     let cache_key = (provider, row.identity.key());
+                    if row.problem.is_some() {
+                        shared.direct_usage.remove(&cache_key);
+                        shared.usage_notices.remove(&cache_key);
+                        shared.rate_limited_until.remove(&cache_key);
+                        continue;
+                    }
+                    if force {
+                        shared.auth_problems.remove(&cache_key);
+                    } else if shared.auth_problems.contains_key(&cache_key) {
+                        continue;
+                    }
                     let cached = shared.direct_usage.get(&cache_key);
                     if !force
                         && let Some((fetched_at, usage)) = cached
@@ -662,7 +682,7 @@ impl Inner {
         }
 
         if !pending_rows.is_empty() {
-            let (claude_creds, codex_creds, agy_creds) = thread::scope(|scope| {
+            let (claude_batch, codex_batch, agy_batch) = thread::scope(|scope| {
                 let claude = needs_claude.then(|| scope.spawn(|| self.claude.usage_credentials()));
                 let codex = needs_codex.then(|| scope.spawn(|| self.codex.usage_credentials()));
                 let agy = needs_agy.then(|| scope.spawn(|| self.agy.usage_credentials()));
@@ -674,29 +694,43 @@ impl Inner {
             });
 
             let mut credentials: HashMap<(AccountProvider, String), UsageCredential> = HashMap::new();
-            for (provider, creds) in [
-                (AccountProvider::Claude, claude_creds),
-                (AccountProvider::Codex, codex_creds),
-                (AccountProvider::Antigravity, agy_creds),
+            let mut auth_rejected: HashMap<(AccountProvider, String), ()> = HashMap::new();
+            let mut refresh_errors: HashMap<(AccountProvider, String), UsageApiError> = HashMap::new();
+            for (provider, batch) in [
+                (AccountProvider::Claude, claude_batch),
+                (AccountProvider::Codex, codex_batch),
+                (AccountProvider::Antigravity, agy_batch),
             ] {
-                for cred in creds {
+                let UsageCredentialsBatch { ready, auth_rejected: rejected, refresh_errors: errors } = batch;
+                for cred in ready {
                     credentials.insert((provider, cred.row_id.clone()), cred);
+                }
+                for row_id in rejected {
+                    auth_rejected.insert((provider, row_id), ());
+                }
+                for (row_id, error) in errors {
+                    refresh_errors.insert((provider, row_id), error);
                 }
             }
 
             let mut to_fetch: Vec<(AccountProvider, String, String, UsageCredential)> = Vec::new();
+            let mut pre_failed: Vec<(AccountProvider, String, String, UsageApiError)> = Vec::new();
             let mut missing_creds: Vec<(AccountProvider, String, String)> = Vec::new();
             for (provider, row_id, identity_key) in pending_rows {
                 if let Some(cred) = credentials.get(&(provider, row_id.clone()))
                     && (provider != AccountProvider::Codex || cred.identity.key() == identity_key)
                 {
                     to_fetch.push((provider, row_id, identity_key, cred.clone()));
+                } else if auth_rejected.contains_key(&(provider, row_id.clone())) {
+                    pre_failed.push((provider, row_id, identity_key, UsageApiError::AuthRejected));
+                } else if let Some(error) = refresh_errors.remove(&(provider, row_id.clone())) {
+                    pre_failed.push((provider, row_id, identity_key, error));
                 } else {
                     missing_creds.push((provider, row_id, identity_key));
                 }
             }
 
-            let fetched: Vec<(AccountProvider, String, String, Result<AccountUsage, UsageApiError>)> =
+            let mut fetched: Vec<(AccountProvider, String, String, Result<AccountUsage, UsageApiError>)> =
                 thread::scope(|scope| {
                     let handles: Vec<_> = to_fetch
                         .into_iter()
@@ -705,10 +739,14 @@ impl Inner {
                                 let mut result = (self.usage)(provider, &cred);
                                 if provider == AccountProvider::Claude
                                     && matches!(result, Err(UsageApiError::Http(401)))
-                                    && let Some(fresh) =
-                                        self.claude.refresh_usage_credential(&row_id, &cred.access_token)
                                 {
-                                    result = (self.usage)(provider, &fresh);
+                                    result = match self
+                                        .claude
+                                        .refresh_usage_credential(&row_id, &cred.access_token)
+                                    {
+                                        Ok(fresh) => (self.usage)(provider, &fresh),
+                                        Err(error) => Err(error),
+                                    };
                                 }
                                 (provider, row_id, identity_key, result)
                             })
@@ -716,6 +754,9 @@ impl Inner {
                         .collect();
                     handles.into_iter().filter_map(|handle| handle.join().ok()).collect()
                 });
+            for (provider, row_id, identity_key, error) in pre_failed {
+                fetched.push((provider, row_id, identity_key, Err(error)));
+            }
 
             let fetched_at = Utc::now();
             let mut shared = self.lock();
@@ -724,8 +765,16 @@ impl Inner {
                 match result {
                     Ok(usage) => {
                         shared.rate_limited_until.remove(&cache_key);
+                        shared.auth_problems.remove(&cache_key);
+                        shared.usage_notices.remove(&cache_key);
                         shared.direct_usage.insert(cache_key, (fetched_at, usage.clone()));
                         resolved.insert((provider, row_id), usage);
+                    }
+                    Err(UsageApiError::AuthRejected | UsageApiError::Http(401)) => {
+                        shared.rate_limited_until.remove(&cache_key);
+                        shared.direct_usage.remove(&cache_key);
+                        shared.usage_notices.remove(&cache_key);
+                        shared.auth_problems.insert(cache_key, PROBLEM_SESSION_EXPIRED.to_owned());
                     }
                     Err(UsageApiError::RateLimited { retry_after_seconds }) => {
                         let backoff = retry_after_seconds
@@ -735,25 +784,49 @@ impl Inner {
                         shared.rate_limited_until.insert(cache_key.clone(), until);
                         if let Some((_, cached)) = shared.direct_usage.get(&cache_key) {
                             resolved.insert((provider, row_id), cached.clone());
+                        } else {
+                            shared.usage_notices.insert(cache_key, NOTICE_RATE_LIMITED.to_owned());
                         }
                     }
                     Err(_) => {
                         if let Some((_, cached)) = shared.direct_usage.get(&cache_key) {
                             resolved.insert((provider, row_id), cached.clone());
+                        } else {
+                            shared.usage_notices.insert(cache_key, NOTICE_UNAVAILABLE.to_owned());
                         }
                     }
                 }
             }
             for (provider, row_id, identity_key) in missing_creds {
-                if let Some((_, cached)) = shared.direct_usage.get(&(provider, identity_key)) {
+                let cache_key = (provider, identity_key);
+                if let Some((_, cached)) = shared.direct_usage.get(&cache_key) {
                     resolved.insert((provider, row_id), cached.clone());
+                } else {
+                    shared.usage_notices.insert(cache_key, NOTICE_UNAVAILABLE.to_owned());
                 }
             }
         }
 
+        let shared = self.lock();
         for (&provider, list) in lists.iter_mut() {
             for row in &mut list.accounts {
-                row.usage = resolved.get(&(provider, row.id.clone())).cloned();
+                let cache_key = (provider, row.identity.key());
+                if row.problem.is_none()
+                    && let Some(problem) = shared.auth_problems.get(&cache_key)
+                {
+                    row.problem = Some(problem.clone());
+                }
+                if row.problem.is_some() {
+                    row.usage = None;
+                    row.usage_notice = None;
+                } else {
+                    row.usage = resolved.get(&(provider, row.id.clone())).cloned();
+                    row.usage_notice = if row.usage.is_none() {
+                        shared.usage_notices.get(&cache_key).cloned()
+                    } else {
+                        None
+                    };
+                }
             }
         }
     }
@@ -823,7 +896,11 @@ impl Inner {
                 shared.login_cancel = None;
                 shared.login_stdin = None;
                 shared.snapshot.pending_login = None;
-                if let Err(error) = &result
+                if result.is_ok() {
+                    shared.auth_problems.retain(|(p, _), _| *p != provider);
+                    shared.usage_notices.retain(|(p, _), _| *p != provider);
+                    shared.rate_limited_until.retain(|(p, _), _| *p != provider);
+                } else if let Err(error) = &result
                     && !error.is_cancelled()
                 {
                     shared.snapshot.errors.insert(provider, error.to_string());
@@ -946,7 +1023,7 @@ mod tests {
                 })
             }),
             open_url: Arc::new(|_| {}),
-            refresh_claude: Arc::new(|_, _| None),
+            refresh_claude: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
         });
 
         controller.start();
@@ -1026,7 +1103,7 @@ mod tests {
                 })
             }),
             open_url: Arc::new(|_| {}),
-            refresh_claude: Arc::new(|_, _| None),
+            refresh_claude: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
         });
         controller.start();
         assert!(controller.wait_until_idle(Duration::from_secs(5)));
@@ -1100,7 +1177,7 @@ mod tests {
                 })
             }),
             open_url: Arc::new(|_| {}),
-            refresh_claude: Arc::new(|_, _| None),
+            refresh_claude: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
         });
 
         controller.refresh(true);
@@ -1169,7 +1246,7 @@ mod tests {
             profile: Arc::new(|_| None),
             usage: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
             open_url: Arc::new(|_| {}),
-            refresh_claude: Arc::new(|_, _| None),
+            refresh_claude: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
         });
 
         controller.start();
@@ -1301,7 +1378,7 @@ mod tests {
             open_url: Arc::new(move |url| {
                 opened_ref.lock().unwrap().push(url.to_owned());
             }),
-            refresh_claude: Arc::new(|_, _| None),
+            refresh_claude: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
         });
 
         controller.start();
@@ -1381,7 +1458,7 @@ mod tests {
             refresh_claude: Arc::new(move |rt, scopes| {
                 assert_eq!(rt, "rt-1");
                 *scopes_ref.lock().unwrap() = scopes.to_vec();
-                Some(crate::usage_api::RefreshedToken {
+                Ok(crate::usage_api::RefreshedToken {
                     access_token: "fresh-tok".into(),
                     refresh_token: Some("rt-2".into()),
                     expires_in_seconds: Some(28_800),
@@ -1443,7 +1520,7 @@ mod tests {
                 }
             }),
             open_url: Arc::new(|_| {}),
-            refresh_claude: Arc::new(|_, _| None),
+            refresh_claude: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
         });
 
         controller.refresh(true);
@@ -1499,5 +1576,134 @@ mod tests {
                 .used_fraction,
             0.42
         );
+    }
+
+    #[test]
+    fn rejected_refresh_token_marks_inactive_claude_account_expired_and_skips_retrying_until_forced() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AccountPaths::new(dir.path().join("home"), dir.path().join("support"));
+        fs::create_dir_all(paths.claude_credentials_file().parent().unwrap()).unwrap();
+        fs::write(
+            paths.claude_global_config_file(),
+            r#"{"oauthAccount":{"emailAddress":"active@example.com"}}"#,
+        )
+        .unwrap();
+
+        let secrets = Arc::new(MemorySecretStore::default());
+        let user = crate::claude::keychain_user();
+        secrets
+            .write(
+                CLAUDE_LIVE_SERVICE,
+                &user,
+                r#"{"claudeAiOauth":{"accessToken":"live-tok","expiresAt":4102444800000}}"#,
+            )
+            .unwrap();
+        secrets
+            .write(
+                crate::claude::MANAGED_SERVICE,
+                "inactive-id",
+                r#"{"claudeAiOauth":{"accessToken":"expired-tok","refreshToken":"revoked-rt","expiresAt":1000},"oauthAccount":{"emailAddress":"backend@datora.de"}}"#,
+            )
+            .unwrap();
+
+        let store = AccountStateStore::new(StateStore::in_memory());
+        let now = Utc::now();
+        store.update(|state| {
+            state.claude_code.accounts.push(ManagedAccountRecord {
+                id: "inactive-id".into(),
+                identity: AccountIdentity::new("backend@datora.de", None),
+                organization_name: None,
+                plan: Some("max".into()),
+                created_at: now,
+                last_authenticated_at: now,
+            });
+        });
+
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&refresh_calls);
+        let controller = AccountsController::with_parts(ControllerParts {
+            store,
+            paths,
+            runner: CommandRunner::default(),
+            claude_keychain: Some(secrets.clone()),
+            secrets,
+            launch_state: Arc::new(AccountLaunchState::new()),
+            profile: Arc::new(|_| None),
+            usage: Arc::new(|_, _| {
+                Ok(AccountUsage {
+                    windows: vec![UsageWindow { label: "5h".into(), used_fraction: 0.15, resets_at: None }],
+                    resets: None,
+                    fetched_at: Utc::now(),
+                })
+            }),
+            open_url: Arc::new(|_| {}),
+            refresh_claude: Arc::new(move |_, _| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                Err(UsageApiError::AuthRejected)
+            }),
+        });
+
+        controller.start();
+        assert!(controller.wait_until_idle(Duration::from_secs(5)));
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+
+        let snap = controller.snapshot();
+        let claude = snap.list(AccountProvider::Claude);
+        let inactive = claude.accounts.iter().find(|r| r.id == "inactive-id").expect("inactive row");
+        assert_eq!(inactive.problem.as_deref(), Some(PROBLEM_SESSION_EXPIRED));
+        assert_eq!(inactive.usage, None);
+        assert_eq!(inactive.usage_notice, None);
+
+        // Background poll after cooldown does not spam the OAuth endpoint for a known-expired token.
+        {
+            let mut shared = controller.inner.lock();
+            shared.snapshot.last_refresh = Some(Utc::now() - chrono::Duration::seconds(600));
+        }
+        controller.refresh(false);
+        assert!(controller.wait_until_idle(Duration::from_secs(5)));
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+
+        // A manual forced refresh re-checks the provider.
+        controller.refresh(true);
+        assert!(controller.wait_until_idle(Duration::from_secs(5)));
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn rate_limited_usage_without_cache_sets_usage_notice_instead_of_problem() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AccountPaths::new(dir.path().join("home"), dir.path().join("support"));
+        fs::create_dir_all(paths.claude_credentials_file().parent().unwrap()).unwrap();
+        fs::write(
+            paths.claude_credentials_file(),
+            r#"{"claudeAiOauth":{"accessToken":"c-tok","expiresAt":4102444800000}}"#,
+        )
+        .unwrap();
+        fs::write(
+            paths.claude_global_config_file(),
+            r#"{"oauthAccount":{"emailAddress":"ada@example.com"}}"#,
+        )
+        .unwrap();
+
+        let controller = AccountsController::with_parts(ControllerParts {
+            store: AccountStateStore::new(StateStore::in_memory()),
+            paths,
+            runner: CommandRunner::default(),
+            claude_keychain: None,
+            secrets: Arc::new(MemorySecretStore::default()),
+            launch_state: Arc::new(AccountLaunchState::new()),
+            profile: Arc::new(|_| None),
+            usage: Arc::new(|_, _| Err(UsageApiError::RateLimited { retry_after_seconds: Some(60) })),
+            open_url: Arc::new(|_| {}),
+            refresh_claude: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
+        });
+
+        controller.start();
+        assert!(controller.wait_until_idle(Duration::from_secs(5)));
+
+        let row = controller.snapshot().list(AccountProvider::Claude).accounts[0].clone();
+        assert_eq!(row.problem, None);
+        assert_eq!(row.usage, None);
+        assert_eq!(row.usage_notice.as_deref(), Some(NOTICE_RATE_LIMITED));
     }
 }

@@ -1757,7 +1757,11 @@ impl SettingsView {
                                     .when(entry.is_selected, |title| title.font_weight(FontWeight::MEDIUM))
                                     .child(entry.title.clone()),
                             )
-                            .when_some(entry.badge, |row, badge| row.child(form.badge(badge, t.muted))),
+                            .when_some(entry.badge, |row, badge| {
+                                row.child(
+                                    form.badge(badge, if entry.has_problem { t.failed } else { t.muted }),
+                                )
+                            }),
                     )
                     .when_some(entry.subtitle.clone(), |col, subtitle| {
                         col.child(

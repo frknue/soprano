@@ -677,3 +677,38 @@ fn adding_a_destination_on_the_machines_page_writes_it_and_an_invalid_one_says_w
         assert!(notice.is_error, "{notice:?}");
     });
 }
+
+#[gpui::test]
+fn clicking_reauthenticate_in_usage_popover_starts_reauth_and_opens_accounts_settings(
+    cx: &mut TestAppContext,
+) {
+    cx.update(soprano_ui::init_for_tests);
+    let mut snapshot = demo_snapshot();
+    let expired = &mut snapshot.lists.get_mut(&AccountProvider::Claude).unwrap().accounts[1];
+    expired.usage = None;
+    expired.problem = Some("Session expired; re-authenticate".into());
+    expired.removable = true;
+
+    let accounts = FakeAccounts::new(snapshot);
+    let (popover, cx) = cx.add_window_view({
+        let accounts: Rc<dyn AccountsSource> = accounts.clone();
+        move |window, cx| AccountUsagePopover::new(accounts, window, cx)
+    });
+    let events = Rc::new(RefCell::new(Vec::new()));
+    cx.update({
+        let events = events.clone();
+        let popover = popover.clone();
+        move |_, cx| {
+            cx.subscribe(&popover, move |_, event: &UsagePopoverEvent, _| events.borrow_mut().push(*event))
+                .detach();
+        }
+    });
+    cx.run_until_parked();
+
+    let button = cx.debug_bounds("usage-reauth-claude-1-c2").expect("re-authenticate button drawn");
+    cx.simulate_click(button.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+
+    assert_eq!(accounts.calls(), vec!["reauth claude c2"]);
+    assert_eq!(*events.borrow(), vec![UsagePopoverEvent::ManageAccounts]);
+}

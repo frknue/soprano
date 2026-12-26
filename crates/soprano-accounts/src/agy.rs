@@ -22,10 +22,13 @@ use soprano_launch::command_runner::{
 
 use crate::error::{AccountResult, AgyAccountError};
 use crate::files::{self, json_object};
-use crate::models::{AccountIdentity, AccountList, AccountProvider, AccountRow, Timestamp};
+use crate::models::{
+    AccountIdentity, AccountList, AccountProvider, AccountRow, PROBLEM_SESSION_EXPIRED, PROBLEM_SIGNED_OUT,
+    Timestamp,
+};
 use crate::secrets::SecretStore;
 use crate::state::{AccountStateStore, ManagedAccountRecord, ManagedAccountsState};
-use crate::usage_api::{self, UsageCredential};
+use crate::usage_api::{self, UsageCredential, UsageCredentialsBatch};
 
 /// `agy`'s own keyring service (`zalando/go-keyring`).
 pub const LIVE_SERVICE: &str = "gemini";
@@ -140,11 +143,22 @@ impl AgyAccountManager {
             }
         }
         let state = self.state();
+        let now = Utc::now();
         list.accounts = state
             .accounts
             .iter()
             .map(|record| {
-                let has_stored = self.read_stored(&record.id).ok().flatten().is_some();
+                let stored = self.read_stored(&record.id).ok().flatten();
+                let problem = match stored {
+                    None => Some(PROBLEM_SIGNED_OUT.to_owned()),
+                    Some(login)
+                        if login.is_expired(&now)
+                            && login.refresh_token.as_deref().is_none_or(str::is_empty) =>
+                    {
+                        Some(PROBLEM_SESSION_EXPIRED.to_owned())
+                    }
+                    Some(_) => None,
+                };
                 AccountRow {
                     id: record.id.clone(),
                     identity: record.identity.clone(),
@@ -152,7 +166,8 @@ impl AgyAccountManager {
                     plan: record.plan.clone(),
                     added_at: Some(record.created_at),
                     usage: None,
-                    problem: (!has_stored).then(|| "Signed out; re-authenticate".to_owned()),
+                    usage_notice: None,
+                    problem,
                     removable: true,
                 }
             })
@@ -165,10 +180,10 @@ impl AgyAccountManager {
     /// If any account's 1-hour Google access token has expired and it has a
     /// refresh token, refreshes it through the official `agy models` command
     /// (restoring the live keyring immediately for inactive accounts).
-    pub fn usage_credentials(&self) -> Vec<UsageCredential> {
+    pub fn usage_credentials(&self) -> UsageCredentialsBatch {
         let _serial = self.serial();
         let _ = self.migrate_legacy_default_and_dedupe();
-        let mut credentials = Vec::new();
+        let mut batch = UsageCredentialsBatch::default();
         let now = Utc::now();
 
         let mut live = self.read_live().ok().flatten();
@@ -190,7 +205,7 @@ impl AgyAccountManager {
             && let Some(live) = live.as_ref()
             && let Some(token) = live.valid_access_token(&now)
         {
-            credentials.push(UsageCredential {
+            batch.ready.push(UsageCredential {
                 row_id: active_id.to_owned(),
                 identity: live.identity.clone(),
                 access_token: token,
@@ -200,7 +215,7 @@ impl AgyAccountManager {
 
         for record in &state.accounts {
             if state.active_account_id.as_deref() == Some(record.id.as_str())
-                && credentials.iter().any(|c| c.row_id == record.id)
+                && batch.ready.iter().any(|c| c.row_id == record.id)
             {
                 continue;
             }
@@ -213,15 +228,20 @@ impl AgyAccountManager {
                 stored = refreshed;
             }
             let now = Utc::now();
-            let Some(token) = stored.valid_access_token(&now) else { continue };
-            credentials.push(UsageCredential {
+            let Some(token) = stored.valid_access_token(&now) else {
+                if stored.is_expired(&now) && stored.refresh_token.as_deref().is_none_or(str::is_empty) {
+                    batch.auth_rejected.push(record.id.clone());
+                }
+                continue;
+            };
+            batch.ready.push(UsageCredential {
                 row_id: record.id.clone(),
                 identity: record.identity.clone(),
                 access_token: token,
                 account_id: None,
             });
         }
-        credentials
+        batch
     }
 
     /// Temporarily loads `stored` into the live keyring, runs `agy models` to let the
@@ -652,7 +672,7 @@ mod tests {
 
         let creds = manager.usage_credentials();
         let tokens: Vec<(&str, &str)> =
-            creds.iter().map(|c| (c.identity.email.as_str(), c.access_token.as_str())).collect();
+            creds.ready.iter().map(|c| (c.identity.email.as_str(), c.access_token.as_str())).collect();
         assert!(tokens.contains(&("work@gmail.com", "tok-work")));
         assert!(tokens.contains(&("first@gmail.com", "tok-first")));
 

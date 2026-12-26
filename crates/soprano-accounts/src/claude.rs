@@ -35,11 +35,12 @@ use crate::codex::create_private_directory;
 use crate::error::{AccountResult, ClaudeAccountError};
 use crate::files::{self, JsonObject, json_object, json_object_at, json_string};
 use crate::models::{
-    AccountIdentity, AccountList, AccountProvider, AccountRow, Timestamp, timestamp_from_seconds,
+    AccountIdentity, AccountList, AccountProvider, AccountRow, PROBLEM_SESSION_EXPIRED, PROBLEM_SIGNED_OUT,
+    Timestamp, timestamp_from_seconds,
 };
 use crate::secrets::SecretStore;
 use crate::state::{AccountPaths, AccountStateStore, ManagedAccountRecord, ManagedAccountsState};
-use crate::usage_api::{RefreshedToken, UsageCredential, number};
+use crate::usage_api::{RefreshedToken, UsageApiError, UsageCredential, UsageCredentialsBatch, number};
 use soprano_launch::command_runner::{CancelToken, CommandRunner, LineHandler, RunOptions, first_url};
 
 /// Soprano's secret-store service: one item per saved Claude account.
@@ -52,7 +53,8 @@ const LEGACY_DEFAULT_SLOT: &str = "system-default";
 pub(crate) type ProfileLookup = Arc<dyn Fn(&str) -> Option<AccountIdentity> + Send + Sync>;
 
 /// Exchanges a Claude refresh token (and optional granted scopes) for a fresh access token.
-pub(crate) type ClaudeTokenRefresher = Arc<dyn Fn(&str, &[String]) -> Option<RefreshedToken> + Send + Sync>;
+pub(crate) type ClaudeTokenRefresher =
+    Arc<dyn Fn(&str, &[String]) -> Result<RefreshedToken, UsageApiError> + Send + Sync>;
 
 pub(crate) struct ClaudeCodeAccountManager {
     store: AccountStateStore,
@@ -166,7 +168,7 @@ impl ClaudeCodeAccountManager {
             runner,
             paths,
             profile,
-            refresh_token: Arc::new(|_, _| None),
+            refresh_token: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
             keychain_user: keychain_user(),
             queue: Mutex::new(()),
         }
@@ -208,11 +210,13 @@ impl ClaudeCodeAccountManager {
             }
         }
         let state = self.state();
+        let now = Utc::now();
         list.accounts = state
             .accounts
             .iter()
             .map(|record| {
-                let has_stored = self.read_stored(&record.id).ok().flatten().and_then(|s| s.oauth).is_some();
+                let stored = self.read_stored(&record.id).ok().flatten();
+                let problem = stored_oauth_problem(stored.as_ref().and_then(|s| s.oauth.as_ref()), &now);
                 AccountRow {
                     id: record.id.clone(),
                     identity: record.identity.clone(),
@@ -220,7 +224,8 @@ impl ClaudeCodeAccountManager {
                     plan: record.plan.clone(),
                     added_at: Some(record.created_at),
                     usage: None,
-                    problem: (!has_stored).then(|| "Signed out; re-authenticate".to_owned()),
+                    usage_notice: None,
+                    problem,
                     removable: true,
                 }
             })
@@ -232,10 +237,10 @@ impl ClaudeCodeAccountManager {
     /// Valid access tokens for usage lookups across EVERY Claude account.
     /// Refreshes expired access tokens in place when a refresh token is present
     /// so inactive accounts still report usage.
-    pub fn usage_credentials(&self) -> Vec<UsageCredential> {
+    pub fn usage_credentials(&self) -> UsageCredentialsBatch {
         let _serial = self.serial();
         let _ = self.migrate_legacy_default_and_dedupe();
-        let mut credentials = Vec::new();
+        let mut batch = UsageCredentialsBatch::default();
         // Refresh slightly ahead of expiry so tokens do not expire mid-request.
         let fresh_after = Utc::now() + chrono::Duration::seconds(60);
 
@@ -244,45 +249,62 @@ impl ClaudeCodeAccountManager {
             let _ = self.sync_live(live);
         }
         let state = self.state();
+        let mut handled_active = false;
         if let Some(active_id) = state.active_account_id.as_deref()
             && let Some(live) = live.as_ref()
             && let Some(identity) = identity(live.oauth_account.as_ref())
         {
-            let token =
-                valid_access_token(live.oauth(), &fresh_after).or_else(|| self.refresh_live_oauth(live));
-            if let Some(token) = token {
-                credentials.push(UsageCredential {
+            handled_active = true;
+            let token_result = match valid_access_token(live.oauth(), &fresh_after) {
+                Some(token) => Ok(token),
+                None => self.refresh_live_oauth(live),
+            };
+            match token_result {
+                Ok(token) => batch.ready.push(UsageCredential {
                     row_id: active_id.to_owned(),
                     identity,
                     access_token: token,
                     account_id: None,
-                });
+                }),
+                Err(UsageApiError::AuthRejected) => batch.auth_rejected.push(active_id.to_owned()),
+                Err(error) => {
+                    batch.refresh_errors.insert(active_id.to_owned(), error);
+                }
             }
         }
         for record in &state.accounts {
-            if credentials.iter().any(|c| c.row_id == record.id) {
+            if handled_active && state.active_account_id.as_deref() == Some(record.id.as_str()) {
                 continue;
             }
             let Ok(Some(stored)) = self.read_stored(&record.id) else { continue };
             let fresh_after = Utc::now() + chrono::Duration::seconds(60);
-            let Some(token) = valid_access_token(stored.oauth.as_ref(), &fresh_after)
-                .or_else(|| self.refresh_stored_oauth(&record.id, &stored))
-            else {
-                continue;
+            let token_result = match valid_access_token(stored.oauth.as_ref(), &fresh_after) {
+                Some(token) => Ok(token),
+                None => self.refresh_stored_oauth(&record.id, &stored),
             };
-            credentials.push(UsageCredential {
-                row_id: record.id.clone(),
-                identity: record.identity.clone(),
-                access_token: token,
-                account_id: None,
-            });
+            match token_result {
+                Ok(token) => batch.ready.push(UsageCredential {
+                    row_id: record.id.clone(),
+                    identity: record.identity.clone(),
+                    access_token: token,
+                    account_id: None,
+                }),
+                Err(UsageApiError::AuthRejected) => batch.auth_rejected.push(record.id.clone()),
+                Err(error) => {
+                    batch.refresh_errors.insert(record.id.clone(), error);
+                }
+            }
         }
-        credentials
+        batch
     }
 
     /// Recovers from an HTTP 401 on `/api/oauth/usage` by re-reading credentials (in case Claude
     /// Code already refreshed the token concurrently) or exchanging the refresh token in place.
-    pub fn refresh_usage_credential(&self, row_id: &str, rejected_token: &str) -> Option<UsageCredential> {
+    pub fn refresh_usage_credential(
+        &self,
+        row_id: &str,
+        rejected_token: &str,
+    ) -> Result<UsageCredential, UsageApiError> {
         let _serial = self.serial();
         let now = Utc::now();
         let live = self.read_live().ok();
@@ -294,22 +316,26 @@ impl ClaudeCodeAccountManager {
             && let Some(live) = live.as_ref()
             && let Some(identity) = identity(live.oauth_account.as_ref())
         {
-            let token = valid_access_token(live.oauth(), &now)
-                .filter(|token| token != rejected_token)
-                .or_else(|| self.refresh_live_oauth(live))?;
-            return Some(UsageCredential {
+            let token = match valid_access_token(live.oauth(), &now).filter(|token| token != rejected_token) {
+                Some(token) => token,
+                None => self.refresh_live_oauth(live)?,
+            };
+            return Ok(UsageCredential {
                 row_id: row_id.to_owned(),
                 identity,
                 access_token: token,
                 account_id: None,
             });
         }
-        let record = state.accounts.iter().find(|record| record.id == row_id)?;
-        let stored = self.read_stored(&record.id).ok().flatten()?;
-        let token = valid_access_token(stored.oauth.as_ref(), &now)
-            .filter(|token| token != rejected_token)
-            .or_else(|| self.refresh_stored_oauth(&record.id, &stored))?;
-        Some(UsageCredential {
+        let record =
+            state.accounts.iter().find(|record| record.id == row_id).ok_or(UsageApiError::AuthRejected)?;
+        let stored = self.read_stored(&record.id).ok().flatten().ok_or(UsageApiError::AuthRejected)?;
+        let token =
+            match valid_access_token(stored.oauth.as_ref(), &now).filter(|token| token != rejected_token) {
+                Some(token) => token,
+                None => self.refresh_stored_oauth(&record.id, &stored)?,
+            };
+        Ok(UsageCredential {
             row_id: record.id.clone(),
             identity: record.identity.clone(),
             access_token: token,
@@ -317,28 +343,33 @@ impl ClaudeCodeAccountManager {
         })
     }
 
-    fn refresh_live_oauth(&self, live: &LiveLogin) -> Option<String> {
-        let oauth = live.oauth()?;
+    fn refresh_live_oauth(&self, live: &LiveLogin) -> Result<String, UsageApiError> {
+        let oauth = live.oauth().ok_or(UsageApiError::AuthRejected)?;
         let updated = self.refresh_oauth_object(oauth)?;
-        let token = files::string(Some(&updated), "accessToken")?.to_owned();
+        let token = files::string(Some(&updated), "accessToken").ok_or(UsageApiError::Unreadable)?.to_owned();
         if self.write_live(Some(&updated), live.oauth_account.as_ref(), live).is_ok()
             && let Ok(reloaded) = self.read_live()
         {
             let _ = self.sync_live(&reloaded);
         }
-        Some(token)
+        Ok(token)
     }
 
-    fn refresh_stored_oauth(&self, slot: &str, stored: &StoredLogin) -> Option<String> {
-        let oauth = stored.oauth.as_ref()?;
+    fn refresh_stored_oauth(&self, slot: &str, stored: &StoredLogin) -> Result<String, UsageApiError> {
+        let oauth = stored.oauth.as_ref().ok_or(UsageApiError::AuthRejected)?;
         let updated = self.refresh_oauth_object(oauth)?;
-        let token = files::string(Some(&updated), "accessToken")?.to_owned();
+        let token = files::string(Some(&updated), "accessToken").ok_or(UsageApiError::Unreadable)?.to_owned();
         let _ = self.write_stored(slot, Some(&updated), stored.oauth_account.as_ref());
-        Some(token)
+        Ok(token)
     }
 
-    fn refresh_oauth_object(&self, oauth: &JsonObject) -> Option<JsonObject> {
-        let refresh = files::string(Some(oauth), "refreshToken").filter(|t| !t.is_empty())?;
+    fn refresh_oauth_object(&self, oauth: &JsonObject) -> Result<JsonObject, UsageApiError> {
+        let refresh = files::string(Some(oauth), "refreshToken")
+            .filter(|t| !t.is_empty())
+            .ok_or(UsageApiError::AuthRejected)?;
+        if refresh_token_expired(oauth, &Utc::now()) {
+            return Err(UsageApiError::AuthRejected);
+        }
         let scopes: Vec<String> = oauth
             .get("scopes")
             .and_then(Value::as_array)
@@ -363,7 +394,7 @@ impl ClaudeCodeAccountManager {
             updated
                 .insert("scopes".into(), Value::Array(new_scopes.into_iter().map(Value::String).collect()));
         }
-        Some(updated)
+        Ok(updated)
     }
 
     // MARK: - Actions
@@ -959,6 +990,31 @@ pub(crate) fn valid_access_token(oauth: Option<&JsonObject>, now: &Timestamp) ->
     Some(token.to_owned())
 }
 
+/// True when `refreshTokenExpiresAt` (epoch milliseconds) is known and has passed.
+pub(crate) fn refresh_token_expired(oauth: &JsonObject, now: &Timestamp) -> bool {
+    oauth
+        .get("refreshTokenExpiresAt")
+        .and_then(number)
+        .and_then(|ms| timestamp_from_seconds(ms / 1000.0))
+        .is_some_and(|expiry| expiry <= *now)
+}
+
+/// Static health check for a stored Claude OAuth blob: missing credentials mean signed out;
+/// an expired access token whose refresh token is missing or expired means the session expired.
+pub(crate) fn stored_oauth_problem(oauth: Option<&JsonObject>, now: &Timestamp) -> Option<String> {
+    let Some(oauth) = oauth else {
+        return Some(PROBLEM_SIGNED_OUT.to_owned());
+    };
+    if valid_access_token(Some(oauth), now).is_some() {
+        return None;
+    }
+    let has_refresh = files::string(Some(oauth), "refreshToken").is_some_and(|t| !t.is_empty());
+    if !has_refresh || refresh_token_expired(oauth, now) {
+        return Some(PROBLEM_SESSION_EXPIRED.to_owned());
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1359,7 +1415,7 @@ mod tests {
 
         let credentials = fixture.manager.usage_credentials();
         let emails: Vec<(&str, &str)> =
-            credentials.iter().map(|c| (c.identity.email.as_str(), c.access_token.as_str())).collect();
+            credentials.ready.iter().map(|c| (c.identity.email.as_str(), c.access_token.as_str())).collect();
         assert!(emails.contains(&("x@team.dev", "x-a")), "missing active account: {emails:?}");
         assert!(emails.contains(&("me@own.dev", "own-a")), "missing inactive account: {emails:?}");
     }
@@ -1414,7 +1470,7 @@ mod tests {
         )
         .with_token_refresher(Arc::new(|refresh, _scopes| {
             assert_eq!(refresh, "old-ref");
-            Some(RefreshedToken {
+            Ok(RefreshedToken {
                 access_token: "fresh-tok".into(),
                 refresh_token: Some("new-ref".into()),
                 id_token: None,
@@ -1425,7 +1481,7 @@ mod tests {
 
         let creds = manager.usage_credentials();
         let rows: Vec<(&str, &str)> =
-            creds.iter().map(|c| (c.identity.email.as_str(), c.access_token.as_str())).collect();
+            creds.ready.iter().map(|c| (c.identity.email.as_str(), c.access_token.as_str())).collect();
         assert!(rows.contains(&("live@example.com", "live-tok")));
         assert!(rows.contains(&("inactive@example.com", "fresh-tok")));
 
@@ -1467,7 +1523,7 @@ mod tests {
         )
         .with_token_refresher(Arc::new(move |_, _| {
             calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            None
+            Err(UsageApiError::Unreadable)
         }));
 
         let list = manager.list();
@@ -1515,5 +1571,83 @@ mod tests {
         assert!(list.accounts.iter().all(|r| r.problem.is_none()));
         assert_eq!(stored(&fixture, LEGACY_DEFAULT_SLOT), None);
         assert_eq!(access_token(stored(&fixture, "a-stale").as_ref()).as_deref(), Some("a-a"));
+    }
+
+    #[test]
+    fn expired_refresh_token_marks_claude_account_as_session_expired_without_calling_oauth() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AccountPaths::new(dir.path().join("home"), dir.path().join("support"));
+        fs::create_dir_all(paths.claude_config_directory()).unwrap();
+        fs::write(
+            paths.claude_global_config_file(),
+            r#"{"oauthAccount":{"emailAddress":"active@example.com"}}"#,
+        )
+        .unwrap();
+        let live_kc = Arc::new(MemorySecretStore::default());
+        let managed = Arc::new(MemorySecretStore::default());
+        live_kc
+            .write(
+                LIVE_SERVICE,
+                &keychain_user(),
+                r#"{"claudeAiOauth":{"accessToken":"live-tok","expiresAt":4102444800000}}"#,
+            )
+            .unwrap();
+        managed
+            .write(
+                MANAGED_SERVICE,
+                "expired-id",
+                r#"{"claudeAiOauth":{"accessToken":"old-tok","refreshToken":"old-ref","expiresAt":1000,"refreshTokenExpiresAt":2000},"oauthAccount":{"emailAddress":"backend@datora.de"}}"#,
+            )
+            .unwrap();
+
+        let store = AccountStateStore::new(StateStore::in_memory());
+        let now = Utc::now();
+        store.update(|state| {
+            state.claude_code.accounts.push(ManagedAccountRecord {
+                id: "expired-id".into(),
+                identity: AccountIdentity::new("backend@datora.de", None),
+                organization_name: None,
+                plan: Some("max".into()),
+                created_at: now,
+                last_authenticated_at: now,
+            });
+        });
+
+        let refresh_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&refresh_calls);
+        let manager = ClaudeCodeAccountManager::new(
+            store,
+            Some(Arc::clone(&live_kc) as Arc<dyn SecretStore>),
+            Arc::clone(&managed) as Arc<dyn SecretStore>,
+            CommandRunner::default(),
+            paths,
+            Arc::new(|_| None),
+        )
+        .with_token_refresher(Arc::new(move |_, _| {
+            calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(UsageApiError::AuthRejected)
+        }));
+
+        let list = manager.list();
+        let expired = list.accounts.iter().find(|r| r.id == "expired-id").expect("expired row");
+        assert_eq!(expired.problem.as_deref(), Some(PROBLEM_SESSION_EXPIRED));
+
+        let active = list.accounts.iter().find(|r| r.identity.email == "active@example.com").expect("active");
+        assert_eq!(active.problem, None);
+
+        let batch = manager.usage_credentials();
+        assert_eq!(refresh_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(batch.auth_rejected.contains(&"expired-id".to_owned()));
+        assert!(batch.ready.iter().any(|c| c.identity.email == "active@example.com"));
+    }
+
+    #[test]
+    fn valid_access_token_with_past_refresh_expiry_stays_connected_until_access_expires() {
+        let now = timestamp_from_seconds(2_000.0).unwrap();
+        let oauth = json_object(
+            r#"{"accessToken":"live","refreshToken":"old","expiresAt":3000000,"refreshTokenExpiresAt":1000000}"#,
+        )
+        .unwrap();
+        assert_eq!(stored_oauth_problem(Some(&oauth), &now), None);
     }
 }
