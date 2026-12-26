@@ -551,8 +551,12 @@ impl ComposerView {
         let can_switch_agent = self.can_switch_agent();
         let multiple_agents = self.available_agents.len() > 1;
         let is_working = *self.session.borrow().phase() == ChatPhase::Working;
+        let model_option = option_of(&options, MODEL_CATEGORY);
+        let thinking_option = option_of(&options, THINKING_CATEGORY);
+        // As in T3 Code, one chip stands for the agent, its model and its effort, and its picker
+        // switches agents too. The agent has a chip of its own only while no models are known.
         let agent_chip =
-            (!self.available_agents.is_empty()).then(|| {
+            (model_option.is_none() && !self.available_agents.is_empty()).then(|| {
                 let anchors = anchors.clone();
                 let show_label = compaction < 2;
                 let tip = if multiple_agents && is_working {
@@ -644,39 +648,31 @@ impl ComposerView {
                 )
         });
 
-        let model_option = option_of(&options, MODEL_CATEGORY);
-        let thinking_option = option_of(&options, THINKING_CATEGORY);
-        // The agent chip shows the harness logo already: these chips then keep their title at
-        // every width, which truncates, instead of repeating the logo.
-        let logo_shown = agent_chip.is_some();
         let model_chip = model_option.map(|model| {
             let value = current_value_entry(model);
             let model_name = value.map(|v| v.name.clone()).unwrap_or_else(|| model.current_value.clone());
             let effort_title = thinking_option.map(|thinking| option_title(thinking.current_name()));
-            let title = (logo_shown || compaction < 3).then(|| model_name.clone());
+            let title = (compaction < 3).then(|| model_name.clone());
             let shown_effort = (compaction < 2).then(|| effort_title.clone()).flatten();
             let tip = match (thinking_option, effort_title.as_deref()) {
                 (Some(thinking), Some(effort)) => {
-                    format!("Model: {model_name} · {}: {effort}", thinking.name)
+                    format!("{} · {model_name} · {}: {effort}", self.agent_name, thinking.name)
                 }
-                _ => format!("Model: {model_name}"),
+                _ => format!("{} · {model_name}", self.agent_name),
             };
+            // A stopped agent takes no settings, but the chat can still go to another one.
+            let enabled = running || can_switch_agent;
+            let menu = if running { PopoverKind::Model } else { PopoverKind::Agent };
             let anchors = anchors.clone();
-            let is_open = open == Some(PopoverKind::Model);
+            let is_open = matches!(open, Some(PopoverKind::Model | PopoverKind::Agent));
             let glyph_only = title.is_none();
             let glyph_color = if is_open { t.foreground } else { t.muted };
-            let glyph_color = if running { glyph_color } else { glyph_color.opacity(0.64) };
+            let glyph_color = if enabled { glyph_color } else { glyph_color.opacity(0.64) };
             let effort_color = if is_open { t.foreground } else { t.muted };
-            let effort_color = if running { effort_color } else { effort_color.opacity(0.64) };
-            let leading = (!logo_shown).then(|| {
-                div()
-                    .debug_selector(|| "composer-model-logo".into())
-                    .flex_none()
-                    .child(agent_glyph(&profile_id, 14.0, glyph_color, &t))
-                    .into_any_element()
-            });
+            let effort_color = if enabled { effort_color } else { effort_color.opacity(0.64) };
+            let leading = Some(agent_glyph(&profile_id, 14.0, glyph_color, &t));
             let has_thinking = thinking_option.is_some();
-            chip("composer-model", title, leading, false, is_open, running, &t)
+            chip("composer-model", title, leading, false, is_open, enabled, &t)
                 .debug_selector(|| "composer-model".into())
                 .when_some(shown_effort, |c, effort| {
                     c.child(div().flex_none().whitespace_nowrap().text_color(effort_color).child(effort))
@@ -685,13 +681,12 @@ impl ComposerView {
                 // Only a title can give way; the mark and chevron keep their size.
                 .when(glyph_only, |c| c.flex_none())
                 .tooltip(soprano_ui::tooltip(tip))
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.toggle_popover(PopoverKind::Model, window, cx)),
-                )
+                .on_click(cx.listener(move |this, _, window, cx| this.toggle_popover(menu, window, cx)))
                 .child(
                     canvas(
                         move |bounds, _, _| {
                             anchors.model.set(bounds);
+                            anchors.agent.set(bounds);
                             if has_thinking {
                                 anchors.traits.set(bounds);
                             }
@@ -711,6 +706,8 @@ impl ComposerView {
             let is_open = open == Some(PopoverKind::Traits);
             let glyph_color = if is_open { t.foreground } else { t.muted };
             let glyph_color = if running { glyph_color } else { glyph_color.opacity(0.64) };
+            // Beside an agent chip, which shows the logo, the title stays at every width.
+            let logo_shown = agent_chip.is_some();
             let leading = (!logo_shown).then(|| agent_glyph(&profile_id, 14.0, glyph_color, &t));
             let title = (logo_shown || compaction < 3).then_some(title);
             chip("composer-traits", title, leading, true, is_open, running, &t)
@@ -738,7 +735,6 @@ impl ComposerView {
                     .items_center()
                     .gap(t.cz(4.0))
                     .child(attach_button)
-                    .children(agent_chip)
                     .children(permissions_chip)
                     .child(div().flex_1().min_w_0().when_some(footer_error, |slot, error| {
                         slot.pl(t.cz(6.0))
@@ -757,6 +753,7 @@ impl ComposerView {
                             .flex()
                             .items_center()
                             .gap(t.cz(0.0))
+                            .children(agent_chip)
                             .children(model_chip)
                             .children(traits_chip),
                     )

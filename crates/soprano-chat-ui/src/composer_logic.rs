@@ -305,8 +305,7 @@ impl ContextMeterReading {
 
 /// How far the footer's chips give way in a narrow composer: 0 all of them, 1 agent/model
 /// compact, 2 without the inline effort label and agent label, 3 the model as its harness logo
-/// alone, or as its truncated title beside an agent chip that shows the logo (and without the
-/// permissions chip).
+/// alone (and without the permissions chip).
 pub fn chip_compaction(width: f32) -> u8 {
     if width >= 460.0 {
         0

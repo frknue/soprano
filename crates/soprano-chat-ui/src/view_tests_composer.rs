@@ -388,16 +388,20 @@ fn sample_available_agents() -> Vec<AvailableChatAgent> {
 }
 
 #[gpui::test]
-fn agent_chip_opens_agent_picker_and_emits_switch_agent(cx: &mut TestAppContext) {
+fn a_stopped_chats_one_chip_opens_the_agent_picker_and_emits_switch_agent(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
     chat.start(cx);
     cx.update(|_, cx| {
         chat.view.update(cx, |v, cx| v.set_available_agents(sample_available_agents(), cx));
     });
     settle(cx);
+    // Its settings can't change any more, so the chip offers the other agents.
+    chat.agent.state().exited = true;
+    chat.agent.sink().send(PeerEvent::Exit { status: 1, stderr: String::new() });
+    settle(cx);
 
-    let agent_chip = cx.debug_bounds("composer-agent").expect("agent chip");
-    cx.simulate_click(agent_chip.center(), Modifiers::none());
+    let chip = cx.debug_bounds("composer-model").expect("the one chip");
+    cx.simulate_click(chip.center(), Modifiers::none());
     cx.run_until_parked();
     assert_eq!(
         composer(&chat, cx).read_with(cx, |c, _| c.popover.as_ref().map(|p| p.kind)),
@@ -415,24 +419,33 @@ fn agent_chip_opens_agent_picker_and_emits_switch_agent(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-fn the_harness_logo_shows_once_beside_an_agent_chip(cx: &mut TestAppContext) {
+fn one_chip_stands_for_the_agent_and_its_model_and_switches_both(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
-    chat.start(cx);
-    settle(cx);
-    assert!(cx.debug_bounds("composer-agent").is_none());
-    assert!(cx.debug_bounds("composer-model-logo").is_some(), "the only logo of the footer");
-
     cx.update(|_, cx| {
         chat.view.update(cx, |v, cx| v.set_available_agents(sample_available_agents(), cx));
     });
-    for width in [900.0, 420.0, 350.0, 300.0] {
-        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(700.0)));
-        settle(cx);
-        assert!(cx.debug_bounds("composer-agent").is_some(), "{width}: agent chip");
-        assert!(cx.debug_bounds("composer-model-logo").is_none(), "{width}: a second logo");
-        let model = cx.debug_bounds("composer-model").expect("model chip");
-        assert!(model.size.width > gpui::px(40.0), "{width}: the title stays, got {:?}", model.size.width);
-    }
+    settle(cx);
+    // Until the agent reports its models, its own chip is the way to another agent.
+    assert!(cx.debug_bounds("composer-model").is_none());
+    assert!(cx.debug_bounds("composer-agent").is_some());
+
+    chat.start(cx);
+    settle(cx);
+    assert!(cx.debug_bounds("composer-agent").is_none(), "no second chip beside the model");
+    let chip = cx.debug_bounds("composer-model").expect("the one chip");
+    cx.simulate_click(chip.center(), Modifiers::none());
+    cx.run_until_parked();
+    let codex = cx.debug_bounds("composer-model-rail-codex").expect("the other agents are in its picker");
+    cx.simulate_click(codex.center(), Modifiers::none());
+    cx.run_until_parked();
+    let model = cx.debug_bounds("composer-model-0").expect("Codex's models");
+    cx.simulate_click(model.center(), Modifiers::none());
+    cx.run_until_parked();
+    let events = chat.events.borrow();
+    assert!(
+        events.iter().any(|e| matches!(e, ChatViewEvent::SwitchAgent { profile_id, model: Some(_) } if profile_id == "codex")),
+        "{events:?}"
+    );
 }
 
 #[gpui::test]

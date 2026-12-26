@@ -690,7 +690,8 @@ jump to its diff. Local `file://` links to Markdown open in Soprano’s
 
 ### Switching agents and views
 
-Use the composer’s **Agent** chip or search the **Model** picker to switch agents.
+Click the model button in the composer, then pick an agent’s icon on the left of the
+picker, or search for a model of any agent.
 Earlier turns stay visible above a `Switched to <Agent>` divider. The new agent gets
 a compact summary of the conversation.
 

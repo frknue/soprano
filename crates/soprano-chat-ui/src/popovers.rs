@@ -472,7 +472,7 @@ impl ComposerView {
         let t = cx.soprano_theme().clone();
         let focus = self.popover.as_ref().map(|p| p.focus.clone()).expect("popover");
         let (anchor_bounds, corner) = match kind {
-            PopoverKind::Agent => (self.anchors.agent.get(), Anchor::BottomLeft),
+            PopoverKind::Agent => (self.anchors.agent.get(), Anchor::BottomRight),
             PopoverKind::Model => (self.anchors.model.get(), Anchor::BottomRight),
             PopoverKind::Traits => (self.anchors.traits.get(), Anchor::BottomRight),
             PopoverKind::Permissions => (self.anchors.permissions.get(), Anchor::BottomLeft),
@@ -760,6 +760,11 @@ impl ComposerView {
                     let selected = agent.profile_id == active_rail;
                     let is_current = agent.profile_id == profile_id;
                     let clickable = is_current || can_switch;
+                    let tip = if clickable {
+                        agent.name.clone()
+                    } else {
+                        format!("{}: finish or stop the current turn to switch", agent.name)
+                    };
                     let agent_id = agent.profile_id.clone();
                     let selector = format!("composer-model-rail-{}", agent.profile_id);
                     div()
@@ -772,7 +777,7 @@ impl ComposerView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .tooltip(soprano_ui::tooltip(agent.name.clone()))
+                        .tooltip(soprano_ui::tooltip(tip))
                         .when(selected, |slot| slot.bg(t.foreground.opacity(0.08)))
                         .when(!selected && clickable, |slot| slot.cursor_pointer().hover(|s| s.bg(t.hover)))
                         .when(selected && clickable, |slot| slot.cursor_pointer())
