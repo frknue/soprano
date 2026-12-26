@@ -642,21 +642,35 @@ impl ComposerView {
                 )
         });
 
-        let has_thinking = option_of(&options, THINKING_CATEGORY).is_some();
-        let model_chip = option_of(&options, MODEL_CATEGORY).map(|model| {
+        let model_option = option_of(&options, MODEL_CATEGORY);
+        let thinking_option = option_of(&options, THINKING_CATEGORY);
+        let model_chip = model_option.map(|model| {
             let value = current_value_entry(model);
-            let title = (compaction < 3)
-                .then(|| value.map(|v| v.name.clone()).unwrap_or_else(|| model.current_value.clone()));
-            let tip = format!("Model: {}", value.map_or(model.current_value.as_str(), |v| v.name.as_str()));
+            let model_name = value.map(|v| v.name.clone()).unwrap_or_else(|| model.current_value.clone());
+            let effort_title = thinking_option.map(|thinking| option_title(thinking.current_name()));
+            let title = (compaction < 3).then(|| model_name.clone());
+            let shown_effort = (compaction < 2).then(|| effort_title.clone()).flatten();
+            let tip = match (thinking_option, effort_title.as_deref()) {
+                (Some(thinking), Some(effort)) => {
+                    format!("Model: {model_name} · {}: {effort}", thinking.name)
+                }
+                _ => format!("Model: {model_name}"),
+            };
             let anchors = anchors.clone();
-            // Without its title the model shows as the agent's mark and a chevron, so the chip
-            // stays findable rather than an empty box.
+            let is_open = open == Some(PopoverKind::Model);
             let glyph_only = title.is_none();
-            let leading = glyph_only.then(|| agent_glyph(&profile_id, 14.0, t.muted, &t));
-            chip("composer-model", title, leading, false, open == Some(PopoverKind::Model), running, &t)
-                .when(!has_thinking || glyph_only, |c| {
-                    c.child(icon(IconName::ChevronDown).size(11.0 * zoom).color(t.muted))
+            let glyph_color = if is_open { t.foreground } else { t.muted };
+            let glyph_color = if running { glyph_color } else { glyph_color.opacity(0.64) };
+            let effort_color = if is_open { t.foreground } else { t.muted };
+            let effort_color = if running { effort_color } else { effort_color.opacity(0.64) };
+            let leading = Some(agent_glyph(&profile_id, 14.0, glyph_color, &t));
+            let has_thinking = thinking_option.is_some();
+            chip("composer-model", title, leading, false, is_open, running, &t)
+                .debug_selector(|| "composer-model".into())
+                .when_some(shown_effort, |c, effort| {
+                    c.child(div().flex_none().whitespace_nowrap().text_color(effort_color).child(effort))
                 })
+                .child(icon(IconName::ChevronDown).size(11.0 * zoom).color(t.muted))
                 // Only a title can give way; the mark and chevron keep their size.
                 .when(glyph_only, |c| c.flex_none())
                 .tooltip(soprano_ui::tooltip(tip))
@@ -664,22 +678,33 @@ impl ComposerView {
                     cx.listener(|this, _, window, cx| this.toggle_popover(PopoverKind::Model, window, cx)),
                 )
                 .child(
-                    canvas(move |bounds, _, _| anchors.model.set(bounds), |_, _, _, _| {})
-                        .absolute()
-                        .size_full(),
+                    canvas(
+                        move |bounds, _, _| {
+                            anchors.model.set(bounds);
+                            if has_thinking {
+                                anchors.traits.set(bounds);
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
                 )
         });
-        // A narrow composer keeps the thinking level as its glyph alone: it has no other way in.
-        let traits_chip = option_of(&options, THINKING_CATEGORY).map(|thinking| {
+        // When an agent exposes thinking/effort without a model list, keep a standalone effort
+        // chip (with the harness logo) that opens the effort menu.
+        let traits_chip = model_option.is_none().then_some(thinking_option).flatten().map(|thinking| {
             let title = option_title(thinking.current_name());
             let tip = format!("{}: {title}", thinking.name);
             let anchors = anchors.clone();
-            let glyph = (compaction >= 1)
-                .then(|| icon(IconName::Brain).size(14.0 * zoom).color(t.muted).into_any_element());
-            let title = (compaction < 1).then_some(title);
-            chip("composer-traits", title, glyph, true, open == Some(PopoverKind::Traits), running, &t)
+            let is_open = open == Some(PopoverKind::Traits);
+            let glyph_color = if is_open { t.foreground } else { t.muted };
+            let glyph_color = if running { glyph_color } else { glyph_color.opacity(0.64) };
+            let leading = Some(agent_glyph(&profile_id, 14.0, glyph_color, &t));
+            let title = (compaction < 3).then_some(title);
+            chip("composer-traits", title, leading, true, is_open, running, &t)
+                .debug_selector(|| "composer-traits".into())
                 .flex_none()
-                .pl(t.cz(4.0))
                 .child(icon(IconName::ChevronDown).size(11.0 * zoom).color(t.muted))
                 .tooltip(soprano_ui::tooltip(tip))
                 .on_click(

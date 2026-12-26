@@ -732,7 +732,7 @@ fn a_chip_closes_its_own_popover_and_the_editor_gets_the_keyboard_back(cx: &mut 
 }
 
 #[gpui::test]
-fn a_narrow_pane_still_picks_the_thinking_level_from_its_glyph(cx: &mut TestAppContext) {
+fn a_narrow_pane_still_picks_the_thinking_level_from_the_combined_dropdown(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
     chat.start(cx);
     cx.simulate_resize(gpui::size(px(400.), px(700.)));
@@ -743,16 +743,21 @@ fn a_narrow_pane_still_picks_the_thinking_level_from_its_glyph(cx: &mut TestAppC
     let composer = cx.update(|_, cx| chat.view.read(cx).composer().clone());
     assert!(composer.read_with(cx, |c, _| c.chip_compaction()) >= 1, "the composer is laid out narrow");
 
-    let chip = composer.read_with(cx, |c, _| c.anchors.traits.get());
-    assert!(chip.size.width > px(0.), "the thinking chip is on screen");
+    let chip = composer.read_with(cx, |c, _| c.anchors.model.get());
+    assert!(chip.size.width > px(0.), "the combined model/effort chip is on screen");
     cx.simulate_click(chip.center(), Modifiers::none());
     cx.run_until_parked();
     assert_eq!(
         composer.read_with(cx, |c, _| c.popover.as_ref().map(|p| p.kind)),
-        Some(crate::PopoverKind::Traits)
+        Some(crate::PopoverKind::Model)
     );
 
-    cx.simulate_keystrokes("down enter");
+    let high = cx.debug_bounds("composer-effort-1").expect("High effort row inside unified dropdown");
+    assert!(
+        high.left() >= px(0.) && high.right() <= px(400.),
+        "effort row {high:?} fits inside narrow 400px window"
+    );
+    cx.simulate_click(high.center(), Modifiers::none());
     settle(cx);
     let picked = chat.agent.state().requests.iter().any(|(method, params)| {
         method == "session/set_config_option" && params["configId"] == "thinking" && params["value"] == "high"

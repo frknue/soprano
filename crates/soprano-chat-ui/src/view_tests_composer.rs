@@ -504,3 +504,82 @@ fn swapping_session_mid_conversation_keeps_prior_turns_above_a_divider_and_hands
         "visible bubble keeps only the user's message"
     );
 }
+
+#[gpui::test]
+fn model_and_effort_share_one_chip_and_dropdown_with_effort_pane(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+
+    let model_chip = cx.debug_bounds("composer-model").expect("combined model + effort chip");
+    assert!(cx.debug_bounds("composer-traits").is_none(), "no separate effort chip when model is present");
+
+    cx.simulate_click(model_chip.center(), Modifiers::none());
+    cx.run_until_parked();
+    let composer = composer(&chat, cx);
+    assert_eq!(composer.read_with(cx, |c, _| c.popover.as_ref().map(|p| p.kind)), Some(PopoverKind::Model));
+    assert!(cx.debug_bounds("composer-effort-pane").is_some(), "effort pane renders inside model dropdown");
+
+    let high = cx.debug_bounds("composer-effort-1").expect("High effort row");
+    cx.simulate_click(high.center(), Modifiers::none());
+    settle(cx);
+
+    let picked = chat.agent.state().requests.iter().any(|(method, params)| {
+        method == "session/set_config_option" && params["configId"] == "thinking" && params["value"] == "high"
+    });
+    assert!(picked, "clicking effort row sends set_config_option");
+    assert!(composer.read_with(cx, |c, _| c.popover.is_none()), "picking effort closes dropdown");
+    let focused =
+        cx.update(|window, cx| gpui::Focusable::focus_handle(composer.read(cx), cx).is_focused(window));
+    assert!(focused, "editor regains focus after picking effort");
+}
+
+#[gpui::test]
+fn browsing_another_agent_in_model_picker_hides_current_agents_effort_pane(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+    cx.update(|_, cx| {
+        chat.view.update(cx, |v, cx| v.set_available_agents(sample_available_agents(), cx));
+    });
+    settle(cx);
+
+    let composer = composer(&chat, cx);
+    cx.update(|window, cx| composer.update(cx, |c, cx| c.toggle_popover(PopoverKind::Model, window, cx)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("composer-effort-pane").is_some(), "effort pane shows for active agent");
+
+    let codex_rail = cx.debug_bounds("composer-model-rail-codex").expect("codex rail button");
+    cx.simulate_click(codex_rail.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("composer-effort-pane").is_none(),
+        "effort pane hides while browsing another agent's models"
+    );
+
+    let omp_rail = cx.debug_bounds("composer-model-rail-omp").expect("omp rail button");
+    cx.simulate_click(omp_rail.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("composer-effort-pane").is_some(), "effort pane returns for active agent");
+}
+
+#[gpui::test]
+fn effort_only_agent_still_shows_standalone_effort_chip(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+    chat.agent.send(json!({"sessionUpdate": "config_option_update", "configOptions": [
+        {"id": "thinking", "name": "Thinking", "category": "thought_level", "type": "select",
+         "currentValue": "low", "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]},
+    ]}));
+    settle(cx);
+
+    assert!(cx.debug_bounds("composer-model").is_none());
+    let traits_chip = cx.debug_bounds("composer-traits").expect("fallback effort chip");
+    cx.simulate_click(traits_chip.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        composer(&chat, cx).read_with(cx, |c, _| c.popover.as_ref().map(|p| p.kind)),
+        Some(PopoverKind::Traits)
+    );
+}

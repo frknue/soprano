@@ -19,7 +19,7 @@ use soprano_chat::{
     AcpToolStyle, AgentChatLaunch, AgentChatSession, JsonRpcError, JsonRpcPeer, LaunchSpec, PeerEvent,
     PeerSink,
 };
-use soprano_chat_ui::{ChatView, PopoverKind};
+use soprano_chat_ui::{AvailableChatAgent, ChatView, PopoverKind};
 use soprano_types::SubagentState;
 use soprano_ui::snapshot::{self, Args};
 
@@ -138,9 +138,10 @@ async fn write_snapshots(
     shot("slash-menu-filtered", cx).await?;
     cx.update(|window, cx| {
         let composer = chat.read(cx).composer().clone();
-        composer.update(cx, |composer, cx| composer.set_text("", window, cx));
-        chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
-        snapshot::press("cmd-shift-m", window, cx);
+        composer.update(cx, |composer, cx| {
+            composer.set_text("", window, cx);
+            composer.toggle_popover(PopoverKind::Model, window, cx);
+        });
     })?;
     shot("model-picker", cx).await?;
     cx.update(|window, cx| snapshot::press("escape", window, cx))?;
@@ -404,10 +405,10 @@ fn main() {
                 WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
                 |window, cx| {
                     let launch = AgentChatLaunch {
-                        profile_id: "omp".into(),
-                        agent_name: "omp".into(),
+                        profile_id: "claude-code".into(),
+                        agent_name: "Claude Code".into(),
                         spec: LaunchSpec {
-                            argv: vec!["omp".into(), "acp".into()],
+                            argv: vec!["claude".into()],
                             cwd: PathBuf::from("/work/shop"),
                             env: Vec::new(),
                         },
@@ -419,7 +420,42 @@ fn main() {
                         Box::new(|_| Box::new(ReplayAgent::default()) as Box<dyn JsonRpcPeer>),
                     );
                     let chat = cx.new(|cx| {
-                        let mut chat = ChatView::new(session, "omp", window, cx);
+                        let mut chat = ChatView::new(session, "Claude Code", window, cx);
+                        chat.set_available_agents(
+                            vec![
+                                AvailableChatAgent {
+                                    profile_id: "claude-code".into(),
+                                    name: "Claude Code".into(),
+                                    model_option_id: Some("model".into()),
+                                    models: Vec::new(),
+                                },
+                                AvailableChatAgent {
+                                    profile_id: "codex".into(),
+                                    name: "Codex".into(),
+                                    model_option_id: Some("model".into()),
+                                    models: Vec::new(),
+                                },
+                                AvailableChatAgent {
+                                    profile_id: "opencode".into(),
+                                    name: "Open Code".into(),
+                                    model_option_id: Some("model".into()),
+                                    models: Vec::new(),
+                                },
+                                AvailableChatAgent {
+                                    profile_id: "agy".into(),
+                                    name: "Antigravity".into(),
+                                    model_option_id: Some("model".into()),
+                                    models: Vec::new(),
+                                },
+                                AvailableChatAgent {
+                                    profile_id: "omp".into(),
+                                    name: "omp".into(),
+                                    model_option_id: Some("model".into()),
+                                    models: Vec::new(),
+                                },
+                            ],
+                            cx,
+                        );
                         chat.start(None, window, cx);
                         chat
                     });
