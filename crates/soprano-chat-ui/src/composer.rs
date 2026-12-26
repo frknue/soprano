@@ -106,7 +106,7 @@ pub struct ComposerView {
     alternate_held: bool,
     pub(crate) popover: Option<Popover>,
     /// What had the keyboard right after the popover opened (its list or search).
-    popover_focus: Option<FocusHandle>,
+    pub(crate) popover_focus: Option<FocusHandle>,
     /// The git branch switcher popover anchored above the context bar's branch chip.
     pub(crate) branch_switcher: Option<(Entity<BranchSwitcher>, Subscription)>,
     /// Bounds of the context bar's `[GitBranch] <name>` trigger in the last frame.
@@ -279,11 +279,13 @@ impl ComposerView {
         cx.notify();
     }
 
-    /// Updates the displayed agent name after an in-place agent switch, closing any open
-    /// settings popover and refreshing placeholders and history.
+    /// Updates the displayed agent name after an in-place agent switch, refreshing placeholders
+    /// and history. A model picker stays open on the new agent, whose effort levels it now
+    /// lists; any other settings popover closes.
     pub fn set_agent_name(&mut self, name: impl Into<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.agent_name = name.into();
-        self.popover = None;
+        // Out of `refresh`'s way: the new session only starts after this and would close it.
+        let model_picker = self.popover.take().filter(|p| p.kind == PopoverKind::Model);
         self.popover_focus = None;
         self.slash = None;
         self.question_request_id = None;
@@ -292,6 +294,10 @@ impl ComposerView {
         self.history = ComposerHistory::default();
         self.refresh_context_info();
         self.refresh(window, cx);
+        if let Some(picker) = model_picker {
+            self.popover = Some(picker);
+            self.show_current_agent_in_model_picker(window, cx);
+        }
     }
 
     /// Whether the person can switch agents right now (multiple available agents, not mid-turn).

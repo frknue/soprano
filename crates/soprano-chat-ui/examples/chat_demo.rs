@@ -16,8 +16,8 @@ use gpui::{App, AppContext as _, AsyncWindowContext, Bounds, Entity, WindowBound
 use serde_json::{Value, json};
 use soprano_agents::subagents::SubagentSnapshot;
 use soprano_chat::{
-    AcpToolStyle, AgentChatLaunch, AgentChatSession, JsonRpcError, JsonRpcPeer, LaunchSpec, PeerEvent,
-    PeerSink,
+    AcpToolStyle, AgentChatLaunch, AgentChatSession, ConfigOptionValue, JsonRpcError, JsonRpcPeer,
+    LaunchSpec, PeerEvent, PeerSink,
 };
 use soprano_chat_ui::{AvailableChatAgent, ChatView, PopoverKind};
 use soprano_types::SubagentState;
@@ -445,7 +445,13 @@ fn main() {
                                     profile_id: "agy".into(),
                                     name: "Antigravity".into(),
                                     model_option_id: Some("model".into()),
-                                    models: Vec::new(),
+                                    models: ["Gemini Neon", "Gemini Carbon", "Gemini Helium"]
+                                        .map(|name| ConfigOptionValue {
+                                            value: name.into(),
+                                            name: name.into(),
+                                            detail: None,
+                                        })
+                                        .into(),
                                 },
                                 AvailableChatAgent {
                                     profile_id: "omp".into(),

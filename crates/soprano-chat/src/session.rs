@@ -777,19 +777,27 @@ impl AgentChatSession {
     /// Pre-populates the session's config options from a prior session's cache so the composer
     /// can render interactive model, effort, and permission chips immediately while the agent
     /// is still starting. Replaced once the live server reports its own `configOptions`.
-    pub fn seed_config_options(&mut self, mut options: Vec<AgentChatConfigOption>) {
+    pub fn seed_config_options(&mut self, options: Vec<AgentChatConfigOption>) {
         if !self.config_options.is_empty() || options.is_empty() {
             return;
         }
+        self.config_options = options;
+        self.config_options_seeded = true;
+        self.show_opening_options_in_seed();
+    }
+
+    /// Shows the choices waiting in `opening_options` as current in the seeded options.
+    fn show_opening_options_in_seed(&mut self) {
+        if !self.config_options_seeded {
+            return;
+        }
         for (id, value) in &self.opening_options {
-            if let Some(option) = options.iter_mut().find(|o| &o.id == id)
+            if let Some(option) = self.config_options.iter_mut().find(|o| &o.id == id)
                 && option.values.iter().any(|v| &v.value == value)
             {
                 option.current_value = value.clone();
             }
         }
-        self.config_options = options;
-        self.config_options_seeded = true;
     }
 
     pub fn plan(&self) -> &[AgentChatPlanEntry] {
@@ -1472,6 +1480,7 @@ impl AgentChatSession {
     /// A value the agent does not offer is skipped.
     pub fn set_opening_options(&mut self, options: Vec<(String, String)>) {
         self.opening_options = options.into();
+        self.show_opening_options_in_seed();
         if self.phase == ChatPhase::Ready && self.opening_in_flight.is_none() {
             self.apply_opening_options();
         }

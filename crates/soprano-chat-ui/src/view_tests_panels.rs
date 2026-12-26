@@ -429,7 +429,10 @@ fn an_open_model_picker_or_menu_tells_the_host_to_leave_the_keys_to_the_chat(cx:
             method == "session/set_config_option" && params["value"] == json!("a/two")
         });
     assert!(set_model, "⌘2 picks the second model");
-    assert!(!captures(cx), "picking closes the picker");
+    assert!(captures(cx), "the picker stays open for the model's effort level");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!captures(cx), "Escape closes it");
 
     chat.focus_composer(cx);
     chat.type_text("/", cx);

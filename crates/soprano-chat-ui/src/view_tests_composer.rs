@@ -3,7 +3,7 @@
 
 use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, point, px};
 use serde_json::{Value, json};
-use soprano_chat::{ConfigOptionValue, PeerEvent};
+use soprano_chat::{AgentChatConfigOption, ConfigOptionValue, PeerEvent};
 
 use crate::composer::ComposerView;
 use crate::composer_logic::ComposerPrimaryAction;
@@ -528,14 +528,30 @@ fn model_and_effort_share_one_chip_and_dropdown_with_effort_pane(cx: &mut TestAp
         method == "session/set_config_option" && params["configId"] == "thinking" && params["value"] == "high"
     });
     assert!(picked, "clicking effort row sends set_config_option");
-    assert!(composer.read_with(cx, |c, _| c.popover.is_none()), "picking effort closes dropdown");
+    assert!(composer.read_with(cx, |c, _| c.popover.is_some()), "the picker stays open");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(composer.read_with(cx, |c, _| c.popover.is_none()), "Escape closes it");
     let focused =
         cx.update(|window, cx| gpui::Focusable::focus_handle(composer.read(cx), cx).is_focused(window));
-    assert!(focused, "editor regains focus after picking effort");
+    assert!(focused, "editor regains focus after Escape");
+}
+
+/// The effort column as painted, if it lists levels.
+fn effort_level(cx: &mut VisualTestContext) -> Option<gpui::Bounds<gpui::Pixels>> {
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.debug_bounds("composer-effort-pane").expect("the effort column is always there");
+    cx.debug_bounds("composer-effort-1")
+}
+
+fn set_options(chat: &Chat) -> Vec<(Value, Value)> {
+    let state = chat.agent.state();
+    let set = state.requests.iter().filter(|(method, _)| method == "session/set_config_option");
+    set.map(|(_, params)| (params["configId"].clone(), params["value"].clone())).collect()
 }
 
 #[gpui::test]
-fn browsing_another_agent_in_model_picker_hides_current_agents_effort_pane(cx: &mut TestAppContext) {
+fn browsing_another_agent_in_model_picker_keeps_the_effort_levels_in_view(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
     chat.start(cx);
     resize(&chat, 1000.0, cx);
@@ -547,20 +563,94 @@ fn browsing_another_agent_in_model_picker_hides_current_agents_effort_pane(cx: &
     let composer = composer(&chat, cx);
     cx.update(|window, cx| composer.update(cx, |c, cx| c.toggle_popover(PopoverKind::Model, window, cx)));
     cx.run_until_parked();
-    assert!(cx.debug_bounds("composer-effort-pane").is_some(), "effort pane shows for active agent");
+    assert!(effort_level(cx).is_some());
 
     let codex_rail = cx.debug_bounds("composer-model-rail-codex").expect("codex rail button");
     cx.simulate_click(codex_rail.center(), Modifiers::none());
     cx.run_until_parked();
-    assert!(
-        cx.debug_bounds("composer-effort-pane").is_none(),
-        "effort pane hides while browsing another agent's models"
-    );
+    assert!(effort_level(cx).is_some(), "the current model's levels stay");
 
-    let omp_rail = cx.debug_bounds("composer-model-rail-omp").expect("omp rail button");
-    cx.simulate_click(omp_rail.center(), Modifiers::none());
+    cx.simulate_input("gem");
+    let search = composer.read_with(cx, |c, _| c.popover.as_ref().and_then(|p| p.search.clone()).unwrap());
+    assert_eq!(search.read_with(cx, |s, _| s.value().to_string()), "gem", "typing still searches");
+}
+
+#[gpui::test]
+fn picking_a_model_moves_the_keyboard_to_its_effort_levels(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+    let composer = composer(&chat, cx);
+    cx.update(|window, cx| composer.update(cx, |c, cx| c.toggle_popover(PopoverKind::Model, window, cx)));
     cx.run_until_parked();
-    assert!(cx.debug_bounds("composer-effort-pane").is_some(), "effort pane returns for active agent");
+
+    cx.simulate_keystrokes("down enter");
+    settle(cx);
+    assert_eq!(set_options(&chat), [(json!("model"), json!("a/two"))]);
+    cx.simulate_keystrokes("down enter");
+    settle(cx);
+    assert_eq!(set_options(&chat)[1..], [(json!("thinking"), json!("high"))]);
+
+    // ← returns to the models, → at the end of the search text goes back to the levels.
+    cx.simulate_keystrokes("left");
+    cx.simulate_input("one");
+    cx.run_until_parked();
+    let search = composer.read_with(cx, |c, _| c.popover.as_ref().and_then(|p| p.search.clone()).unwrap());
+    assert_eq!(search.read_with(cx, |s, _| s.value().to_string()), "one");
+    cx.simulate_keystrokes("right down enter");
+    settle(cx);
+    assert_eq!(set_options(&chat).len(), 3);
+    assert_eq!(set_options(&chat)[2], (json!("thinking"), json!("high")));
+}
+
+#[gpui::test]
+fn picking_another_agents_model_keeps_the_picker_open_on_its_effort_levels(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+    let composer = composer(&chat, cx);
+    cx.update(|window, cx| composer.update(cx, |c, cx| c.toggle_popover(PopoverKind::Model, window, cx)));
+    cx.run_until_parked();
+
+    // What the host does on `SwitchAgent`: the next session starts out with cached settings.
+    let mut next_session = session(&FakeAgent::default());
+    next_session.seed_config_options(AgentChatConfigOption::parse(Some(&json!([
+        {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "a/one",
+         "options": [{"value": "a/one", "name": "One"}, {"value": "a/two", "name": "Two"}]},
+        {"id": "thinking", "name": "Thinking", "category": "thought_level", "type": "select",
+         "currentValue": "low", "options": [{"value": "low", "name": "Low"}, {"value": "max", "name": "Max"}]},
+    ]))));
+    let picked_model = Some(("model".to_owned(), "a/two".to_owned()));
+    cx.update(|window, cx| {
+        chat.view.update(cx, |view, cx| {
+            view.swap_session(next_session, "Codex", picked_model, window, cx);
+            let session = view.session();
+            assert_eq!(session.borrow().config_options()[0].current_value, "a/two", "the pick shows at once");
+        });
+    });
+    settle(cx);
+
+    assert_eq!(composer.read_with(cx, |c, _| c.popover.as_ref().map(|p| p.kind)), Some(PopoverKind::Model));
+    assert!(effort_level(cx).is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(composer.read_with(cx, |c, _| c.popover.is_none()), "the picker still has the keyboard");
+}
+
+#[gpui::test]
+fn a_model_without_effort_levels_says_so_in_the_column(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+    chat.agent.send(json!({"sessionUpdate": "config_option_update", "configOptions": [
+        {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "a/one",
+         "options": [{"value": "a/one", "name": "One"}, {"value": "a/two", "name": "Two"}]},
+    ]}));
+    settle(cx);
+    let composer = composer(&chat, cx);
+    cx.update(|window, cx| composer.update(cx, |c, cx| c.toggle_popover(PopoverKind::Model, window, cx)));
+    cx.run_until_parked();
+    assert!(effort_level(cx).is_none());
 }
 
 #[gpui::test]
