@@ -276,6 +276,15 @@ impl Workspace {
         self.notify_model(false);
     }
 
+    /// Records the model and thinking level the tab's chat is on, so it reopens with them.
+    pub fn record_chat_options(&mut self, options: Vec<(String, String)>, pane_id: &str, tab_id: &str) {
+        let Some(agent) = self.agent_mut(pane_id, tab_id) else { return };
+        if agent.chat_options != options {
+            agent.chat_options = options;
+            self.notify_model(false);
+        }
+    }
+
     // MARK: - Codex readiness
 
     /// Starts a readiness fallback for a starting Codex agent; `None` for anything else.

@@ -17,6 +17,9 @@ pub struct AgentInstance {
     pub restart_count: u32,
     pub needs_attention: bool,
     pub conversation: Option<AgentConversation>,
+    /// The model and thinking level its chat is on, as (option id, value): agents reopen a
+    /// conversation on their defaults, so the chat applies them again.
+    pub chat_options: Vec<(String, String)>,
     /// What its CLI was started with for an automation run: the first prompt, model, and
     /// autonomy. Never persisted — a restored agent resumes its conversation and must not get
     /// its prompt a second time.
@@ -53,6 +56,7 @@ impl AgentInstance {
             restart_count: 0,
             needs_attention: false,
             conversation: None,
+            chat_options: Vec::new(),
             launch,
             automation_run_id,
             waiting_reason: None,

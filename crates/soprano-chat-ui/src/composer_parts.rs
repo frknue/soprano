@@ -646,11 +646,14 @@ impl ComposerView {
 
         let model_option = option_of(&options, MODEL_CATEGORY);
         let thinking_option = option_of(&options, THINKING_CATEGORY);
+        // The agent chip shows the harness logo already: these chips then keep their title at
+        // every width, which truncates, instead of repeating the logo.
+        let logo_shown = agent_chip.is_some();
         let model_chip = model_option.map(|model| {
             let value = current_value_entry(model);
             let model_name = value.map(|v| v.name.clone()).unwrap_or_else(|| model.current_value.clone());
             let effort_title = thinking_option.map(|thinking| option_title(thinking.current_name()));
-            let title = (compaction < 3).then(|| model_name.clone());
+            let title = (logo_shown || compaction < 3).then(|| model_name.clone());
             let shown_effort = (compaction < 2).then(|| effort_title.clone()).flatten();
             let tip = match (thinking_option, effort_title.as_deref()) {
                 (Some(thinking), Some(effort)) => {
@@ -665,7 +668,13 @@ impl ComposerView {
             let glyph_color = if running { glyph_color } else { glyph_color.opacity(0.64) };
             let effort_color = if is_open { t.foreground } else { t.muted };
             let effort_color = if running { effort_color } else { effort_color.opacity(0.64) };
-            let leading = Some(agent_glyph(&profile_id, 14.0, glyph_color, &t));
+            let leading = (!logo_shown).then(|| {
+                div()
+                    .debug_selector(|| "composer-model-logo".into())
+                    .flex_none()
+                    .child(agent_glyph(&profile_id, 14.0, glyph_color, &t))
+                    .into_any_element()
+            });
             let has_thinking = thinking_option.is_some();
             chip("composer-model", title, leading, false, is_open, running, &t)
                 .debug_selector(|| "composer-model".into())
@@ -694,7 +703,7 @@ impl ComposerView {
                 )
         });
         // When an agent exposes thinking/effort without a model list, keep a standalone effort
-        // chip (with the harness logo) that opens the effort menu.
+        // chip that opens the effort menu.
         let traits_chip = model_option.is_none().then_some(thinking_option).flatten().map(|thinking| {
             let title = option_title(thinking.current_name());
             let tip = format!("{}: {title}", thinking.name);
@@ -702,8 +711,8 @@ impl ComposerView {
             let is_open = open == Some(PopoverKind::Traits);
             let glyph_color = if is_open { t.foreground } else { t.muted };
             let glyph_color = if running { glyph_color } else { glyph_color.opacity(0.64) };
-            let leading = Some(agent_glyph(&profile_id, 14.0, glyph_color, &t));
-            let title = (compaction < 3).then_some(title);
+            let leading = (!logo_shown).then(|| agent_glyph(&profile_id, 14.0, glyph_color, &t));
+            let title = (logo_shown || compaction < 3).then_some(title);
             chip("composer-traits", title, leading, true, is_open, running, &t)
                 .debug_selector(|| "composer-traits".into())
                 .flex_none()

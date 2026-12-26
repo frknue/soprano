@@ -550,6 +550,9 @@ pub enum AgentChatEvent {
         cwd: String,
     },
     Title(String),
+    /// The model and thinking level the conversation is on now, as (option id, value), for
+    /// going back to them after a restart ([`AgentChatSession::set_kept_options`]).
+    Settings(Vec<(String, String)>),
 }
 
 impl AgentChatEvent {
@@ -650,6 +653,9 @@ pub struct AgentChatSession {
     /// The opening option that is with the agent; prompts wait for its answer. An agent that
     /// goes away first leaves it for the next conversation ([`Self::retire_opening_option`]).
     opening_in_flight: Option<(String, String)>,
+    /// The model and thinking level the conversation is on, as (option id, value), model first.
+    /// Agents reopen a conversation on their defaults, so every start applies these again.
+    kept_options: Vec<(String, String)>,
     /// Opening handoff context prepended to the first wire prompt when this session continues a
     /// conversation from another agent. Consumed once sent; never shown in the visible user bubble.
     handoff_context: Option<String>,
@@ -713,6 +719,7 @@ impl AgentChatSession {
             queue: Vec::new(),
             opening_options: VecDeque::new(),
             opening_in_flight: None,
+            kept_options: Vec::new(),
             handoff_context: None,
             commands: Vec::new(),
             context_usage: None,
@@ -944,6 +951,7 @@ impl AgentChatSession {
             self.builder.set_replaying(false);
         }
         self.retire_opening_option();
+        self.requeue_kept_options();
         self.retiring.retain(|_, peer| !peer.has_exited());
         // A stop or another start while waiting wins.
         self.pending_start = Some(resuming.map(str::to_owned));
@@ -1142,6 +1150,7 @@ impl AgentChatSession {
                     self.opening_in_flight = None;
                     self.apply_opening_options();
                 }
+                self.keep_options();
             }
         }
     }
@@ -1161,6 +1170,7 @@ impl AgentChatSession {
             self.report(AgentChatEvent::Conversation { id, cwd: self.launch.working_directory() });
         }
         self.phase = ChatPhase::Ready;
+        self.keep_options();
         self.report(AgentChatEvent::status(AgentStatus::Idle));
         self.apply_opening_options();
         self.changed();
@@ -1510,7 +1520,49 @@ impl AgentChatSession {
                 return;
             }
         }
+        self.keep_options();
         self.send_next_queued_prompt();
+    }
+
+    /// The model and thinking level the conversation was on when it was last open, as an
+    /// earlier session reported them ([`AgentChatEvent::Settings`]). Set before `start`.
+    pub fn set_kept_options(&mut self, options: Vec<(String, String)>) {
+        self.kept_options = options;
+    }
+
+    /// Puts the kept settings before the waiting ones, model first (it changes which thinking
+    /// levels there are). A choice made since wins over the kept value.
+    fn requeue_kept_options(&mut self) {
+        let mut waiting = std::mem::take(&mut self.opening_options);
+        for (id, kept) in &self.kept_options {
+            let chosen = waiting.iter().position(|(option, _)| option == id);
+            let value = chosen.and_then(|index| waiting.remove(index)).map_or(kept.clone(), |(_, v)| v);
+            self.opening_options.push_back((id.clone(), value));
+        }
+        self.opening_options.append(&mut waiting);
+        self.show_opening_options_in_seed();
+    }
+
+    /// Remembers and reports the model and thinking level once the agent's own report of them
+    /// is settled: not while options still wait, when it still shows its defaults.
+    fn keep_options(&mut self) {
+        if !matches!(self.phase, ChatPhase::Ready | ChatPhase::Working)
+            || self.config_options_seeded
+            || self.has_opening_options()
+        {
+            return;
+        }
+        let kept: Vec<_> = ["model", "thought_level"]
+            .into_iter()
+            .filter_map(|category| {
+                self.config_options.iter().find(|o| o.category.as_deref() == Some(category))
+            })
+            .map(|option| (option.id.clone(), option.current_value.clone()))
+            .collect();
+        if !kept.is_empty() && kept != self.kept_options {
+            self.kept_options = kept.clone();
+            self.report(AgentChatEvent::Settings(kept));
+        }
     }
 
     /// The agent is gone, or about to be replaced, before it answered an opening option: its
@@ -1747,6 +1799,7 @@ impl AgentChatSession {
                 if !options.is_empty() {
                     self.config_options = options;
                     self.config_options_seeded = false;
+                    self.keep_options();
                     self.changed();
                 }
             }

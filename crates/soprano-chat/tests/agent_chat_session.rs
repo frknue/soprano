@@ -1476,3 +1476,83 @@ fn seeded_config_options_show_while_starting_and_apply_changes_when_open() {
         m == "session/set_config_option" && p["configId"] == "model" && p["value"] == "a/two"
     }));
 }
+
+/// The settings the session last reported for keeping, if any.
+fn kept(events: &Events) -> Option<Vec<(String, String)>> {
+    events.borrow().iter().rev().find_map(|event| match event {
+        AgentChatEvent::Settings(options) => Some(options.clone()),
+        _ => None,
+    })
+}
+
+fn model_is(value: &str) -> Vec<(String, String)> {
+    vec![("model".to_owned(), value.to_owned())]
+}
+
+/// The agent's report that the conversation is on `model`.
+fn report_model(agent: &FakeAgent, model: &str) {
+    let mut options = settings();
+    options[0]["currentValue"] = json!(model);
+    agent.send(json!({"sessionUpdate": "config_option_update", "configOptions": options}));
+}
+
+#[test]
+fn a_reopened_conversation_goes_back_to_the_model_it_was_on() {
+    let (mut session, agent, events) = started();
+    assert_eq!(kept(&events), Some(model_is("a/one")));
+    session.set_config_option("model", "a/two");
+    report_model(&agent, "a/two");
+    settle(&mut session);
+    let saved = kept(&events).expect("reported");
+    assert_eq!(saved, model_is("a/two"));
+
+    // The app starts again: another session on the same conversation, whose agent reports its
+    // default model.
+    let (mut session, agent, events) = make_session();
+    agent.state().load_reports_settings = true;
+    agent.state().holds_settings = true;
+    session.seed_config_options(AgentChatConfigOption::parse(Some(&settings())));
+    session.set_kept_options(saved);
+    session.start(Some("new-session"));
+    assert_eq!(session.config_options()[0].current_value, "a/two", "shown while it opens");
+    assert!(session.send("Go on"));
+    settle(&mut session);
+    assert_eq!(agent.methods(), vec!["initialize", "session/load", "session/set_config_option"]);
+    assert_eq!(agent.requests()[2].1["value"], json!("a/two"));
+    assert!(agent.sent_prompts().is_empty(), "the message waits for the model");
+    assert_eq!(kept(&events), None, "the agent's default does not replace the kept model");
+}
+
+#[test]
+fn a_restarted_agent_goes_back_to_the_model_the_conversation_was_on() {
+    let first = FakeAgent::default();
+    let second = FakeAgent::default();
+    second.state().load_reports_settings = true;
+    let peers = Rc::new(RefCell::new(vec![first.clone(), second.clone()]));
+    let mut session = AgentChatSession::with_peer_factory(
+        launch(),
+        Box::new(move |_| Box::new(peers.borrow_mut().remove(0))),
+    );
+    session.start(None);
+    settle(&mut session);
+    report_model(&first, "a/two");
+    settle(&mut session);
+
+    session.restart(None);
+    first.exit(0, "");
+    settle(&mut session);
+    assert_eq!(second.methods(), vec!["initialize", "session/load", "session/set_config_option"]);
+    assert_eq!(second.requests()[2].1["value"], json!("a/two"));
+}
+
+#[test]
+fn a_model_chosen_while_the_conversation_reopens_wins_over_the_kept_one() {
+    let (mut session, agent, events) = make_session();
+    agent.state().load_reports_settings = true;
+    session.set_kept_options(model_is("a/two"));
+    session.start(Some("old-session"));
+    session.set_config_option("model", "a/one");
+    settle(&mut session);
+    assert_eq!(agent.methods(), vec!["initialize", "session/load"], "it is on that model already");
+    assert_eq!(kept(&events), Some(model_is("a/one")));
+}

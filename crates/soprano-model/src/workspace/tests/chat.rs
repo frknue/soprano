@@ -121,6 +121,24 @@ fn a_restored_chat_reopens_as_a_chat_on_its_conversation() {
 }
 
 #[test]
+fn a_restored_chat_keeps_its_model_and_thinking_level() {
+    let mut source = Workspace::new();
+    let pane = source.spawn_agent("claude-code", Some("/work/repo"), true).expect("pane");
+    let tab = active_tab_id(&source, &pane);
+    let options = vec![("model".to_owned(), "opus".to_owned()), ("effort".to_owned(), "high".to_owned())];
+    source.record_chat_options(options.clone(), &pane, &tab);
+
+    let json = serde_json::to_string(&source.snapshot_workspace()).expect("encodes");
+    let mut restored = Workspace::new();
+    restored.restore_workspace(serde_json::from_str::<WorkspaceSession>(&json).expect("decodes"));
+    assert_eq!(restored.agent(&pane, &tab).map(|a| a.chat_options.clone()), Some(options));
+
+    // Another agent has other models.
+    assert!(restored.switch_chat_agent(&pane, &tab, "codex"));
+    assert_eq!(restored.agent(&pane, &tab).map(|a| a.chat_options.len()), Some(0));
+}
+
+#[test]
 fn stopping_a_chat_leaves_it_a_chat_stopped_rather_than_a_terminal() {
     let mut workspace = Workspace::new();
     let root = workspace.active_pane_id().to_owned();

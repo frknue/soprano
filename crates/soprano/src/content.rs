@@ -1056,6 +1056,7 @@ impl ContentHost {
         let chat_launch = self.chat_launch_for_parent(&profile, cwd.as_deref(), Some(target))?;
         let mut session = soprano_chat::session::AgentChatSession::new(chat_launch);
         session.seed_config_options(self.cached_config_options(&profile.id, cx));
+        session.set_kept_options(agent.chat_options.clone());
         let agent_name = profile.name.clone();
         let attachments = soprano_platform::paths::data_dir(&soprano_platform::AppIdentity::current())
             .join(crate::agents_window::ATTACHMENTS_FOLDER);
@@ -1528,6 +1529,9 @@ impl ContentHost {
                 conversation.cwd = Some(cwd.clone());
                 self.workspace.update(cx, |ws| ws.record_agent_conversation(conversation, pane, tab, None));
                 self.harvest_chat_options(target, cx);
+            }
+            ChatViewEvent::Agent(AgentChatEvent::Settings(options)) => {
+                self.workspace.update(cx, |ws| ws.record_chat_options(options.clone(), pane, tab))
             }
             ChatViewEvent::Agent(AgentChatEvent::Title(title)) => {
                 self.workspace.update(cx, |ws| ws.rename_tab(pane, tab, title))
@@ -2697,6 +2701,25 @@ pub(crate) mod tests {
             assert!(session.borrow().session_id().is_none());
             assert!(session.borrow().thread().turns.is_empty());
             assert!(terminals.created.borrow().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn a_chats_model_and_effort_are_saved_with_its_tab(cx: &mut TestAppContext) {
+        cx.update(soprano_ui::init_for_tests);
+        let mut model = Workspace::new();
+        let pane = model.spawn_agent("claude-code", Some("/work/repo"), true).expect("chat");
+        let target = TerminalTarget::new(&pane, &model.pane(&pane).unwrap().tabs[0].id);
+        // Stopped, so no real agent process runs in this test.
+        model.stop_agent(&target);
+        let (workspace, host, _, cx) = host(model, cx);
+        let options = vec![("model".to_owned(), "opus".to_owned()), ("effort".to_owned(), "high".to_owned())];
+        let event = ChatViewEvent::Agent(AgentChatEvent::Settings(options.clone()));
+        cx.update(|_, cx| {
+            host.update(cx, |host, cx| host.handle_chat_event(&target, "Claude Code", &event, cx));
+            let saved = workspace.read(cx).snapshot_workspace();
+            let tab = saved.panes.iter().flat_map(|p| &p.tabs).find(|t| t.id == target.tab_id).unwrap();
+            assert_eq!(tab.chat_options, options);
         });
     }
 

@@ -415,6 +415,27 @@ fn agent_chip_opens_agent_picker_and_emits_switch_agent(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn the_harness_logo_shows_once_beside_an_agent_chip(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    settle(cx);
+    assert!(cx.debug_bounds("composer-agent").is_none());
+    assert!(cx.debug_bounds("composer-model-logo").is_some(), "the only logo of the footer");
+
+    cx.update(|_, cx| {
+        chat.view.update(cx, |v, cx| v.set_available_agents(sample_available_agents(), cx));
+    });
+    for width in [900.0, 420.0, 350.0, 300.0] {
+        cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(700.0)));
+        settle(cx);
+        assert!(cx.debug_bounds("composer-agent").is_some(), "{width}: agent chip");
+        assert!(cx.debug_bounds("composer-model-logo").is_none(), "{width}: a second logo");
+        let model = cx.debug_bounds("composer-model").expect("model chip");
+        assert!(model.size.width > gpui::px(40.0), "{width}: the title stays, got {:?}", model.size.width);
+    }
+}
+
+#[gpui::test]
 fn cross_agent_model_search_finds_other_agents_models_and_switches_in_one_pick(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
     chat.start(cx);
