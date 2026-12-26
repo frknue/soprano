@@ -66,6 +66,7 @@ pub struct HistoryPanel {
     refresh_generation: u64,
     _refresh_task: Option<Task<()>>,
     scroll: ScrollHandle,
+    embedded: bool,
     context_menu: Option<(Entity<ContextMenu>, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
@@ -124,6 +125,7 @@ impl HistoryPanel {
             refresh_generation: 0,
             _refresh_task: None,
             scroll: ScrollHandle::new(),
+            embedded: false,
             context_menu: None,
             _subscriptions: subscriptions,
         }
@@ -131,6 +133,10 @@ impl HistoryPanel {
 
     pub fn is_active(&self) -> bool {
         self.is_active
+    }
+
+    pub fn set_embedded(&mut self, embedded: bool) {
+        self.embedded = embedded;
     }
 
     pub fn scope(&self) -> HistoryScope {
@@ -1246,7 +1252,12 @@ impl Render for HistoryPanel {
                 .child(icon(IconName::X).size(10.).color(t.muted))
         });
 
-        let header = ui::header(&t, "History")
+        let header = (if self.embedded { ui::sub_header(&t) } else { ui::header(&t, "History") })
+            .when(self.embedded, |bar| {
+                bar.child(
+                    div().flex_none().text_size(t.z(size::META)).text_color(t.dim).child("Agent sessions"),
+                )
+            })
             .child(div().flex_1())
             .children(filter_badge)
             .child(
@@ -1324,7 +1335,8 @@ impl Render for HistoryPanel {
 
         let menu = self.context_menu.as_ref().map(|(menu, _)| menu.clone());
 
-        ui::card(&t)
+        let container = if self.embedded { ui::embedded_container(&t) } else { ui::card(&t) };
+        container
             .relative()
             .child(header)
             .child(self.render_scope_bar(&t, cx))

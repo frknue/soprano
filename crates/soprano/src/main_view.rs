@@ -207,6 +207,8 @@ impl MainView {
         });
         right_sidebar
             .update(cx, |sidebar, cx| sidebar.set_subagents_view(subagent_drawer.clone().into(), cx));
+        let surface_shortcuts = right_sidebar_shortcuts(shell.read(cx));
+        right_sidebar.update(cx, |sidebar, cx| sidebar.set_shortcuts(surface_shortcuts, cx));
         let window_tabs = cx
             .new(|cx| WindowTabRow::new(workspace.clone(), shell.clone(), right_sidebar.clone(), window, cx));
         let layout_tabs = cx
@@ -2208,6 +2210,8 @@ impl MainView {
             shell.machines = snapshot.resolved.machines.clone();
             cx.notify();
         });
+        let surface_shortcuts = right_sidebar_shortcuts(self.shell.read(cx));
+        self.right_sidebar.update(cx, |sidebar, cx| sidebar.set_shortcuts(surface_shortcuts, cx));
         if let Some(view) = &self.settings {
             view.update(cx, |view, cx| view.reload(window, cx));
         }
@@ -3254,4 +3258,20 @@ pub fn is_markdown(path: &std::path::Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| matches!(ext.to_lowercase().as_str(), "md" | "markdown"))
+}
+
+fn right_sidebar_shortcuts(shell: &Shell) -> HashMap<soprano_explorer::RightSidebarTab, String> {
+    use soprano_explorer::RightSidebarTab;
+    [
+        (RightSidebarTab::Explorer, "toggle-explorer"),
+        (RightSidebarTab::SourceControl, "toggle-source-control"),
+        (RightSidebarTab::History, "toggle-session-history"),
+        (RightSidebarTab::Subagents, "toggle-subagents"),
+    ]
+    .into_iter()
+    .filter_map(|(tab, id)| {
+        let caps = shell.shortcut(&[id]);
+        (!caps.is_empty()).then(|| (tab, caps.join(" ")))
+    })
+    .collect()
 }

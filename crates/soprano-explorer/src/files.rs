@@ -173,6 +173,7 @@ pub struct FilesPanel {
     type_select: (String, Option<Instant>),
     scroll: UniformListScrollHandle,
     focus_tree_on_render: bool,
+    embedded: bool,
     context_menu: Option<(Entity<ContextMenu>, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
@@ -245,6 +246,7 @@ impl FilesPanel {
             type_select: (String::new(), None),
             scroll: UniformListScrollHandle::new(),
             focus_tree_on_render: false,
+            embedded: false,
             context_menu: None,
             _subscriptions: subscriptions,
         }
@@ -254,6 +256,10 @@ impl FilesPanel {
 
     pub fn is_active(&self) -> bool {
         self.is_active
+    }
+
+    pub fn set_embedded(&mut self, embedded: bool) {
+        self.embedded = embedded;
     }
 
     /// The folder shown, if any.
@@ -2129,20 +2135,20 @@ impl Render for FilesPanel {
         let has_root = self.state.is_some();
         let can_collapse = self.can_collapse_all();
 
-        let header = ui::header(&t, "Files")
-            .child(
-                div()
-                    .id("files-root-label")
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_right()
-                    .text_size(t.z(size::META))
-                    .text_color(t.dim)
-                    .when_some(root_label, |label, (name, full)| {
-                        label.child(name).tooltip(soprano_ui::tooltip::tooltip(full))
-                    }),
-            )
+        let root_text = div()
+            .id("files-root-label")
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .when(!self.embedded, |label| label.text_right())
+            .text_size(t.z(size::META))
+            .text_color(t.dim)
+            .when_some(root_label, |label, (name, full)| {
+                label.child(name).tooltip(soprano_ui::tooltip::tooltip(full))
+            });
+
+        let header = (if self.embedded { ui::sub_header(&t) } else { ui::header(&t, "Files") })
+            .child(root_text)
             .child(ui::icon_button(
                 "files-collapse-all",
                 IconName::Minimize2,
@@ -2288,7 +2294,8 @@ impl Render for FilesPanel {
                 }))
                 .child(body);
 
-        ui::card(&t)
+        let container = if self.embedded { ui::embedded_container(&t) } else { ui::card(&t) };
+        container
             .child(header)
             .child(filter)
             .child(tree)

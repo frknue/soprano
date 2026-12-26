@@ -50,10 +50,34 @@ impl RightSidebarTab {
             Self::Subagents => "Subagents",
         }
     }
+
+    /// Single-letter quick key shown in the empty surface launcher (`Open a surface`).
+    pub fn shortcut_key(self) -> &'static str {
+        match self {
+            Self::Explorer => "F",
+            Self::SourceControl => "C",
+            Self::History => "H",
+            Self::Subagents => "S",
+        }
+    }
+
+    /// Resolves a single-letter quick key pressed in the empty surface launcher.
+    pub fn from_shortcut_key(key: &str) -> Option<Self> {
+        match key.to_ascii_lowercase().as_str() {
+            "f" => Some(Self::Explorer),
+            "c" => Some(Self::SourceControl),
+            "h" => Some(Self::History),
+            "s" => Some(Self::Subagents),
+            _ => None,
+        }
+    }
 }
 
 pub const ACTIVE_TAB_KEY: &str = "soprano-right-sidebar-tab";
+pub const OPEN_TABS_KEY: &str = "soprano-right-sidebar-open-tabs";
 pub const VISIBLE_KEY: &str = "soprano-right-sidebar-visible";
+/// Width jumped to by the expand button in the surface header.
+pub const EXPANDED_RIGHT_WIDTH: f32 = 560.0;
 
 /// A sidebar's persisted width and the bounds a mouse drag may resize it to.
 /// The left (windows) and right (explorer) sidebars each have their own.
@@ -128,14 +152,21 @@ pub enum PanelToggle {
     ShowAndFocus,
 }
 
-/// Open state, width and active tab of the right sidebar, persisted in a [`StateStore`]
-/// under the Swift keys.
+/// Open state, width, open surface tabs, and active surface of the right sidebar, persisted
+/// in a [`StateStore`] under the `soprano-right-sidebar-*` keys.
 #[derive(Clone)]
 pub struct RightSidebarState {
     store: StateStore,
     is_open: bool,
     width: f32,
+    /// Width before the expand button was clicked, so a second click restores it.
+    pre_expand_width: Option<f32>,
+    /// Last active surface (kept even when all surface tabs are closed).
     tab: RightSidebarTab,
+    /// Open surface tabs shown in the panel's top strip; empty shows the "Open a surface" view.
+    open_tabs: Vec<RightSidebarTab>,
+    /// Currently shown surface (`None` when `open_tabs` is empty).
+    active_tab: Option<RightSidebarTab>,
 }
 
 impl RightSidebarState {
@@ -146,7 +177,22 @@ impl RightSidebarState {
             .get::<String>(ACTIVE_TAB_KEY)
             .and_then(|raw| RightSidebarTab::from_raw_value(&raw))
             .unwrap_or_default();
-        Self { store, is_open, width, tab }
+        let open_tabs = match store.get::<Vec<String>>(OPEN_TABS_KEY) {
+            Some(stored) => {
+                let mut tabs = Vec::new();
+                for raw in stored {
+                    if let Some(parsed) = RightSidebarTab::from_raw_value(&raw)
+                        && !tabs.contains(&parsed)
+                    {
+                        tabs.push(parsed);
+                    }
+                }
+                tabs
+            }
+            None => vec![tab],
+        };
+        let active_tab = if open_tabs.contains(&tab) { Some(tab) } else { open_tabs.first().copied() };
+        Self { store, is_open, width, pre_expand_width: None, tab, open_tabs, active_tab }
     }
 
     pub fn is_open(&self) -> bool {
@@ -163,8 +209,24 @@ impl RightSidebarState {
         if self.is_open { self.width } else { 0.0 }
     }
 
+    /// The active surface tab, or the last-active one when no surface tabs are open.
     pub fn tab(&self) -> RightSidebarTab {
-        self.tab
+        self.active_tab.unwrap_or(self.tab)
+    }
+
+    /// Open surface tabs in display order.
+    pub fn open_tabs(&self) -> &[RightSidebarTab] {
+        &self.open_tabs
+    }
+
+    /// Currently active surface, or `None` when all surface tabs are closed.
+    pub fn active_tab(&self) -> Option<RightSidebarTab> {
+        self.active_tab
+    }
+
+    /// Whether the panel is currently in its expanded-width mode.
+    pub fn is_expanded(&self) -> bool {
+        self.pre_expand_width.is_some()
     }
 
     /// Opens or closes the sidebar and remembers it; returns whether anything changed.
@@ -177,14 +239,51 @@ impl RightSidebarState {
         true
     }
 
-    /// Shows `tab` and remembers it for the next launch; returns whether it changed.
+    /// Opens `tab` (adding it to the open surface tabs if needed), activates it, and remembers
+    /// it for the next launch; returns whether anything changed.
     pub fn select_tab(&mut self, tab: RightSidebarTab) -> bool {
-        if tab == self.tab {
-            return false;
+        let mut changed = false;
+        if !self.open_tabs.contains(&tab) {
+            self.open_tabs.push(tab);
+            self.save_open_tabs();
+            changed = true;
         }
-        self.tab = tab;
-        self.store.set(ACTIVE_TAB_KEY, tab.raw_value());
+        if self.active_tab != Some(tab) || self.tab != tab {
+            self.active_tab = Some(tab);
+            self.tab = tab;
+            self.store.set(ACTIVE_TAB_KEY, tab.raw_value());
+            changed = true;
+        }
+        changed
+    }
+
+    /// Closes one surface tab. If it was active, switches to a neighboring open tab, or leaves
+    /// the empty "Open a surface" view when none remain. Returns whether anything changed.
+    pub fn close_tab(&mut self, tab: RightSidebarTab) -> bool {
+        let Some(index) = self.open_tabs.iter().position(|t| *t == tab) else {
+            return false;
+        };
+        self.open_tabs.remove(index);
+        self.save_open_tabs();
+        if self.active_tab == Some(tab) {
+            let next = if self.open_tabs.is_empty() {
+                None
+            } else {
+                let next_index = index.min(self.open_tabs.len() - 1);
+                Some(self.open_tabs[next_index])
+            };
+            self.active_tab = next;
+            if let Some(next_tab) = next {
+                self.tab = next_tab;
+                self.store.set(ACTIVE_TAB_KEY, next_tab.raw_value());
+            }
+        }
         true
+    }
+
+    fn save_open_tabs(&self) {
+        let raw: Vec<&'static str> = self.open_tabs.iter().map(|t| t.raw_value()).collect();
+        self.store.set(OPEN_TABS_KEY, &raw);
     }
 
     /// Applies a dragged width, clamped to the allowed range and to what the window can
@@ -199,6 +298,7 @@ impl RightSidebarState {
         if width == self.width {
             return false;
         }
+        self.pre_expand_width = None;
         self.width = width;
         true
     }
@@ -210,17 +310,45 @@ impl RightSidebarState {
     /// Double-clicking the resize edge: back to the default width (still leaving the panes
     /// their reserved room in a narrow window), saved.
     pub fn reset_width(&mut self, available_width: Option<f32>) {
+        self.pre_expand_width = None;
         if self.is_open {
             self.drag_width(SidebarWidthStore::RIGHT.default_width, available_width);
         }
         self.save_width();
     }
 
-    /// ⇧⌘E / ⇧⌘G: opens the sidebar on `tab` and moves the keyboard into it; pressed again
+    /// Toggles between the saved normal width and [`EXPANDED_RIGHT_WIDTH`].
+    pub fn toggle_expand(&mut self, available_width: Option<f32>) -> bool {
+        if !self.is_open {
+            return false;
+        }
+        if let Some(previous) = self.pre_expand_width.take() {
+            let restored = SidebarWidthStore::RIGHT.clamp(previous, available_width);
+            let changed = restored != self.width;
+            self.width = restored;
+            self.save_width();
+            return changed;
+        }
+        let target = SidebarWidthStore::RIGHT.clamp(EXPANDED_RIGHT_WIDTH, available_width);
+        if target <= self.width {
+            let restored =
+                SidebarWidthStore::RIGHT.clamp(SidebarWidthStore::RIGHT.default_width, available_width);
+            let changed = restored != self.width;
+            self.width = restored;
+            self.save_width();
+            return changed;
+        }
+        self.pre_expand_width = Some(self.width);
+        self.width = target;
+        self.save_width();
+        true
+    }
+
+    /// ⇧⌘E / ⇧⌘G / ⇧⌘H: opens the sidebar on `tab` and moves the keyboard into it; pressed again
     /// while that tab shows and has the keyboard, hides the sidebar. Applies the change and
     /// returns what the caller must do with the keyboard.
     pub fn toggle_tab(&mut self, tab: RightSidebarTab, panel_has_keyboard: bool) -> PanelToggle {
-        let is_showing_tab = self.is_open && self.tab == tab;
+        let is_showing_tab = self.is_open && self.active_tab == Some(tab);
         if is_showing_tab && panel_has_keyboard {
             self.set_open(false);
             return PanelToggle::Hide;
@@ -373,5 +501,53 @@ mod tests {
 
         assert_eq!(state.toggle_tab(RightSidebarTab::Explorer, true), PanelToggle::Hide);
         assert!(!state.is_open());
+    }
+
+    #[test]
+    fn opening_and_closing_surface_tabs_persists_and_falls_back_to_the_empty_launcher() {
+        let store = StateStore::in_memory();
+        let mut state = RightSidebarState::load(store.clone());
+        assert_eq!(state.open_tabs(), &[RightSidebarTab::Explorer]);
+        assert_eq!(state.active_tab(), Some(RightSidebarTab::Explorer));
+
+        assert!(state.select_tab(RightSidebarTab::SourceControl));
+        assert!(state.select_tab(RightSidebarTab::Subagents));
+        assert_eq!(
+            state.open_tabs(),
+            &[RightSidebarTab::Explorer, RightSidebarTab::SourceControl, RightSidebarTab::Subagents]
+        );
+        assert_eq!(state.active_tab(), Some(RightSidebarTab::Subagents));
+
+        // Closing the active tab activates its neighbor.
+        assert!(state.close_tab(RightSidebarTab::Subagents));
+        assert_eq!(state.active_tab(), Some(RightSidebarTab::SourceControl));
+        assert_eq!(state.open_tabs(), &[RightSidebarTab::Explorer, RightSidebarTab::SourceControl]);
+
+        // Reload preserves both open tabs and the active tab.
+        let reloaded = RightSidebarState::load(store.clone());
+        assert_eq!(reloaded.open_tabs(), &[RightSidebarTab::Explorer, RightSidebarTab::SourceControl]);
+        assert_eq!(reloaded.active_tab(), Some(RightSidebarTab::SourceControl));
+
+        // Closing all remaining tabs leaves the empty "Open a surface" state and persists it.
+        assert!(state.close_tab(RightSidebarTab::SourceControl));
+        assert!(state.close_tab(RightSidebarTab::Explorer));
+        assert!(state.open_tabs().is_empty());
+        assert_eq!(state.active_tab(), None);
+        let empty = RightSidebarState::load(store);
+        assert!(empty.open_tabs().is_empty());
+        assert_eq!(empty.active_tab(), None);
+    }
+
+    #[test]
+    fn expand_toggles_between_normal_width_and_expanded_width() {
+        let mut state = RightSidebarState::load(StateStore::in_memory());
+        let initial = state.width();
+        assert!(!state.is_expanded());
+        assert!(state.toggle_expand(Some(1400.0)));
+        assert!(state.is_expanded());
+        assert_eq!(state.width(), EXPANDED_RIGHT_WIDTH);
+        assert!(state.toggle_expand(Some(1400.0)));
+        assert!(!state.is_expanded());
+        assert_eq!(state.width(), initial);
     }
 }

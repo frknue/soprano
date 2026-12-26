@@ -535,9 +535,9 @@ impl SubagentDrawer {
             .flex_none()
             .items_center()
             .gap(t.z(4.))
-            .h(t.z(52.))
+            .h(t.z(if self.embedded { 34. } else { 52. }))
             .px(t.z(8.))
-            .bg(t.chrome)
+            .bg(if self.embedded { t.background } else { t.chrome })
             .border_b_1()
             .border_color(t.border)
             .child(
@@ -554,16 +554,18 @@ impl SubagentDrawer {
                     .children(detail_tabs)
                     .child(add_button),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_none()
-                    .items_center()
-                    .gap(t.z(2.))
-                    .when(!self.embedded, |bar| bar.child(expand_button))
-                    .child(close_button),
-            )
+            .when(!self.embedded, |bar| {
+                bar.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_none()
+                        .items_center()
+                        .gap(t.z(2.))
+                        .child(expand_button)
+                        .child(close_button),
+                )
+            })
     }
 
     fn render_list(&self, t: &SopranoTheme, now: Date, cx: &mut Context<Self>) -> AnyElement {

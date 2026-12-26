@@ -81,6 +81,7 @@ pub struct ChangesPanel {
     rows: Vec<Row>,
     selected: Option<Entry>,
     scroll: UniformListScrollHandle,
+    embedded: bool,
     context_menu: Option<(Entity<ContextMenu>, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
@@ -117,6 +118,7 @@ impl ChangesPanel {
             rows: Vec::new(),
             selected: None,
             scroll: UniformListScrollHandle::new(),
+            embedded: false,
             context_menu: None,
             _subscriptions: subscriptions,
         }
@@ -124,6 +126,10 @@ impl ChangesPanel {
 
     pub fn is_active(&self) -> bool {
         self.is_active
+    }
+
+    pub fn set_embedded(&mut self, embedded: bool) {
+        self.embedded = embedded;
     }
 
     /// The repository shown, if any.
@@ -716,7 +722,7 @@ impl Render for ChangesPanel {
         });
         let branch = if has_root { self.change_list.branch.clone() } else { None };
 
-        let header = ui::header(&t, "Changes")
+        let header = (if self.embedded { ui::sub_header(&t) } else { ui::header(&t, "Changes") })
             .when(has_root, |header| {
                 header.child(
                     div()
@@ -790,7 +796,8 @@ impl Render for ChangesPanel {
         };
         let _ = window;
 
-        ui::card(&t)
+        let container = if self.embedded { ui::embedded_container(&t) } else { ui::card(&t) };
+        container
             .child(header)
             .child(
                 div()
