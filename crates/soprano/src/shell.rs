@@ -92,6 +92,7 @@ pub enum Command {
     ToggleExplorer,
     ToggleSourceControl,
     ToggleSessionHistory,
+    ToggleSubagents,
     OpenSettings,
     OpenAccountsSettings,
     OpenSettingsFile,

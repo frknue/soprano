@@ -45,6 +45,8 @@ pub enum KeyAction {
     PickModel,
     /// ⇧⌘E anywhere: how hard its model thinks.
     PickThinking,
+    /// ⇧⌘B anywhere: toggle the side-by-side Subagents & Orchestration drawer.
+    ToggleSubagents,
     /// ⇧J/⇧K, PgDn/PgUp.
     Scroll(ScrollAmount),
     /// ] and [: the next or previous prompt.
@@ -70,6 +72,7 @@ pub fn key_action(keystroke: &Keystroke, focus: KeyFocus) -> Option<KeyAction> {
         return match key.to_lowercase().as_str() {
             "m" => Some(KeyAction::PickModel),
             "e" => Some(KeyAction::PickThinking),
+            "b" => Some(KeyAction::ToggleSubagents),
             _ => None,
         };
     }
@@ -217,13 +220,16 @@ mod tests {
 
     #[test]
     fn the_shifted_command_chords_pick_the_threads_model_and_thinking_level_from_anywhere() {
-        let (model, thinking) = match soprano_ui::keycaps::KeyPlatform::current() {
-            soprano_ui::keycaps::KeyPlatform::Mac => ("cmd-shift-m", "cmd-shift-e"),
-            soprano_ui::keycaps::KeyPlatform::Other => ("ctrl-shift-alt-m", "ctrl-shift-alt-e"),
+        let (model, thinking, subagents) = match soprano_ui::keycaps::KeyPlatform::current() {
+            soprano_ui::keycaps::KeyPlatform::Mac => ("cmd-shift-m", "cmd-shift-e", "cmd-shift-b"),
+            soprano_ui::keycaps::KeyPlatform::Other => {
+                ("ctrl-shift-alt-m", "ctrl-shift-alt-e", "ctrl-shift-alt-b")
+            }
         };
         for focus in [KeyFocus::List, KeyFocus::Composer, KeyFocus::Search] {
             assert_eq!(action(model, focus), Some(KeyAction::PickModel));
             assert_eq!(action(thinking, focus), Some(KeyAction::PickThinking));
+            assert_eq!(action(subagents, focus), Some(KeyAction::ToggleSubagents));
         }
     }
 

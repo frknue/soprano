@@ -335,6 +335,9 @@ async fn write_snapshots(
             dashboard.update(cx, |dashboard, cx| dashboard.set_composer_text("", window, cx));
             snapshot::press("escape", window, cx);
         })?;
+        // Open the side-by-side Subagents & Orchestration drawer (⇧⌘B).
+        shot("cmd-shift-b", "subagents-drawer", cx).await?;
+        shot("cmd-shift-b", "subagents-drawer-closed", cx).await?;
     }
     for index in 1..agents {
         shot("j", &format!("thread-{}", index + 1), cx).await?;
@@ -422,7 +425,8 @@ fn main() {
                                 ProjectChoice::at(projects.join(agent.folder).to_string_lossy().into_owned())
                             })
                             .collect()
-                    });
+                    })
+                    .subagents(|_, _| demo_subagents());
                 let dashboard = cx.new(|cx| AgentDashboard::new(workspace.clone(), host, window, cx));
                 let model = workspace.clone();
                 let handle = window.window_handle();
@@ -470,6 +474,10 @@ fn main() {
                                 })
                             });
                         }
+                        DashboardEvent::InspectSubagent { .. }
+                        | DashboardEvent::DelegateSubagent { .. }
+                        | DashboardEvent::SubagentFollowUp { .. }
+                        | DashboardEvent::CancelSubagent { .. } => {}
                     }
                 })
                 .detach();
@@ -493,4 +501,92 @@ fn main() {
             cx.activate(true);
         }
     });
+}
+
+fn demo_subagents() -> Vec<soprano_agents::SubagentSnapshot> {
+    use chrono::Utc;
+    use soprano_agents::SubagentSnapshot;
+    use soprano_types::SubagentState;
+    let now = Utc::now();
+    #[allow(clippy::too_many_arguments)]
+    let row = |id: &str,
+               name: &str,
+               profile: &str,
+               model: &str,
+               branch: &str,
+               state: SubagentState,
+               start_min: i64,
+               end_min: Option<i64>,
+               summary: Option<&str>,
+               error: Option<&str>| SubagentSnapshot {
+        id: id.into(),
+        name: name.into(),
+        agent_type: Some("review".into()),
+        task: None,
+        state,
+        started_at: Some(now - chrono::Duration::minutes(start_min)),
+        finished_at: end_min.map(|m| now - chrono::Duration::minutes(m)),
+        activity: None,
+        steps: Vec::new(),
+        steps_recorded: true,
+        has_transcript: true,
+        profile_id: Some(profile.into()),
+        model: Some(model.into()),
+        branch: Some(branch.into()),
+        worktree_path: None,
+        is_orchestrated: true,
+        summary: summary.map(str::to_owned),
+        error: error.map(str::to_owned),
+        context_usage: Some((388_000, 1_000_000)),
+    };
+    vec![
+        row(
+            "orch-1",
+            "OG Test: Claude Opus 5.6 XHigh (PR 4 jQuery)",
+            "claude-code",
+            "Opus 5.6",
+            "feat/carousel",
+            SubagentState::Running,
+            3,
+            None,
+            Some("Running storefront cart flow verification"),
+            None,
+        ),
+        row(
+            "orch-2",
+            "OG Test: Codex 5.4 XHigh (PR 4 jQuery)",
+            "codex",
+            "GPT-5.4",
+            "feat/carousel",
+            SubagentState::Done,
+            79,
+            Some(60),
+            Some("Verdict: PASS WITH NOTES — 0 regressions"),
+            None,
+        ),
+        row(
+            "orch-3",
+            "Claude: Drop jQuery (Stream 2 — Features & Tests)",
+            "claude-code",
+            "Opus 5.6",
+            "feat/carousel",
+            SubagentState::Done,
+            134,
+            Some(120),
+            Some("All 11 files are off jQuery, tests green"),
+            None,
+        ),
+        row(
+            "orch-4",
+            "Codex: Smoke check & CWV audit",
+            "codex",
+            "GPT-5.4",
+            "main",
+            SubagentState::Failed,
+            180,
+            Some(116),
+            None,
+            Some("stream disconnected before completion"),
+        ),
+    ]
 }

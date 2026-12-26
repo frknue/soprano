@@ -16,6 +16,7 @@ use gpui::{
     Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, canvas,
     div, prelude::FluentBuilder, px,
 };
+use soprano_chat_ui::{SubagentDrawer, SubagentDrawerEvent};
 use soprano_config::ConfigSnapshot;
 use soprano_dashboard::{AgentDashboard, DashboardEvent, DashboardHost};
 use soprano_explorer::{RightSidebar, SidebarEvent};
@@ -141,6 +142,11 @@ pub struct MainView {
     layout_tabs: Entity<LayoutTabRow>,
     status_bar: Entity<StatusBar>,
     right_sidebar: Entity<RightSidebar>,
+    /// Main window's Subagents & Orchestration drawer, mounted inside `right_sidebar`'s Subagents tab
+    /// so both terminal agent tabs and Chat UI tabs get the full side-by-side orchestration view.
+    subagent_drawer: Entity<SubagentDrawer>,
+    /// The focused tab id `subagent_drawer` is currently showing.
+    drawer_parent_tab: Option<String>,
     toasts: Entity<ToastStack>,
     picker: Option<Entity<Picker>>,
     dialog: Option<Entity<Dialog>>,
@@ -194,6 +200,13 @@ impl MainView {
         let sidebar =
             cx.new(|cx| Sidebar::new(workspace.clone(), shell.clone(), services.clone(), window, cx));
         let right_sidebar = cx.new(|cx| RightSidebar::new(services.state.clone(), window, cx));
+        let subagent_drawer = cx.new(|cx| {
+            let mut drawer = SubagentDrawer::new(window, cx);
+            drawer.set_embedded(true);
+            drawer
+        });
+        right_sidebar
+            .update(cx, |sidebar, cx| sidebar.set_subagents_view(subagent_drawer.clone().into(), cx));
         let window_tabs = cx
             .new(|cx| WindowTabRow::new(workspace.clone(), shell.clone(), right_sidebar.clone(), window, cx));
         let layout_tabs = cx
@@ -211,6 +224,7 @@ impl MainView {
         content.update(cx, |content, cx| {
             content.set_clipboard_coordinator(clipboard.clone(), cx);
             content.set_subagent_feed(services.subagents.clone(), cx);
+            content.set_orchestrator(services.orchestrator.clone(), cx);
         });
 
         let (quit_sender, quit_requests) = async_channel::unbounded::<()>();
@@ -247,6 +261,20 @@ impl MainView {
             }),
             cx.subscribe_in(&right_sidebar, window, |this, _, event: &SidebarEvent, window, cx| {
                 this.sidebar_event(event, window, cx)
+            }),
+            cx.subscribe_in(&subagent_drawer, window, |this, _, event: &SubagentDrawerEvent, window, cx| {
+                this.main_subagent_drawer_event(event, window, cx);
+            }),
+            cx.subscribe_in(
+                &services.orchestrator,
+                window,
+                |this, _, event: &crate::orchestrator::OrchestratorEvent, window, cx| {
+                    this.orchestrator_event(event, window, cx);
+                },
+            ),
+            cx.observe(&services.subagents, |this, _, cx| {
+                this.sync_main_subagent_drawer(cx);
+                this.with_dashboard(cx, |dashboard, _, cx| dashboard.refresh_subagents(cx));
             }),
             cx.observe(&shell, |_, _, cx| cx.notify()),
             cx.observe(&right_sidebar, |_, _, cx| cx.notify()),
@@ -442,6 +470,8 @@ impl MainView {
             layout_tabs,
             status_bar,
             right_sidebar,
+            subagent_drawer,
+            drawer_parent_tab: None,
             toasts,
             picker: None,
             dialog: None,
@@ -537,6 +567,7 @@ impl MainView {
                     cx.notify();
                 });
                 self.sync_right_sidebar(window, cx);
+                self.sync_main_subagent_drawer(cx);
             }
             Command::ToggleRightSidebar => {
                 self.right_sidebar.update(cx, |sidebar, cx| sidebar.toggle_open(window, cx));
@@ -552,6 +583,11 @@ impl MainView {
             }
             Command::ToggleSessionHistory => {
                 self.right_sidebar.update(cx, |sidebar, cx| sidebar.toggle_history(window, cx));
+                self.after_right_sidebar_toggle(window, cx);
+            }
+            Command::ToggleSubagents => {
+                self.sync_main_subagent_drawer(cx);
+                self.right_sidebar.update(cx, |sidebar, cx| sidebar.toggle_subagents(window, cx));
                 self.after_right_sidebar_toggle(window, cx);
             }
             Command::OpenSettings => self.show_settings(None, window, cx),
@@ -681,12 +717,20 @@ impl MainView {
             Command::OpenSubagent { pane_id, tab_id, subagent_id, reveal } => {
                 self.run(Command::LeavePage, window, cx);
                 self.workspace.update(cx, |ws| ws.focus_tab(&pane_id, &tab_id, reveal));
-                let target = TerminalTarget::new(&pane_id, &tab_id);
-                if let Some(chat) = self.content.read(cx).chat_for(&target) {
-                    chat.update(cx, |chat, cx| {
-                        chat.open_subagent(&subagent_id, window, cx);
-                    });
-                }
+                self.sync_main_subagent_drawer(cx);
+                let live = {
+                    let orch = self.services.orchestrator.read(cx);
+                    orch.session(&subagent_id).zip(orch.source(&subagent_id))
+                };
+                let native = self.services.subagents.read(cx).timeline(&tab_id, &subagent_id);
+                self.services.subagents.read(cx).pin(&tab_id, Some(&subagent_id));
+                self.subagent_drawer.update(cx, |drawer, cx| {
+                    drawer.open_subagent(&subagent_id, live, native, window, cx);
+                });
+                self.right_sidebar.update(cx, |sidebar, cx| {
+                    sidebar.select_tab(soprano_explorer::RightSidebarTab::Subagents, window, cx);
+                    sidebar.set_open(true, window, cx);
+                });
             }
             Command::ShowNotice { title, message } => {
                 self.present_dialog(DialogContent::alert(title, message), |_, _, _| {}, window, cx)
@@ -791,6 +835,7 @@ impl MainView {
             BindingCommand::ToggleExplorer => self.run(Command::ToggleExplorer, window, cx),
             BindingCommand::ToggleSourceControl => self.run(Command::ToggleSourceControl, window, cx),
             BindingCommand::ToggleSessionHistory => self.run(Command::ToggleSessionHistory, window, cx),
+            BindingCommand::ToggleSubagents => self.run(Command::ToggleSubagents, window, cx),
             BindingCommand::OpenSettings => self.run(Command::OpenSettings, window, cx),
             BindingCommand::OpenAgentDashboard => self.run(Command::ToggleDashboard, window, cx),
             BindingCommand::ToggleStatistics => self.run(Command::ToggleStatistics, window, cx),
@@ -1596,16 +1641,31 @@ impl MainView {
 
     fn open_agents_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let content = self.content.clone();
-        let (thread_content, draft_content) = (content.clone(), content.clone());
+        let (thread_content, draft_content, available_content) =
+            (content.clone(), content.clone(), content.clone());
         let branches = self.services.branches.clone();
         let workspace = self.workspace.clone();
         let shell = self.shell.clone();
+        let subagents_feed = self.services.subagents.clone();
+        let subagents_timeline_feed = self.services.subagents.clone();
+        let orchestrator = self.services.orchestrator.clone();
         let host = DashboardHost::new()
             .accepts_replies(move |target, cx| content.read(cx).accepts_prompt(target, cx))
             .thread_options(move |target, cx| thread_content.read(cx).chat_options(target, cx))
             .draft_options(move |profile_id, opening, cx| {
                 draft_content.read(cx).thread_options_probe(profile_id, opening, cx)
             })
+            .subagents(move |tab_id, cx| {
+                subagents_feed.read(cx).subagents(tab_id, std::time::SystemTime::now(), cx)
+            })
+            .subagent_session(move |task_id, cx| {
+                let orch = orchestrator.read(cx);
+                Some((orch.session(task_id)?, orch.source(task_id)?))
+            })
+            .subagent_timeline(move |tab_id, sub_id, cx| {
+                subagents_timeline_feed.read(cx).timeline(tab_id, sub_id)
+            })
+            .available_agents(move |cx| available_content.read(cx).available_chat_agents_snapshot(cx))
             .notable_branch(move |cwd, _| branches.notable_branch(cwd))
             .projects(move |cx| {
                 agents_window::project_choices(
@@ -1730,6 +1790,88 @@ impl MainView {
                     .ok();
                 })
                 .detach();
+            }
+            DashboardEvent::InspectSubagent { tab_id, subagent_id } => {
+                self.services.subagents.read(cx).pin(tab_id, subagent_id.as_deref());
+            }
+            DashboardEvent::DelegateSubagent { parent, provider, model, thinking, title, task, worktree } => {
+                let Some(profile_id) = crate::orchestrator::Orchestrator::resolve_profile_id(provider) else {
+                    self.with_dashboard(cx, |dashboard, _, cx| {
+                        dashboard.subagent_delegate_failed(format!("Unsupported provider {provider}."), cx)
+                    });
+                    return;
+                };
+                let Some(profile) = AgentCatalog::shared().profile(&profile_id) else {
+                    self.with_dashboard(cx, |dashboard, _, cx| {
+                        dashboard.subagent_delegate_failed(format!("Unknown agent profile {profile_id}."), cx)
+                    });
+                    return;
+                };
+                let parent_cwd = self
+                    .workspace
+                    .read(cx)
+                    .tab(&parent.pane_id, &parent.tab_id)
+                    .and_then(|t| t.effective_working_directory());
+                let available = self.content.read(cx).available_chat_agents_snapshot(cx);
+                let Some(launch) = self.content.read(cx).chat_launch(&profile, parent_cwd.as_deref()) else {
+                    self.with_dashboard(cx, |dashboard, _, cx| {
+                        dashboard.subagent_delegate_failed(
+                            format!("Could not prepare chat launch for {}.", profile.name),
+                            cx,
+                        )
+                    });
+                    return;
+                };
+                let opening = crate::orchestrator::Orchestrator::resolve_opening_options(
+                    &available,
+                    &profile_id,
+                    model.as_deref(),
+                    thinking.as_deref(),
+                );
+                let req = crate::orchestrator::DelegateRequest {
+                    parent_pane_id: Some(parent.pane_id.clone()),
+                    parent_tab_id: parent.tab_id.clone(),
+                    task: task.clone(),
+                    title: title.clone(),
+                    role: None,
+                    profile_id,
+                    model: model.clone(),
+                    thinking: thinking.clone(),
+                    isolation: if *worktree {
+                        crate::orchestrator::IsolationMode::Worktree
+                    } else {
+                        crate::orchestrator::IsolationMode::Shared
+                    },
+                    notify_parent_on_complete: false,
+                };
+                let result =
+                    self.services.orchestrator.update(cx, |orch, cx| orch.delegate(req, launch, opening, cx));
+                match result {
+                    Ok(task_id) => {
+                        self.with_dashboard(cx, |dashboard, window, cx| {
+                            dashboard.subagent_delegated(&task_id, window, cx);
+                        });
+                    }
+                    Err(err) => {
+                        self.with_dashboard(cx, |dashboard, _, cx| {
+                            dashboard.subagent_delegate_failed(err, cx);
+                        });
+                    }
+                }
+            }
+            DashboardEvent::SubagentFollowUp { task_id, message } => {
+                if let Err(err) = self
+                    .services
+                    .orchestrator
+                    .update(cx, |orch, cx| orch.send_follow_up(task_id, message, false, cx))
+                {
+                    self.toast(ToastLevel::Error, err, cx);
+                }
+            }
+            DashboardEvent::CancelSubagent { task_id } => {
+                if let Err(err) = self.services.orchestrator.update(cx, |orch, cx| orch.cancel(task_id, cx)) {
+                    self.toast(ToastLevel::Error, err, cx);
+                }
             }
             DashboardEvent::Close => {
                 self.close_agents_window(cx);
@@ -1907,6 +2049,7 @@ impl MainView {
             controller.workspace_changed(host)
         });
         self.sync_right_sidebar(window, cx);
+        self.sync_main_subagent_drawer(cx);
         if self.picker.is_none() && self.dialog.is_none() && self.settings.is_none() {
             self.sync_keyboard_focus(window, cx);
         }
@@ -2483,6 +2626,40 @@ impl MainView {
                     respond(Response::failure(reason))
                 }
             }
+            Request::Orchestrator {
+                action,
+                arguments_json,
+                parent_pane_id,
+                parent_tab_id,
+                parent_cwd,
+                parent_profile_id,
+            } => {
+                let resolved_cwd = parent_cwd.or_else(|| {
+                    let ws = self.workspace.read(cx);
+                    match (parent_pane_id.as_deref(), parent_tab_id.as_deref()) {
+                        (Some(pane), Some(tab)) => {
+                            ws.tab(pane, tab).and_then(|t| t.effective_working_directory())
+                        }
+                        _ => None,
+                    }
+                });
+                let available = self.content.read(cx).available_chat_agents_snapshot(cx);
+                let content = self.content.clone();
+                let response = self.services.orchestrator.update(cx, |orch, cx| {
+                    orch.handle_ipc(
+                        &action,
+                        &arguments_json,
+                        parent_pane_id,
+                        parent_tab_id,
+                        resolved_cwd,
+                        parent_profile_id,
+                        &available,
+                        |profile, cwd, cx| content.read(cx).chat_launch(profile, cwd),
+                        cx,
+                    )
+                });
+                respond(response);
+            }
             Request::Browser { command, arguments, target_pane_id, .. } => {
                 if soprano_browser::is_open_command(&command) {
                     let response = self.workspace.update(cx, |ws| crate::ipc::open_browser(ws, &arguments));
@@ -2510,6 +2687,217 @@ impl MainView {
                     })
                     .detach();
                 });
+            }
+        }
+    }
+
+    /// Keeps the main window's Right Sidebar Subagents drawer synced to the active tab (both
+    /// terminal-mode agents and Chat UI tabs).
+    fn sync_main_subagent_drawer(&mut self, cx: &mut Context<Self>) {
+        let active_tab = {
+            let ws = self.workspace.read(cx);
+            ws.pane(ws.active_pane_id()).and_then(|pane| pane.active_tab()).map(|tab| tab.id.clone())
+        };
+        if active_tab != self.drawer_parent_tab {
+            self.drawer_parent_tab = active_tab.clone();
+            self.subagent_drawer.update(cx, |drawer, cx| drawer.reset_for_parent(cx));
+        }
+        let available = self.content.read(cx).available_chat_agents_snapshot(cx);
+        let subagents = active_tab
+            .as_deref()
+            .map(|tab_id| {
+                self.services.subagents.read(cx).subagents(tab_id, std::time::SystemTime::now(), cx)
+            })
+            .unwrap_or_default();
+        let open_id = self.subagent_drawer.read(cx).active_detail_id().map(str::to_owned);
+        let native_timeline = match (active_tab.as_deref(), open_id.as_deref()) {
+            (Some(tab), Some(sub)) => self.services.subagents.read(cx).timeline(tab, sub),
+            _ => None,
+        };
+        self.subagent_drawer.update(cx, |drawer, cx| {
+            drawer.set_available_agents(available, cx);
+            drawer.set_subagents(subagents, cx);
+            if let Some(sub_id) = open_id.as_deref() {
+                drawer.set_native_timeline(sub_id, native_timeline, cx);
+            }
+            drawer.refresh_live_timelines(cx);
+        });
+    }
+
+    fn main_subagent_drawer_event(
+        &mut self,
+        event: &SubagentDrawerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = {
+            let ws = self.workspace.read(cx);
+            let pane_id = ws.active_pane_id().to_owned();
+            ws.pane(&pane_id)
+                .and_then(|p| p.active_tab())
+                .map(|t| (pane_id, t.id.clone(), t.effective_working_directory()))
+        };
+        match event {
+            SubagentDrawerEvent::OpenRequested(id) => {
+                let live = {
+                    let orch = self.services.orchestrator.read(cx);
+                    orch.session(id).zip(orch.source(id))
+                };
+                let native = active
+                    .as_ref()
+                    .and_then(|(_, tab_id, _)| self.services.subagents.read(cx).timeline(tab_id, id));
+                self.subagent_drawer.update(cx, |drawer, cx| {
+                    drawer.open_subagent(id, live, native, window, cx);
+                });
+                if let Some((_, tab_id, _)) = active {
+                    self.services.subagents.read(cx).pin(&tab_id, Some(id));
+                }
+            }
+            SubagentDrawerEvent::InspectChanged(sub_id) => {
+                if let Some((_, tab_id, _)) = active {
+                    self.services.subagents.read(cx).pin(&tab_id, sub_id.as_deref());
+                }
+            }
+            SubagentDrawerEvent::Delegate { provider, model, thinking, title, task, worktree } => {
+                let Some((pane_id, tab_id, parent_cwd)) = active else {
+                    self.subagent_drawer.update(cx, |drawer, cx| {
+                        drawer.set_delegate_error("No active tab to attach this subagent to.".into(), cx)
+                    });
+                    return;
+                };
+                let Some(profile_id) = crate::orchestrator::Orchestrator::resolve_profile_id(provider) else {
+                    self.subagent_drawer.update(cx, |drawer, cx| {
+                        drawer.set_delegate_error(format!("Unsupported provider {provider}."), cx)
+                    });
+                    return;
+                };
+                let Some(profile) = AgentCatalog::shared().profile(&profile_id) else {
+                    self.subagent_drawer.update(cx, |drawer, cx| {
+                        drawer.set_delegate_error(format!("Unknown agent profile {profile_id}."), cx)
+                    });
+                    return;
+                };
+                let available = self.content.read(cx).available_chat_agents_snapshot(cx);
+                let Some(launch) = self.content.read(cx).chat_launch(&profile, parent_cwd.as_deref()) else {
+                    self.subagent_drawer.update(cx, |drawer, cx| {
+                        drawer.set_delegate_error(
+                            format!("Could not prepare chat launch for {}.", profile.name),
+                            cx,
+                        )
+                    });
+                    return;
+                };
+                let opening = crate::orchestrator::Orchestrator::resolve_opening_options(
+                    &available,
+                    &profile_id,
+                    model.as_deref(),
+                    thinking.as_deref(),
+                );
+                let req = crate::orchestrator::DelegateRequest {
+                    parent_pane_id: Some(pane_id),
+                    parent_tab_id: tab_id,
+                    task: task.clone(),
+                    title: title.clone(),
+                    role: None,
+                    profile_id,
+                    model: model.clone(),
+                    thinking: thinking.clone(),
+                    isolation: if *worktree {
+                        crate::orchestrator::IsolationMode::Worktree
+                    } else {
+                        crate::orchestrator::IsolationMode::Shared
+                    },
+                    notify_parent_on_complete: false,
+                };
+                let result =
+                    self.services.orchestrator.update(cx, |orch, cx| orch.delegate(req, launch, opening, cx));
+                match result {
+                    Ok(task_id) => {
+                        let live = {
+                            let orch = self.services.orchestrator.read(cx);
+                            orch.session(&task_id).zip(orch.source(&task_id))
+                        };
+                        self.sync_main_subagent_drawer(cx);
+                        self.subagent_drawer.update(cx, |drawer, cx| {
+                            drawer.delegate_succeeded(&task_id, live, window, cx);
+                        });
+                    }
+                    Err(err) => {
+                        self.subagent_drawer.update(cx, |drawer, cx| drawer.set_delegate_error(err, cx));
+                    }
+                }
+            }
+            SubagentDrawerEvent::SendFollowUp { task_id, message } => {
+                if let Err(err) = self
+                    .services
+                    .orchestrator
+                    .update(cx, |orch, cx| orch.send_follow_up(task_id, message, false, cx))
+                {
+                    self.toast(ToastLevel::Error, err, cx);
+                }
+            }
+            SubagentDrawerEvent::Cancel { task_id } => {
+                if let Err(err) = self.services.orchestrator.update(cx, |orch, cx| orch.cancel(task_id, cx)) {
+                    self.toast(ToastLevel::Error, err, cx);
+                }
+            }
+            SubagentDrawerEvent::CloseDrawer => {
+                self.right_sidebar.update(cx, |sidebar, cx| sidebar.set_open(false, window, cx));
+                self.after_right_sidebar_toggle(window, cx);
+            }
+        }
+    }
+
+    fn orchestrator_event(
+        &mut self,
+        event: &crate::orchestrator::OrchestratorEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            crate::orchestrator::OrchestratorEvent::TaskCompleted {
+                parent_pane_id,
+                parent_tab_id,
+                task_id,
+                title,
+                state,
+                duration_secs,
+                summary,
+                error,
+            } => {
+                let target = parent_pane_id
+                    .as_deref()
+                    .map(|pane_id| TerminalTarget::new(pane_id, parent_tab_id))
+                    .or_else(|| {
+                        let ws = self.workspace.read(cx);
+                        ws.panes().values().find_map(|pane| {
+                            pane.tabs
+                                .iter()
+                                .any(|tab| tab.id == *parent_tab_id)
+                                .then(|| TerminalTarget::new(&pane.id, parent_tab_id))
+                        })
+                    });
+                let message = crate::orchestrator::Orchestrator::format_completion_notification(
+                    task_id,
+                    title,
+                    *state,
+                    *duration_secs,
+                    summary.as_deref(),
+                    error.as_deref(),
+                );
+                if let Some(target) = target {
+                    let delivered = self
+                        .content
+                        .update(cx, |content, cx| content.reply_to_agent(&message, &target, window, cx));
+                    if !delivered {
+                        let level = if *state == soprano_types::SubagentState::Failed {
+                            ToastLevel::Error
+                        } else {
+                            ToastLevel::Success
+                        };
+                        self.toast(level, format!("Subagent finished: {title}"), cx);
+                    }
+                }
             }
         }
     }
@@ -2660,6 +3048,7 @@ impl MainView {
         });
         if changed {
             self.sync_right_sidebar(window, cx);
+            self.sync_main_subagent_drawer(cx);
         }
     }
 

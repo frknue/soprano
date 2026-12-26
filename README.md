@@ -362,6 +362,7 @@ there; bind one in `settings.json`).
 | `⇧⌘E` | Show and focus the file explorer; press again while it has focus to hide it |
 | `⇧⌘G` | Show and focus Source Control; press again while it has focus to hide it (the file editor keeps `⇧⌘G` for find) |
 | `⇧⌘H` | Show and focus Session History search; press again while it has focus to hide it |
+| `⇧⌘B` | Toggle the Subagents & Orchestration sidebar (in both the main window and Agent Dashboard) |
 | `⌃A` → `G` | Open the active tab's Git repository in Soprano Git |
 | `⌘S` / `⌘F` | Save / find in the file editor |
 | `⇧⌘S` | Save workspace as… (all sessions and their layouts) |

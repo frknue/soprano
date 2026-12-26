@@ -54,6 +54,31 @@ pub struct SubagentSnapshot {
     pub steps_recorded: bool,
     /// Whether this subagent's own transcript is available to open and read.
     pub has_transcript: bool,
+    /// Provider profile id (`"claude-code"`, `"codex"`, `"agy"`, `"omp"`, `"opencode"`, `"hermes"`),
+    /// when known (always set for Soprano-orchestrated subagents).
+    pub profile_id: Option<String>,
+    /// Short model display name (e.g. `"Opus 5.6"`, `"GPT-5.4"`), when known.
+    pub model: Option<String>,
+    /// Git branch this subagent runs on (e.g. `"feat/carousel"`, `"main"`, or its worktree branch).
+    pub branch: Option<String>,
+    /// Isolated git worktree path if this subagent was launched with `isolation: "worktree"`.
+    pub worktree_path: Option<String>,
+    /// `true` when spawned and managed live by Soprano's cross-provider orchestrator (supports
+    /// live streaming timeline, interactive follow-up replies, and cancellation).
+    pub is_orchestrated: bool,
+    /// Concise final reply or verdict preview once completed.
+    pub summary: Option<String>,
+    /// Failure summary when `state == SubagentState::Failed`.
+    pub error: Option<String>,
+    /// Context tokens used and total context window size, when reported.
+    pub context_usage: Option<(i64, i64)>,
+}
+
+impl SubagentSnapshot {
+    /// Canonical ordering for subagent lists: running first, then newest start first.
+    pub fn sort(snapshots: &mut [Self]) {
+        snapshots.sort_by(order);
+    }
 }
 
 type ChangeCallback = Arc<dyn Fn() + Send + Sync>;
@@ -207,6 +232,14 @@ impl SubagentMonitor {
                     .with_timeline(&key, |timeline| Summary::of(timeline, subagent.state, now))
                     .or_else(|| state.settled.get(&key).cloned())
                     .unwrap_or_default();
+                let profile_id = state.parents.get(parent).map(|source| match source.format {
+                    AgentTranscriptFormat::ClaudeCode => "claude-code",
+                    AgentTranscriptFormat::Codex => "codex",
+                    AgentTranscriptFormat::Omp => "omp",
+                    AgentTranscriptFormat::OpenCode => "opencode",
+                    AgentTranscriptFormat::Hermes => "hermes",
+                    AgentTranscriptFormat::Agy => "agy",
+                });
                 SubagentSnapshot {
                     id: subagent.id.clone(),
                     name: subagent.name.clone(),
@@ -219,6 +252,16 @@ impl SubagentMonitor {
                     steps: summary.steps,
                     steps_recorded,
                     has_transcript: subagent.source.is_some(),
+                    profile_id: profile_id.map(str::to_owned),
+                    model: None,
+                    branch: None,
+                    worktree_path: None,
+                    is_orchestrated: false,
+                    summary: subagent.outcome.clone(),
+                    error: (subagent.state == SubagentState::Failed)
+                        .then(|| subagent.outcome.clone())
+                        .flatten(),
+                    context_usage: None,
                 }
             })
             .collect();

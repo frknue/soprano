@@ -17,19 +17,23 @@ use gpui::{
     App, AppContext as _, Bounds, ClipboardEntry, ClipboardItem, Context, DismissEvent, Entity, EventEmitter,
     FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement,
     PathPromptOptions, Pixels, Render, ScrollHandle, Styled, Subscription, Task, Window, canvas, div, point,
-    px,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{Enter, InputEvent, InputState, TextareaState};
 use soprano_agents::{
     AgentTimeline, AgentTimelineActivity, AgentTranscriptSource, AgentTranscriptStore, ChatThread,
+    SubagentSnapshot,
 };
 use soprano_chat::AgentChatConfigOption;
-use soprano_chat_ui::composer_logic::option_title;
+use soprano_chat_ui::composer_logic::{AvailableChatAgent, option_title};
 use soprano_chat_ui::mentions::{
     ComposerContextInfo, MENTION_ROW_LIMIT, MentionMenu, MentionToken, list_project_files, matching_files,
 };
 use soprano_chat_ui::timeline_view::{gutter, lane_width_for};
-use soprano_chat_ui::{BranchSwitcher, BranchSwitcherEvent, TimelineSource, TimelineView, TranscriptSource};
+use soprano_chat_ui::{
+    BranchSwitcher, BranchSwitcherEvent, SessionSource, SharedSession, SubagentDrawer, SubagentDrawerEvent,
+    TimelineSource, TimelineView, TranscriptSource,
+};
 use soprano_model::Workspace;
 use soprano_platform::StateStore;
 use soprano_types::{AgentStatus, TerminalTarget};
@@ -80,9 +84,35 @@ pub enum DashboardEvent {
     /// Ask for any folder for the thread being drafted; answer with
     /// [`AgentDashboard::set_draft_project`].
     ChooseProject,
+    /// Pin (`Some(subagent_id)`) or unpin (`None`) a native CLI subagent transcript while the
+    /// drawer inspects it.
+    InspectSubagent { tab_id: String, subagent_id: Option<String> },
+    /// Manually delegate a new cross-provider subagent from the drawer's `+` form.
+    DelegateSubagent {
+        parent: TerminalTarget,
+        provider: String,
+        model: Option<String>,
+        thinking: Option<String>,
+        title: Option<String>,
+        task: String,
+        worktree: bool,
+    },
+    /// Send a follow-up message to an orchestrated subagent from its detail composer.
+    SubagentFollowUp { task_id: String, message: String },
+    /// Stop a running orchestrated subagent.
+    CancelSubagent { task_id: String },
     /// Esc on the list or ⌘W: close the dashboard.
     Close,
 }
+
+/// Unified subagents (orchestrated + native CLI) for a given parent `tab_id`.
+pub type SubagentsProvider = Rc<dyn Fn(&str, &App) -> Vec<SubagentSnapshot>>;
+/// Live session and source for an orchestrated subagent `task_id`.
+pub type SubagentSessionProvider = Rc<dyn Fn(&str, &App) -> Option<(SharedSession, Rc<SessionSource>)>>;
+/// Native CLI subagent transcript for `(parent_tab_id, subagent_id)`.
+pub type SubagentTimelineProvider = Rc<dyn Fn(&str, &str, &App) -> Option<AgentTimeline>>;
+/// Available chat-capable agents and their models for manual subagent delegation.
+pub type AvailableAgentsProvider = Rc<dyn Fn(&App) -> Vec<AvailableChatAgent>>;
 
 /// Whether the exact pane tab's agent can take a message right now.
 pub type RepliesProvider = Rc<dyn Fn(&TerminalTarget, &App) -> bool>;
@@ -109,6 +139,14 @@ pub struct DashboardHost {
     pub thread_options: ThreadOptionsProvider,
     /// Asked when a draft opens, changes its agent, or changes its model.
     pub draft_options: DraftOptionsProvider,
+    /// Subagents of a parent tab (orchestrated + native CLI).
+    pub subagents: SubagentsProvider,
+    /// Live session & source for an orchestrated subagent id.
+    pub subagent_session: SubagentSessionProvider,
+    /// Read-only transcript for a native CLI subagent `(parent_tab_id, subagent_id)`.
+    pub subagent_timeline: SubagentTimelineProvider,
+    /// Installed providers and discovered models for manual delegation in the drawer.
+    pub available_agents: AvailableAgentsProvider,
     /// Where the agent CLIs keep their transcripts and where `~` points.
     pub home: PathBuf,
     /// Where an image pasted into the composer is kept as a file for its agent to read.
@@ -128,6 +166,10 @@ impl DashboardHost {
             projects: Rc::new(|_| Vec::new()),
             thread_options: Rc::new(|_, _| Vec::new()),
             draft_options: Rc::new(|_, _, _| Task::ready(Vec::new())),
+            subagents: Rc::new(|_, _| Vec::new()),
+            subagent_session: Rc::new(|_, _| None),
+            subagent_timeline: Rc::new(|_, _, _| None),
+            available_agents: Rc::new(|_| Vec::new()),
             home: state::default_home(),
             attachments: std::env::temp_dir().join("soprano-attachments"),
             state: StateStore::in_memory(),
@@ -163,6 +205,32 @@ impl DashboardHost {
         provider: impl Fn(&str, Vec<(String, String)>, &mut App) -> Task<Vec<AgentChatConfigOption>> + 'static,
     ) -> Self {
         self.draft_options = Rc::new(provider);
+        self
+    }
+
+    pub fn subagents(mut self, provider: impl Fn(&str, &App) -> Vec<SubagentSnapshot> + 'static) -> Self {
+        self.subagents = Rc::new(provider);
+        self
+    }
+
+    pub fn subagent_session(
+        mut self,
+        provider: impl Fn(&str, &App) -> Option<(SharedSession, Rc<SessionSource>)> + 'static,
+    ) -> Self {
+        self.subagent_session = Rc::new(provider);
+        self
+    }
+
+    pub fn subagent_timeline(
+        mut self,
+        provider: impl Fn(&str, &str, &App) -> Option<AgentTimeline> + 'static,
+    ) -> Self {
+        self.subagent_timeline = Rc::new(provider);
+        self
+    }
+
+    pub fn available_agents(mut self, provider: impl Fn(&App) -> Vec<AvailableChatAgent> + 'static) -> Self {
+        self.available_agents = Rc::new(provider);
         self
     }
 
@@ -255,6 +323,9 @@ pub struct AgentDashboard {
     timelines: HashMap<String, AgentTimeline>,
     transcript_source: Rc<TranscriptSource>,
     timeline: Entity<TimelineView>,
+    /// Side-by-side Subagents & Orchestration drawer (toggled via ⇧⌘B or header button).
+    subagent_drawer: Entity<SubagentDrawer>,
+    drawer_open: bool,
     /// Project folder names by working directory: finding a project walks the disk.
     project_names: HashMap<String, String>,
     list_scroll: ScrollHandle,
@@ -304,6 +375,7 @@ impl AgentDashboard {
             timeline.set_detailed(false, cx);
             timeline
         });
+        let subagent_drawer = cx.new(|cx| SubagentDrawer::new(window, cx));
         let transcripts = AgentTranscriptStore::with_home(host.home.clone());
         let (changes, mut changed) = futures::channel::mpsc::unbounded::<String>();
         transcripts.set_on_change(move |id| {
@@ -313,6 +385,9 @@ impl AgentDashboard {
         let entity = cx.entity().downgrade();
         let subscriptions = vec![
             cx.observe_in(&workspace, window, |this, _, window, cx| this.refresh(window, cx)),
+            cx.subscribe_in(&subagent_drawer, window, |this, _, event: &SubagentDrawerEvent, window, cx| {
+                this.handle_drawer_event(event, window, cx);
+            }),
             cx.subscribe_in(&search, window, |this, search, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     let query = search.read(cx).value().to_string();
@@ -395,6 +470,8 @@ impl AgentDashboard {
             timelines: HashMap::new(),
             transcript_source,
             timeline,
+            subagent_drawer,
+            drawer_open: false,
             project_names: HashMap::new(),
             list_scroll: ScrollHandle::new(),
             picker: None,
@@ -530,7 +607,117 @@ impl AgentDashboard {
         if accepted != self.accepts_replies {
             self.sync_composer(window, cx);
         }
+        self.refresh_subagents(cx);
         cx.notify();
+    }
+
+    /// Refreshes the Subagents drawer from the host's live orchestrator and subagent feed.
+    pub fn refresh_subagents(&mut self, cx: &mut Context<Self>) {
+        let available = (self.host.available_agents)(cx);
+        let tab_id = self.selected().map(|entry| entry.entry.tab_id.clone());
+        let subagents = tab_id.as_deref().map(|id| (self.host.subagents)(id, cx)).unwrap_or_default();
+        let open_id = self.subagent_drawer.read(cx).active_detail_id().map(str::to_owned);
+        let native_timeline = match (tab_id.as_deref(), open_id.as_deref()) {
+            (Some(tab), Some(sub)) => (self.host.subagent_timeline)(tab, sub, cx),
+            _ => None,
+        };
+        self.subagent_drawer.update(cx, |drawer, cx| {
+            drawer.set_available_agents(available, cx);
+            drawer.set_subagents(subagents, cx);
+            if let Some(sub_id) = open_id.as_deref() {
+                drawer.set_native_timeline(sub_id, native_timeline, cx);
+            }
+            drawer.refresh_live_timelines(cx);
+        });
+    }
+
+    /// Reports a newly delegated subagent back to the drawer so its tab opens immediately.
+    pub fn subagent_delegated(&mut self, task_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let live = (self.host.subagent_session)(task_id, cx);
+        self.refresh_subagents(cx);
+        self.subagent_drawer.update(cx, |drawer, cx| {
+            drawer.delegate_succeeded(task_id, live, window, cx);
+        });
+        self.drawer_open = true;
+        cx.notify();
+    }
+
+    /// Shows a delegation error on the drawer's inline form.
+    pub fn subagent_delegate_failed(&mut self, error: String, cx: &mut Context<Self>) {
+        self.subagent_drawer.update(cx, |drawer, cx| drawer.set_delegate_error(error, cx));
+    }
+
+    pub(super) fn toggle_subagent_drawer(&mut self, cx: &mut Context<Self>) {
+        self.drawer_open = !self.drawer_open;
+        if self.drawer_open {
+            self.refresh_subagents(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn subagent_counts(&self, cx: &App) -> (usize, usize) {
+        let (total, running, _, _, _) = self.subagent_drawer.read(cx).counts();
+        (total, running)
+    }
+
+    fn handle_drawer_event(
+        &mut self,
+        event: &SubagentDrawerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SubagentDrawerEvent::OpenRequested(id) => {
+                let live = (self.host.subagent_session)(id, cx);
+                let native =
+                    self.selected().and_then(|e| (self.host.subagent_timeline)(&e.entry.tab_id, id, cx));
+                self.subagent_drawer.update(cx, |drawer, cx| {
+                    drawer.open_subagent(id, live, native, window, cx);
+                });
+                if let Some(entry) = self.selected() {
+                    cx.emit(DashboardEvent::InspectSubagent {
+                        tab_id: entry.entry.tab_id.clone(),
+                        subagent_id: Some(id.clone()),
+                    });
+                }
+            }
+            SubagentDrawerEvent::InspectChanged(sub_id) => {
+                if let Some(entry) = self.selected() {
+                    cx.emit(DashboardEvent::InspectSubagent {
+                        tab_id: entry.entry.tab_id.clone(),
+                        subagent_id: sub_id.clone(),
+                    });
+                }
+            }
+            SubagentDrawerEvent::Delegate { provider, model, thinking, title, task, worktree } => {
+                if let Some(entry) = self.selected() {
+                    cx.emit(DashboardEvent::DelegateSubagent {
+                        parent: entry.target(),
+                        provider: provider.clone(),
+                        model: model.clone(),
+                        thinking: thinking.clone(),
+                        title: title.clone(),
+                        task: task.clone(),
+                        worktree: *worktree,
+                    });
+                } else {
+                    self.subagent_delegate_failed("Select a thread before delegating a subagent.".into(), cx);
+                }
+            }
+            SubagentDrawerEvent::SendFollowUp { task_id, message } => {
+                cx.emit(DashboardEvent::SubagentFollowUp {
+                    task_id: task_id.clone(),
+                    message: message.clone(),
+                });
+            }
+            SubagentDrawerEvent::Cancel { task_id } => {
+                cx.emit(DashboardEvent::CancelSubagent { task_id: task_id.clone() });
+            }
+            SubagentDrawerEvent::CloseDrawer => {
+                self.drawer_open = false;
+                cx.notify();
+            }
+        }
     }
 
     fn selected(&self) -> Option<&DashboardEntry> {
@@ -582,10 +769,12 @@ impl AgentDashboard {
         if selection_changed {
             self.detail_id = selected;
             self.send_failed = None;
+            self.subagent_drawer.update(cx, |drawer, cx| drawer.reset_for_parent(cx));
             if self.draft.is_none() {
                 self.clear_composer(window, cx);
             }
         }
+        self.refresh_subagents(cx);
         let agent_name = self.selected().map(|entry| entry.entry.profile_name.clone()).unwrap_or_default();
         if self.timeline.read(cx).agent_name() != agent_name {
             self.timeline.update(cx, |timeline, cx| timeline.set_agent_name(agent_name, cx));
@@ -1556,6 +1745,7 @@ impl AgentDashboard {
             KeyAction::NewThread => self.new_thread(window, cx),
             KeyAction::PickModel => self.open_model_picker(window, cx),
             KeyAction::PickThinking => self.open_thinking_menu(window, cx),
+            KeyAction::ToggleSubagents => self.toggle_subagent_drawer(cx),
             KeyAction::Scroll(amount) => self.scroll_text(amount, cx),
             KeyAction::JumpTurn(direction) => {
                 self.timeline.update(cx, |timeline, cx| timeline.jump_to_message(direction, cx));
@@ -1645,6 +1835,7 @@ impl Render for AgentDashboard {
             .text_size(theme.z(soprano_chat_ui::widgets::text_size::BODY))
             .child(self.render_sidebar(&theme, window, cx))
             .child(self.render_chat(&theme, window, cx))
+            .when(self.drawer_open, |root| root.child(self.subagent_drawer.clone()))
             .children(self.picker.clone())
             .children(self.menu.clone())
             .children(self.branch_switcher.as_ref().map(|(switcher, _)| switcher.clone()))

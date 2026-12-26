@@ -11,10 +11,11 @@ pub enum RightSidebarTab {
     Explorer,
     SourceControl,
     History,
+    Subagents,
 }
 
 impl RightSidebarTab {
-    pub const ALL: [Self; 3] = [Self::Explorer, Self::SourceControl, Self::History];
+    pub const ALL: [Self; 4] = [Self::Explorer, Self::SourceControl, Self::History, Self::Subagents];
 
     /// The value stored under [`ACTIVE_TAB_KEY`] (the Swift enum's raw value).
     pub fn raw_value(self) -> &'static str {
@@ -22,6 +23,7 @@ impl RightSidebarTab {
             Self::Explorer => "explorer",
             Self::SourceControl => "sourceControl",
             Self::History => "history",
+            Self::Subagents => "subagents",
         }
     }
 
@@ -35,6 +37,7 @@ impl RightSidebarTab {
             Self::Explorer => "Explorer",
             Self::SourceControl => "Source Control",
             Self::History => "Session History",
+            Self::Subagents => "Subagents",
         }
     }
 
@@ -44,6 +47,7 @@ impl RightSidebarTab {
             Self::Explorer => "Files",
             Self::SourceControl => "Changes",
             Self::History => "History",
+            Self::Subagents => "Subagents",
         }
     }
 }

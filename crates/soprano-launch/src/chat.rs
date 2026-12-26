@@ -5,7 +5,127 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use serde_json::{Value, json};
 use soprano_types::AgentProfile;
+
+/// Built-in Soprano orchestrator MCP server configuration injected into top-level chat sessions
+/// so any agent can delegate cross-provider subagents back into Soprano.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrchestratorMcp {
+    pub soprano_bin: String,
+    pub socket: String,
+    pub parent_pane_id: String,
+    pub parent_tab_id: String,
+    pub parent_cwd: Option<String>,
+    pub parent_profile_id: String,
+}
+
+impl OrchestratorMcp {
+    /// Arguments passed to `soprano_bin` to serve MCP over stdio for this parent tab.
+    pub fn args(&self) -> Vec<String> {
+        let mut args = vec![
+            "orchestrator-mcp".to_owned(),
+            "--socket".to_owned(),
+            self.socket.clone(),
+            "--parent-pane".to_owned(),
+            self.parent_pane_id.clone(),
+            "--parent-tab".to_owned(),
+            self.parent_tab_id.clone(),
+            "--parent-profile".to_owned(),
+            self.parent_profile_id.clone(),
+        ];
+        if let Some(cwd) = &self.parent_cwd
+            && !cwd.is_empty()
+        {
+            args.extend(["--parent-cwd".to_owned(), cwd.clone()]);
+        }
+        args
+    }
+
+    /// ACP `mcpServers` entry for `agy`, `omp`, `opencode`, and `hermes`.
+    pub fn acp_server_value(&self) -> Value {
+        json!({
+            "name": "soprano-orchestrator",
+            "command": self.soprano_bin,
+            "args": self.args(),
+            "env": []
+        })
+    }
+
+    /// Applies CLI/config MCP injection to `profile` for agents whose native chat protocol
+    /// reads MCP configuration from CLI flags (`claude-code` via `--mcp-config`, `codex` via
+    /// `-c mcp_servers.soprano_orchestrator=...`).
+    pub fn apply_to_profile(&self, profile: &mut AgentProfile, config_dir: &Path) {
+        self.apply_to_arguments(&profile.id, &mut profile.args, config_dir);
+    }
+
+    /// Appends CLI MCP injection flags onto `arguments` for `profile_id` (`claude-code` via
+    /// `--mcp-config`, `codex` via `-c mcp_servers.soprano_orchestrator=...`). Used by both
+    /// Chat UI and terminal-mode agent launches.
+    pub fn apply_to_arguments(&self, profile_id: &str, arguments: &mut Vec<String>, config_dir: &Path) {
+        let args = self.args();
+        match profile_id {
+            "claude-code" => {
+                if std::fs::create_dir_all(config_dir).is_err() {
+                    return;
+                }
+                let safe_id: String = self
+                    .parent_tab_id
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                    .collect();
+                let path = config_dir.join(format!("orch-mcp-{safe_id}.json"));
+                let payload = json!({
+                    "mcpServers": {
+                        "soprano-orchestrator": {
+                            "type": "stdio",
+                            "command": self.soprano_bin,
+                            "args": args
+                        }
+                    }
+                });
+                if let Ok(bytes) = serde_json::to_vec(&payload)
+                    && std::fs::write(&path, bytes).is_ok()
+                {
+                    arguments.extend(["--mcp-config".into(), path_string(&path)]);
+                }
+            }
+            "codex" => {
+                let mut table = toml::Table::new();
+                table.insert("command".into(), toml::Value::String(self.soprano_bin.clone()));
+                table.insert(
+                    "args".into(),
+                    toml::Value::Array(args.into_iter().map(toml::Value::String).collect()),
+                );
+                arguments.extend([
+                    "-c".into(),
+                    format!("mcp_servers.soprano_orchestrator={}", toml::Value::Table(table)),
+                ]);
+            }
+            _ => {}
+        }
+    }
+
+    /// Merges the `soprano-orchestrator` local MCP server into an OpenCode JSON config string
+    /// (`OPENCODE_CONFIG_CONTENT`), preserving any existing plugins, models, or MCP servers.
+    pub fn merge_opencode_config(&self, existing: Option<&str>) -> String {
+        let mut config: Value = existing
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|raw| serde_json::from_str(&crate::integrations::strict_json(raw)).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        let mut command = vec![json!(self.soprano_bin)];
+        command.extend(self.args().into_iter().map(Value::String));
+        if !config["mcp"].is_object() {
+            config["mcp"] = json!({});
+        }
+        config["mcp"]["soprano-orchestrator"] = json!({
+            "type": "local",
+            "command": command
+        });
+        config.to_string()
+    }
+}
 
 use crate::approvals::bypass_chat_approvals;
 use crate::quote::{ShellFlavor, powershell_quoted, shell_quoted};
@@ -431,6 +551,45 @@ mod tests {
         std::fs::write(&agent, "#!/bin/sh\necho \"$@\"\n").expect("agent");
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).expect("executable");
         agent
+    }
+
+    #[test]
+    fn orchestrator_mcp_injects_cli_flags_for_claude_and_codex_and_acp_entry_for_others() {
+        let dir = tempfile::tempdir().expect("temp");
+        let mcp = OrchestratorMcp {
+            soprano_bin: "/Applications/Soprano.app/Contents/MacOS/Soprano".into(),
+            socket: "/tmp/soprano-123.sock".into(),
+            parent_pane_id: "pane-1".into(),
+            parent_tab_id: "tab-1".into(),
+            parent_cwd: Some("/work/app".into()),
+            parent_profile_id: "claude-code".into(),
+        };
+
+        let acp = mcp.acp_server_value();
+        assert_eq!(acp["name"], "soprano-orchestrator");
+        assert_eq!(acp["command"], "/Applications/Soprano.app/Contents/MacOS/Soprano");
+        assert_eq!(acp["args"][0], "orchestrator-mcp");
+
+        let mut claude = DefaultAgents::claude_code();
+        mcp.apply_to_profile(&mut claude, dir.path());
+        let flag_idx = claude.args.iter().position(|a| a == "--mcp-config").expect("mcp-config");
+        let config_path = Path::new(&claude.args[flag_idx + 1]);
+        assert!(config_path.is_file());
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(config_path).expect("read")).expect("json");
+        assert_eq!(
+            written["mcpServers"]["soprano-orchestrator"]["command"],
+            "/Applications/Soprano.app/Contents/MacOS/Soprano"
+        );
+
+        let mut codex = DefaultAgents::codex();
+        mcp.apply_to_profile(&mut codex, dir.path());
+        assert!(
+            codex
+                .args
+                .iter()
+                .any(|a| a.starts_with("mcp_servers.soprano_orchestrator=") && a.contains("orchestrator-mcp"))
+        );
     }
 
     #[cfg(unix)]

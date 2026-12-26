@@ -146,6 +146,12 @@ where
 }
 
 pub fn run_cli_with(args: &[String], env: &HashMap<String, String>, host: &mut dyn CliHost) -> CliOutcome {
+    if let Some(code) = crate::orchestrator::run_mcp_subcommand(args, env) {
+        return CliOutcome::Exit(code);
+    }
+    if let Some(code) = crate::orchestrator::run_cli_subcommand(args, env, host) {
+        return CliOutcome::Exit(code);
+    }
     if let Some(code) = run_markdown(args, env, host) {
         return CliOutcome::Exit(code);
     }

@@ -25,6 +25,7 @@ mod popovers;
 mod row_views;
 pub mod rows;
 pub mod source;
+pub mod subagent_drawer;
 pub mod subagents;
 pub mod timeline_view;
 #[cfg(test)]
@@ -52,5 +53,6 @@ pub use rows::{
     timeline_rows_with_dividers,
 };
 pub use source::{ArchivedSegment, SessionSource, SharedSession, TimelineSource, TranscriptSource};
+pub use subagent_drawer::{DEFAULT_DRAWER_WIDTH, SubagentDrawer, SubagentDrawerEvent};
 pub use subagents::{SubagentsPanel, SubagentsPanelEvent};
 pub use timeline_view::{TimelineEvent, TimelineView};

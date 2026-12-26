@@ -598,10 +598,12 @@ impl Render for LayoutTabRow {
         let files_on = self.panel_shown(RightSidebarTab::Explorer, cx);
         let changes_on = self.panel_shown(RightSidebarTab::SourceControl, cx);
         let history_on = self.panel_shown(RightSidebarTab::History, cx);
+        let subagents_on = self.panel_shown(RightSidebarTab::Subagents, cx);
         let shell_state = self.shell.read(cx);
         let files_shortcut = shell_state.shortcut(&["toggle-explorer"]);
         let changes_shortcut = shell_state.shortcut(&["toggle-source-control"]);
         let history_shortcut = shell_state.shortcut(&["toggle-session-history"]);
+        let subagents_shortcut = shell_state.shortcut(&["toggle-subagents"]);
         row_frame("layout-tab-row", chrome, is_top, cx)
             .on_scroll(cx.listener(|row, event: &ScrollEvent, _, cx| row.on_wheel(event, cx)))
             .when(chrome.sidebar_toggle, |row| row.child(sidebar_toggle(&self.shell)))
@@ -648,6 +650,14 @@ impl Render for LayoutTabRow {
                     .on(history_on)
                     .on_click(cx.listener(|row, _, window, cx| {
                         row.toggle_panel(RightSidebarTab::History, window, cx)
+                    })),
+            )
+            .child(
+                PanelToggle::new("subagents-toggle", IconName::SUBAGENT, "Subagents")
+                    .keycaps(subagents_shortcut)
+                    .on(subagents_on)
+                    .on_click(cx.listener(|row, _, window, cx| {
+                        row.toggle_panel(RightSidebarTab::Subagents, window, cx)
                     })),
             )
             .when(chrome.window_buttons, |row| row.child(WindowButtons))
