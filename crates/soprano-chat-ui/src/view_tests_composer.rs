@@ -576,6 +576,43 @@ fn browsing_another_agent_in_model_picker_keeps_the_effort_levels_in_view(cx: &m
 }
 
 #[gpui::test]
+fn the_model_picker_keeps_its_size_whatever_it_lists(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+    let mut agents = sample_available_agents();
+    agents[1].models = (0..40)
+        .map(|n| ConfigOptionValue { value: format!("m{n}"), name: format!("Model {n}"), detail: None })
+        .collect();
+    agents[2].models.clear();
+    cx.update(|_, cx| chat.view.update(cx, |v, cx| v.set_available_agents(agents, cx)));
+    settle(cx);
+    let composer = composer(&chat, cx);
+    cx.update(|window, cx| composer.update(cx, |c, cx| c.toggle_popover(PopoverKind::Model, window, cx)));
+    let picker = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.debug_bounds("composer-model-picker").expect("the picker")
+    };
+    let opened = picker(cx);
+    for rail in ["composer-model-rail-codex", "composer-model-rail-agy"] {
+        let button = cx.debug_bounds(rail).expect("rail button");
+        cx.simulate_click(button.center(), Modifiers::none());
+        assert_eq!(picker(cx), opened, "browsing {rail}");
+    }
+    cx.simulate_input("no such model");
+    assert_eq!(picker(cx), opened, "an empty search");
+
+    // A model without effort levels does not change it either.
+    chat.agent.send(json!({"sessionUpdate": "config_option_update", "configOptions": [
+        {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "a/one",
+         "options": [{"value": "a/one", "name": "One"}, {"value": "a/two", "name": "Two"}]},
+    ]}));
+    settle(cx);
+    assert_eq!(picker(cx).size, opened.size, "no effort levels");
+}
+
+#[gpui::test]
 fn picking_a_model_moves_the_keyboard_to_its_effort_levels(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
     chat.start(cx);

@@ -31,6 +31,8 @@ const GAP: f32 = 6.0;
 const MODEL_PICKER_WIDTH: f32 = 404.0;
 const EFFORT_PANE_WIDTH: f32 = 192.0;
 const EFFORT_PANE_NARROW_WIDTH: f32 = 140.0;
+/// One height for every agent and model, so browsing never resizes the picker (T3 Code's 346).
+const MODEL_PICKER_HEIGHT: f32 = 346.0;
 const MODEL_PICKER_HEADER_HEIGHT: f32 = 40.0;
 const OPTION_MENU_WIDTH: f32 = 296.0;
 const CONTEXT_CARD_WIDTH: f32 = 272.0;
@@ -668,6 +670,9 @@ impl ComposerView {
         });
         let viewport_w = f32::from(window.viewport_size().width) / t.chat_zoom();
         let max_width = if viewport_w > 0.0 { (viewport_w - 16.0).max(280.0) } else { f32::INFINITY };
+        let viewport_h = f32::from(window.viewport_size().height) / t.chat_zoom();
+        let max_height = if viewport_h > 0.0 { (viewport_h - 16.0).max(120.0) } else { f32::INFINITY };
+        let picker_height = MODEL_PICKER_HEIGHT.min(max_height);
         let picker_width = (MODEL_PICKER_WIDTH + EFFORT_PANE_WIDTH).min(max_width);
         let effort_width = if picker_width < 480.0 { EFFORT_PANE_NARROW_WIDTH } else { EFFORT_PANE_WIDTH };
         let rows: Vec<AnyElement> = shown
@@ -694,6 +699,7 @@ impl ComposerView {
                 div()
                     .id(id)
                     .debug_selector(move || selector.clone())
+                    .flex_none()
                     .min_h(t.cz(28.0))
                     .px(t.cz(8.0))
                     .py(t.cz(4.0))
@@ -760,6 +766,7 @@ impl ComposerView {
                         .id(SharedString::from(selector.clone()))
                         .debug_selector(move || selector.clone())
                         .relative()
+                        .flex_none()
                         .size(t.cz(36.0))
                         .rounded(t.cz(6.0))
                         .flex()
@@ -849,6 +856,7 @@ impl ComposerView {
                     div()
                         .id(id)
                         .debug_selector(move || selector.clone())
+                        .flex_none()
                         .min_h(t.cz(28.0))
                         .px(t.cz(8.0))
                         .py(t.cz(4.0))
@@ -891,6 +899,7 @@ impl ComposerView {
                 .child(
                     div()
                         .h(t.cz(MODEL_PICKER_HEADER_HEIGHT))
+                        .flex_none()
                         .px(t.cz(12.0))
                         .flex()
                         .items_center()
@@ -927,7 +936,8 @@ impl ComposerView {
                         .mt(t.cz(4.0))
                         .px(t.cz(8.0))
                         .pt(t.cz(2.0))
-                        .max_h(t.cz(280.0))
+                        .flex_1()
+                        .min_h_0()
                         .overflow_y_scroll()
                         .flex()
                         .flex_col()
@@ -949,12 +959,17 @@ impl ComposerView {
                 )
         };
         div()
+            .debug_selector(|| "composer-model-picker".into())
             .w(t.cz(picker_width))
+            .h(t.cz(picker_height))
             .flex()
             .child(
                 div()
+                    .id("composer-model-rail")
                     .w(t.cz(44.0))
+                    .h_full()
                     .flex_none()
+                    .overflow_y_scroll()
                     .bg(t.raised.opacity(0.3))
                     .p(t.cz(4.0))
                     .flex()
@@ -975,6 +990,7 @@ impl ComposerView {
                     .child(
                         div()
                             .h(t.cz(MODEL_PICKER_HEADER_HEIGHT))
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap(t.cz(6.0))
@@ -1036,7 +1052,8 @@ impl ComposerView {
                                 .mt(t.cz(4.0))
                                 .px(t.cz(8.0))
                                 .pt(t.cz(2.0))
-                                .max_h(t.cz(280.0))
+                                .flex_1()
+                                .min_h_0()
                                 .overflow_y_scroll()
                                 .track_scroll(&scroll)
                                 .flex()
