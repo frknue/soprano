@@ -1264,39 +1264,6 @@ impl Render for ChatView {
             self.open_subagent.as_ref().map(|open| self.render_subagent_header(&open.snapshot, &t, cx));
         let active_timeline = self.active_timeline().clone();
         let viewing_subagent = self.open_subagent.is_some();
-        let (sub_total, sub_running) = self.subagents.read(cx).counts();
-        let hover = t.hover;
-        let drawer_toggle_button = div()
-            .id("agent-chat-subagent-drawer-toggle")
-            .debug_selector(|| "agent-chat-subagent-drawer-toggle".into())
-            .absolute()
-            .top(t.cz(10.0))
-            .right(t.cz(12.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(t.cz(5.0))
-            .h(t.cz(28.0))
-            .px(t.cz(8.0))
-            .rounded(t.cz(7.0))
-            .border_1()
-            .border_color(t.border)
-            .bg(if self.drawer_open { t.selected } else { t.popover.opacity(0.92) })
-            .text_size(t.cz(11.5))
-            .text_color(if self.drawer_open { t.foreground } else { t.muted })
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover))
-            .tooltip(soprano_ui::tooltip("Toggle subagents & orchestration panel"))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_subagent_drawer(cx)))
-            .child(icon(IconName::SUBAGENT).size(13.0 * zoom).color(if sub_running > 0 {
-                t.working
-            } else if self.drawer_open {
-                t.foreground
-            } else {
-                t.muted
-            }))
-            .child(if sub_total > 0 { format!("Subagents {sub_total}") } else { "Subagents".into() });
         let chat_column = div()
             .relative()
             .flex()
@@ -1315,7 +1282,6 @@ impl Render for ChatView {
                     .w_full()
                     .overflow_hidden()
                     .child(active_timeline.cached(fill_style()))
-                    .when(!self.find_open && !viewing_subagent, |view| view.child(drawer_toggle_button))
                     .when(self.find_open, |view| view.child(self.render_find_bar(&t, cx)))
                     .when(self.return_armed, |view| view.child(self.render_return_hint(&t))),
             )
