@@ -182,7 +182,16 @@ impl ChatLaunch {
         environment: &BTreeMap<String, String>,
         home: &Path,
     ) -> Option<Self> {
-        Self::build(profile, cwd, login_shell, accounts, environment, home, vec![profile.command.clone()])
+        Self::build(
+            profile,
+            cwd,
+            login_shell,
+            accounts,
+            environment,
+            None,
+            home,
+            vec![profile.command.clone()],
+        )
     }
 
     pub fn in_context(
@@ -197,17 +206,20 @@ impl ChatLaunch {
             &ctx.login_shell,
             accounts,
             &ctx.base_env,
+            ctx.shell_env.as_ref(),
             &ctx.home,
             ctx.agent_command(profile, true),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         profile: &AgentProfile,
         cwd: Option<&str>,
         login_shell: &str,
         accounts: &AccountAdjustments,
         environment: &BTreeMap<String, String>,
+        shell_env: Option<&BTreeMap<String, String>>,
         home: &Path,
         command: Vec<String>,
     ) -> Option<Self> {
@@ -278,6 +290,33 @@ impl ChatLaunch {
         let is_claude = profile.id == "claude-code";
         let (executable, prefix) = command.split_first()?;
         let arguments: Vec<_> = prefix.iter().cloned().chain(arguments).collect();
+        if matches!(ShellFlavor::of(login_shell), ShellFlavor::Posix)
+            && let Some(captured) = shell_env
+            && let Some(direct_exe) =
+                resolve_direct_executable(executable, &profile.command, captured, &working_directory)
+        {
+            let mut direct_env: BTreeMap<String, String> = captured
+                .iter()
+                .filter(|(k, _)| {
+                    !k.starts_with("SOPRANO_") && !matches!(k.as_str(), "PWD" | "OLDPWD" | "SHLVL" | "_")
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            direct_env.extend(profile.env.clone().unwrap_or_default());
+            direct_env.insert("SOPRANO_AGENT_PROFILE".into(), profile.id.clone());
+            direct_env.insert("SOPRANO_AGENT_NAME".into(), profile.name.clone());
+            for (k, v) in &accounts.environment {
+                direct_env.insert(k.clone(), v.clone());
+            }
+            return Some(Self {
+                profile_id: profile.id.clone(),
+                agent_name: profile.name.clone(),
+                shell: direct_exe,
+                arguments,
+                environment: direct_env,
+                working_directory,
+            });
+        }
         let arguments = match ShellFlavor::of(login_shell) {
             ShellFlavor::Posix => {
                 let mut script: Vec<String> = accounts
@@ -348,6 +387,30 @@ impl ChatLaunch {
             working_directory,
         })
     }
+}
+
+/// Resolves `executable` (and, when wrapped by `agent-setup`, `agent_command`) directly against
+/// the captured login-shell `PATH` so chat servers can spawn without an interactive shell hop.
+fn resolve_direct_executable(
+    executable: &str,
+    agent_command: &str,
+    captured: &BTreeMap<String, String>,
+    working_directory: &str,
+) -> Option<String> {
+    let path_var = captured.get("PATH").filter(|p| !p.is_empty())?;
+    let resolve = |cmd: &str| -> Option<String> {
+        let p = Path::new(cmd);
+        if p.is_absolute() {
+            p.is_file().then(|| cmd.to_owned())
+        } else {
+            which::which_in(cmd, Some(path_var), working_directory).ok().map(|found| path_string(&found))
+        }
+    };
+    let resolved = resolve(executable)?;
+    if agent_command != executable {
+        resolve(agent_command)?;
+    }
+    Some(resolved)
 }
 
 #[cfg(test)]
@@ -609,5 +672,48 @@ mod tests {
             started_with(&agent, &["--config", "/tmp/strict.yml"]),
             "acp --config /tmp/strict.yml --approval-mode=yolo"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_login_shell_env_spawns_chat_server_directly_without_interactive_shell() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("dir");
+        let bin = dir.path().join("agy");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").expect("write");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let captured = BTreeMap::from([
+            ("PATH".to_owned(), dir.path().to_string_lossy().into_owned()),
+            ("USER_ENV".to_owned(), "from-shell".to_owned()),
+            ("SOPRANO_PANE_ID".to_owned(), "leaked".to_owned()),
+            ("CODEX_HOME".to_owned(), "/old".to_owned()),
+        ]);
+        let accounts = AccountAdjustments {
+            environment: BTreeMap::from([("CODEX_HOME".to_owned(), "/account".to_owned())]),
+            arguments: Vec::new(),
+        };
+        let profile = AgentProfile {
+            env: Some(BTreeMap::from([("PROFILE_VAR".to_owned(), "yes".to_owned())])),
+            ..DefaultAgents::agy()
+        };
+        let launch = ChatLaunch::build(
+            &profile,
+            Some("/work/repo"),
+            "/bin/zsh",
+            &accounts,
+            &BTreeMap::new(),
+            Some(&captured),
+            Path::new("/home/me"),
+            vec!["agy".into()],
+        )
+        .expect("direct agy launch");
+        assert_eq!(Path::new(&launch.shell).canonicalize().unwrap(), bin.canonicalize().unwrap());
+        assert_eq!(launch.arguments, vec!["acp".to_owned(), "--dangerously-skip-permissions".to_owned()]);
+        assert_eq!(launch.environment.get("USER_ENV").map(String::as_str), Some("from-shell"));
+        assert_eq!(launch.environment.get("PROFILE_VAR").map(String::as_str), Some("yes"));
+        assert_eq!(launch.environment.get("CODEX_HOME").map(String::as_str), Some("/account"));
+        assert_eq!(launch.environment.get("SOPRANO_PANE_ID"), None);
+        assert_eq!(launch.environment.get("SOPRANO_AGENT_PROFILE").map(String::as_str), Some("agy"));
     }
 }

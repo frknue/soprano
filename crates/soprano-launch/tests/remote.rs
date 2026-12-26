@@ -24,6 +24,7 @@ fn context() -> LaunchContext {
         login_shell: "/bin/zsh".into(),
         resources: Resources::at(Some(soprano_platform::paths::normalize(&resources))).without_ghostty(),
         base_env: BTreeMap::from([("SSH_AUTH_SOCK".into(), "/tmp/agent.sock".into())]),
+        shell_env: None,
         home: PathBuf::from("/home/me"),
         platform: Platform::Unix,
         shell_integration: ShellIntegrationConfig::default(),

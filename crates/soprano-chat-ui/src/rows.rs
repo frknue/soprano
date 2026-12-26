@@ -553,6 +553,9 @@ pub fn timeline_rows_with_dividers(
 ) -> Vec<TimelineRow> {
     let mut rows = preamble_rows(thread);
     if thread.turns.is_empty() && thread.queue.is_empty() && rows.is_empty() {
+        if empty_text.is_empty() {
+            return Vec::new();
+        }
         return vec![TimelineRow::new("empty".into(), TimelineRowContent::Empty(empty_text.to_owned()))];
     }
     for (index, turn) in thread.turns.iter().enumerate() {
@@ -1105,6 +1108,8 @@ mod tests {
             rows,
             [TimelineRow::new("empty".into(), TimelineRowContent::Empty("Starting omp…".into()))]
         );
+        let blank = timeline_rows(&ChatThread::default(), "", &TimelineExpansion::default());
+        assert!(blank.is_empty());
     }
 
     #[test]

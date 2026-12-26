@@ -1451,3 +1451,28 @@ fn handoff_context_prepends_only_to_the_first_wire_prompt_and_keeps_the_user_bub
         "handoff context is consumed after the first prompt"
     );
 }
+
+#[test]
+fn seeded_config_options_show_while_starting_and_apply_changes_when_open() {
+    let (mut session, agent, _) = make_session();
+    let cached = AgentChatConfigOption::parse(Some(&settings()));
+    session.seed_config_options(cached);
+    assert_eq!(session.config_options().len(), 1);
+    assert_eq!(session.config_options()[0].current_value, "a/one");
+
+    // Start the session (before processing initialize / session/new) and pick another model while Starting.
+    agent.state().holds_settings = true;
+    session.start(None);
+    assert_eq!(*session.phase(), ChatPhase::Starting);
+    session.set_config_option("model", "a/two");
+    assert_eq!(session.config_options()[0].current_value, "a/two");
+
+    // Even after session/new returns with the server default `a/one`, the pre-selected `a/two`
+    // stays visible while `session/set_config_option` is in flight.
+    settle(&mut session);
+    assert_eq!(*session.phase(), ChatPhase::Ready);
+    assert_eq!(session.config_options()[0].current_value, "a/two");
+    assert!(agent.requests().iter().any(|(m, p)| {
+        m == "session/set_config_option" && p["configId"] == "model" && p["value"] == "a/two"
+    }));
+}

@@ -35,6 +35,7 @@ fn context(login_shell: &str) -> LaunchContext {
         login_shell: login_shell.into(),
         resources: Resources::at(Some(resources_root())).without_ghostty(),
         base_env: BTreeMap::new(),
+        shell_env: None,
         home: PathBuf::from("/home/me"),
         platform: Platform::Unix,
         shell_integration: ShellIntegrationConfig::default(),

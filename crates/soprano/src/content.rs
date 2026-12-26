@@ -55,6 +55,7 @@ const TYPED_AGENT_POLL: Duration = Duration::from_millis(25);
 pub const CODEX_READINESS_DELAY: Duration = Duration::from_millis(2500);
 /// How long an agent gets to say what a new thread would offer: its login shell starts first.
 const THREAD_OPTIONS_TIMEOUT: Duration = Duration::from_secs(20);
+const CHAT_CONFIG_CACHE_KEY: &str = "soprano-chat-config-options";
 /// How long a fresh shell opened from Chat UI via double `Ctrl+C` drops follow-up `Ctrl+C`
 /// presses (unless another key is typed first) so extra taps from habit cannot abort startup.
 const RETURN_TO_TERMINAL_CTRL_C_GRACE: Duration = Duration::from_millis(1500);
@@ -300,9 +301,10 @@ pub struct ContentHost {
     orchestrator: Option<Entity<crate::orchestrator::Orchestrator>>,
     /// Installed chat-capable agent profile ids in catalog order (`None` until discovered).
     installed_chat_agents: Option<Vec<String>>,
-    /// Cached model option (`(option_id, values)`) per chat agent profile id, populated from
-    /// live sessions and background probes for cross-agent model search.
-    chat_model_cache: HashMap<String, (String, Vec<ConfigOptionValue>)>,
+    /// Cached config options (models, effort levels, permission modes) per chat agent profile id,
+    /// persisted in `StateStore` and updated from live sessions so new chats render interactive
+    /// composer chips immediately and cross-agent model search works without re-probing.
+    chat_config_cache: HashMap<String, Vec<AgentChatConfigOption>>,
     /// Profile ids whose models are currently being probed in the background.
     #[cfg_attr(test, allow(dead_code))]
     probing_chat_models: HashSet<String>,
@@ -340,6 +342,7 @@ impl ContentHost {
         let predicate = close_confirmation(unsaved.clone());
         workspace.model.update(cx, |ws, _| ws.set_close_confirmation(Some(predicate)));
         let last_restore_generation = workspace.read(cx).workspace_restore_generation();
+        let chat_config_cache = state.get(CHAT_CONFIG_CACHE_KEY).unwrap_or_default();
         let mut host = Self {
             workspace,
             shell,
@@ -361,7 +364,7 @@ impl ContentHost {
             subagents: None,
             orchestrator: None,
             installed_chat_agents: None,
-            chat_model_cache: HashMap::new(),
+            chat_config_cache,
             probing_chat_models: HashSet::new(),
             agent_discovery_started: false,
             _bus: bus,
@@ -369,8 +372,37 @@ impl ContentHost {
             _sampler: None,
         };
         host.remote_sessions = host.current_remote_sessions(cx);
+        host.capture_login_shell_env_async(cx);
         host.sync_visible_contents(window, cx);
         host
+    }
+
+    /// Captures the user's login-shell environment once on a background thread so subsequent
+    /// chat sessions can spawn directly without paying interactive shell startup on every tab.
+    fn capture_login_shell_env_async(&self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            let _ = cx;
+        }
+        #[cfg(not(test))]
+        {
+            if self.launch_context.shell_env.is_some() {
+                return;
+            }
+            let login_shell = self.launch_context.login_shell.clone();
+            cx.spawn(async move |this, cx| {
+                let captured = cx
+                    .background_executor()
+                    .spawn(async move { soprano_launch::capture_login_shell_env(&login_shell) })
+                    .await;
+                if let Some(env) = captured {
+                    let _ = this.update(cx, |host, _| {
+                        host.launch_context.shell_env = Some(env);
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     /// The unsaved-documents mirror (Send + Sync, for the model and the system quit check).
@@ -682,6 +714,7 @@ impl ContentHost {
                 // Rebuild the whole view: a restart resumes the old session, and switching
                 // agents would keep the earlier turns and handoff in the timeline.
                 self.remember_chat(target, cx);
+                self.harvest_chat_options(target, cx);
                 let options = self.chat_options(target, cx);
                 self.remove_content(target, cx);
                 if let PaneContent::Chat(view) = self.ensure_content(&tab, &target.pane_id, None, window, cx)
@@ -1021,7 +1054,8 @@ impl ContentHost {
         let profile = AgentCatalog::shared().profile(&agent.profile_id)?;
         let cwd = agent.conversation.as_ref().and_then(|c| c.cwd.clone()).or_else(|| tab.cwd.clone());
         let chat_launch = self.chat_launch_for_parent(&profile, cwd.as_deref(), Some(target))?;
-        let session = soprano_chat::session::AgentChatSession::new(chat_launch);
+        let mut session = soprano_chat::session::AgentChatSession::new(chat_launch);
+        session.seed_config_options(self.cached_config_options(&profile.id, cx));
         let agent_name = profile.name.clone();
         let attachments = soprano_platform::paths::data_dir(&soprano_platform::AppIdentity::current())
             .join(crate::agents_window::ATTACHMENTS_FOLDER);
@@ -1143,15 +1177,38 @@ impl ContentHost {
         chosen
             .into_iter()
             .map(|profile| {
-                let cached = live_models.get(&profile.id).or_else(|| self.chat_model_cache.get(&profile.id));
+                let cached = live_models.get(&profile.id).cloned().or_else(|| {
+                    self.chat_config_cache
+                        .get(&profile.id)
+                        .and_then(|opts| {
+                            opts.iter()
+                                .find(|o| o.category.as_deref() == Some("model") && !o.values.is_empty())
+                        })
+                        .map(|o| (o.id.clone(), o.values.clone()))
+                });
                 AvailableChatAgent {
                     profile_id: profile.id.clone(),
                     name: profile.name.clone(),
-                    model_option_id: cached.map(|(id, _)| id.clone()),
-                    models: cached.map(|(_, models)| models.clone()).unwrap_or_default(),
+                    model_option_id: cached.as_ref().map(|(id, _)| id.clone()),
+                    models: cached.map(|(_, models)| models).unwrap_or_default(),
                 }
             })
             .collect()
+    }
+
+    /// Best-known config options for `profile_id`: a live chat's options if one is already open,
+    /// otherwise the persisted cache. Used to seed new chats so composer chips show immediately.
+    fn cached_config_options(&self, profile_id: &str, cx: &App) -> Vec<AgentChatConfigOption> {
+        for content in self.contents.values() {
+            if let PaneContent::Chat(view) = content {
+                let session_rc = view.read(cx).session();
+                let session = session_rc.borrow();
+                if session.launch.profile_id == profile_id && !session.config_options().is_empty() {
+                    return session.config_options().to_vec();
+                }
+            }
+        }
+        self.chat_config_cache.get(profile_id).cloned().unwrap_or_default()
     }
 
     fn sync_chat_available_agents(&self, cx: &mut Context<Self>) {
@@ -1172,28 +1229,35 @@ impl ContentHost {
         }
     }
 
-    /// Harvests the model list from a live chat view into `chat_model_cache` and pushes updates
-    /// to every open chat view so cross-agent model search stays current.
-    fn harvest_chat_models(&mut self, target: &TerminalTarget, cx: &mut Context<Self>) {
+    /// Harvests the config options from a live chat view into `chat_config_cache` (persisted in
+    /// `StateStore`) and pushes model updates to every open chat view.
+    fn harvest_chat_options(&mut self, target: &TerminalTarget, cx: &mut Context<Self>) {
         let Some(PaneContent::Chat(view)) = self.contents.get(target) else { return };
         let extracted = {
             let session_rc = view.read(cx).session();
             let session = session_rc.borrow();
-            session
-                .config_options()
-                .iter()
-                .find(|o| o.category.as_deref() == Some("model") && !o.values.is_empty())
-                .map(|o| (session.launch.profile_id.clone(), o.id.clone(), o.values.clone()))
+            let options = session.config_options();
+            (!options.is_empty()).then(|| (session.launch.profile_id.clone(), options.to_vec()))
         };
-        let Some((profile_id, option_id, values)) = extracted else { return };
-        let changed = self
-            .chat_model_cache
-            .get(&profile_id)
-            .is_none_or(|(id, cached)| *id != option_id || *cached != values);
-        if changed {
-            self.chat_model_cache.insert(profile_id, (option_id, values));
-            self.sync_chat_available_agents(cx);
+        let Some((profile_id, options)) = extracted else { return };
+        self.record_chat_config_options(profile_id, options, cx);
+    }
+
+    fn record_chat_config_options(
+        &mut self,
+        profile_id: String,
+        options: Vec<AgentChatConfigOption>,
+        cx: &mut Context<Self>,
+    ) {
+        if options.is_empty() {
+            return;
         }
+        if self.chat_config_cache.get(&profile_id) == Some(&options) {
+            return;
+        }
+        self.chat_config_cache.insert(profile_id, options);
+        self.state.set(CHAT_CONFIG_CACHE_KEY, &self.chat_config_cache);
+        self.sync_chat_available_agents(cx);
     }
 
     /// Discovers which chat-capable CLIs are installed (checking PATH and, in real builds, the
@@ -1247,7 +1311,7 @@ impl ContentHost {
                 })
                 .collect();
             for profile_id in installed {
-                if self.chat_model_cache.contains_key(&profile_id)
+                if self.chat_config_cache.contains_key(&profile_id)
                     || self.probing_chat_models.contains(&profile_id)
                     || live_profiles.contains(&profile_id)
                 {
@@ -1259,13 +1323,7 @@ impl ContentHost {
                     let options = task.await;
                     let _ = this.update(cx, |host, cx| {
                         host.probing_chat_models.remove(&profile_id);
-                        if let Some(model) = options
-                            .into_iter()
-                            .find(|o| o.category.as_deref() == Some("model") && !o.values.is_empty())
-                        {
-                            host.chat_model_cache.insert(profile_id, (model.id, model.values));
-                            host.sync_chat_available_agents(cx);
-                        }
+                        host.record_chat_config_options(profile_id, options, cx);
                     });
                 })
                 .detach();
@@ -1306,8 +1364,10 @@ impl ContentHost {
             return;
         }
         self.remember_chat(target, cx);
+        self.harvest_chat_options(target, cx);
         self.shell.read(cx).record_last_chat_agent(profile_id);
-        let next_session = soprano_chat::session::AgentChatSession::new(chat_launch);
+        let mut next_session = soprano_chat::session::AgentChatSession::new(chat_launch);
+        next_session.seed_config_options(self.cached_config_options(profile_id, cx));
         view.update(cx, |view, cx| view.swap_session(next_session, profile.name.clone(), model, window, cx));
         self.sync_chat_available_agents(cx);
         self.ensure_chat_agents_discovered(cx);
@@ -1403,7 +1463,10 @@ impl ContentHost {
         ));
         let launch = AgentCatalog::shared().profile(profile_id).and_then(|mut profile| {
             profile.args.extend(soprano_launch::ChatLaunch::throwaway_arguments_for(profile_id, &folder));
-            self.chat_launch(&profile, Some(&folder.to_string_lossy()))
+            let mut chat = self.chat_launch(&profile, Some(&folder.to_string_lossy()))?;
+            // A throwaway options probe only reads configOptions and never needs MCP servers.
+            chat.mcp_servers.clear();
+            Some(chat)
         });
         let Some(launch) = launch else { return Task::ready(Vec::new()) };
         cx.background_executor().spawn(async move {
@@ -1429,8 +1492,8 @@ impl ContentHost {
         let (pane, tab) = (target.pane_id.as_str(), target.tab_id.as_str());
         match event {
             ChatViewEvent::Agent(AgentChatEvent::Status { status, waiting_reason, notify, message }) => {
-                if *status == AgentStatus::Idle {
-                    self.harvest_chat_models(target, cx);
+                if matches!(status, AgentStatus::Idle | AgentStatus::Waiting) {
+                    self.harvest_chat_options(target, cx);
                 }
                 let state = match status {
                     AgentStatus::Idle => AgentEventState::Ready,
@@ -1464,7 +1527,7 @@ impl ContentHost {
                 let mut conversation = AgentConversation::new(id.clone());
                 conversation.cwd = Some(cwd.clone());
                 self.workspace.update(cx, |ws| ws.record_agent_conversation(conversation, pane, tab, None));
-                self.harvest_chat_models(target, cx);
+                self.harvest_chat_options(target, cx);
             }
             ChatViewEvent::Agent(AgentChatEvent::Title(title)) => {
                 self.workspace.update(cx, |ws| ws.rename_tab(pane, tab, title))
@@ -2201,8 +2264,13 @@ fn is_agent_on_path(ctx: &LaunchContext, profile: &soprano_types::AgentProfile) 
     if program_path.is_absolute() {
         return program_path.is_file();
     }
-    let mut dirs: Vec<PathBuf> =
-        ctx.base_env.get("PATH").map(|path| std::env::split_paths(path).collect()).unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = ctx
+        .shell_env
+        .as_ref()
+        .and_then(|env| env.get("PATH"))
+        .or_else(|| ctx.base_env.get("PATH"))
+        .map(|path| std::env::split_paths(path).collect())
+        .unwrap_or_default();
     for extra in [
         ctx.home.join(".local/bin"),
         ctx.home.join(".bun/bin"),
@@ -2234,7 +2302,7 @@ fn discover_installed_chat_agents(
         .collect();
     let missing: Vec<&soprano_types::AgentProfile> =
         profiles.iter().filter(|profile| !found.contains(&profile.id)).collect();
-    if !missing.is_empty() {
+    if !missing.is_empty() && ctx.shell_env.is_none() {
         let output = match soprano_launch::ShellFlavor::of(&ctx.login_shell) {
             soprano_launch::ShellFlavor::Posix => {
                 let script: Vec<String> = missing
@@ -2342,6 +2410,7 @@ pub(crate) mod tests {
             login_shell: "/bin/zsh".into(),
             resources: Resources::none(),
             base_env: BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]),
+            shell_env: None,
             home: "/Users/test".into(),
             platform: soprano_launch::spec::Platform::Unix,
             shell_integration: soprano_launch::ShellIntegrationConfig::default(),

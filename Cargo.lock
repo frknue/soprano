@@ -8025,6 +8025,7 @@ version = "0.7.1"
 dependencies = [
  "chrono",
  "libc",
+ "serde",
  "serde_json",
  "shared_child",
  "soprano-agents",

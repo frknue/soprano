@@ -255,9 +255,7 @@ fn the_chat_reports_status_and_conversation_to_its_tab(cx: &mut TestAppContext) 
         cwd: "/work/repo".into()
     })));
     assert!(events.contains(&ChatViewEvent::Agent(AgentChatEvent::status(AgentStatus::Idle))));
-    assert!(
-        matches!(chat.rows(cx).as_slice(), [TimelineRowContent::Empty(text)] if text == "Send a message to start the conversation.")
-    );
+    assert!(chat.rows(cx).is_empty());
 
     chat.agent.send(json!({"sessionUpdate": "session_info_update", "title": "Greet the user"}));
     settle(cx);

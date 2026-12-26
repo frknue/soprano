@@ -413,7 +413,7 @@ fn series_index(key: &str) -> Option<(&str, u64)> {
     Some((prefix, key[prefix.len()..].parse().ok()?))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ConfigOptionValue {
     pub value: String,
     pub name: String,
@@ -423,7 +423,7 @@ pub struct ConfigOptionValue {
 
 /// One of the session settings the agent offers, such as the model, the thinking level or the
 /// mode.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgentChatConfigOption {
     pub id: String,
     pub name: String,
@@ -639,6 +639,8 @@ pub struct AgentChatSession {
     builder: AcpTurnBuilder,
     interaction: Option<ChatInteraction>,
     config_options: Vec<AgentChatConfigOption>,
+    /// True while `config_options` holds cached options seeded before `session/new` responded.
+    config_options_seeded: bool,
     plan: Vec<AgentChatPlanEntry>,
     /// Messages waiting for the running turn, oldest first.
     queue: Vec<UserMessage>,
@@ -706,6 +708,7 @@ impl AgentChatSession {
             builder,
             interaction: None,
             config_options: Vec::new(),
+            config_options_seeded: false,
             plan: Vec::new(),
             queue: Vec::new(),
             opening_options: VecDeque::new(),
@@ -769,6 +772,24 @@ impl AgentChatSession {
 
     pub fn config_options(&self) -> &[AgentChatConfigOption] {
         &self.config_options
+    }
+
+    /// Pre-populates the session's config options from a prior session's cache so the composer
+    /// can render interactive model, effort, and permission chips immediately while the agent
+    /// is still starting. Replaced once the live server reports its own `configOptions`.
+    pub fn seed_config_options(&mut self, mut options: Vec<AgentChatConfigOption>) {
+        if !self.config_options.is_empty() || options.is_empty() {
+            return;
+        }
+        for (id, value) in &self.opening_options {
+            if let Some(option) = options.iter_mut().find(|o| &o.id == id)
+                && option.values.iter().any(|v| &v.value == value)
+            {
+                option.current_value = value.clone();
+            }
+        }
+        self.config_options = options;
+        self.config_options_seeded = true;
     }
 
     pub fn plan(&self) -> &[AgentChatPlanEntry] {
@@ -1095,6 +1116,7 @@ impl AgentChatSession {
                         let options = AgentChatConfigOption::parse(result.get("configOptions"));
                         if !options.is_empty() {
                             self.config_options = options;
+                            self.config_options_seeded = false;
                         }
                         self.changed();
                     }
@@ -1122,14 +1144,18 @@ impl AgentChatSession {
     }
 
     fn finish_open(&mut self, opened: &Value) {
-        self.config_options = AgentChatConfigOption::parse(opened.get("configOptions"));
+        let parsed = AgentChatConfigOption::parse(opened.get("configOptions"));
+        if !parsed.is_empty() || !self.config_options_seeded {
+            self.config_options = parsed;
+            self.config_options_seeded = false;
+        }
         if let Some(id) = self.session_id.clone() {
             self.report(AgentChatEvent::Conversation { id, cwd: self.launch.working_directory() });
         }
         self.phase = ChatPhase::Ready;
         self.report(AgentChatEvent::status(AgentStatus::Idle));
-        self.changed();
         self.apply_opening_options();
+        self.changed();
     }
 
     fn open_failed(&mut self, error: &JsonRpcError) {
@@ -1468,6 +1494,10 @@ impl AgentChatSession {
             if changes && self.peer.is_some() {
                 self.opening_in_flight = Some((id.clone(), value.clone()));
                 self.set_config_option(&id, &value);
+                // Keep the user's pre-selected choice visible while SetConfig is in flight.
+                if let Some(option) = self.config_options.iter_mut().find(|o| o.id == id) {
+                    option.current_value = value;
+                }
                 return;
             }
         }
@@ -1707,6 +1737,7 @@ impl AgentChatSession {
                 let options = AgentChatConfigOption::parse(update.get("configOptions"));
                 if !options.is_empty() {
                     self.config_options = options;
+                    self.config_options_seeded = false;
                     self.changed();
                 }
             }

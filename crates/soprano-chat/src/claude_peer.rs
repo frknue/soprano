@@ -829,6 +829,9 @@ impl ClaudeStreamJsonPeer {
         };
         let mut command = Command::new(program);
         command.args(arguments).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let shell_wrapped = arguments.first().is_some_and(|a| a == "-lic")
+            || (arguments.first().is_some_and(|a| a == "-NoLogo")
+                && arguments.get(1).is_some_and(|a| a == "-Command"));
         configure_child(&mut command);
         if let Some(cwd) = &self.cwd {
             command.current_dir(cwd);
@@ -841,13 +844,25 @@ impl ClaudeStreamJsonPeer {
             )
         });
         if let Some(id) = resume_id {
-            env_pairs.push(("SOPRANO_CLAUDE_RESUME_ID".into(), id.to_owned()));
+            if shell_wrapped {
+                env_pairs.push(("SOPRANO_CLAUDE_RESUME_ID".into(), id.to_owned()));
+            } else {
+                command.args(["--resume", id]);
+            }
         } else if let Some(id) = new_session_id {
-            env_pairs.push(("SOPRANO_CLAUDE_SESSION_ID".into(), id.to_owned()));
+            if shell_wrapped {
+                env_pairs.push(("SOPRANO_CLAUDE_SESSION_ID".into(), id.to_owned()));
+            } else {
+                command.args(["--session-id", id]);
+            }
         }
         let current_model = lock(&self.translator).current_model.clone();
         if current_model != "default" && !current_model.is_empty() {
-            env_pairs.push(("SOPRANO_CLAUDE_MODEL".into(), current_model));
+            if shell_wrapped {
+                env_pairs.push(("SOPRANO_CLAUDE_MODEL".into(), current_model));
+            } else {
+                command.args(["--model", &current_model]);
+            }
         }
         if self.env.is_some() {
             command.env_clear();

@@ -182,13 +182,10 @@ impl TimelineSource for SessionSource {
     }
 }
 
-/// "Starting omp…" while the agent starts, else the invitation to write.
-pub fn session_empty_text(starting: bool, agent_name: &str) -> String {
-    if starting {
-        format!("Starting {agent_name}…")
-    } else {
-        "Send a message to start the conversation.".into()
-    }
+/// A new or idle chat tab stays visually clean above the composer rather than showing a
+/// centered placeholder splash while starting or before the first message.
+pub fn session_empty_text(_starting: bool, _agent_name: &str) -> String {
+    String::new()
 }
 
 /// A read-only thread (the dashboard's `DashTranscriptSource`): no approvals and no queue.
