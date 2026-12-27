@@ -929,9 +929,8 @@ fn a_drafted_omp_thread_picks_its_model_and_thinking_level_and_starts_with_them(
     // The draft asks what omp offers and shows it beside the agent.
     assert_eq!(*asked.borrow(), [("omp".to_owned(), Vec::new())]);
     assert_eq!(chips(cx, &harness), ["opus", "High"]);
-    bounds(cx, "agent-dashboard-thinking");
 
-    // The model chip opens the models; the picked one thinks in other levels.
+    // The chip opens the models; the picked one thinks in other levels.
     click(cx, "agent-dashboard-model");
     cx.simulate_input("haiku");
     cx.simulate_keystrokes("enter");
@@ -939,10 +938,14 @@ fn a_drafted_omp_thread_picks_its_model_and_thinking_level_and_starts_with_them(
     let picked = vec![("model".to_owned(), "a/haiku".to_owned()), ("thinking".to_owned(), "high".to_owned())];
     assert_eq!(asked.borrow().last(), Some(&("omp".to_owned(), picked)));
     assert_eq!(chips(cx, &harness), ["haiku", "Low"]);
-    // Back in the composer, where the message goes.
+    // The picker stays open on its levels; Escape goes back to the composer.
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(chips(cx, &harness), ["haiku", "Medium"]);
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(harness.dashboard.read_with(cx, |dashboard, _| dashboard.model_picker.is_none()));
     assert!(composer_focused(cx, &harness));
-
-    harness.dashboard.update(cx, |dashboard, cx| dashboard.pick_option("thinking", "medium", cx));
     cx.simulate_input("Fix the totals");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
@@ -1026,7 +1029,6 @@ fn an_agent_in_its_terminal_offers_no_model(cx: &mut TestAppContext) {
     assert_eq!(*asked.borrow(), [("codex".to_owned(), Vec::new())]);
     assert!(chips(cx, &harness).is_empty());
     cx.run_until_parked();
-    assert!(cx.debug_bounds("agent-dashboard-model").is_none());
 
     // Switching the draft to omp brings its settings.
     let dashboard = harness.dashboard.clone();
@@ -1058,11 +1060,15 @@ fn the_open_chat_threads_model_and_thinking_level_are_set_through_the_shell(cx: 
     click_row(cx, &chat);
     assert_eq!(chips(cx, &harness), ["opus", "High"]);
 
-    // The thinking chip lists the levels; the pick goes to the shell and shows at once.
-    click(cx, "agent-dashboard-thinking");
-    assert!(harness.dashboard.read_with(cx, |dashboard, _| dashboard.menu.is_some()));
-    cx.simulate_keystrokes("escape");
-    harness.dashboard.update(cx, |dashboard, cx| dashboard.pick_option("thinking", "max", cx));
+    // ⇧⌘E opens the picker on the levels; the pick goes to the shell and shows at once.
+    let dashboard = harness.dashboard.clone();
+    cx.update(|window, cx| {
+        dashboard.update(cx, |dashboard, cx| dashboard.perform(crate::KeyAction::PickThinking, window, cx))
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("composer-model-rail-codex").is_none(), "an open thread keeps its agent");
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
     assert_eq!(
         harness.events.borrow().last(),
         Some(&DashboardEvent::SetOption { target: chat.clone(), id: "thinking".into(), value: "max".into() })
@@ -1073,9 +1079,11 @@ fn the_open_chat_threads_model_and_thinking_level_are_set_through_the_shell(cx: 
     harness.dashboard.update(cx, |dashboard, cx| dashboard.pick_option("thinking", "ultra", cx));
     assert_eq!(harness.events.borrow().len(), sent);
 
-    // A stopped agent's settings cannot be changed.
+    // A stopped agent's settings cannot be changed: the picker closes.
+    assert!(harness.dashboard.read_with(cx, |dashboard, _| dashboard.model_picker.is_some()));
     running.set(false);
     change(cx, &harness, |workspace| set_status(workspace, &chat, AgentStatus::Stopped));
+    assert!(harness.dashboard.read_with(cx, |dashboard, _| dashboard.model_picker.is_none()));
     harness.dashboard.update(cx, |dashboard, cx| dashboard.pick_option("thinking", "low", cx));
     assert_eq!(harness.events.borrow().len(), sent);
 }
@@ -1298,15 +1306,14 @@ fn the_dashboard_model_picker_opens_with_the_current_model_selected(cx: &mut Tes
     let (harness, cx) = open(cx, workspace, host, 1000., 700.);
     click_row(cx, &chat);
 
-    cx.update(|window, cx| {
-        harness.dashboard.update(cx, |dashboard, cx| dashboard.open_model_picker(window, cx))
-    });
+    click(cx, "agent-dashboard-model");
+    cx.simulate_keystrokes("down enter");
     cx.run_until_parked();
-    let selected = harness.dashboard.read_with(cx, |dashboard, cx| {
-        let picker = dashboard.picker.as_ref().expect("the model picker is open");
-        picker.read(cx).state().selected_item().map(|item| item.id.to_string())
-    });
-    assert_eq!(selected.as_deref(), Some(format!("{}a/haiku", super::MODEL_ID_PREFIX).as_str()));
+    assert_eq!(
+        harness.events.borrow().last(),
+        Some(&DashboardEvent::SetOption { target: chat, id: "model".into(), value: "b/sonnet".into() }),
+        "one below the current model"
+    );
 }
 
 #[gpui::test]
@@ -1419,4 +1426,55 @@ fn escape_or_another_thread_discards_the_dashboards_recording(cx: &mut TestAppCo
     let other = if selected_target(cx, &harness).as_ref() == Some(&first) { second } else { first };
     click_row(cx, &other);
     assert!(!active(cx), "it was meant for the other thread");
+}
+
+#[gpui::test]
+fn one_chip_drafts_a_thread_for_another_agents_model(cx: &mut TestAppContext) {
+    use soprano_chat_ui::AvailableChatAgent;
+
+    let state = StateStore::in_memory();
+    ThreadOption::remember(&state, "codex", &[("effort".to_owned(), "high".to_owned())]);
+    let asked = Asked::default();
+    let record = asked.clone();
+    let host = replying()
+        .state(state.clone())
+        .draft_options(move |profile_id, opening, _| {
+            record.borrow_mut().push((profile_id.to_owned(), opening.clone()));
+            // Codex does not answer: what was known of its models stands.
+            Task::ready(if profile_id == "omp" { offered(&opening) } else { Vec::new() })
+        })
+        .available_agents(|_| {
+            vec![AvailableChatAgent {
+                profile_id: "codex".into(),
+                name: "Codex".into(),
+                model_option_id: Some("model".into()),
+                models: option("model", "model", "x/one", &["x/one", "x/two"]).values,
+            }]
+        });
+    let (harness, cx) = open(cx, Workspace::new(), host, 1000., 700.);
+    assert!(cx.debug_bounds("agent-dashboard-agent").is_none(), "no chip of its own for the agent");
+
+    click(cx, "agent-dashboard-model");
+    click(cx, "composer-model-rail-codex");
+    click(cx, "composer-model-1");
+    let opening = vec![("model".to_owned(), "x/two".to_owned()), ("effort".to_owned(), "high".to_owned())];
+    assert_eq!(asked.borrow().last(), Some(&("codex".to_owned(), opening)));
+    assert_eq!(chips(cx, &harness), ["two"]);
+    harness.dashboard.read_with(cx, |dashboard, _| {
+        assert_eq!(dashboard.draft_choice().expect("draft").1.profile_id, "codex");
+        assert!(dashboard.model_picker.is_some(), "it stays open for the effort level");
+    });
+
+    // A second click on the chip closes it, and the message goes to Codex on that model.
+    click(cx, "agent-dashboard-model");
+    assert!(harness.dashboard.read_with(cx, |dashboard, _| dashboard.model_picker.is_none()));
+    assert!(composer_focused(cx, &harness));
+    cx.simulate_input("Fix the totals");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(matches!(
+        harness.events.borrow().last(),
+        Some(DashboardEvent::NewThread { profile_id, options, .. })
+            if profile_id == "codex" && *options == [("model".to_owned(), "x/two".to_owned())]
+    ));
 }

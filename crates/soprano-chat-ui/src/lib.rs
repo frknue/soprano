@@ -22,6 +22,7 @@ pub mod dictation;
 pub mod format;
 pub mod keys;
 pub mod mentions;
+pub mod model_picker;
 mod popovers;
 mod row_views;
 pub mod rows;
@@ -48,6 +49,8 @@ pub use branch_switcher::{BranchSwitcher, BranchSwitcherEvent};
 pub use chat_view::{ChatView, ChatViewEvent};
 pub use composer::{ComposerEvent, ComposerView};
 pub use composer_logic::{AvailableChatAgent, ModelChoice};
+pub use composer_parts::agent_glyph;
+pub use model_picker::{ModelPicker, ModelPickerContext, ModelPickerEvent};
 pub use popovers::PopoverKind;
 pub use rows::{
     TimelineExpansion, TimelineRow, TimelineRowContent, find_matching_rows, fold_label, timeline_rows,

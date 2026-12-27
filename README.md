@@ -588,14 +588,15 @@ kept as a file in `attachments/` in the app's data folder
 
 Choose **New thread** (the pencil button, `N`, or `⌘N`) to start an agent from the
 dashboard. Click the project name to choose an open project, a folder from
-`projectDirectories`, or another directory. The agent picker remembers your last choice
+`projectDirectories`, or another directory. The model button beside the send button also
+picks the agent, by its icon on the left of the picker, and remembers your last choice
 across Codex, Claude Code, OpenCode, omp, Antigravity, and Hermes. Your first message
 starts the thread in a background tab in the project’s window. If the project has no
 window yet, Soprano creates one. Choose **Open** to switch to the new tab.
 
 Dashboard threads use [Chat UI](#agent-chat) for omp and follow **Settings ▸ Chat UI**
 for other agents. When a chat offers a model or thinking level, press `⇧⌘M` to search
-models or `⇧⌘E` to choose a level. Each agent remembers the options you used to start
+models or `⇧⌘E` to choose a level in the same picker. Each agent remembers the options you used to start
 its last thread. For a terminal thread, choose the model in the agent’s CLI.
 
 Use `J` / `K` or the arrow keys to move through threads, `Tab` (or `R`) to focus the

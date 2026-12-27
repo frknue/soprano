@@ -360,8 +360,8 @@ async fn write_snapshots(
         })
     })?;
     shot("", "new-thread-written", cx).await?;
-    cx.update(|window, cx| dashboard.update(cx, |dashboard, cx| dashboard.open_agent_menu(window, cx)))?;
-    shot("", "new-thread-agents", cx).await?;
+    cx.update(|window, cx| dashboard.update(cx, |dashboard, cx| dashboard.open_model_picker(window, cx)))?;
+    shot("", "new-thread-models", cx).await?;
     cx.update(|window, cx| {
         snapshot::press("escape", window, cx);
         dashboard.update(cx, |dashboard, cx| dashboard.open_project_picker(window, cx));

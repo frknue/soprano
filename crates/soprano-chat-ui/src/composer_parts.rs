@@ -54,7 +54,7 @@ fn remove_attachment_button(
 
 /// The agent's mark in the model picker: its program icon (Claude Code, Codex, …); omp
 /// (oh-my-pi) gets a heavy "π" in the UI font, an agent without an icon the bot glyph.
-pub(crate) fn agent_glyph(profile_id: &str, size: f32, color: Hsla, t: &SopranoTheme) -> AnyElement {
+pub fn agent_glyph(profile_id: &str, size: f32, color: Hsla, t: &SopranoTheme) -> AnyElement {
     let side = size * t.chat_zoom_factor();
     match agent_icon_stem(profile_id) {
         _ if profile_id == "omp" => div()

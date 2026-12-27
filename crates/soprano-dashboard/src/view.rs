@@ -14,9 +14,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use futures::StreamExt as _;
 use gpui::{
-    App, AppContext as _, Bounds, ClipboardEntry, ClipboardItem, Context, DismissEvent, Entity, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement,
-    PathPromptOptions, Pixels, Render, ScrollHandle, Styled, Subscription, Task, Window, canvas, div, point,
+    App, AppContext as _, Bounds, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, Keystroke, MouseButton, ParentElement, PathPromptOptions,
+    Pixels, Render, ScrollHandle, Styled, Subscription, Task, Window, canvas, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{Enter, InputEvent, InputState, TextareaState};
@@ -25,15 +25,15 @@ use soprano_agents::{
     SubagentSnapshot,
 };
 use soprano_chat::AgentChatConfigOption;
-use soprano_chat_ui::composer_logic::{AvailableChatAgent, option_title};
+use soprano_chat_ui::composer_logic::{AvailableChatAgent, MODEL_CATEGORY, ModelChoice};
 use soprano_chat_ui::dictation::{Dictation, DictationEvent, spaced_transcript};
 use soprano_chat_ui::mentions::{
     ComposerContextInfo, MENTION_ROW_LIMIT, MentionMenu, MentionToken, list_project_files, matching_files,
 };
 use soprano_chat_ui::timeline_view::{gutter, lane_width_for};
 use soprano_chat_ui::{
-    BranchSwitcher, BranchSwitcherEvent, SessionSource, SharedSession, SubagentDrawer, SubagentDrawerEvent,
-    TimelineSource, TimelineView, TranscriptSource,
+    BranchSwitcher, BranchSwitcherEvent, ModelPicker, ModelPickerContext, ModelPickerEvent, SessionSource,
+    SharedSession, SubagentDrawer, SubagentDrawerEvent, TimelineSource, TimelineView, TranscriptSource,
 };
 use soprano_model::Workspace;
 use soprano_platform::StateStore;
@@ -41,7 +41,7 @@ use soprano_types::{AgentStatus, TerminalTarget};
 use soprano_ui::fonts;
 use soprano_ui::status::StatusClock;
 use soprano_ui::theme::ActiveSopranoTheme;
-use soprano_ui::{ContextMenu, IconName, MenuItem, Picker, PickerEvent, PickerItem, SopranoTheme};
+use soprano_ui::{IconName, Picker, PickerEvent, PickerItem, SopranoTheme};
 
 use crate::attachments::{self, Attachment};
 use crate::keys::{KeyAction, KeyFocus, ScrollAmount, key_action};
@@ -56,8 +56,6 @@ const TOPBAR_HEIGHT: f32 = 52.0;
 const LINE_SCROLL: f32 = 48.0;
 /// The picker row that asks for any folder.
 const CHOOSE_FOLDER_ID: &str = "choose-folder";
-/// What a model's picker row id starts with, before its value.
-const MODEL_ID_PREFIX: &str = "model:";
 /// How long the agent gets to answer a changed setting before it is read back.
 const OPTION_READ_DELAY: Duration = Duration::from_millis(200);
 
@@ -278,6 +276,8 @@ struct Draft {
     /// the thread will start with as the current values; empty until the host answered, and
     /// for an agent in its terminal.
     options: Vec<AgentChatConfigOption>,
+    /// The host is still reading what `agent` offers.
+    reading: bool,
     /// The host reading `options`.
     _probe: Option<Task<()>>,
 }
@@ -333,13 +333,12 @@ pub struct AgentDashboard {
     project_names: HashMap<String, String>,
     list_scroll: ScrollHandle,
     picker: Option<Entity<Picker>>,
-    menu: Option<Entity<ContextMenu>>,
+    /// The agent, model and effort picker over the composer's chip.
+    model_picker: Option<(Entity<ModelPicker>, Subscription)>,
     branch_switcher: Option<(Entity<BranchSwitcher>, Subscription)>,
-    /// The chat column, the draft's agent chip, the option chips (in
-    /// [`ThreadOption::ALL`]'s order), and the branch chip as last drawn.
+    /// The chat column, the model chip, and the branch chip as last drawn.
     column_bounds: Rc<Cell<Bounds<Pixels>>>,
-    agent_chip_bounds: Rc<Cell<Bounds<Pixels>>>,
-    option_chip_bounds: [Rc<Cell<Bounds<Pixels>>>; 2],
+    model_chip_bounds: Rc<Cell<Bounds<Pixels>>>,
     branch_bounds: Rc<Cell<Bounds<Pixels>>>,
     now: SystemTime,
     _overlay: Option<Subscription>,
@@ -496,11 +495,10 @@ impl AgentDashboard {
             project_names: HashMap::new(),
             list_scroll: ScrollHandle::new(),
             picker: None,
-            menu: None,
+            model_picker: None,
             branch_switcher: None,
             column_bounds: Rc::new(Cell::new(Bounds::default())),
-            agent_chip_bounds: Rc::new(Cell::new(Bounds::default())),
-            option_chip_bounds: Default::default(),
+            model_chip_bounds: Rc::new(Cell::new(Bounds::default())),
             branch_bounds: Rc::new(Cell::new(Bounds::default())),
             now: SystemTime::now(),
             _overlay: None,
@@ -518,6 +516,14 @@ impl AgentDashboard {
 
     /// Brings the dashboard up to date with the workspace (every model notification).
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_entries(window, cx);
+        // The agent of the open thread stopped: its settings can't change any more.
+        if self.model_picker.is_some() && !self.can_pick_model() {
+            self.close_model_picker(window, cx);
+        }
+    }
+
+    fn refresh_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = SystemTime::now();
         // `StatusClock` is a global; take it out so the entries can read the workspace alongside.
         let mut clock = std::mem::take(cx.default_global::<StatusClock>());
@@ -1174,7 +1180,7 @@ impl AgentDashboard {
             return;
         }
         self.picker = None;
-        self.menu = None;
+        self.model_picker = None;
         self._overlay = None;
         self.mention = None;
         let anchor = self.branch_bounds.get();
@@ -1362,6 +1368,7 @@ impl AgentDashboard {
             launching: false,
             error: None,
             options: Vec::new(),
+            reading: false,
             _probe: None,
         });
         self.read_draft_window(cx);
@@ -1417,6 +1424,30 @@ impl AgentDashboard {
         }
     }
 
+    /// Drafts the thread for another agent on the model picked from it. The host is asked for the
+    /// model's thinking levels; until it answers, the draft shows the models it knew before.
+    fn set_draft_model(&mut self, choice: &ModelChoice, cx: &mut Context<Self>) {
+        if self.draft.as_ref().is_none_or(|draft| draft.launching) {
+            return;
+        }
+        let agents = self.picker_agents(cx);
+        let models = agents.into_iter().find(|agent| agent.profile_id == choice.profile_id);
+        let mut opening = ThreadOption::remembered(&self.host.state, &choice.profile_id);
+        opening.retain(|(id, _)| *id != choice.option_id);
+        opening.insert(0, (choice.option_id.clone(), choice.value.value.clone()));
+        let Some(draft) = &mut self.draft else { return };
+        draft.agent = AgentChoice { profile_id: choice.profile_id.clone() };
+        draft.options = vec![AgentChatConfigOption {
+            id: choice.option_id.clone(),
+            name: "Model".into(),
+            category: Some(MODEL_CATEGORY.into()),
+            current_value: choice.value.value.clone(),
+            values: models.map(|agent| agent.models).unwrap_or_default(),
+        }];
+        self.read_draft_options(Some(opening), cx);
+        cx.notify();
+    }
+
     /// Asks the host what the draft's agent offers a new conversation that starts with
     /// `opening`, else with what the agent's last thread started with.
     fn read_draft_options(&mut self, opening: Option<Vec<(String, String)>>, cx: &mut Context<Self>) {
@@ -1424,20 +1455,24 @@ impl AgentDashboard {
         let profile_id = draft.agent.profile_id.clone();
         let opening = opening.unwrap_or_else(|| ThreadOption::remembered(&self.host.state, &profile_id));
         let reading = (self.host.draft_options)(&profile_id, opening, cx);
+        draft.reading = true;
         draft._probe = Some(cx.spawn(async move |this, cx| {
             let mut options = reading.await;
             let _ = this.update(cx, |this, cx| {
                 // An agent that did not answer leaves what was offered before.
-                if let Some(draft) = this.draft.as_mut().filter(|draft| draft.agent.profile_id == profile_id)
-                    && !options.is_empty()
-                {
+                let Some(draft) = this.draft.as_mut().filter(|draft| draft.agent.profile_id == profile_id)
+                else {
+                    return;
+                };
+                draft.reading = false;
+                cx.notify();
+                if !options.is_empty() {
                     // The answer takes a moment: what was picked meanwhile stands where the
                     // agent still offers it.
                     for (id, value) in ThreadOption::opening(&draft.options) {
                         ThreadOption::choose(&mut options, &id, &value);
                     }
                     draft.options = options;
-                    cx.notify();
                 }
             });
         }));
@@ -1573,116 +1608,138 @@ impl AgentDashboard {
         cx.notify();
     }
 
-    /// The agents a thread can start with, as a menu above the draft's agent chip (a click on
-    /// it).
-    pub fn open_agent_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(draft) = self.draft.as_ref().filter(|draft| !draft.launching) else { return };
-        let choices = AgentChoice::all();
-        let theme = cx.soprano_theme();
-        let chip = self.agent_chip_bounds.get();
-        // Rows of 31 in a padding of 5, with a gap of 6 to the chip.
-        let height = theme.z(choices.len() as f32 * 31.0 + 16.0);
-        let position = point(chip.origin.x, (chip.origin.y - height).max(px(8.)));
-        let entity = cx.entity().downgrade();
-        let items = choices
+    /// The agents the model picker offers: those a drafted thread can start with and the models
+    /// known of each; an open thread keeps its agent.
+    fn picker_agents(&self, cx: &App) -> Vec<AvailableChatAgent> {
+        if self.draft.is_none() {
+            return Vec::new();
+        }
+        let known = (self.host.available_agents)(cx);
+        AgentChoice::all()
             .into_iter()
             .map(|choice| {
-                let entity = entity.clone();
-                let picked = choice.clone();
-                MenuItem::new(choice.name()).icon(IconName::SHELL).checked(choice == draft.agent).on_select(
-                    move |_, cx| {
-                        let picked = picked.clone();
-                        let _ = entity.update(cx, |this, cx| this.set_draft_agent(picked, cx));
+                known.iter().find(|agent| agent.profile_id == choice.profile_id).cloned().unwrap_or_else(
+                    || AvailableChatAgent {
+                        name: choice.name(),
+                        profile_id: choice.profile_id,
+                        model_option_id: None,
+                        models: Vec::new(),
                     },
                 )
             })
-            .collect();
-        let menu = ContextMenu::new(position, items, window, cx);
-        self._overlay = Some(cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
-            this.menu = None;
-            this._overlay = None;
-            cx.notify();
-        }));
-        self.menu = Some(menu);
-        cx.notify();
+            .collect()
     }
 
-    /// The models the thread's agent offers, as a picker over the dashboard (a click on the
-    /// model chip, ⇧⌘M).
+    /// The composer's agent, as (profile id, name).
+    fn composer_agent(&self) -> Option<(String, String)> {
+        match &self.draft {
+            Some(draft) => Some((draft.agent.profile_id.clone(), draft.agent.name())),
+            None => self
+                .selected()
+                .map(|entry| (entry.entry.profile_id.clone(), entry.entry.profile_name.clone())),
+        }
+    }
+
+    /// Whether the chip has something to pick: a draft its agent, a thread its model or level.
+    fn can_pick_model(&self) -> bool {
+        self.options_enabled()
+            && (self.draft.is_some()
+                || ThreadOption::ALL.iter().any(|kind| kind.of(self.composer_options()).is_some()))
+    }
+
+    fn model_picker_context(&self, cx: &App) -> ModelPickerContext {
+        let (profile_id, agent_name) = self.composer_agent().unwrap_or_default();
+        ModelPickerContext {
+            profile_id,
+            agent_name,
+            options: self.composer_options().to_vec(),
+            agents: self.picker_agents(cx),
+            can_switch: self.draft.is_some(),
+            loading: self.draft.as_ref().is_some_and(|draft| draft.reading),
+        }
+    }
+
+    /// The agent, model and effort picker over the composer's chip (a click on it, ⇧⌘M).
     pub fn open_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.options_enabled() || self.picker.is_some() {
+        if !self.can_pick_model() || self.model_picker.is_some() {
             return;
         }
-        let Some(option) = ThreadOption::Model.of(self.composer_options()).cloned() else { return };
-        let items = option
-            .values
-            .iter()
-            .map(|value| {
-                let item = PickerItem::new(format!("{MODEL_ID_PREFIX}{}", value.value), value.name.clone())
-                    .description(value.detail.clone().unwrap_or_else(|| value.value.clone()));
-                let item = match soprano_chat_ui::composer_logic::model_provider(value) {
-                    Some(provider) => item.group(provider.to_owned()),
-                    None => item,
-                };
-                if value.value == option.current_value { item.icon(IconName::Check) } else { item }
-            })
-            .collect();
-        let picker = Picker::new(items, window, cx);
-        let current = format!("{MODEL_ID_PREFIX}{}", option.current_value);
-        picker.update(cx, |picker, cx| {
-            picker.set_placeholder("Search models…", window, cx);
-            // Opens on the checked model, as the chat tab's model popover does: Return keeps it.
-            picker.select_id(&current, cx);
-        });
-        self._overlay =
-            Some(cx.subscribe_in(&picker, window, move |this, _, event: &PickerEvent, window, cx| {
-                this.picker = None;
-                this._overlay = None;
-                if let PickerEvent::Confirmed { id, .. } = event
-                    && let Some(value) = id.strip_prefix(MODEL_ID_PREFIX)
-                {
-                    this.pick_option(&option.id, value, cx);
-                    this.focus_composer(window, cx);
-                }
-                cx.notify();
-            }));
-        self.picker = Some(picker);
+        let context = self.model_picker_context(cx);
+        // The composer's footer keeps the window's zoom, and so does its picker.
+        let picker = cx.new(|cx| ModelPicker::new(context, false, window, cx));
+        let subscription = cx.subscribe_in(&picker, window, Self::on_model_picker);
+        self.model_picker = Some((picker, subscription));
         cx.notify();
     }
 
-    /// How hard the thread's model thinks, as a menu above its chip (a click on it, ⇧⌘E).
-    pub fn open_thinking_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.options_enabled() || self.menu.is_some() {
+    /// The picker with the keyboard on the model's effort levels (⇧⌘E).
+    pub fn open_effort_levels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if ThreadOption::Thinking.of(self.composer_options()).is_none() {
             return;
         }
-        let Some(option) = ThreadOption::Thinking.of(self.composer_options()).cloned() else { return };
-        let theme = cx.soprano_theme();
-        let chip = self.option_chip_bounds[1].get();
-        // Rows of 31 in a padding of 5, with a gap of 6 to the chip.
-        let height = theme.z(option.values.len() as f32 * 31.0 + 16.0);
-        let position = point(chip.origin.x, (chip.origin.y - height).max(px(8.)));
-        let entity = cx.entity().downgrade();
-        let items = option
-            .values
-            .iter()
-            .map(|value| {
-                let entity = entity.clone();
-                let (id, picked) = (option.id.clone(), value.value.clone());
-                MenuItem::new(option_title(&value.name))
-                    .checked(value.value == option.current_value)
-                    .on_select(move |_, cx| {
-                        let _ = entity.update(cx, |this, cx| this.pick_option(&id, &picked, cx));
-                    })
-            })
-            .collect();
-        let menu = ContextMenu::new(position, items, window, cx);
-        self._overlay = Some(cx.subscribe_in(&menu, window, |this, _, _: &DismissEvent, _, cx| {
-            this.menu = None;
-            this._overlay = None;
-            cx.notify();
-        }));
-        self.menu = Some(menu);
+        self.open_model_picker(window, cx);
+        if let Some((picker, _)) = &self.model_picker {
+            picker.update(cx, |picker, cx| picker.focus_effort_levels(window, cx));
+        }
+    }
+
+    fn toggle_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model_picker.is_some() {
+            self.close_model_picker(window, cx);
+        } else {
+            self.open_model_picker(window, cx);
+        }
+    }
+
+    /// Closes the picker; the keyboard goes back to the composer, where the message goes.
+    fn close_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model_picker.take().is_none() {
+            return;
+        }
+        if self.composer_enabled() {
+            self.focus_composer(window, cx);
+        } else {
+            window.focus(&self.focus, cx);
+        }
         cx.notify();
+    }
+
+    fn on_model_picker(
+        &mut self,
+        picker: &Entity<ModelPicker>,
+        event: &ModelPickerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let switched = match event {
+            ModelPickerEvent::PickModel(choice) if choice.is_current_agent => {
+                self.pick_option(&choice.option_id, &choice.value.value, cx);
+                false
+            }
+            ModelPickerEvent::PickModel(choice) => {
+                self.set_draft_model(choice, cx);
+                true
+            }
+            ModelPickerEvent::PickEffort { id, value } => {
+                self.pick_option(id, value, cx);
+                false
+            }
+            ModelPickerEvent::SwitchAgent(profile_id) => {
+                self.set_draft_agent(AgentChoice { profile_id: profile_id.clone() }, cx);
+                true
+            }
+            ModelPickerEvent::Dismiss => {
+                self.close_model_picker(window, cx);
+                false
+            }
+        };
+        if switched {
+            let context = self.model_picker_context(cx);
+            picker.update(cx, |picker, cx| {
+                picker.set_context(context);
+                picker.show_current_agent(window, cx);
+            });
+        }
     }
 
     // MARK: - Keyboard
@@ -1695,9 +1752,9 @@ impl AgentDashboard {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        // A menu, the picker, or the branch switcher over the dashboard takes every key.
+        // A picker or the branch switcher over the dashboard takes every key.
         if self.picker.is_some()
-            || self.menu.is_some()
+            || self.model_picker.is_some()
             || self.branch_switcher.is_some()
             || !self.focus.contains_focused(window, cx)
         {
@@ -1774,7 +1831,7 @@ impl AgentDashboard {
             KeyAction::ClearSearch => self.clear_search(window, cx),
             KeyAction::NewThread => self.new_thread(window, cx),
             KeyAction::PickModel => self.open_model_picker(window, cx),
-            KeyAction::PickThinking => self.open_thinking_menu(window, cx),
+            KeyAction::PickThinking => self.open_effort_levels(window, cx),
             KeyAction::ToggleSubagents => self.toggle_subagent_drawer(cx),
             KeyAction::Scroll(amount) => self.scroll_text(amount, cx),
             KeyAction::JumpTurn(direction) => {
@@ -1867,7 +1924,7 @@ impl Render for AgentDashboard {
             .child(self.render_chat(&theme, window, cx))
             .when(self.drawer_open, |root| root.child(self.subagent_drawer.clone()))
             .children(self.picker.clone())
-            .children(self.menu.clone())
+            .children(self.render_model_picker(&theme, cx))
             .children(self.branch_switcher.as_ref().map(|(switcher, _)| switcher.clone()))
     }
 }

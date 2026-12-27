@@ -106,8 +106,6 @@ pub struct ComposerView {
     pub(crate) plan_expanded: bool,
     alternate_held: bool,
     pub(crate) popover: Option<Popover>,
-    /// What had the keyboard right after the popover opened (its list or search).
-    pub(crate) popover_focus: Option<FocusHandle>,
     /// The git branch switcher popover anchored above the context bar's branch chip.
     pub(crate) branch_switcher: Option<(Entity<BranchSwitcher>, Subscription)>,
     /// Bounds of the context bar's `[GitBranch] <name>` trigger in the last frame.
@@ -244,7 +242,6 @@ impl ComposerView {
             plan_expanded: false,
             alternate_held: false,
             popover: None,
-            popover_focus: None,
             branch_switcher: None,
             branch_bounds: Rc::new(Cell::new(Bounds::default())),
             more_menu: None,
@@ -311,7 +308,6 @@ impl ComposerView {
         self.agent_name = name.into();
         // Out of `refresh`'s way: the new session only starts after this and would close it.
         let model_picker = self.popover.take().filter(|p| p.kind == PopoverKind::Model);
-        self.popover_focus = None;
         self.slash = None;
         self.question_request_id = None;
         self.shown_question = None;
@@ -638,18 +634,12 @@ impl ComposerView {
             }
         };
         if close_for_state {
-            self.popover = None;
             // The picker had the keyboard: the editor takes it back, where Return restarts.
-            if self.popover_focus.take().is_some_and(|focus| focus.is_focused(window)) {
+            let had_keyboard = self.popover_has_keyboard(window, cx);
+            self.popover = None;
+            if had_keyboard {
                 self.focus_editor(window, cx);
             }
-        }
-        let can_switch = self.can_switch_agent();
-        if let Some(popover) = self.popover.as_mut()
-            && popover.kind == PopoverKind::Model
-            && !can_switch
-        {
-            popover.browsed_agent = None;
         }
         self.refresh_stale_context_info();
         cx.notify();
@@ -1158,7 +1148,6 @@ impl ComposerView {
         self.mention = None;
         self.branch_switcher = None;
         self.popover = Some(Popover::new(kind, self, window, cx));
-        self.popover_focus = window.focused(cx);
         cx.notify();
     }
 
@@ -1500,7 +1489,7 @@ impl Render for ComposerView {
             ))
             .children(self.render_slash_menu(cx))
             .children(self.render_mention_menu(cx))
-            .children(self.render_popover(window, cx))
+            .children(self.render_popover(cx))
             .children(self.branch_switcher.as_ref().map(|(switcher, _)| switcher.clone()))
     }
 }

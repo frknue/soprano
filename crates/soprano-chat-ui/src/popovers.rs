@@ -7,33 +7,24 @@ use gpui::{
     KeyDownEvent, ParentElement, Pixels, Point, SharedString, Styled, Subscription, Window, anchored,
     deferred, div, point, prelude::*, px,
 };
-use gpui_component::input::{Enter, Escape, MoveDown, MoveLeft, MoveRight, MoveUp};
+use gpui_component::input::{Enter, Escape, MoveDown, MoveUp};
 use soprano_chat::AgentChatConfigOption;
 use soprano_ui::button::ButtonSize;
 use soprano_ui::fonts::UI_FONT_FAMILY;
 use soprano_ui::menu::{ContextMenu, MenuItem};
-use soprano_ui::{
-    ActiveSopranoTheme, Button, IconName, InputEvent, InputState, Keycaps, SopranoTheme, icon, text_input,
-};
+use soprano_ui::{ActiveSopranoTheme, Button, IconName, SopranoTheme, icon};
 
 use crate::composer::{ComposerEvent, ComposerView};
 use crate::composer_logic::{
-    ContextLevel, MODE_CATEGORY, MODEL_CATEGORY, ModelChoice, THINKING_CATEGORY, current_value_entry,
-    model_provider, option_of, option_title, shown_model_choices,
+    ContextLevel, MODE_CATEGORY, MODEL_CATEGORY, THINKING_CATEGORY, option_of, option_title,
 };
 use crate::composer_parts::agent_glyph;
-use crate::keys;
+use crate::model_picker::{ModelPicker, ModelPickerContext, ModelPickerEvent};
 use crate::widgets::text_size;
 use crate::work_log::timeline_icon;
 
 /// Space between a popover and the control that opened it.
 const GAP: f32 = 6.0;
-const MODEL_PICKER_WIDTH: f32 = 404.0;
-const EFFORT_PANE_WIDTH: f32 = 192.0;
-const EFFORT_PANE_NARROW_WIDTH: f32 = 140.0;
-/// One height for every agent and model, so browsing never resizes the picker (T3 Code's 346).
-const MODEL_PICKER_HEIGHT: f32 = 346.0;
-const MODEL_PICKER_HEADER_HEIGHT: f32 = 40.0;
 const OPTION_MENU_WIDTH: f32 = 296.0;
 const CONTEXT_CARD_WIDTH: f32 = 272.0;
 
@@ -46,17 +37,13 @@ pub enum PopoverKind {
     Context,
 }
 
-/// An open popover: its kind, the keyboard highlight and, for the model picker, its search.
+/// An open popover: its kind and the keyboard highlight, or the model picker.
 pub struct Popover {
     pub kind: PopoverKind,
     pub(crate) highlighted: Option<usize>,
-    pub(crate) search: Option<Entity<InputState>>,
-    /// Another agent's profile id being browsed in the model picker's left rail (`None` = active agent).
-    pub(crate) browsed_agent: Option<String>,
-    /// The model picker's effort row the keyboard is on (`None` = the current level).
-    effort_highlighted: Option<usize>,
-    /// The card itself. In the model picker it has the keyboard while ↑/↓ move through the
-    /// effort levels; the search field has it otherwise.
+    /// The model picker, for that kind.
+    pub(crate) picker: Option<Entity<ModelPicker>>,
+    /// The card itself, which has the keyboard; the model picker has its own.
     focus: FocusHandle,
     /// The model or option list's scroll position (the highlight stays in view).
     pub(crate) scroll: gpui::ScrollHandle,
@@ -74,9 +61,7 @@ impl Popover {
         let mut popover = Self {
             kind,
             highlighted: None,
-            search: None,
-            browsed_agent: None,
-            effort_highlighted: None,
+            picker: None,
             focus,
             scroll: gpui::ScrollHandle::new(),
             _subscription: None,
@@ -92,42 +77,10 @@ impl Popover {
                 popover.focus.focus(window, cx);
             }
             PopoverKind::Model => {
-                let placeholder = if composer.can_switch_agent() {
-                    "Search models (all agents)..."
-                } else {
-                    "Search models..."
-                };
-                let search = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-                popover._subscription = Some(cx.subscribe(&search, |this, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        let query = this
-                            .popover
-                            .as_ref()
-                            .and_then(|p| p.search.clone())
-                            .map(|s| s.read(cx).value().to_string())
-                            .unwrap_or_default();
-                        let (shown, _) = model_choices(this, &query);
-                        let highlighted = if query.trim().is_empty() {
-                            shown.iter().position(|c| c.is_current_model).or(Some(0))
-                        } else {
-                            Some(0)
-                        };
-                        if let Some(popover) = this.popover.as_mut() {
-                            popover.highlighted = highlighted.filter(|_| !shown.is_empty());
-                            if let Some(index) = popover.highlighted {
-                                popover.scroll.scroll_to_item(index);
-                            }
-                        }
-                        cx.notify();
-                    }
-                }));
-                search.update(cx, |search, cx| search.focus(window, cx));
-                popover.search = Some(search);
-                let (shown, _) = model_choices(composer, "");
-                popover.highlighted = shown
-                    .iter()
-                    .position(|c| c.is_current_model)
-                    .or_else(|| (!shown.is_empty()).then_some(0));
+                let context = composer.model_picker_context();
+                let picker = cx.new(|cx| ModelPicker::new(context, true, window, cx));
+                popover._subscription = Some(cx.subscribe_in(&picker, window, ComposerView::on_model_picker));
+                popover.picker = Some(picker);
             }
             PopoverKind::Traits | PopoverKind::Permissions => {
                 let category = if kind == PopoverKind::Traits { THINKING_CATEGORY } else { MODE_CATEGORY };
@@ -156,50 +109,25 @@ fn category(kind: PopoverKind) -> &'static str {
     }
 }
 
-fn model_choices(composer: &ComposerView, query: &str) -> (Vec<ModelChoice>, usize) {
-    let profile_id = composer.session.borrow().launch.profile_id.clone();
-    let option = composer_option(composer, MODEL_CATEGORY);
-    let browsed = composer.popover.as_ref().and_then(|p| p.browsed_agent.as_deref());
-    shown_model_choices(
-        &profile_id,
-        &composer.agent_name,
-        option.as_ref(),
-        &composer.available_agents,
-        browsed,
-        query,
-        composer.can_switch_agent(),
-    )
-}
-
 #[derive(Clone)]
 enum PickTarget {
     Option { kind: PopoverKind, value: String },
     Agent { profile_id: String },
-    Model(ModelChoice),
 }
 
 /// The selectable rows of a list popover, in order.
-fn targets(composer: &ComposerView, kind: PopoverKind, cx: &App) -> Vec<PickTarget> {
+fn targets(composer: &ComposerView, kind: PopoverKind) -> Vec<PickTarget> {
     match kind {
         PopoverKind::Agent => composer
             .available_agents
             .iter()
             .map(|agent| PickTarget::Agent { profile_id: agent.profile_id.clone() })
             .collect(),
-        PopoverKind::Model => {
-            let query = composer
-                .popover
-                .as_ref()
-                .and_then(|p| p.search.as_ref())
-                .map(|s| s.read(cx).value().to_string())
-                .unwrap_or_default();
-            model_choices(composer, &query).0.into_iter().map(PickTarget::Model).collect()
-        }
         PopoverKind::Traits | PopoverKind::Permissions => {
             let Some(option) = composer_option(composer, category(kind)) else { return Vec::new() };
             option.values.into_iter().map(|v| PickTarget::Option { kind, value: v.value }).collect()
         }
-        PopoverKind::Context => Vec::new(),
+        PopoverKind::Model | PopoverKind::Context => Vec::new(),
     }
 }
 
@@ -234,29 +162,18 @@ impl ComposerView {
     }
 
     fn popover_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(kind) = self.popover.as_ref().map(|p| p.kind) else { return };
-        let keystroke = &event.keystroke;
-        if kind == PopoverKind::Model
-            && keys::is_command(&keystroke.modifiers)
-            && let Ok(digit) = keystroke.key.parse::<usize>()
-            && (1..=9).contains(&digit)
-        {
-            cx.stop_propagation();
-            if let Some(target) = targets(self, kind, cx).get(digit - 1).cloned() {
-                self.apply_pick(target, window, cx);
-            }
-            return;
-        }
-        if self.popover_command(&keystroke.key, window, cx) {
+        if self.popover_command(&event.keystroke.key, window, cx) {
             cx.stop_propagation();
         }
     }
 
     /// Escape closes, ↑/↓ move the highlight, Return picks (compacts in the context card).
-    /// Returns whether the key was the popover's. The model picker's search field sends these
-    /// as its own actions, which reach here too.
+    /// Returns whether the key was the popover's; the model picker takes its keys itself.
     fn popover_command(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(kind) = self.popover.as_ref().map(|p| p.kind) else { return false };
+        if kind == PopoverKind::Model {
+            return false;
+        }
         if key == "escape" {
             self.close_popover(cx);
             self.focus_editor(window, cx);
@@ -269,15 +186,7 @@ impl ComposerView {
             }
             return false;
         }
-        if kind == PopoverKind::Model {
-            if self.effort_has_keyboard(window) {
-                return self.effort_command(key, window, cx);
-            }
-            if key == "right" {
-                return self.enter_effort_from_models(window, cx);
-            }
-        }
-        let options = targets(self, kind, cx);
+        let options = targets(self, kind);
         let Some(popover) = self.popover.as_mut() else { return false };
         match key {
             "down" | "up" => {
@@ -303,112 +212,6 @@ impl ComposerView {
         }
     }
 
-    /// Whether ↑/↓ and Return act on the model picker's effort levels.
-    fn effort_has_keyboard(&self, window: &Window) -> bool {
-        self.popover.as_ref().is_some_and(|p| p.kind == PopoverKind::Model && p.focus.is_focused(window))
-            && composer_option(self, THINKING_CATEGORY).is_some_and(|effort| !effort.values.is_empty())
-    }
-
-    /// The effort row the keyboard is on.
-    fn highlighted_effort(&self, effort: &AgentChatConfigOption) -> Option<usize> {
-        self.popover
-            .as_ref()
-            .and_then(|p| p.effort_highlighted)
-            .filter(|index| *index < effort.values.len())
-            .or_else(|| effort.values.iter().position(|v| v.value == effort.current_value))
-            .or((!effort.values.is_empty()).then_some(0))
-    }
-
-    /// A key while the effort levels have the keyboard: ← goes back to the models.
-    fn effort_command(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(effort) = composer_option(self, THINKING_CATEGORY) else { return false };
-        let Some(index) = self.highlighted_effort(&effort) else { return false };
-        match key {
-            "down" | "up" => {
-                let next = if key == "down" {
-                    (index + 1).min(effort.values.len() - 1)
-                } else {
-                    index.saturating_sub(1)
-                };
-                if let Some(popover) = self.popover.as_mut() {
-                    popover.effort_highlighted = Some(next);
-                }
-                cx.notify();
-            }
-            "enter" => self.pick_effort(index, window, cx),
-            "left" => self.focus_model_search(window, cx),
-            _ => return false,
-        }
-        true
-    }
-
-    /// → at the end of the search text: on to the effort levels, picking the highlighted model
-    /// first since the levels are the current model's. Another agent's model is not picked this
-    /// way, as that switches the chat to the agent.
-    fn enter_effort_from_models(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(popover) = self.popover.as_ref() else { return false };
-        let caret_at_end = popover.search.as_ref().is_none_or(|search| {
-            let search = search.read(cx);
-            let end = search.value().len();
-            search.selected_range() == (end..end)
-        });
-        if !caret_at_end {
-            return false;
-        }
-        let highlighted =
-            popover.highlighted.and_then(|h| targets(self, PopoverKind::Model, cx).into_iter().nth(h));
-        match highlighted {
-            Some(PickTarget::Model(choice)) if choice.is_current_agent && !choice.is_current_model => {
-                self.apply_pick(PickTarget::Model(choice), window, cx);
-            }
-            _ => self.focus_effort_levels(window, cx),
-        }
-        true
-    }
-
-    /// Gives the keyboard to the current model's effort levels, or to the search field when it
-    /// has none.
-    fn focus_effort_levels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let has_levels = composer_option(self, THINKING_CATEGORY).is_some_and(|e| !e.values.is_empty());
-        if !has_levels {
-            self.focus_model_search(window, cx);
-            return;
-        }
-        if let Some(popover) = self.popover.as_mut() {
-            popover.effort_highlighted = None;
-            popover.focus.focus(window, cx);
-            self.popover_focus = window.focused(cx);
-            cx.notify();
-        }
-    }
-
-    fn focus_model_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(search) = self.popover.as_ref().and_then(|p| p.search.clone()) {
-            search.update(cx, |search, cx| search.focus(window, cx));
-            self.popover_focus = window.focused(cx);
-            cx.notify();
-        }
-    }
-
-    /// Sets effort level `index`. The picker stays open, so the model can still change.
-    fn pick_effort(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(effort) = composer_option(self, THINKING_CATEGORY) else { return };
-        let Some(value) = effort.values.get(index) else { return };
-        self.session.borrow_mut().set_config_option(&effort.id, &value.value);
-        self.focus_effort_levels(window, cx);
-        if let Some(popover) = self.popover.as_mut() {
-            popover.effort_highlighted = Some(index);
-        }
-    }
-
-    /// After a model pick switched the chat to another agent: the open picker shows that agent's
-    /// models, and the keyboard goes to its effort levels.
-    pub(crate) fn show_current_agent_in_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let profile_id = self.session.borrow().launch.profile_id.clone();
-        self.browse_model_agent(profile_id, window, cx);
-        self.focus_effort_levels(window, cx);
-    }
-
     /// The pointer entered list row `index`: it takes the keyboard highlight, without scrolling.
     fn highlight_popover_row(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(popover) = self.popover.as_mut()
@@ -429,43 +232,76 @@ impl ComposerView {
             PickTarget::Agent { profile_id } => {
                 self.request_switch_agent(profile_id, None, window, cx);
             }
-            PickTarget::Model(choice) => {
-                // The picker stays open for the model's effort level.
-                if choice.is_current_agent {
-                    self.session.borrow_mut().set_config_option(&choice.option_id, &choice.value.value);
-                    self.focus_effort_levels(window, cx);
-                } else if self.can_switch_agent() {
+        }
+    }
+
+    /// What the model picker shows now.
+    fn model_picker_context(&self) -> ModelPickerContext {
+        let session = self.session.borrow();
+        ModelPickerContext {
+            profile_id: session.launch.profile_id.clone(),
+            agent_name: self.agent_name.clone(),
+            options: session.config_options().to_vec(),
+            agents: self.available_agents.clone(),
+            can_switch: self.can_switch_agent(),
+            loading: false,
+        }
+    }
+
+    fn on_model_picker(
+        &mut self,
+        _: &Entity<ModelPicker>,
+        event: &ModelPickerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ModelPickerEvent::PickModel(choice) if choice.is_current_agent => {
+                self.session.borrow_mut().set_config_option(&choice.option_id, &choice.value.value);
+            }
+            ModelPickerEvent::PickModel(choice) => {
+                if self.can_switch_agent() {
                     // `set_agent_name` moves the picker to the new agent once the chat switched.
                     cx.emit(ComposerEvent::SwitchAgent {
-                        profile_id: choice.profile_id,
-                        model: Some((choice.option_id, choice.value.value)),
+                        profile_id: choice.profile_id.clone(),
+                        model: Some((choice.option_id.clone(), choice.value.value.clone())),
                     });
                 }
             }
-        }
-    }
-
-    fn browse_model_agent(&mut self, profile_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        // The click on the rail took the keyboard from the search field.
-        self.focus_model_search(window, cx);
-        let current = self.session.borrow().launch.profile_id.clone();
-        if let Some(popover) = self.popover.as_mut() {
-            popover.browsed_agent = (profile_id != current).then_some(profile_id);
-            let query = popover.search.as_ref().map(|s| s.read(cx).value().to_string()).unwrap_or_default();
-            let (shown, _) = model_choices(self, &query);
-            let highlighted =
-                shown.iter().position(|c| c.is_current_model).or_else(|| (!shown.is_empty()).then_some(0));
-            if let Some(popover) = self.popover.as_mut() {
-                popover.highlighted = highlighted;
-                if let Some(index) = highlighted {
-                    popover.scroll.scroll_to_item(index);
-                }
+            ModelPickerEvent::PickEffort { id, value } => {
+                self.session.borrow_mut().set_config_option(id, value);
             }
-            cx.notify();
+            ModelPickerEvent::SwitchAgent(profile_id) => {
+                self.request_switch_agent(profile_id.clone(), None, window, cx);
+            }
+            ModelPickerEvent::Dismiss => {
+                self.close_popover(cx);
+                self.focus_editor(window, cx);
+            }
         }
+        cx.notify();
     }
 
-    pub(crate) fn render_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    /// After a model pick switched the chat to another agent: the open picker shows that agent's
+    /// models, and the keyboard goes to its effort levels.
+    pub(crate) fn show_current_agent_in_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = self.popover.as_ref().and_then(|p| p.picker.clone()) else { return };
+        let context = self.model_picker_context();
+        picker.update(cx, |picker, cx| {
+            picker.set_context(context);
+            picker.show_current_agent(window, cx);
+        });
+    }
+
+    /// Whether the open popover has the keyboard.
+    pub(crate) fn popover_has_keyboard(&self, window: &Window, cx: &App) -> bool {
+        self.popover.as_ref().is_some_and(|popover| match &popover.picker {
+            Some(picker) => picker.read(cx).contains_focused(window, cx),
+            None => popover.focus.is_focused(window),
+        })
+    }
+
+    pub(crate) fn render_popover(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut layers: Vec<AnyElement> =
             self.more_menu.as_ref().map(|(menu, _)| menu.clone().into_any_element()).into_iter().collect();
         let Some(kind) = self.popover.as_ref().map(|p| p.kind) else { return layers };
@@ -484,7 +320,12 @@ impl ComposerView {
         };
         let content = match kind {
             PopoverKind::Agent => self.render_agent_menu(cx),
-            PopoverKind::Model => self.render_model_picker(window, cx),
+            PopoverKind::Model => {
+                let context = self.model_picker_context();
+                let picker = self.popover.as_ref().and_then(|p| p.picker.clone()).expect("model picker");
+                picker.update(cx, |picker, _| picker.set_context(context));
+                picker.into_any_element()
+            }
             PopoverKind::Traits | PopoverKind::Permissions => self.render_option_menu(kind, cx),
             PopoverKind::Context => self.render_context_card(cx),
         };
@@ -504,16 +345,6 @@ impl ComposerView {
             }))
             .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
                 if this.popover_command("down", window, cx) {
-                    cx.stop_propagation();
-                }
-            }))
-            .capture_action(cx.listener(|this, _: &MoveLeft, window, cx| {
-                if this.popover_command("left", window, cx) {
-                    cx.stop_propagation();
-                }
-            }))
-            .capture_action(cx.listener(|this, _: &MoveRight, window, cx| {
-                if this.popover_command("right", window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -639,447 +470,6 @@ impl ComposerView {
                     .gap(t.cz(2.0))
                     .children(rows),
             )
-            .into_any_element()
-    }
-
-    /// The model picker: a 44 px agent rail, the searchable model list (with each harness's
-    /// logo, current model checked, ⌘1–9 jumps and Return to pick), and the current model's
-    /// effort levels in a column that is always there, as in T3 Code: browsing another agent
-    /// keeps it, and a pick on either side leaves the picker open.
-    fn render_model_picker(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let t = cx.soprano_theme().clone();
-        let zoom = t.chat_zoom_factor();
-        let popover = self.popover.as_ref().expect("popover");
-        let search = popover.search.clone().expect("model search");
-        let highlighted = popover.highlighted;
-        let scroll = popover.scroll.clone();
-        let browsed_agent = popover.browsed_agent.clone();
-        let query = search.read(cx).value().to_string();
-        let (shown, hidden) = model_choices(self, &query);
-        let profile_id = self.session.borrow().launch.profile_id.clone();
-        let can_switch = self.can_switch_agent();
-        let active_rail = browsed_agent.as_deref().unwrap_or(&profile_id).to_owned();
-        let effort_option = composer_option(self, THINKING_CATEGORY).filter(|e| !e.values.is_empty());
-        let effort_has_keyboard = self.effort_has_keyboard(window);
-        let effort_highlighted = effort_option
-            .as_ref()
-            .filter(|_| effort_has_keyboard)
-            .and_then(|effort| self.highlighted_effort(effort));
-        let current_model_name = composer_option(self, MODEL_CATEGORY).map(|model| {
-            current_value_entry(&model).map(|v| v.name.clone()).unwrap_or_else(|| model.current_value.clone())
-        });
-        let viewport_w = f32::from(window.viewport_size().width) / t.chat_zoom();
-        let max_width = if viewport_w > 0.0 { (viewport_w - 16.0).max(280.0) } else { f32::INFINITY };
-        let viewport_h = f32::from(window.viewport_size().height) / t.chat_zoom();
-        let max_height = if viewport_h > 0.0 { (viewport_h - 16.0).max(120.0) } else { f32::INFINITY };
-        let picker_height = MODEL_PICKER_HEIGHT.min(max_height);
-        let picker_width = (MODEL_PICKER_WIDTH + EFFORT_PANE_WIDTH).min(max_width);
-        let effort_width = if picker_width < 480.0 { EFFORT_PANE_NARROW_WIDTH } else { EFFORT_PANE_WIDTH };
-        let rows: Vec<AnyElement> = shown
-            .iter()
-            .enumerate()
-            .map(|(index, choice)| {
-                let current = choice.is_current_model;
-                let is_highlighted = highlighted == Some(index);
-                let kbd = (index < 9).then(|| keys::command_digit(index + 1));
-                let picked = choice.clone();
-                let show_agent_badge = !choice.is_current_agent;
-                let provider = model_provider(&choice.value).map(str::to_owned);
-                let secondary = if show_agent_badge { Some(choice.agent_name.clone()) } else { provider };
-                let fill = if is_highlighted && !effort_has_keyboard {
-                    Some(t.foreground.opacity(0.09))
-                } else if current || is_highlighted {
-                    Some(t.foreground.opacity(0.06))
-                } else {
-                    None
-                };
-                let id = SharedString::from(format!("composer-model-{index}"));
-                let selector = id.to_string();
-                let glyph_color = if current || is_highlighted { t.foreground } else { t.muted };
-                div()
-                    .id(id)
-                    .debug_selector(move || selector.clone())
-                    .flex_none()
-                    .min_h(t.cz(28.0))
-                    .px(t.cz(8.0))
-                    .py(t.cz(4.0))
-                    .rounded(t.cz(4.0))
-                    .flex()
-                    .items_center()
-                    .gap(t.cz(8.0))
-                    .cursor_pointer()
-                    .when_some(fill, |row, fill| row.bg(fill))
-                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        if *hovered {
-                            this.highlight_popover_row(index, cx);
-                        }
-                    }))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.apply_pick(PickTarget::Model(picked.clone()), window, cx)
-                    }))
-                    .child(agent_glyph(&choice.profile_id, 14.0, glyph_color, &t))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(t.cz(6.0))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .font_family(UI_FONT_FAMILY)
-                                    .text_size(t.cz(text_size::BODY))
-                                    .text_color(t.foreground)
-                                    .truncate()
-                                    .child(choice.value.name.clone()),
-                            )
-                            .when(current, |title| {
-                                title.child(icon(IconName::Check).size(13.0 * zoom).color(t.muted))
-                            }),
-                    )
-                    .when_some(secondary, |row, label| {
-                        row.child(
-                            div()
-                                .flex_none()
-                                .font_family(UI_FONT_FAMILY)
-                                .text_size(t.cz(10.0))
-                                .text_color(t.muted)
-                                .child(label),
-                        )
-                    })
-                    .when_some(kbd, |row, kbd| row.child(Keycaps::new([kbd]).small().scale(zoom)))
-                    .into_any_element()
-            })
-            .collect();
-        let empty = shown.is_empty();
-        let rail_items: Vec<AnyElement> = if self.available_agents.len() > 1 {
-            self.available_agents
-                .iter()
-                .map(|agent| {
-                    let selected = agent.profile_id == active_rail;
-                    let is_current = agent.profile_id == profile_id;
-                    let clickable = is_current || can_switch;
-                    let tip = if clickable {
-                        agent.name.clone()
-                    } else {
-                        format!("{}: finish or stop the current turn to switch", agent.name)
-                    };
-                    let agent_id = agent.profile_id.clone();
-                    let selector = format!("composer-model-rail-{}", agent.profile_id);
-                    div()
-                        .id(SharedString::from(selector.clone()))
-                        .debug_selector(move || selector.clone())
-                        .relative()
-                        .flex_none()
-                        .size(t.cz(36.0))
-                        .rounded(t.cz(6.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .tooltip(soprano_ui::tooltip(tip))
-                        .when(selected, |slot| slot.bg(t.foreground.opacity(0.08)))
-                        .when(!selected && clickable, |slot| slot.cursor_pointer().hover(|s| s.bg(t.hover)))
-                        .when(selected && clickable, |slot| slot.cursor_pointer())
-                        .when(!clickable, |slot| slot.opacity(0.4))
-                        .when(clickable, |slot| {
-                            slot.on_click(cx.listener(move |this, _, window, cx| {
-                                this.browse_model_agent(agent_id.clone(), window, cx);
-                            }))
-                        })
-                        .child(agent_glyph(
-                            &agent.profile_id,
-                            18.0,
-                            if selected { t.foreground } else { t.muted },
-                            &t,
-                        ))
-                        .when(selected, |slot| {
-                            slot.child(
-                                div()
-                                    .absolute()
-                                    .right(t.cz(-4.0))
-                                    .top(t.cz(8.0))
-                                    .w(t.cz(3.0))
-                                    .h(t.cz(20.0))
-                                    .rounded(t.cz(1.5))
-                                    .bg(t.accent),
-                            )
-                        })
-                        .into_any_element()
-                })
-                .collect()
-        } else {
-            vec![
-                div()
-                    .relative()
-                    .size(t.cz(36.0))
-                    .rounded(t.cz(6.0))
-                    .bg(t.foreground.opacity(0.08))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(agent_glyph(&profile_id, 20.0, t.foreground, &t))
-                    .child(
-                        div()
-                            .absolute()
-                            .right(t.cz(-4.0))
-                            .top(t.cz(8.0))
-                            .w(t.cz(3.0))
-                            .h(t.cz(20.0))
-                            .rounded(t.cz(1.5))
-                            .bg(t.accent),
-                    )
-                    .into_any_element(),
-            ]
-        };
-        let switch_browsed = browsed_agent
-            .as_ref()
-            .filter(|_| empty && query.trim().is_empty() && can_switch)
-            .and_then(|id| self.available_agents.iter().find(|a| &a.profile_id == id))
-            .map(|agent| (agent.profile_id.clone(), agent.name.clone()));
-        let effort_column = {
-            let header_title = effort_option
-                .as_ref()
-                .map(|effort| effort.name.clone())
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| "Effort".to_owned());
-            let no_levels = effort_option.is_none();
-            let effort_rows: Vec<AnyElement> = effort_option
-                .iter()
-                .flat_map(|effort| effort.values.iter().map(|value| (value, &effort.current_value)))
-                .enumerate()
-                .map(|(index, (value, current_value))| {
-                    let current = value.value == *current_value;
-                    let id = SharedString::from(format!("composer-effort-{index}"));
-                    let selector = id.to_string();
-                    let fill = if effort_highlighted == Some(index) {
-                        Some(t.foreground.opacity(0.09))
-                    } else {
-                        current.then(|| t.foreground.opacity(0.06))
-                    };
-                    let hover_fill = t.foreground.opacity(0.09);
-                    div()
-                        .id(id)
-                        .debug_selector(move || selector.clone())
-                        .flex_none()
-                        .min_h(t.cz(28.0))
-                        .px(t.cz(8.0))
-                        .py(t.cz(4.0))
-                        .rounded(t.cz(4.0))
-                        .flex()
-                        .items_center()
-                        .gap(t.cz(6.0))
-                        .cursor_pointer()
-                        .when_some(fill, |row, fill| row.bg(fill))
-                        .hover(move |row| row.bg(hover_fill))
-                        .when_some(value.detail.clone(), |row, tip| row.tooltip(soprano_ui::tooltip(tip)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.pick_effort(index, window, cx);
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family(UI_FONT_FAMILY)
-                                .text_size(t.cz(text_size::BODY))
-                                .text_color(t.foreground)
-                                .truncate()
-                                .child(option_title(&value.name)),
-                        )
-                        .child(check(current, &t))
-                        .into_any_element()
-                })
-                .collect();
-            div()
-                .id("composer-effort-pane")
-                .debug_selector(|| "composer-effort-pane".into())
-                .w(t.cz(effort_width))
-                .flex_none()
-                .border_l_1()
-                .border_color(t.border.opacity(0.7))
-                .bg(t.raised.opacity(0.4))
-                .pb(t.cz(4.0))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .h(t.cz(MODEL_PICKER_HEADER_HEIGHT))
-                        .flex_none()
-                        .px(t.cz(12.0))
-                        .flex()
-                        .items_center()
-                        .gap(t.cz(8.0))
-                        .border_b_1()
-                        .border_color(t.border.opacity(0.7))
-                        .child(
-                            div()
-                                .flex_none()
-                                .font_family(UI_FONT_FAMILY)
-                                .text_size(t.cz(text_size::SMALL))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.muted)
-                                .child(header_title),
-                        )
-                        .when_some(current_model_name.clone(), |header, model_name| {
-                            header.child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_right()
-                                    .truncate()
-                                    .font_family(UI_FONT_FAMILY)
-                                    .text_size(t.cz(text_size::SMALL))
-                                    .text_color(t.muted.opacity(0.8))
-                                    .child(model_name),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .id("composer-effort-list")
-                        .debug_selector(|| "composer-effort-list".into())
-                        .mt(t.cz(4.0))
-                        .px(t.cz(8.0))
-                        .pt(t.cz(2.0))
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap(t.cz(2.0))
-                        .children(effort_rows)
-                        .when(no_levels, |list| {
-                            list.child(
-                                div()
-                                    .min_h(t.cz(28.0))
-                                    .px(t.cz(8.0))
-                                    .flex()
-                                    .items_center()
-                                    .font_family(UI_FONT_FAMILY)
-                                    .text_size(t.cz(text_size::BODY))
-                                    .text_color(t.muted)
-                                    .child("No effort levels"),
-                            )
-                        }),
-                )
-        };
-        div()
-            .debug_selector(|| "composer-model-picker".into())
-            .w(t.cz(picker_width))
-            .h(t.cz(picker_height))
-            .flex()
-            .child(
-                div()
-                    .id("composer-model-rail")
-                    .w(t.cz(44.0))
-                    .h_full()
-                    .flex_none()
-                    .overflow_y_scroll()
-                    .bg(t.raised.opacity(0.3))
-                    .p(t.cz(4.0))
-                    .flex()
-                    .flex_col()
-                    .gap(t.cz(4.0))
-                    .children(rail_items),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .border_l_1()
-                    .border_color(t.border.opacity(0.7))
-                    .bg(t.raised.opacity(0.4))
-                    .pb(t.cz(4.0))
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .h(t.cz(MODEL_PICKER_HEADER_HEIGHT))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(t.cz(6.0))
-                            .px(t.cz(8.0))
-                            .border_b_1()
-                            .border_color(t.border.opacity(0.7))
-                            .child(icon(IconName::Search).size(13.0 * zoom).color(t.muted))
-                            .child(div().debug_selector(|| "composer-model-search".into()).flex_1().child(
-                                text_input(&search).small().scale(zoom).text_size(t.cz(text_size::SMALL)),
-                            )),
-                    )
-                    .when(empty, |column| {
-                        column.child(
-                            div()
-                                .min_h(t.cz(56.0))
-                                .px(t.cz(12.0))
-                                .py(t.cz(10.0))
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .justify_center()
-                                .gap(t.cz(8.0))
-                                .child(
-                                    div()
-                                        .font_family(UI_FONT_FAMILY)
-                                        .text_size(t.cz(text_size::BODY))
-                                        .text_color(t.muted)
-                                        .child(if switch_browsed.is_some() {
-                                            "Models not loaded yet"
-                                        } else {
-                                            "No models found"
-                                        }),
-                                )
-                                .when_some(switch_browsed, |box_, (switch_id, switch_name)| {
-                                    box_.child(
-                                        Button::new(
-                                            "composer-model-switch-agent",
-                                            format!("Switch to {switch_name}"),
-                                        )
-                                        .size(ButtonSize::Sm)
-                                        .scale(zoom)
-                                        .on_click(cx.listener(
-                                            move |this, _, window, cx| {
-                                                this.apply_pick(
-                                                    PickTarget::Agent { profile_id: switch_id.clone() },
-                                                    window,
-                                                    cx,
-                                                );
-                                            },
-                                        )),
-                                    )
-                                }),
-                        )
-                    })
-                    .when(!empty, |column| {
-                        column.child(
-                            div()
-                                .id("composer-model-list")
-                                .mt(t.cz(4.0))
-                                .px(t.cz(8.0))
-                                .pt(t.cz(2.0))
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .track_scroll(&scroll)
-                                .flex()
-                                .flex_col()
-                                .gap(t.cz(2.0))
-                                .children(rows)
-                                .when(hidden > 0, |list| {
-                                    list.child(
-                                        div().min_h(t.cz(28.0)).px(t.cz(8.0)).flex().items_center().child(
-                                            div()
-                                                .font_family(UI_FONT_FAMILY)
-                                                .text_size(t.cz(text_size::BODY))
-                                                .text_color(t.muted.opacity(0.6))
-                                                .child(format!("{hidden} more — type to search")),
-                                        ),
-                                    )
-                                }),
-                        )
-                    }),
-            )
-            .child(effort_column)
             .into_any_element()
     }
 
@@ -1280,7 +670,7 @@ fn list_row(
         )
 }
 
-fn check(checked: bool, t: &SopranoTheme) -> impl IntoElement {
+pub(crate) fn check(checked: bool, t: &SopranoTheme) -> impl IntoElement {
     div().w(t.cz(14.0)).flex_none().when(checked, |slot| {
         slot.child(icon(IconName::Check).size(13.0 * t.chat_zoom_factor()).color(t.foreground))
     })

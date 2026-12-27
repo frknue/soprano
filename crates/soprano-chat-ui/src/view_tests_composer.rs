@@ -460,7 +460,7 @@ fn cross_agent_model_search_finds_other_agents_models_and_switches_in_one_pick(c
     let composer = composer(&chat, cx);
     cx.update(|window, cx| composer.update(cx, |c, cx| c.toggle_popover(PopoverKind::Model, window, cx)));
     cx.run_until_parked();
-    let search = composer.read_with(cx, |c, _| c.popover.as_ref().and_then(|p| p.search.clone()).unwrap());
+    let search = model_search(&composer, cx);
     cx.update(|window, cx| search.update(cx, |s, cx| s.set_value("gpt-5", window, cx)));
     cx.run_until_parked();
 
@@ -572,6 +572,17 @@ fn model_and_effort_share_one_chip_and_dropdown_with_effort_pane(cx: &mut TestAp
     assert!(focused, "editor regains focus after Escape");
 }
 
+/// The open model picker's search field.
+fn model_search(
+    composer: &gpui::Entity<crate::ComposerView>,
+    cx: &mut VisualTestContext,
+) -> gpui::Entity<soprano_ui::InputState> {
+    composer.read_with(cx, |c, cx| {
+        let picker = c.popover.as_ref().and_then(|p| p.picker.as_ref()).expect("the model picker");
+        picker.read(cx).search_input().clone()
+    })
+}
+
 /// The effort column as painted, if it lists levels.
 fn effort_level(cx: &mut VisualTestContext) -> Option<gpui::Bounds<gpui::Pixels>> {
     cx.update(|window, cx| window.draw(cx).clear(cx));
@@ -606,7 +617,7 @@ fn browsing_another_agent_in_model_picker_keeps_the_effort_levels_in_view(cx: &m
     assert!(effort_level(cx).is_some(), "the current model's levels stay");
 
     cx.simulate_input("gem");
-    let search = composer.read_with(cx, |c, _| c.popover.as_ref().and_then(|p| p.search.clone()).unwrap());
+    let search = model_search(&composer, cx);
     assert_eq!(search.read_with(cx, |s, _| s.value().to_string()), "gem", "typing still searches");
 }
 
@@ -667,7 +678,7 @@ fn picking_a_model_moves_the_keyboard_to_its_effort_levels(cx: &mut TestAppConte
     cx.simulate_keystrokes("left");
     cx.simulate_input("one");
     cx.run_until_parked();
-    let search = composer.read_with(cx, |c, _| c.popover.as_ref().and_then(|p| p.search.clone()).unwrap());
+    let search = model_search(&composer, cx);
     assert_eq!(search.read_with(cx, |s, _| s.value().to_string()), "one");
     cx.simulate_keystrokes("right down enter");
     settle(cx);
