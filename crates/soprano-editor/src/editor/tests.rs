@@ -344,8 +344,12 @@ async fn dragged_lines_offer_a_comment_and_a_double_clicked_word_does_not(cx: &m
     assert!(!view.read_with(cx, |view, _| view.selected_range().is_empty()));
     assert!(!offered(cx));
 
-    // Whole lines, up to and including their line break, do not reach into the next one.
-    view.update(cx, |view, cx| view.select(4..8, cx));
+    // Whole lines, up to and including their line break, do not reach into the next one. Vim's
+    // Visual mode, where the double click left it, would include the character after them.
+    view.update(cx, |view, cx| {
+        view.vim_enabled = false;
+        view.select(4..8, cx)
+    });
     let lines = view.read_with(cx, |view, cx| view.lines_to_comment(cx)).expect("a line");
     assert_eq!(lines.lines, 2..=2);
 }

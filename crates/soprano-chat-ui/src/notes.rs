@@ -94,11 +94,7 @@ fn lines_markdown(lines: &LineComment, cwd: &Path) -> String {
 
 /// A code fence longer than any run of backticks in `code`.
 fn fence_for(code: &str) -> String {
-    let longest = code
-        .split(|c| c != '`')
-        .map(str::len)
-        .max()
-        .unwrap_or_default();
+    let longest = code.split(|c| c != '`').map(str::len).max().unwrap_or_default();
     "`".repeat(longest.max(2) + 1)
 }
 

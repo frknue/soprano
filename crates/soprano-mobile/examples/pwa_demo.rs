@@ -11,8 +11,8 @@ use soprano_mobile::{
     MobileAccount, MobileAccountGroup, MobileAction, MobileActionResponse, MobileAgentProfile,
     MobileApproval, MobileApprovalOption, MobileAutomation, MobileClients, MobileConfigOption,
     MobileConfigOptionValue, MobileFileChange, MobileProject, MobileSnapshot, MobileTheme,
-    MobileThreadDetail, MobileThreadSummary, MobileTurn, MobileTurnItem, MobileUsageWindow,
-    MobileUserInput, MobileUserQuestion, MobileUserQuestionOption, ServerEvent, start_server,
+    MobileThreadDetail, MobileThreadSummary, MobileTurn, MobileTurnItem, MobileUsageWindow, MobileUserInput,
+    MobileUserQuestion, MobileUserQuestionOption, ServerEvent, start_server,
 };
 use soprano_platform::StateStore;
 use tokio::sync::broadcast;
@@ -711,9 +711,7 @@ fn main() {
                 }
                 (MobileActionResponse::Ok, Some(thread_id))
             }
-            MobileAction::Handoff { thread_id, .. } => {
-                (MobileActionResponse::Ok, Some(thread_id))
-            }
+            MobileAction::Handoff { thread_id, .. } => (MobileActionResponse::Ok, Some(thread_id)),
             MobileAction::NewThread { .. } => {
                 (MobileActionResponse::Error("The demo cannot start agents.".into()), None)
             }

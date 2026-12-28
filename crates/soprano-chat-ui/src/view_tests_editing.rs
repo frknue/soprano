@@ -23,7 +23,8 @@ fn send(chat: &Chat, text: &str, cx: &mut VisualTestContext) {
 fn turn(chat: &Chat, prompt: &str, prompt_id: &str, reply: &str, cx: &mut VisualTestContext) {
     send(chat, prompt, cx);
     chat.agent.extension("_session/prompt_id", json!({"promptId": prompt_id}));
-    chat.agent.send(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}));
+    chat.agent
+        .send(json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}));
     settle(cx);
     chat.agent.end_turn();
     settle(cx);
@@ -269,9 +270,8 @@ fn line_comments_collect_in_the_composer_and_go_out_as_one_message(cx: &mut Test
     settle(cx);
     let sent = chat.agent.sent_prompts();
     assert_eq!(sent.len(), 1, "{sent:?}");
-    let block = |line: usize, text: &str| {
-        format!("`src/main.rs` line {line}:\n```diff\n+let a = 1;\n```\n\n{text}")
-    };
+    let block =
+        |line: usize, text: &str| format!("`src/main.rs` line {line}:\n```diff\n+let a = 1;\n```\n\n{text}");
     let expected = format!("session/prompt: {}\n\n{}", block(3, "Rename"), block(9, "Drop this please"));
     assert_eq!(sent[0], expected);
 }
