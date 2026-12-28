@@ -1094,6 +1094,28 @@ impl AgentChatSession {
         self.start(conversation_id.as_deref());
     }
 
+    /// Whether a restart for another account interrupts nothing: no turn, question or way back
+    /// is under way, and no message waits for something other than a usage limit.
+    pub fn can_switch_account(&self) -> bool {
+        self.phase == ChatPhase::Ready
+            && self.interaction.is_none()
+            && !self.rewinding
+            && (self.queue.is_empty() || self.usage_limit.is_some())
+    }
+
+    /// [`restart`](Self::restart) after the agent's account changed. Messages a usage limit held
+    /// go out on the new account, and so does a turn that was to go on after the reset: the
+    /// limit was the old account's.
+    pub fn restart_on_new_account(&mut self, fallback: Option<&str>) {
+        let resumes = self.usage_limit.as_ref().is_some_and(|limit| limit.resumes);
+        self.restart(fallback);
+        if resumes {
+            let id = self.local_id("queued");
+            self.queue.insert(0, UserMessage::new(id, LIMIT_CONTINUATION, Some(now())));
+            self.changed();
+        }
+    }
+
     /// Ends the process and whatever it was doing; later messages from it are ignored. An
     /// unanswered request dies with the process, which the next `start` waits for.
     fn shutdown(&mut self) {

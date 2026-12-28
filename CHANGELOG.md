@@ -31,6 +31,7 @@ the single source of truth for the version shown in **Settings ▸ About**.
 - **Automations**: removed the scheduled Automations feature, including the sidebar entry, **Commands ▸ Automations**, the `⌘P` palette entry, the Automations page and editor, the `automations` setting in `settings.json` (existing entries are silently ignored), and the background scheduler.
 
 ### Fixed
+- Switching the Antigravity (`agy`) account now also works with `agy`'s new unified login, and open Antigravity and Claude Code chats restart on the new account once idle. Chats waiting for a usage limit restart too and send their held messages.
 - Claude Code chats with full access no longer stop to ask about commands Claude Code cannot check for certain, such as an `rm` on a path with variables.
 - Chats keep their model and effort level when Soprano or the agent restarts, instead of reopening on the agent's defaults.
 - **Accounts & Usage**: expired or rejected OAuth sessions (such as an expired Claude Code refresh token) are now surfaced immediately as **Disconnected** with a `Session expired; re-authenticate` notice and a one-click **Re-authenticate** button in both the status bar usage popover and **Settings ▸ Accounts**, while connected accounts without usage data explain why (loading, rate-limited, or temporarily unavailable) instead of showing a generic `no usage data`.

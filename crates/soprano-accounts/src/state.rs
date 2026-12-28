@@ -50,6 +50,12 @@ impl AccountPaths {
     pub fn codex_accounts_directory(&self) -> PathBuf {
         self.support_directory.join("codex-accounts")
     }
+
+    /// Marker file `agy` creates while its active login lives in the
+    /// `antigravity-unified` keyring slot instead of the legacy `antigravity` slot.
+    pub fn agy_unified_session_flag(&self) -> PathBuf {
+        self.home.join(".gemini").join("antigravity-unified-session")
+    }
 }
 
 /// Dates as the Swift app's `JSONEncoder` wrote them: seconds since

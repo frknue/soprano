@@ -611,6 +611,17 @@ impl ChatView {
         self.render_now(window, cx);
     }
 
+    /// Starts the agent again on its conversation after its account changed.
+    pub fn restart_on_new_account(
+        &mut self,
+        fallback: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.session.borrow_mut().restart_on_new_account(fallback);
+        self.render_now(window, cx);
+    }
+
     /// Sends a prompt from outside the chat (the dashboard's or a phone's reply) as the
     /// composer's Return would: it declines a pending approval and steers the turn, else it is
     /// queued while a turn runs.

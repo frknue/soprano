@@ -1714,6 +1714,55 @@ fn a_turn_told_to_resume_at_the_reset_goes_on_then_and_waits_again_when_refused(
 }
 
 #[test]
+fn a_chat_held_by_a_usage_limit_goes_on_after_an_account_switch() {
+    for (resumes, expected) in
+        [(false, vec![json!("queued")]), (true, vec![json!("Continue where you left off."), json!("queued")])]
+    {
+        let (old, new) = (FakeAgent::default(), FakeAgent::default());
+        let peers = RefCell::new(vec![old.clone(), new.clone()]);
+        let mut session = AgentChatSession::with_peer_factory(
+            launch(),
+            Box::new(move |_| Box::new(peers.borrow_mut().remove(0))),
+        );
+        session.start(None);
+        settle(&mut session);
+        assert!(session.can_switch_account());
+        assert!(session.send("one"));
+        assert!(session.send("queued"));
+        assert!(!session.can_switch_account(), "a turn is running");
+        old.hit_limit(Some(4_000_000_000));
+        settle(&mut session);
+        session.set_resume_at_reset(resumes);
+
+        assert!(session.can_switch_account(), "the new account is what lets it go on");
+        session.restart_on_new_account(None);
+        old.exit(0, "");
+        settle(&mut session);
+        assert_eq!(session.usage_limit(), None);
+        assert_eq!(new.methods()[..2], ["initialize", "session/load"]);
+        while new.waiting_prompts() > 0 {
+            new.end_turn("end_turn");
+            settle(&mut session);
+        }
+        assert_eq!(new.sent_prompts(), expected);
+        assert_eq!(old.sent_prompts(), [json!("one")]);
+    }
+}
+
+#[test]
+fn an_account_switch_leaves_messages_a_stop_held_alone() {
+    let (mut session, agent, _) = started();
+    assert!(session.send("one"));
+    assert!(session.send("queued"));
+    session.cancel();
+    agent.end_turn("cancelled");
+    settle(&mut session);
+    assert_eq!(session.phase(), &ChatPhase::Ready);
+    assert_eq!(session.queued_prompts(), ["queued"]);
+    assert!(!session.can_switch_account(), "a restart would send it and undo the stop");
+}
+
+#[test]
 fn an_ordinary_failure_is_no_usage_limit_and_the_queue_goes_on() {
     let (mut session, agent, _) = started();
     assert!(session.send("one"));

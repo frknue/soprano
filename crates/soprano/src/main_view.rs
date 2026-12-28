@@ -176,6 +176,7 @@ pub struct MainView {
     /// The pending frame save while the window moves or resizes.
     frame_save: Option<Task<()>>,
     mobile_bridge: crate::mobile::MobileBridge,
+    account_switch_observer_id: String,
     /// 1 Hz mobile sync loop, active ONLY while Mobile Access is enabled and >= 1 phone is connected.
     mobile_tick_task: Option<Task<()>>,
     _ipc_server: Option<IpcServer>,
@@ -290,7 +291,17 @@ impl MainView {
             }),
             SopranoTheme::observe_system_appearance(window),
         ];
+        let account_switch_observer_id = format!("MainView-{}", cx.entity_id());
+        let (account_switch_tx, account_switch_rx) =
+            async_channel::unbounded::<soprano_accounts::AccountProvider>();
+        services.accounts.add_switch_observer(
+            &account_switch_observer_id,
+            std::sync::Arc::new(move |provider| {
+                let _ = account_switch_tx.try_send(provider);
+            }),
+        );
         subscriptions.push(cx.on_release(|this, _| {
+            this.services.accounts.remove_switch_observer(&this.account_switch_observer_id);
             this.notifications.borrow_mut().app_did_resign_active();
             this.services.mobile.remove_observer("soprano-main-mobile");
             this.services.mobile.shutdown_local_server();
@@ -316,6 +327,20 @@ impl MainView {
         }
 
         let mut tasks = Vec::new();
+        tasks.push(cx.spawn_in(window, async move |this, cx| {
+            while let Ok(provider) = account_switch_rx.recv().await {
+                if this
+                    .update_in(cx, |this, window, cx| {
+                        this.content.update(cx, |content, cx| {
+                            content.handle_account_switch(provider, window, cx);
+                        });
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
         let (ipc_server, ipc_receiver) = match startup.ipc {
             Some((server, receiver)) => (Some(server), Some(receiver)),
             None => (None, None),
@@ -459,6 +484,7 @@ impl MainView {
             sidebar_resize_highlighted: false,
             frame_save: None,
             mobile_bridge: crate::mobile::MobileBridge::default(),
+            account_switch_observer_id,
             mobile_tick_task: None,
             _ipc_server: ipc_server,
             _subscriptions: subscriptions,
