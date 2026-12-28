@@ -470,7 +470,7 @@ fn a_running_branch_checkout_keeps_the_switcher_through_escape_the_chip_and_othe
     switcher.update(cx, |s, _| s.set_switching(Some("feat/a".into())));
     let open = |cx: &mut VisualTestContext| composer.read_with(cx, |c, _| c.branch_switcher.is_some());
 
-    assert!(composer.update(cx, |c, cx| c.escape(cx)), "Escape is taken");
+    assert!(composer.update_in(cx, |c, window, cx| c.escape(window, cx)), "Escape is taken");
     assert!(open(cx), "Escape keeps a running checkout's switcher");
     cx.update(|window, cx| composer.update(cx, |c, cx| c.toggle_branch_switcher(window, cx)));
     assert!(open(cx), "the branch chip keeps it too");
@@ -481,7 +481,7 @@ fn a_running_branch_checkout_keeps_the_switcher_through_escape_the_chip_and_othe
     assert!(composer.read_with(cx, |c, _| c.popover.is_none()));
 
     switcher.update(cx, |s, _| s.set_switching(None));
-    assert!(composer.update(cx, |c, cx| c.escape(cx)));
+    assert!(composer.update_in(cx, |c, window, cx| c.escape(window, cx)));
     assert!(!open(cx), "once git answered, Escape closes it");
 }
 

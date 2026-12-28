@@ -578,7 +578,7 @@ impl<T: Clone + Eq + Hash + 'static> Element for EditorElement<T> {
             let view = self.view.clone();
             move |event: &MouseUpEvent, phase, _, cx| {
                 if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
-                    view.update(cx, |view, _| view.drag_end());
+                    view.update(cx, |view, cx| view.pointer_up(event, cx));
                 }
             }
         });

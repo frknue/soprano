@@ -162,6 +162,9 @@ pub struct AgentTranscriptEntry {
     pub items: Vec<AgentTimelineItem>,
     /// Results keyed by the id of the tool call item they finish.
     pub results: BTreeMap<String, AgentToolResult>,
+    /// The record moved the end of the conversation to this node (`Some(None)`: to before its
+    /// first message). A person went back, and nothing new was said yet.
+    pub moved_leaf: Option<Option<String>>,
     /// Provisional items this record supersedes. An id that another record rewrote with the
     /// finished item is kept.
     pub dropped_item_ids: Vec<String>,
@@ -275,9 +278,15 @@ impl AgentTimeline {
 /// that holds a prompt is what a rewind left behind and stays hidden. Records outside the tree
 /// always stay.
 fn current_branch(entries: &[AgentTranscriptEntry]) -> Vec<&AgentTranscriptEntry> {
-    let leaf = entries.iter().rev().find_map(|e| e.id.as_deref());
-    let Some(leaf) = leaf.filter(|_| entries.iter().any(|e| e.parent_id.is_some())) else {
-        return entries.iter().collect();
+    let end = entries.iter().rev().find_map(|e| match &e.moved_leaf {
+        Some(leaf) => Some(leaf.as_deref()),
+        None => e.id.as_deref().map(Some),
+    });
+    let leaf = match end {
+        // Back to before the first message: nothing of the tree is left.
+        Some(None) => return entries.iter().filter(|e| e.id.is_none()).collect(),
+        Some(Some(leaf)) if entries.iter().any(|e| e.parent_id.is_some()) => leaf,
+        _ => return entries.iter().collect(),
     };
 
     let mut parent_by_id: HashMap<&str, Option<&str>> = HashMap::new();

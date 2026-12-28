@@ -69,6 +69,18 @@ impl FakeAgent {
         self.sink().send(PeerEvent::Response { id, result: Ok(json!({"stopReason": "end_turn"})) });
     }
 
+    /// Ends the running turn because the account's usage limit is reached.
+    pub(crate) fn end_turn_at_limit(&self, resets_at: Option<i64>) {
+        self.extension("_session/usage_limit", json!({"resetsAt": resets_at}));
+        let id = self.state().prompts.remove(0);
+        let error = JsonRpcError { code: -32000, message: "Usage limit reached".into() };
+        self.sink().send(PeerEvent::Response { id, result: Err(error) });
+    }
+
+    pub(crate) fn extension(&self, method: &str, params: Value) {
+        self.sink().send(PeerEvent::Notification { method: method.into(), params });
+    }
+
     pub(crate) fn send(&self, update: Value) {
         self.sink().send(PeerEvent::Notification {
             method: "session/update".into(),
@@ -103,8 +115,14 @@ impl JsonRpcPeer for FakeAgent {
         state.requests.push((method.into(), params));
         let result = match method {
             "initialize" => Some(json!({
-                "protocolVersion": 1, "agentCapabilities": {"loadSession": true}, "_meta": {"steering": {"supported": true}}
+                "protocolVersion": 1, "agentCapabilities": {"loadSession": true}, "_meta": {
+                    "steering": {"supported": true}, "rewind": {"supported": true, "files": true}}
             })),
+            "_session/rewind" => {
+                let (_, params) = state.requests.last().expect("this request");
+                let target = params["promptIds"].as_array().and_then(|ids| ids.last()).cloned();
+                Some(json!({"rewoundTo": target, "filesRestored": params["restoreFiles"], "error": null}))
+            }
             "session/new" => Some(json!({"sessionId": "new-session", "configOptions": [
                 {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "a/one",
                  "options": [{"value": "a/one", "name": "One"}, {"value": "a/two", "name": "Two"}]},

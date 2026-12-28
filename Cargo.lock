@@ -7970,6 +7970,7 @@ dependencies = [
  "chrono",
  "fancy-regex 0.14.0",
  "futures",
+ "gpui-base",
  "gpui-component",
  "gpui-pre",
  "gpui-pre-platform",

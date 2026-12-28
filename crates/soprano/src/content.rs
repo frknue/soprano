@@ -20,8 +20,8 @@ use soprano_browser::{BrowserEvent, BrowserView};
 use soprano_chat::session::{AgentChatConfigOption, AgentChatEvent, ConfigOptionValue};
 use soprano_chat_ui::{AvailableChatAgent, ChatView, ChatViewEvent};
 use soprano_editor::{
-    DiffEvent, DiffView, DocumentsEvent, EditorDocuments, EditorEvent, EditorView, MarkdownReaderView,
-    ReaderEvent,
+    DiffEvent, DiffView, DocumentsEvent, EditorDocuments, EditorEvent, EditorView, LineComment,
+    MarkdownReaderView, ReaderEvent,
 };
 use soprano_ipc::AgentEventState;
 use soprano_launch::{
@@ -289,6 +289,8 @@ pub struct ContentHost {
     /// Every tab's remote session (tmux session name → machine) as of the last update: one
     /// that disappears had its tab closed, and ends on the machine too.
     remote_sessions: HashMap<String, Machine>,
+    /// The chat last worked in: comments on files and diffs go to it while its session shows.
+    last_chat: Option<TerminalTarget>,
     /// Tabs whose next launch is a restart.
     restarting: HashSet<TerminalTarget>,
     /// Tabs whose `Chat` view is being replaced by a plain shell after double `Ctrl+C`.
@@ -357,6 +359,7 @@ impl ContentHost {
             contents: HashMap::new(),
             subscriptions: HashMap::new(),
             remote_sessions: HashMap::new(),
+            last_chat: None,
             restarting: HashSet::new(),
             returning_from_chat: HashSet::new(),
             last_restore_generation,
@@ -374,6 +377,7 @@ impl ContentHost {
         host.remote_sessions = host.current_remote_sessions(cx);
         host.capture_login_shell_env_async(cx);
         host.sync_visible_contents(window, cx);
+        host.sync_comment_targets(cx);
         host
     }
 
@@ -620,6 +624,7 @@ impl ContentHost {
         self.prune_orphans(cx);
         self.sync_visible_contents(window, cx);
         self.sync_content_visibility(window, cx);
+        self.sync_comment_targets(cx);
         self.refresh_unsaved(cx);
         cx.notify();
     }
@@ -682,6 +687,59 @@ impl ContentHost {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// The chat that takes comments on lines of files and diffs: the one last worked in, else
+    /// one on screen, else any open one of the session on screen.
+    fn comment_chat(&self, cx: &App) -> Option<(TerminalTarget, Entity<ChatView>)> {
+        let workspace = self.workspace.read(cx);
+        let panes: HashSet<String> =
+            workspace.active_session_windows().iter().flat_map(|window| window.pane_ids()).collect();
+        let shown = |target: &TerminalTarget| {
+            workspace.layout().is_some_and(|layout| layout.contains_leaf(&target.pane_id))
+                && workspace
+                    .pane(&target.pane_id)
+                    .and_then(|pane| pane.active_tab())
+                    .is_some_and(|tab| tab.id == target.tab_id)
+        };
+        self.contents
+            .iter()
+            .filter_map(|(target, content)| Some((target, content.chat()?)))
+            .filter(|(target, _)| panes.contains(&target.pane_id))
+            .min_by_key(|(target, _)| {
+                (
+                    self.last_chat.as_ref() != Some(*target),
+                    !shown(target),
+                    target.pane_id.clone(),
+                    target.tab_id.clone(),
+                )
+            })
+            .map(|(target, view)| (target.clone(), view.clone()))
+    }
+
+    /// Tells the files and diffs which agent's chat takes their comments.
+    fn sync_comment_targets(&mut self, cx: &mut Context<Self>) {
+        let agent =
+            self.comment_chat(cx).map(|(_, view)| SharedString::from(view.read(cx).agent_name().to_owned()));
+        for content in self.contents.values() {
+            match content {
+                PaneContent::Diff(view) => {
+                    view.update(cx, |view, cx| view.set_comment_target(agent.clone(), cx))
+                }
+                PaneContent::Editor(view) => {
+                    view.update(cx, |view, cx| view.set_comment_target(agent.clone(), cx))
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A comment on lines of a file or diff goes into the chat's composer.
+    fn comment_added(&mut self, comment: &LineComment, cx: &mut Context<Self>) {
+        match self.comment_chat(cx) {
+            Some((_, chat)) => chat.update(cx, |chat, cx| chat.add_line_comment(comment.clone(), cx)),
+            None => cx.emit(ContentEvent::ShowError("Open a chat to comment on these lines.".to_owned())),
         }
     }
 
@@ -965,6 +1023,7 @@ impl ContentHost {
                         cx.emit(ContentEvent::ShowError(soprano_explorer::NO_ROOM_MESSAGE.to_owned()));
                     }
                 }
+                DiffEvent::CommentAdded(comment) => host.comment_added(comment, cx),
                 DiffEvent::FocusRequested => host.focus_tab(&events_target, cx),
             });
             (PaneContent::Diff(view), subscription)
@@ -1001,6 +1060,7 @@ impl ContentHost {
             EditorEvent::OpenMarkdownPreview(path) => {
                 self.workspace.update(cx, |ws| preview_markdown_in_file_pane(ws, path));
             }
+            EditorEvent::CommentAdded(comment) => self.comment_added(comment, cx),
             EditorEvent::FocusRequested => self.focus_tab(target, cx),
         }
     }
@@ -1537,6 +1597,7 @@ impl ContentHost {
                 self.workspace.update(cx, |ws| ws.rename_tab(pane, tab, title))
             }
             ChatViewEvent::FocusRequested => {
+                self.last_chat = Some(target.clone());
                 self.workspace.update(cx, |ws| ws.focus_tab(pane, tab, false));
                 // The chat is now the surface you are reading, as a focused terminal is: its
                 // own turn ends post no banner, and the terminal you left gets them again.
@@ -2702,6 +2763,65 @@ pub(crate) mod tests {
             assert!(session.borrow().thread().turns.is_empty());
             assert!(terminals.created.borrow().is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn comments_on_a_files_lines_go_to_the_chat_last_worked_in(cx: &mut TestAppContext) {
+        cx.update(soprano_ui::init_for_tests);
+        let folder = tempfile::tempdir().expect("folder");
+        let code = folder.path().join("main.rs");
+        std::fs::write(&code, "fn main() {}\n").expect("write");
+        let mut model = Workspace::new();
+        let chat = |profile: &str, model: &mut Workspace| {
+            let pane = model.spawn_agent(profile, Some("/work/repo"), true).expect("chat");
+            let target = TerminalTarget::new(&pane, &model.pane(&pane).unwrap().tabs[0].id);
+            // Stopped, so no real agent process runs in this test.
+            model.stop_agent(&target);
+            target
+        };
+        let claude = chat("claude-code", &mut model);
+        let codex = chat("codex", &mut model);
+        let editor = model.open_editor(&code, false, None).expect("editor");
+        model.take_changes();
+        model.take_events();
+        let (workspace, host, _, cx) = host(model, cx);
+        for target in [&claude, &codex, &editor] {
+            cx.update(|_, cx| {
+                workspace.update(cx, |ws| ws.focus_tab(&target.pane_id, &target.tab_id, false))
+            });
+            cx.run_until_parked();
+        }
+        let comment = LineComment {
+            path: code.clone(),
+            lines: 1..=1,
+            before_change: false,
+            code: "fn main() {}".into(),
+            is_diff: false,
+            comment: "Say hello".into(),
+        };
+        let notes = |target: &TerminalTarget, cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                let chat = host.read(cx).chat_for(target).expect("chat");
+                chat.read(cx).composer().read(cx).notes().len()
+            })
+        };
+        for (worked_in, expected) in [(&codex, (0, 1)), (&claude, (1, 1))] {
+            cx.update(|_, cx| {
+                host.update(cx, |host, cx| {
+                    host.handle_chat_event(worked_in, "agent", &ChatViewEvent::FocusRequested, cx)
+                })
+            });
+            cx.run_until_parked();
+            let Some(PaneContent::Editor(view)) = cx.update(|_, cx| host.read(cx).content(&editor).cloned())
+            else {
+                panic!("no editor")
+            };
+            cx.update(|_, cx| {
+                view.update(cx, |_, cx| cx.emit(EditorEvent::CommentAdded(comment.clone())));
+            });
+            cx.run_until_parked();
+            assert_eq!((notes(&claude, cx), notes(&codex, cx)), expected);
+        }
     }
 
     #[gpui::test]

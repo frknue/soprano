@@ -114,7 +114,10 @@ impl Timeline {
     }
 
     fn last_following(&self) -> Option<bool> {
-        self.events.borrow().iter().rev().map(|TimelineEvent::FollowingChanged(f)| *f).next()
+        self.events.borrow().iter().rev().find_map(|event| match event {
+            TimelineEvent::FollowingChanged(following) => Some(*following),
+            _ => None,
+        })
     }
 }
 
