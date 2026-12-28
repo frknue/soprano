@@ -126,6 +126,12 @@ impl SopranoTheme {
         self.zoom * self.chat_zoom
     }
 
+    /// This theme for a chat part drawn at the window's zoom alone (the dashboard's composer):
+    /// [`Self::cz`] is then [`Self::z`].
+    pub fn without_chat_zoom(&self) -> Self {
+        Self { chat_zoom: 1.0, ..self.clone() }
+    }
+
     /// The chat's independent zoom multiplier (1.0 at default).
     pub fn chat_zoom_factor(&self) -> f32 {
         self.chat_zoom

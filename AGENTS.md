@@ -64,7 +64,7 @@ an app) and GPUI UI crates built on `soprano-ui`. Key non-obvious boundaries:
 
 - `soprano-platform` (OS abstractions, app identity, paths, `StateStore` for persisted app
   state) vs `soprano-config` (`settings.json` via `ConfigStore`, comment-preserving `jsonc`,
-  default keybindings, automations, cron).
+  default keybindings).
 - `soprano-model`: `Workspace` (sessions → logical windows → layout tabs → split panes → pane
   tabs; `SplitNode` owns all geometry), drained change log, two-phase closes, persistence.
 - `soprano-keys` (prefix chords, pane hints, passthrough) and `soprano-ipc` (CLI subcommands
@@ -83,6 +83,12 @@ an app) and GPUI UI crates built on `soprano-ui`. Key non-obvious boundaries:
 - `soprano` (bin): `main.rs` runs `soprano_ipc::cli::run_cli` first (the binary doubles as
   `$SOPRANO_BIN`), then starts the GPUI shell. The Agent Dashboard lives in a second OS
   window (`agents_window.rs`) whose keys bypass the keybinding resolver.
+
+Voice input: `native/dictation` is a Swift helper (Apple's on-device speech, macOS 26+) built by
+`scripts/build-dictation.sh` into `Contents/MacOS/SopranoDictation`; `soprano-chat-ui`'s
+`dictation.rs` runs one process per recording. Test it with `SopranoDictation transcribe <file>`
+(`record` opens the microphone). `cargo run` has no microphone button unless
+`SOPRANO_DICTATION_HELPER` names a built helper.
 
 Packaged assets: `resources/` (agent hooks, OpenCode/omp plugins, zsh integration, `bin/omp`,
 fonts, icons) and `web/` (Next.js standalone `omp web` app built by `scripts/build-web.sh`)

@@ -119,6 +119,7 @@ const TABLE: &[Row] = &[
     ("toggle-explorer", "Toggle Explorer", "Show and focus the file explorer sidebar, or hide it while it has focus", General, "⇧⌘E", Direct, "e", CMD_SHIFT),
     ("toggle-source-control", "Toggle Source Control", "Show and focus the Source Control sidebar, or hide it while it has focus", General, "⇧⌘G", Direct, "g", CMD_SHIFT),
     ("toggle-session-history", "Toggle Session History", "Show and search indexed agent session history, or hide it while it has focus", General, "⇧⌘H", Direct, "h", CMD_SHIFT),
+    ("toggle-subagents", "Toggle Subagents", "Show the Subagents & Orchestration sidebar, or hide it", General, "⇧⌘B", Direct, "b", CMD_SHIFT),
     ("open-settings", "Settings", "Open the settings page", General, "⌘,", Direct, ",", CMD),
     ("zoom-in", "Zoom In", "Increase font size", General, "⌘+ / ⌘=", Direct, "=", CMD),
     ("zoom-out", "Zoom Out", "Decrease font size", General, "⌘-", Direct, "-", CMD),

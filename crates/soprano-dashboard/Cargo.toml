@@ -19,6 +19,7 @@ soprano-chat-ui = { path = "../soprano-chat-ui" }
 futures = "0.3"
 
 [dev-dependencies]
+async-channel = "2"
 gpui = { workspace = true, features = ["test-support"] }
 gpui_platform.workspace = true
 # The demo's `--snapshot` mode.

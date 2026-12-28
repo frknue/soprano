@@ -6,6 +6,7 @@ import SwiftUI
 struct DiffView: View {
     let lines: [DiffLine]
     var plain = false
+    var language = ""
     @Environment(\.palette) private var palette
     @State private var width: CGFloat = 0
 
@@ -68,16 +69,22 @@ struct DiffView: View {
     }
 
     private func code(_ text: String, kind: DiffLine.Kind, range: ChangedRange?) -> AttributedString {
-        guard let range else { return AttributedString(text.isEmpty ? " " : text) }
-        let characters = Array(text)
+        let isCode = kind != .hunk && kind != .meta
+        let display = text.isEmpty ? " " : text
+        guard let range else {
+            return isCode && !language.isEmpty ? palette.highlight(display, language: language) : AttributedString(display)
+        }
+        let characters = Array(display)
         let middleEnd = max(range.prefix, characters.count - range.suffix)
-        var before = AttributedString(String(characters[..<range.prefix]))
-        var middle = AttributedString(String(characters[range.prefix..<middleEnd]))
-        middle.backgroundColor = kind == .add ? palette.diffAddWord : palette.diffDeleteWord
-        let after = AttributedString(String(characters[middleEnd...]))
-        before.append(middle)
-        before.append(after)
-        return before
+        var base = isCode && !language.isEmpty ? palette.highlight(display, language: language) : AttributedString(display)
+        if range.prefix < middleEnd,
+            let start = base.index(base.startIndex, offsetByCharacters: range.prefix) as AttributedString.Index?,
+            let end = base.index(base.startIndex, offsetByCharacters: middleEnd) as AttributedString.Index?,
+            start < end
+        {
+            base[start..<end].backgroundColor = kind == .add ? palette.diffAddWord : palette.diffDeleteWord
+        }
+        return base
     }
 
     private func signColor(_ kind: DiffLine.Kind) -> Color {

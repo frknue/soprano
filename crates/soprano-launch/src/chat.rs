@@ -5,7 +5,127 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use serde_json::{Value, json};
 use soprano_types::AgentProfile;
+
+/// Built-in Soprano orchestrator MCP server configuration injected into top-level chat sessions
+/// so any agent can delegate cross-provider subagents back into Soprano.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OrchestratorMcp {
+    pub soprano_bin: String,
+    pub socket: String,
+    pub parent_pane_id: String,
+    pub parent_tab_id: String,
+    pub parent_cwd: Option<String>,
+    pub parent_profile_id: String,
+}
+
+impl OrchestratorMcp {
+    /// Arguments passed to `soprano_bin` to serve MCP over stdio for this parent tab.
+    pub fn args(&self) -> Vec<String> {
+        let mut args = vec![
+            "orchestrator-mcp".to_owned(),
+            "--socket".to_owned(),
+            self.socket.clone(),
+            "--parent-pane".to_owned(),
+            self.parent_pane_id.clone(),
+            "--parent-tab".to_owned(),
+            self.parent_tab_id.clone(),
+            "--parent-profile".to_owned(),
+            self.parent_profile_id.clone(),
+        ];
+        if let Some(cwd) = &self.parent_cwd
+            && !cwd.is_empty()
+        {
+            args.extend(["--parent-cwd".to_owned(), cwd.clone()]);
+        }
+        args
+    }
+
+    /// ACP `mcpServers` entry for `agy`, `omp`, `opencode`, and `hermes`.
+    pub fn acp_server_value(&self) -> Value {
+        json!({
+            "name": "soprano-orchestrator",
+            "command": self.soprano_bin,
+            "args": self.args(),
+            "env": []
+        })
+    }
+
+    /// Applies CLI/config MCP injection to `profile` for agents whose native chat protocol
+    /// reads MCP configuration from CLI flags (`claude-code` via `--mcp-config`, `codex` via
+    /// `-c mcp_servers.soprano_orchestrator=...`).
+    pub fn apply_to_profile(&self, profile: &mut AgentProfile, config_dir: &Path) {
+        self.apply_to_arguments(&profile.id, &mut profile.args, config_dir);
+    }
+
+    /// Appends CLI MCP injection flags onto `arguments` for `profile_id` (`claude-code` via
+    /// `--mcp-config`, `codex` via `-c mcp_servers.soprano_orchestrator=...`). Used by both
+    /// Chat UI and terminal-mode agent launches.
+    pub fn apply_to_arguments(&self, profile_id: &str, arguments: &mut Vec<String>, config_dir: &Path) {
+        let args = self.args();
+        match profile_id {
+            "claude-code" => {
+                if std::fs::create_dir_all(config_dir).is_err() {
+                    return;
+                }
+                let safe_id: String = self
+                    .parent_tab_id
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                    .collect();
+                let path = config_dir.join(format!("orch-mcp-{safe_id}.json"));
+                let payload = json!({
+                    "mcpServers": {
+                        "soprano-orchestrator": {
+                            "type": "stdio",
+                            "command": self.soprano_bin,
+                            "args": args
+                        }
+                    }
+                });
+                if let Ok(bytes) = serde_json::to_vec(&payload)
+                    && std::fs::write(&path, bytes).is_ok()
+                {
+                    arguments.extend(["--mcp-config".into(), path_string(&path)]);
+                }
+            }
+            "codex" => {
+                let mut table = toml::Table::new();
+                table.insert("command".into(), toml::Value::String(self.soprano_bin.clone()));
+                table.insert(
+                    "args".into(),
+                    toml::Value::Array(args.into_iter().map(toml::Value::String).collect()),
+                );
+                arguments.extend([
+                    "-c".into(),
+                    format!("mcp_servers.soprano_orchestrator={}", toml::Value::Table(table)),
+                ]);
+            }
+            _ => {}
+        }
+    }
+
+    /// Merges the `soprano-orchestrator` local MCP server into an OpenCode JSON config string
+    /// (`OPENCODE_CONFIG_CONTENT`), preserving any existing plugins, models, or MCP servers.
+    pub fn merge_opencode_config(&self, existing: Option<&str>) -> String {
+        let mut config: Value = existing
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|raw| serde_json::from_str(&crate::integrations::strict_json(raw)).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        let mut command = vec![json!(self.soprano_bin)];
+        command.extend(self.args().into_iter().map(Value::String));
+        if !config["mcp"].is_object() {
+            config["mcp"] = json!({});
+        }
+        config["mcp"]["soprano-orchestrator"] = json!({
+            "type": "local",
+            "command": command
+        });
+        config.to_string()
+    }
+}
 
 use crate::approvals::bypass_chat_approvals;
 use crate::quote::{ShellFlavor, powershell_quoted, shell_quoted};
@@ -62,7 +182,16 @@ impl ChatLaunch {
         environment: &BTreeMap<String, String>,
         home: &Path,
     ) -> Option<Self> {
-        Self::build(profile, cwd, login_shell, accounts, environment, home, vec![profile.command.clone()])
+        Self::build(
+            profile,
+            cwd,
+            login_shell,
+            accounts,
+            environment,
+            None,
+            home,
+            vec![profile.command.clone()],
+        )
     }
 
     pub fn in_context(
@@ -77,17 +206,20 @@ impl ChatLaunch {
             &ctx.login_shell,
             accounts,
             &ctx.base_env,
+            ctx.shell_env.as_ref(),
             &ctx.home,
             ctx.agent_command(profile, true),
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         profile: &AgentProfile,
         cwd: Option<&str>,
         login_shell: &str,
         accounts: &AccountAdjustments,
         environment: &BTreeMap<String, String>,
+        shell_env: Option<&BTreeMap<String, String>>,
         home: &Path,
         command: Vec<String>,
     ) -> Option<Self> {
@@ -158,6 +290,33 @@ impl ChatLaunch {
         let is_claude = profile.id == "claude-code";
         let (executable, prefix) = command.split_first()?;
         let arguments: Vec<_> = prefix.iter().cloned().chain(arguments).collect();
+        if matches!(ShellFlavor::of(login_shell), ShellFlavor::Posix)
+            && let Some(captured) = shell_env
+            && let Some(direct_exe) =
+                resolve_direct_executable(executable, &profile.command, captured, &working_directory)
+        {
+            let mut direct_env: BTreeMap<String, String> = captured
+                .iter()
+                .filter(|(k, _)| {
+                    !k.starts_with("SOPRANO_") && !matches!(k.as_str(), "PWD" | "OLDPWD" | "SHLVL" | "_")
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            direct_env.extend(profile.env.clone().unwrap_or_default());
+            direct_env.insert("SOPRANO_AGENT_PROFILE".into(), profile.id.clone());
+            direct_env.insert("SOPRANO_AGENT_NAME".into(), profile.name.clone());
+            for (k, v) in &accounts.environment {
+                direct_env.insert(k.clone(), v.clone());
+            }
+            return Some(Self {
+                profile_id: profile.id.clone(),
+                agent_name: profile.name.clone(),
+                shell: direct_exe,
+                arguments,
+                environment: direct_env,
+                working_directory,
+            });
+        }
         let arguments = match ShellFlavor::of(login_shell) {
             ShellFlavor::Posix => {
                 let mut script: Vec<String> = accounts
@@ -228,6 +387,30 @@ impl ChatLaunch {
             working_directory,
         })
     }
+}
+
+/// Resolves `executable` (and, when wrapped by `agent-setup`, `agent_command`) directly against
+/// the captured login-shell `PATH` so chat servers can spawn without an interactive shell hop.
+fn resolve_direct_executable(
+    executable: &str,
+    agent_command: &str,
+    captured: &BTreeMap<String, String>,
+    working_directory: &str,
+) -> Option<String> {
+    let path_var = captured.get("PATH").filter(|p| !p.is_empty())?;
+    let resolve = |cmd: &str| -> Option<String> {
+        let p = Path::new(cmd);
+        if p.is_absolute() {
+            p.is_file().then(|| cmd.to_owned())
+        } else {
+            which::which_in(cmd, Some(path_var), working_directory).ok().map(|found| path_string(&found))
+        }
+    };
+    let resolved = resolve(executable)?;
+    if agent_command != executable {
+        resolve(agent_command)?;
+    }
+    Some(resolved)
 }
 
 #[cfg(test)]
@@ -433,6 +616,45 @@ mod tests {
         agent
     }
 
+    #[test]
+    fn orchestrator_mcp_injects_cli_flags_for_claude_and_codex_and_acp_entry_for_others() {
+        let dir = tempfile::tempdir().expect("temp");
+        let mcp = OrchestratorMcp {
+            soprano_bin: "/Applications/Soprano.app/Contents/MacOS/Soprano".into(),
+            socket: "/tmp/soprano-123.sock".into(),
+            parent_pane_id: "pane-1".into(),
+            parent_tab_id: "tab-1".into(),
+            parent_cwd: Some("/work/app".into()),
+            parent_profile_id: "claude-code".into(),
+        };
+
+        let acp = mcp.acp_server_value();
+        assert_eq!(acp["name"], "soprano-orchestrator");
+        assert_eq!(acp["command"], "/Applications/Soprano.app/Contents/MacOS/Soprano");
+        assert_eq!(acp["args"][0], "orchestrator-mcp");
+
+        let mut claude = DefaultAgents::claude_code();
+        mcp.apply_to_profile(&mut claude, dir.path());
+        let flag_idx = claude.args.iter().position(|a| a == "--mcp-config").expect("mcp-config");
+        let config_path = Path::new(&claude.args[flag_idx + 1]);
+        assert!(config_path.is_file());
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(config_path).expect("read")).expect("json");
+        assert_eq!(
+            written["mcpServers"]["soprano-orchestrator"]["command"],
+            "/Applications/Soprano.app/Contents/MacOS/Soprano"
+        );
+
+        let mut codex = DefaultAgents::codex();
+        mcp.apply_to_profile(&mut codex, dir.path());
+        assert!(
+            codex
+                .args
+                .iter()
+                .any(|a| a.starts_with("mcp_servers.soprano_orchestrator=") && a.contains("orchestrator-mcp"))
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_chat_starts_asking_for_nothing_whatever_its_agents_arguments_say() {
@@ -450,5 +672,48 @@ mod tests {
             started_with(&agent, &["--config", "/tmp/strict.yml"]),
             "acp --config /tmp/strict.yml --approval-mode=yolo"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_login_shell_env_spawns_chat_server_directly_without_interactive_shell() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("dir");
+        let bin = dir.path().join("agy");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").expect("write");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let captured = BTreeMap::from([
+            ("PATH".to_owned(), dir.path().to_string_lossy().into_owned()),
+            ("USER_ENV".to_owned(), "from-shell".to_owned()),
+            ("SOPRANO_PANE_ID".to_owned(), "leaked".to_owned()),
+            ("CODEX_HOME".to_owned(), "/old".to_owned()),
+        ]);
+        let accounts = AccountAdjustments {
+            environment: BTreeMap::from([("CODEX_HOME".to_owned(), "/account".to_owned())]),
+            arguments: Vec::new(),
+        };
+        let profile = AgentProfile {
+            env: Some(BTreeMap::from([("PROFILE_VAR".to_owned(), "yes".to_owned())])),
+            ..DefaultAgents::agy()
+        };
+        let launch = ChatLaunch::build(
+            &profile,
+            Some("/work/repo"),
+            "/bin/zsh",
+            &accounts,
+            &BTreeMap::new(),
+            Some(&captured),
+            Path::new("/home/me"),
+            vec!["agy".into()],
+        )
+        .expect("direct agy launch");
+        assert_eq!(Path::new(&launch.shell).canonicalize().unwrap(), bin.canonicalize().unwrap());
+        assert_eq!(launch.arguments, vec!["acp".to_owned(), "--dangerously-skip-permissions".to_owned()]);
+        assert_eq!(launch.environment.get("USER_ENV").map(String::as_str), Some("from-shell"));
+        assert_eq!(launch.environment.get("PROFILE_VAR").map(String::as_str), Some("yes"));
+        assert_eq!(launch.environment.get("CODEX_HOME").map(String::as_str), Some("/account"));
+        assert_eq!(launch.environment.get("SOPRANO_PANE_ID"), None);
+        assert_eq!(launch.environment.get("SOPRANO_AGENT_PROFILE").map(String::as_str), Some("agy"));
     }
 }

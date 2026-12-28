@@ -8,10 +8,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use soprano_mobile::pairing::PairingStore;
 use soprano_mobile::{
-    MobileAction, MobileActionResponse, MobileAgentProfile, MobileApproval, MobileApprovalOption,
-    MobileClients, MobileConfigOption, MobileConfigOptionValue, MobileFileChange, MobileProject,
-    MobileSnapshot, MobileTheme, MobileThreadDetail, MobileThreadSummary, MobileTurn, MobileTurnItem,
-    MobileUserInput, MobileUserQuestion, MobileUserQuestionOption, ServerEvent, start_server,
+    MobileAccount, MobileAccountGroup, MobileAction, MobileActionResponse, MobileAgentProfile,
+    MobileApproval, MobileApprovalOption, MobileClients, MobileConfigOption, MobileConfigOptionValue,
+    MobileFileChange, MobileProject, MobileSnapshot, MobileTheme, MobileThreadDetail, MobileThreadSummary,
+    MobileTurn, MobileTurnItem, MobileUsageWindow, MobileUserInput, MobileUserQuestion,
+    MobileUserQuestionOption, ServerEvent, start_server,
 };
 use soprano_platform::StateStore;
 use tokio::sync::broadcast;
@@ -160,6 +161,7 @@ fn summary(
         can_stop: status != "stopped",
         can_restart: true,
         branch: (project == "soprano").then(|| "feat/mobile-pwa".to_owned()),
+        cwd: Some(format!("/Users/demo/git/{project}")),
         since_ms,
     }
 }
@@ -251,8 +253,50 @@ impl Demo {
                 })
                 .into(),
             agents: [("omp", "omp"), ("claude", "Claude Code"), ("codex", "Codex")]
-                .map(|(id, name)| MobileAgentProfile { id: id.into(), name: name.into() })
+                .map(|(id, name)| MobileAgentProfile {
+                    id: id.into(),
+                    name: name.into(),
+                    default_options: vec![MobileConfigOption {
+                        id: "model".into(),
+                        name: "Model".into(),
+                        current_value: self.model.clone(),
+                        values: vec![
+                            MobileConfigOptionValue {
+                                value: "claude-sonnet-4.5".into(),
+                                name: "Claude Sonnet 4.5".into(),
+                            },
+                            MobileConfigOptionValue {
+                                value: "claude-opus-4.5".into(),
+                                name: "Claude Opus 4.5".into(),
+                            },
+                        ],
+                    }],
+                })
                 .into(),
+            accounts: vec![MobileAccountGroup {
+                provider_id: "claude".into(),
+                provider_name: "Claude".into(),
+                active_account_id: Some("acct-1".into()),
+                accounts: vec![MobileAccount {
+                    id: "acct-1".into(),
+                    email: "demo@soprano.dev".into(),
+                    plan: Some("Max".into()),
+                    problem: None,
+                    usage_notice: None,
+                    windows: vec![
+                        MobileUsageWindow {
+                            label: "5h".into(),
+                            used_percent: 42,
+                            resets_at_ms: Some(now_ms() + 7_200_000),
+                        },
+                        MobileUsageWindow {
+                            label: "7d".into(),
+                            used_percent: 68,
+                            resets_at_ms: Some(now_ms() + 172_800_000),
+                        },
+                    ],
+                }],
+            }],
         }
     }
 
@@ -399,6 +443,7 @@ impl Demo {
             } else {
                 Vec::new()
             },
+            subagents: Vec::new(),
         })
     }
 
@@ -616,8 +661,31 @@ fn main() {
                 state.answered = true;
                 (MobileActionResponse::Ok, Some(thread_id))
             }
-            MobileAction::Stop { thread_id } | MobileAction::Cancel { thread_id } => {
+            MobileAction::Stop { thread_id }
+            | MobileAction::Cancel { thread_id }
+            | MobileAction::Close { thread_id } => {
                 state.stopped = true;
+                (MobileActionResponse::Ok, Some(thread_id))
+            }
+            MobileAction::RemoveQueuedPrompt { thread_id, index } => {
+                if let Some(list) = state.replies.get_mut(&thread_id)
+                    && index < list.len()
+                {
+                    list.remove(index);
+                }
+                (MobileActionResponse::Ok, Some(thread_id))
+            }
+            MobileAction::EditQueuedPrompt { thread_id, index, text } => {
+                if let Some(list) = state.replies.get_mut(&thread_id)
+                    && index < list.len()
+                {
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        list.remove(index);
+                    } else {
+                        list[index] = trimmed.to_owned();
+                    }
+                }
                 (MobileActionResponse::Ok, Some(thread_id))
             }
             MobileAction::Restart { thread_id } => {
@@ -631,8 +699,12 @@ fn main() {
                 }
                 (MobileActionResponse::Ok, Some(thread_id))
             }
+            MobileAction::Handoff { thread_id, .. } => (MobileActionResponse::Ok, Some(thread_id)),
             MobileAction::NewThread { .. } => {
                 (MobileActionResponse::Error("The demo cannot start agents.".into()), None)
+            }
+            MobileAction::RefreshAccounts | MobileAction::SelectAccount { .. } => {
+                (MobileActionResponse::Ok, None)
             }
         };
         drop(state);

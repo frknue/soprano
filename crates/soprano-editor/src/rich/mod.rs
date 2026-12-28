@@ -1,5 +1,5 @@
-//! Reusable rich elements: rendered Markdown (chat answers, the reader, automation run
-//! details), selectable styled text with links, code blocks, and diff rows.
+//! Reusable rich elements: rendered Markdown (chat answers, the reader), selectable styled
+//! text with links, code blocks, and diff rows.
 
 pub mod code;
 pub mod diff;

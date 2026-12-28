@@ -972,6 +972,14 @@ mod tests {
             steps: Vec::new(),
             steps_recorded: true,
             has_transcript: true,
+            profile_id: None,
+            model: None,
+            branch: None,
+            worktree_path: None,
+            is_orchestrated: false,
+            summary: None,
+            error: None,
+            context_usage: None,
         }
     }
 

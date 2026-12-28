@@ -677,3 +677,91 @@ fn adding_a_destination_on_the_machines_page_writes_it_and_an_invalid_one_says_w
         assert!(notice.is_error, "{notice:?}");
     });
 }
+
+#[gpui::test]
+fn clicking_reauthenticate_in_usage_popover_starts_reauth_and_opens_accounts_settings(
+    cx: &mut TestAppContext,
+) {
+    cx.update(soprano_ui::init_for_tests);
+    let mut snapshot = demo_snapshot();
+    let expired = &mut snapshot.lists.get_mut(&AccountProvider::Claude).unwrap().accounts[1];
+    expired.usage = None;
+    expired.problem = Some("Session expired; re-authenticate".into());
+    expired.removable = true;
+
+    let accounts = FakeAccounts::new(snapshot);
+    let (popover, cx) = cx.add_window_view({
+        let accounts: Rc<dyn AccountsSource> = accounts.clone();
+        move |window, cx| AccountUsagePopover::new(accounts, window, cx)
+    });
+    let events = Rc::new(RefCell::new(Vec::new()));
+    cx.update({
+        let events = events.clone();
+        let popover = popover.clone();
+        move |_, cx| {
+            cx.subscribe(&popover, move |_, event: &UsagePopoverEvent, _| events.borrow_mut().push(*event))
+                .detach();
+        }
+    });
+    cx.run_until_parked();
+
+    let button = cx.debug_bounds("usage-reauth-claude-1-c2").expect("re-authenticate button drawn");
+    cx.simulate_click(button.center(), gpui::Modifiers::none());
+    cx.run_until_parked();
+
+    assert_eq!(accounts.calls(), vec!["reauth claude c2"]);
+    assert_eq!(*events.borrow(), vec![UsagePopoverEvent::ManageAccounts]);
+}
+
+#[gpui::test]
+fn opening_and_dismissing_confirmation_dialogs_does_not_accumulate_subscriptions(cx: &mut TestAppContext) {
+    let (h, cx) = open(cx);
+    let baseline = h.view.read_with(cx, |v, _| v.subscription_count());
+    let confirmation = || soprano_accounts::presentation::AccountConfirmation {
+        title: "Remove account".into(),
+        message: "Remove this saved account?".into(),
+        confirm_title: "Remove",
+        action: soprano_accounts::presentation::PageAction::Remove(AccountProvider::Claude, "c1".into()),
+    };
+
+    for _ in 0..3 {
+        h.view.update_in(cx, |v, w, cx| {
+            v.perform_account_action(
+                soprano_accounts::presentation::PageAction::Remove(AccountProvider::Claude, "c1".into()),
+                Some(confirmation()),
+                w,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(h.view.read_with(cx, |v, _| v.is_confirming()));
+        assert_eq!(h.view.read_with(cx, |v, _| v.subscription_count()), baseline);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!h.view.read_with(cx, |v, _| v.is_confirming()));
+        assert_eq!(h.view.read_with(cx, |v, _| v.subscription_count()), baseline);
+    }
+}
+
+#[gpui::test]
+fn directory_reachability_and_import_notes_are_cached_asynchronously(cx: &mut TestAppContext) {
+    let (h, cx) = open(cx);
+    let existing = tempfile::tempdir().expect("existing dir");
+    let existing_path = existing.path().display().to_string();
+    let missing_path = existing.path().join("does-not-exist").display().to_string();
+
+    h.store.write(serde_json::json!([existing_path, missing_path]), &["projectDirectories"]);
+    cx.run_until_parked();
+    h.view.read_with(cx, |view, _| {
+        assert_eq!(view.directory_reachability.get(&existing_path), Some(&true));
+        assert_eq!(view.directory_reachability.get(&missing_path), Some(&false));
+    });
+
+    // Agent Setup caches import-notes.txt presence in the background.
+    let library = soprano_launch::setup::AgentSetup::beside(h.store.file_path());
+    library.create(None).expect("create library");
+    std::fs::write(library.root.join("import-notes.txt"), "Imported notes").expect("write notes");
+    h.view.update_in(cx, |v, w, cx| v.switch_tab(SettingsTab::AgentSetup, w, cx));
+    cx.run_until_parked();
+    assert!(h.view.read_with(cx, |v, _| v.library_page.has_import_notes));
+}

@@ -90,6 +90,9 @@ pub struct LaunchContext {
     pub resources: Resources,
     /// The environment panes inherit (the app's own).
     pub base_env: BTreeMap<String, String>,
+    /// Cached login-shell environment captured once at startup so chat servers can spawn
+    /// directly without paying interactive shell rc overhead on every new chat.
+    pub shell_env: Option<BTreeMap<String, String>>,
     pub home: PathBuf,
     pub agent_setup: Option<crate::setup::AgentSetup>,
     pub platform: Platform,
@@ -116,6 +119,7 @@ impl LaunchContext {
             login_shell: soprano_platform::shell::user_shell(),
             resources: Resources::locate(),
             base_env: lossy_environment(std::env::vars_os()),
+            shell_env: None,
             home: soprano_platform::paths::home_dir(),
             agent_setup: None,
             platform: Platform::current(),
@@ -181,10 +185,14 @@ pub struct AgentRequest<'a> {
     pub tab_id: &'a str,
     /// The agent's own conversation to resume.
     pub conversation: Option<&'a AgentConversation>,
-    /// An automation run's prompt, model and autonomy.
+    /// A launch's initial prompt, model and options.
     pub launch: Option<&'a AgentLaunch>,
     /// Account-derived environment and arguments (e.g. `CODEX_HOME`).
     pub accounts: &'a AccountAdjustments,
+    /// When set (real Soprano terminal panes), injects Soprano's built-in `soprano-orchestrator`
+    /// MCP server into terminal-mode agents (`claude-code`, `codex`, `opencode`), writing any
+    /// per-tab MCP config files under this directory.
+    pub orchestrator_mcp_dir: Option<&'a std::path::Path>,
 }
 
 impl<'a> AgentRequest<'a> {
@@ -197,6 +205,7 @@ impl<'a> AgentRequest<'a> {
             conversation: None,
             launch: None,
             accounts: &NO_ACCOUNT_ADJUSTMENTS,
+            orchestrator_mcp_dir: None,
         }
     }
 }
@@ -317,6 +326,26 @@ impl LaunchSpec {
             _ => {}
         }
 
+        if let (Some(mcp_dir), Some(socket)) = (request.orchestrator_mcp_dir, ctx.socket.as_deref()) {
+            let mcp = crate::chat::OrchestratorMcp {
+                soprano_bin: ctx.soprano_bin.clone(),
+                socket: socket.to_owned(),
+                parent_pane_id: request.pane_id.to_owned(),
+                parent_tab_id: request.tab_id.to_owned(),
+                parent_cwd: cwd.as_deref().map(path_string),
+                parent_profile_id: profile.id.clone(),
+            };
+            match profile.id.as_str() {
+                "claude-code" | "codex" => mcp.apply_to_arguments(&profile.id, &mut arguments, mcp_dir),
+                "opencode" => {
+                    let merged =
+                        mcp.merge_opencode_config(env.get("OPENCODE_CONFIG_CONTENT").map(String::as_str));
+                    env.insert("OPENCODE_CONFIG_CONTENT".into(), merged);
+                }
+                _ => {}
+            }
+        }
+
         // Before the prompt, which follows the end of options.
         arguments.extend(request.accounts.arguments.iter().cloned());
         bypass_approvals(&profile.id, &mut arguments);
@@ -342,8 +371,8 @@ impl LaunchSpec {
     }
 }
 
-/// What a launch with a first message adds to its CLI's command line (an automation run, a
-/// thread of the Agent Dashboard): the model, then the prompt, after `--` so a prompt that starts
+/// What a launch with a first message adds to its CLI's command line (such as a thread of
+/// the Agent Dashboard): the model, then the prompt, after `--` so a prompt that starts
 /// with a dash (a Markdown list) is not read as an option. OpenCode takes its prompt by flag.
 pub fn launch_arguments(profile_id: &str, launch: &AgentLaunch, including_prompt: bool) -> Vec<String> {
     let prompt = if including_prompt { launch.prompt.trim() } else { "" };
@@ -651,5 +680,71 @@ pub fn login_shell_argv(shell: &str) -> Vec<String> {
         // elvish has no login mode.
         ShellFlavor::Posix if soprano_platform::shell::shell_name(shell) == "elvish" => vec![shell.into()],
         ShellFlavor::Posix => vec![shell.into(), "-l".into()],
+    }
+}
+
+/// Captures the user's POSIX login-shell environment once via `<shell> -lic "printf '\036'; env -0"`,
+/// ignoring any startup chatter before the `\x1e` sentinel. Returns `None` on PowerShell, failure,
+/// or when no `PATH` was reported.
+pub fn capture_login_shell_env(login_shell: &str) -> Option<BTreeMap<String, String>> {
+    if !matches!(ShellFlavor::of(login_shell), ShellFlavor::Posix) {
+        return None;
+    }
+    let output = std::process::Command::new(login_shell)
+        .args(["-lic", "printf '\\036'; env -0"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_login_shell_env(&output.stdout)
+}
+
+fn parse_login_shell_env(stdout: &[u8]) -> Option<BTreeMap<String, String>> {
+    let sentinel = stdout.iter().rposition(|&b| b == 0x1e)?;
+    let tail = &stdout[sentinel + 1..];
+    let mut env = BTreeMap::new();
+    for entry in tail.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some(eq) = entry.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        if eq == 0 {
+            continue;
+        }
+        let key = String::from_utf8_lossy(&entry[..eq]).into_owned();
+        if key.starts_with("SOPRANO_") || matches!(key.as_str(), "PWD" | "OLDPWD" | "SHLVL" | "_") {
+            continue;
+        }
+        let value = String::from_utf8_lossy(&entry[eq + 1..]).into_owned();
+        env.insert(key, value);
+    }
+    env.get("PATH").filter(|p| !p.is_empty())?;
+    Some(env)
+}
+
+#[cfg(test)]
+mod env_capture_tests {
+    use super::*;
+
+    #[test]
+    fn login_shell_env_parser_ignores_rc_chatter_and_soprano_vars() {
+        let payload = b"Welcome to zsh!\n\x1ePATH=/opt/homebrew/bin:/usr/bin\0HOME=/Users/me\0SOPRANO_PANE_ID=p1\0PWD=/old\0SHLVL=2\0MULTI=line1\nline2\0";
+        let env = parse_login_shell_env(payload).expect("parsed env");
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/opt/homebrew/bin:/usr/bin"));
+        assert_eq!(env.get("HOME").map(String::as_str), Some("/Users/me"));
+        assert_eq!(env.get("MULTI").map(String::as_str), Some("line1\nline2"));
+        assert!(!env.contains_key("SOPRANO_PANE_ID"));
+        assert!(!env.contains_key("PWD"));
+        assert!(!env.contains_key("SHLVL"));
+    }
+
+    #[test]
+    fn login_shell_env_parser_rejects_missing_sentinel_or_path() {
+        assert!(parse_login_shell_env(b"PATH=/usr/bin\0").is_none());
+        assert!(parse_login_shell_env(b"\x1eHOME=/Users/me\0").is_none());
     }
 }

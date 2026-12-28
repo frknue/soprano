@@ -188,16 +188,27 @@ impl ConfigStore {
 
     /// Seeds the file on first run from the pre-`settings.json` preferences kept in `state`
     /// (`soprano-app-settings`, `soprano-keybindings`), loads it, and optionally starts
-    /// watching.
+    /// watching. When `settings.json` already exists, skips constructing the first-run seed.
     pub fn start_with_state(&self, watching: bool, state: &StateStore) {
-        self.start(watching, &AppSettings::load(state), &DefaultKeybindings::load(state));
+        self.start_inner(watching, |path| {
+            if let Some(existing) = config_file::read(path)? {
+                return Ok(existing);
+            }
+            config_file::create_if_missing(&AppSettings::load(state), &DefaultKeybindings::load(state), path)
+        });
     }
 
     /// Seeds the file on first run with `seed_settings`/`seed_keybindings`, loads it, and
     /// optionally starts watching.
     pub fn start(&self, watching: bool, seed_settings: &AppSettings, seed_keybindings: &KeyBindingConfig) {
+        self.start_inner(watching, |path| {
+            config_file::create_if_missing(seed_settings, seed_keybindings, path)
+        });
+    }
+
+    fn start_inner(&self, watching: bool, load_or_create: impl FnOnce(&Path) -> std::io::Result<String>) {
         let path = &self.shared.file_path;
-        match config_file::create_if_missing(seed_settings, seed_keybindings, path) {
+        match load_or_create(path) {
             Ok(text) => {
                 {
                     let mut state = self.state();
@@ -1113,38 +1124,5 @@ mod tests {
                 .iter()
                 .any(|i| i.severity == Severity::Warning && i.message.contains("no-such-theme"))
         );
-    }
-
-    // MARK: - AutomationConfigTests (store side)
-
-    #[test]
-    fn an_automation_saved_from_the_app_reads_back_unchanged_and_leaves_the_rest_of_the_file_alone() {
-        use crate::automation::{Automation, AutomationSession, AutomationWorkspace};
-        use crate::cron::CronSchedule;
-
-        let (store, directory) = make_store();
-        write_file(&store, "{\n  // keep me\n  \"theme\": \"nord\"\n}");
-        start(&store);
-
-        let automation = Automation {
-            id: "nightly".into(),
-            name: "Nightly review".into(),
-            agent_id: "codex".into(),
-            folder: crate::config::expand_path(&directory.path().display().to_string()),
-            prompt: "- Review yesterday's commits\n- List anything risky".into(),
-            schedule: CronSchedule::parse("30 2 * * *").expect("cron"),
-            enabled: false,
-            workspace: AutomationWorkspace::Worktree { base_branch: Some("origin/main".into()) },
-            session: AutomationSession::Fresh,
-            grace_minutes: 180,
-            precheck: Some("git log --since=yesterday --oneline | grep -q .".into()),
-            precheck_timeout_seconds: 30,
-            model: Some("gpt-5.2".into()),
-        };
-        assert!(store.write(automation.config_object(), &["automations", &automation.id]));
-
-        assert!(store.text().contains("// keep me"));
-        assert_eq!(store.settings().theme_id, "nord");
-        assert_eq!(store.resolved().automations, vec![automation]);
     }
 }

@@ -125,8 +125,12 @@ impl AccountUsagePopover {
             cx.emit(UsagePopoverEvent::ManageAccounts);
             return;
         }
+        let open_accounts = matches!(action, PageAction::Reauthenticate(..));
         action.perform(&*self.accounts);
         self.snapshot = self.accounts.snapshot();
+        if open_accounts {
+            cx.emit(UsagePopoverEvent::ManageAccounts);
+        }
         cx.notify();
     }
 
@@ -143,12 +147,20 @@ impl AccountUsagePopover {
         } else {
             WINDOW_LABEL_WIDTH
         };
-        let windows: Vec<AnyElement> = if row.windows.is_empty() {
+        let windows: Vec<AnyElement> = if let Some(problem) = &row.problem {
+            vec![
+                div()
+                    .text_size(t.z(size::META))
+                    .text_color(t.failed)
+                    .child(problem.clone())
+                    .into_any_element(),
+            ]
+        } else if row.windows.is_empty() {
             vec![
                 div()
                     .text_size(t.z(size::META))
                     .text_color(t.muted)
-                    .child(USAGE_CARD_NO_USAGE)
+                    .child(row.status_note.clone().unwrap_or_else(|| USAGE_CARD_NO_USAGE.to_owned()))
                     .into_any_element(),
             ]
         } else {
@@ -157,7 +169,10 @@ impl AccountUsagePopover {
         let mark_column = t.z(8. + 8.);
         let row_id = gpui::SharedString::from(format!("usage-row-{provider_key}-{index}-{}", row.id));
         let name_id = gpui::SharedString::from(format!("usage-name-{provider_key}-{index}-{}", row.id));
+        let reauth_id = gpui::SharedString::from(format!("usage-reauth-{provider_key}-{index}-{}", row.id));
         let select_action = row.select_action.clone();
+        let reauth_action = row.reauth_action.clone();
+        let reauth_enabled = row.reauth_enabled;
         let can_switch = select_action.is_some();
 
         let container = div()
@@ -201,7 +216,21 @@ impl AccountUsagePopover {
                                     .when(row.is_selected, |d| d.font_weight(FontWeight::SEMIBOLD))
                                     .child(row.name.clone()),
                             ),
-                    ),
+                    )
+                    .when_some(reauth_action, |header, action| {
+                        let reauth_selector = reauth_id.to_string();
+                        header.child(
+                            div().flex_none().debug_selector(move || reauth_selector.clone()).child(
+                                Button::new(reauth_id, "Re-authenticate")
+                                    .primary()
+                                    .size(ButtonSize::Xs)
+                                    .disabled(!reauth_enabled)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.perform(action.clone(), cx);
+                                    })),
+                            ),
+                        )
+                    }),
             )
             .child(div().flex().flex_col().gap(t.z(3.)).pl(mark_column).children(windows));
 

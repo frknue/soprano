@@ -913,54 +913,6 @@ fn a_banner_finishing_while_its_tab_gets_focus_is_always_withdrawn() {
 }
 
 #[test]
-fn an_automation_runs_agent_gets_no_banner_of_its_own() {
-    let mut workspace = Workspace::new();
-    let target = agent_tab(&mut workspace, "codex");
-    workspace.agent_mut(&target.pane_id, &target.tab_id).expect("agent").automation_run_id =
-        Some("run-1".into());
-    let fake = Fake::new(SystemAuthorization::Authorized);
-    let mut notifications = manager(&fake);
-
-    notifications.handle_agent_event(
-        &mut workspace,
-        event(
-            &[
-                "needs-input",
-                "--profile",
-                "codex",
-                "--notify",
-                r#"{"type":"agent-turn-complete","last-assistant-message":"Done."}"#,
-            ],
-            &target,
-        ),
-    );
-
-    assert!(fake.posted().is_empty());
-    assert_eq!(status(&workspace, &target), Some(AgentStatus::Waiting));
-    assert_eq!(
-        workspace
-            .agent(&target.pane_id, &target.tab_id)
-            .and_then(|agent| agent.last_message.clone())
-            .as_deref(),
-        Some("Done.")
-    );
-}
-
-#[test]
-fn an_automation_runs_banner_names_the_automation_and_opens_the_run() {
-    let fake = Fake::new(SystemAuthorization::Authorized);
-    let notifications = manager(&fake);
-
-    notifications.deliver_automation_notification("Nightly audit finished", "3 findings", "run-7");
-
-    let banners = fake.posted();
-    assert_eq!(banners.len(), 1);
-    assert_eq!(banners[0].subtitle.as_deref(), Some("Automations"));
-    assert_eq!(banners[0].identifier, "soprano-automation-run-7-run-7");
-    assert_eq!(banners[0].click(), BannerClick::AutomationRun("run-7".into()));
-}
-
-#[test]
 fn the_sound_setting_is_read_for_every_banner() {
     let mut workspace = Workspace::new();
     let target = agent_tab(&mut workspace, "codex");
@@ -999,14 +951,10 @@ fn clicking_a_banner_focuses_its_tab() {
 #[test]
 fn banner_user_info_written_by_either_app_decodes_to_its_click() {
     assert_eq!(
-        BannerClick::from_user_info(Some("pane-1"), Some("tab-2"), None),
+        BannerClick::from_user_info(Some("pane-1"), Some("tab-2")),
         Some(BannerClick::Tab(TerminalTarget::new("pane-1", "tab-2")))
     );
-    assert_eq!(
-        BannerClick::from_user_info(Some("automation-r"), Some("r"), Some("r")),
-        Some(BannerClick::AutomationRun("r".into()))
-    );
-    assert_eq!(BannerClick::from_user_info(Some("pane-1"), None, None), None);
+    assert_eq!(BannerClick::from_user_info(Some("pane-1"), None), None);
 }
 
 // MARK: - Terminal notifications
@@ -1561,4 +1509,30 @@ fn an_answer_the_swift_app_stored_is_read_back() {
     ] {
         assert_eq!(Authorization::from_raw(value.raw_value()), Some(value));
     }
+}
+
+#[test]
+fn closing_a_tab_prunes_its_hook_reported_entry() {
+    let mut workspace = Workspace::new();
+    let target = agent_tab(&mut workspace, "claude-code");
+    let fake = Fake::new(SystemAuthorization::Authorized);
+    let mut notifications = manager(&fake);
+
+    notifications
+        .handle_agent_event(&mut workspace, event(&["running", "--profile", "claude-code"], &target));
+    assert_eq!(notifications.hook_reported_count(), 1);
+    // While the tab is open, hook_reported suppresses in-band OSC 7501 updates for it.
+    notifications.handle_program_status(
+        &mut workspace,
+        target.clone(),
+        report(ProgramState::Done, None, Some("claude")),
+    );
+    assert_eq!(workspace.agent(&target.pane_id, &target.tab_id).unwrap().status, AgentStatus::Running);
+
+    let _ = workspace.take_changes();
+    workspace.close_pane(&target.pane_id);
+    assert!(workspace.tab(&target.pane_id, &target.tab_id).is_none());
+    let changes = workspace.take_changes();
+    notifications.workspace_did_change(&mut workspace, &changes);
+    assert_eq!(notifications.hook_reported_count(), 0);
 }

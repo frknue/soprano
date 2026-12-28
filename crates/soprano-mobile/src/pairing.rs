@@ -182,7 +182,7 @@ impl PairingStore {
             last_seen: now,
         };
         inner.devices.push(StoredDevice { device: device.clone(), token_hash });
-        self.persist_locked(&inner.devices);
+        self.persist(&inner.devices);
         Ok((device, raw_session))
     }
 
@@ -190,21 +190,24 @@ impl PairingStore {
     pub fn verify_session(&self, raw_token: &str) -> Option<PairedDevice> {
         let candidate_hash = sha256_hex(raw_token);
         let now = Utc::now();
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut updated = false;
-        let mut matched = None;
-        for stored in &mut inner.devices {
-            if constant_time_eq(stored.token_hash.as_bytes(), candidate_hash.as_bytes()) {
-                if (now - stored.device.last_seen).num_seconds() >= LAST_SEEN_TOUCH_SECONDS {
-                    stored.device.last_seen = now;
-                    updated = true;
+        let (matched, snapshot_to_persist) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut updated = false;
+            let mut matched = None;
+            for stored in &mut inner.devices {
+                if constant_time_eq(stored.token_hash.as_bytes(), candidate_hash.as_bytes()) {
+                    if (now - stored.device.last_seen).num_seconds() >= LAST_SEEN_TOUCH_SECONDS {
+                        stored.device.last_seen = now;
+                        updated = true;
+                    }
+                    matched = Some(stored.device.clone());
+                    break;
                 }
-                matched = Some(stored.device.clone());
-                break;
             }
-        }
-        if updated {
-            self.persist_locked(&inner.devices);
+            (matched, updated.then(|| inner.devices.clone()))
+        };
+        if let Some(devices) = snapshot_to_persist {
+            self.persist(&devices);
         }
         matched
     }
@@ -224,7 +227,7 @@ impl PairingStore {
         inner.devices.retain(|stored| stored.device.id != device_id);
         let removed = inner.devices.len() != before;
         if removed {
-            self.persist_locked(&inner.devices);
+            self.persist(&inner.devices);
         }
         removed
     }
@@ -235,12 +238,12 @@ impl PairingStore {
         let count = inner.devices.len();
         if count > 0 {
             inner.devices.clear();
-            self.persist_locked(&inner.devices);
+            self.persist(&inner.devices);
         }
         count
     }
 
-    fn persist_locked(&self, devices: &[StoredDevice]) {
+    fn persist(&self, devices: &[StoredDevice]) {
         self.state.set(DEVICES_STATE_KEY, devices);
     }
 }

@@ -17,31 +17,30 @@ pub struct AgentInstance {
     pub restart_count: u32,
     pub needs_attention: bool,
     pub conversation: Option<AgentConversation>,
-    /// What its CLI was started with for an automation run: the first prompt, model, and
-    /// autonomy. Never persisted — a restored agent resumes its conversation and must not get
-    /// its prompt a second time.
+    /// The model and thinking level its chat is on, as (option id, value): agents reopen a
+    /// conversation on their defaults, so the chat applies them again.
+    pub chat_options: Vec<(String, String)>,
+    /// What its CLI was started with when launched with a first message (e.g. a dashboard thread):
+    /// the first prompt and model. Never persisted — a restored agent resumes its conversation and
+    /// must not get its prompt a second time.
     pub launch: Option<AgentLaunch>,
-    /// The automation run this agent works for; `None` for agents started by hand.
-    pub automation_run_id: Option<String>,
     /// Why a `Waiting` agent waits; `None` in every other status.
     pub waiting_reason: Option<AgentWaitingReason>,
-    /// The last thing the agent said in an event, in full (capped): the reply an automation
-    /// run keeps when the CLI writes no transcript.
+    /// The last thing the agent said in an event, in full (capped).
     pub last_message: Option<String>,
 }
 
 impl AgentInstance {
     /// A freshly starting agent.
     pub fn new(id: impl Into<String>, profile_id: impl Into<String>) -> Self {
-        Self::with_launch(id, profile_id, None, None)
+        Self::with_launch(id, profile_id, None)
     }
 
-    /// A freshly starting agent launched for an automation run.
+    /// A freshly starting agent launched with an initial prompt/options.
     pub fn with_launch(
         id: impl Into<String>,
         profile_id: impl Into<String>,
         launch: Option<AgentLaunch>,
-        automation_run_id: Option<String>,
     ) -> Self {
         Self {
             id: id.into(),
@@ -53,8 +52,8 @@ impl AgentInstance {
             restart_count: 0,
             needs_attention: false,
             conversation: None,
+            chat_options: Vec::new(),
             launch,
-            automation_run_id,
             waiting_reason: None,
             last_message: None,
         }

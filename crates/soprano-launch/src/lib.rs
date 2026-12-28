@@ -1,6 +1,6 @@
 //! How a pane's process starts: argv, working directory and environment for plain shells,
 //! agent CLIs (with their launch-scoped Soprano hooks) and chat ACP servers, plus the
-//! login-shell command runner the accounts and automations layers use.
+//! login-shell command runner the accounts layer uses.
 //!
 //! Ports `TerminalConfig` (`Terminal/TerminalSurfaceView.swift`), `AgentChatLaunch`
 //! (`Chat/AgentChatSession.swift`), `CommandRunner` (`Accounts/CommandRunner.swift`),
@@ -20,7 +20,7 @@ pub mod spec;
 pub mod typed;
 
 pub use approvals::bypass_approvals;
-pub use chat::ChatLaunch;
+pub use chat::{ChatLaunch, OrchestratorMcp};
 pub use command_runner::{
     CancelToken, CommandError, CommandResult, CommandRunner, LineHandler, RunOptions, StdinChannel,
 };
@@ -32,6 +32,7 @@ pub use remote::{
 pub use resources::Resources;
 pub use shell_integration::{ShellFeatures, ShellIntegrationConfig, ShellIntegrationMode};
 pub use spec::{
-    AccountAdjustments, AgentRequest, LaunchContext, LaunchSpec, Platform, fallback_shell, launch_arguments,
+    AccountAdjustments, AgentRequest, LaunchContext, LaunchSpec, Platform, capture_login_shell_env,
+    fallback_shell, launch_arguments,
 };
 pub use typed::{typed_account_differs, typed_chat_agent};

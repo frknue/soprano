@@ -98,6 +98,32 @@ pub struct MentionMenu {
     pub highlighted_path: Option<String>,
 }
 
+/// Pre-lowercased project file entry computed on the background indexing thread so filtering
+/// never re-allocates 10,000 lowercased strings per scan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexedProjectFile {
+    pub path: String,
+    pub lower: String,
+}
+
+impl IndexedProjectFile {
+    pub fn new(path: String) -> Self {
+        let lower = path.to_lowercase();
+        Self { path, lower }
+    }
+}
+
+/// Converts a list of project file paths into pre-lowercased [`IndexedProjectFile`] entries.
+pub fn index_files(files: Vec<String>) -> Vec<IndexedProjectFile> {
+    files.into_iter().map(IndexedProjectFile::new).collect()
+}
+
+/// Lists and pre-lowercases project files relative to `root` (intended to run on a background
+/// thread).
+pub fn index_project_files(root: &Path) -> Vec<IndexedProjectFile> {
+    index_files(list_project_files(root))
+}
+
 /// Lists project files relative to `root` (`/`-separated). Uses `git ls-files` inside git
 /// repositories (respecting `.gitignore` while including untracked non-ignored files) and falls
 /// back to a bounded directory walk outside git.
@@ -173,6 +199,40 @@ fn walk_directory(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) 
     }
 }
 
+/// Filters and ranks pre-lowercased `files` against `query` (case-insensitive, basename matches
+/// first, then path substring, then fuzzy subsequence) with zero per-file string allocations.
+pub fn matching_indexed_files<'a>(
+    files: &'a [IndexedProjectFile],
+    query: &str,
+    limit: usize,
+) -> Vec<&'a str> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return files.iter().take(limit).map(|f| f.path.as_str()).collect();
+    }
+    let mut scored: Vec<(u8, usize, &'a str)> = files
+        .iter()
+        .filter_map(|entry| {
+            let lower = entry.lower.as_str();
+            let base = lower.rsplit('/').next().unwrap_or(lower);
+            let tier = if base.starts_with(&needle) {
+                0
+            } else if base.contains(&needle) {
+                1
+            } else if lower.contains(&needle) {
+                2
+            } else if is_subsequence(&needle, lower) {
+                3
+            } else {
+                return None;
+            };
+            Some((tier, entry.path.len(), entry.path.as_str()))
+        })
+        .collect();
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(b.2)));
+    scored.into_iter().take(limit).map(|(_, _, path)| path).collect()
+}
+
 /// Filters and ranks `files` against `query` (case-insensitive, basename matches first, then
 /// path substring, then fuzzy subsequence).
 pub fn matching_files<'a>(files: &'a [String], query: &str, limit: usize) -> Vec<&'a str> {
@@ -236,6 +296,24 @@ pub struct ComposerContextInfo {
 }
 
 impl ComposerContextInfo {
+    /// Non-blocking placeholder with folder and cached/remote host only (no subprocess or disk
+    /// walk), used on the UI thread until the background refresh resolves host, checkout kind,
+    /// and git branch.
+    pub fn placeholder_for_cwd(cwd: &Path, remote_machine: Option<&str>) -> Self {
+        let remote = remote_machine.map(str::trim).filter(|m| !m.is_empty());
+        let host = match remote {
+            Some(name) => name.to_owned(),
+            None => cached_local_host_name().unwrap_or_default(),
+        };
+        let cwd_str = cwd.to_string_lossy();
+        let folder = cwd
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| cwd_str.to_string());
+        Self { host, folder, checkout_kind: None, branch: None }
+    }
+
     /// Resolves host, folder, checkout kind, and current git branch for `cwd`. On a remote
     /// machine `cwd` is that machine's path: the local disk's checkout at the same path (if
     /// any) says nothing about it, so only host and folder are shown.
@@ -264,13 +342,22 @@ impl ComposerContextInfo {
     }
 }
 
+static LOCAL_HOST_NAME: OnceLock<String> = OnceLock::new();
+
+/// Returns the cached local machine name if already resolved, without spawning a subprocess.
+pub fn cached_local_host_name() -> Option<String> {
+    if cfg!(test) {
+        return Some("Local".to_owned());
+    }
+    LOCAL_HOST_NAME.get().cloned()
+}
+
 /// The local machine's display name (cached once per process).
 pub fn local_host_name() -> String {
     if cfg!(test) {
         return "Local".to_owned();
     }
-    static HOST: OnceLock<String> = OnceLock::new();
-    HOST.get_or_init(detect_local_host_name).clone()
+    LOCAL_HOST_NAME.get_or_init(detect_local_host_name).clone()
 }
 
 fn detect_local_host_name() -> String {
@@ -487,6 +574,12 @@ mod tests {
         );
         // Fuzzy subsequence still finds it.
         assert_eq!(matching_files(&files, "cmprs", 10)[0], "crates/ui/src/composer.rs");
+
+        // Pre-lowercased indexed matching returns identical order and results.
+        let indexed = index_files(files.clone());
+        assert_eq!(matching_indexed_files(&indexed, "comp", 10), matches);
+        assert_eq!(matching_indexed_files(&indexed, "COMP", 10), matches);
+        assert_eq!(matching_indexed_files(&indexed, "cmprs", 10)[0], "crates/ui/src/composer.rs");
     }
 
     #[test]

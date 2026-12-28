@@ -3,10 +3,11 @@
 
 use gpui::{Bounds, Entity, Modifiers, Pixels, TestAppContext, VisualTestContext, point, px};
 use serde_json::{Value, json};
-use soprano_chat::{ConfigOptionValue, PeerEvent};
+use soprano_chat::{AgentChatConfigOption, ConfigOptionValue, PeerEvent};
 
 use crate::composer::ComposerView;
 use crate::composer_logic::ComposerPrimaryAction;
+use crate::dictation::{Phase, RecorderEvent, tests::FakeRecorder};
 #[allow(unused_imports)]
 use crate::view_tests::*;
 use crate::{AvailableChatAgent, ChatViewEvent, PopoverKind, TimelineRowContent};
@@ -387,16 +388,20 @@ fn sample_available_agents() -> Vec<AvailableChatAgent> {
 }
 
 #[gpui::test]
-fn agent_chip_opens_agent_picker_and_emits_switch_agent(cx: &mut TestAppContext) {
+fn a_stopped_chats_one_chip_opens_the_agent_picker_and_emits_switch_agent(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
     chat.start(cx);
     cx.update(|_, cx| {
         chat.view.update(cx, |v, cx| v.set_available_agents(sample_available_agents(), cx));
     });
     settle(cx);
+    // Its settings can't change any more, so the chip offers the other agents.
+    chat.agent.state().exited = true;
+    chat.agent.sink().send(PeerEvent::Exit { status: 1, stderr: String::new() });
+    settle(cx);
 
-    let agent_chip = cx.debug_bounds("composer-agent").expect("agent chip");
-    cx.simulate_click(agent_chip.center(), Modifiers::none());
+    let chip = cx.debug_bounds("composer-model").expect("the one chip");
+    cx.simulate_click(chip.center(), Modifiers::none());
     cx.run_until_parked();
     assert_eq!(
         composer(&chat, cx).read_with(cx, |c, _| c.popover.as_ref().map(|p| p.kind)),
@@ -414,6 +419,36 @@ fn agent_chip_opens_agent_picker_and_emits_switch_agent(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn one_chip_stands_for_the_agent_and_its_model_and_switches_both(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    cx.update(|_, cx| {
+        chat.view.update(cx, |v, cx| v.set_available_agents(sample_available_agents(), cx));
+    });
+    settle(cx);
+    // Until the agent reports its models, its own chip is the way to another agent.
+    assert!(cx.debug_bounds("composer-model").is_none());
+    assert!(cx.debug_bounds("composer-agent").is_some());
+
+    chat.start(cx);
+    settle(cx);
+    assert!(cx.debug_bounds("composer-agent").is_none(), "no second chip beside the model");
+    let chip = cx.debug_bounds("composer-model").expect("the one chip");
+    cx.simulate_click(chip.center(), Modifiers::none());
+    cx.run_until_parked();
+    let codex = cx.debug_bounds("composer-model-rail-codex").expect("the other agents are in its picker");
+    cx.simulate_click(codex.center(), Modifiers::none());
+    cx.run_until_parked();
+    let model = cx.debug_bounds("composer-model-0").expect("Codex's models");
+    cx.simulate_click(model.center(), Modifiers::none());
+    cx.run_until_parked();
+    let events = chat.events.borrow();
+    assert!(
+        events.iter().any(|e| matches!(e, ChatViewEvent::SwitchAgent { profile_id, model: Some(_) } if profile_id == "codex")),
+        "{events:?}"
+    );
+}
+
+#[gpui::test]
 fn cross_agent_model_search_finds_other_agents_models_and_switches_in_one_pick(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
     chat.start(cx);
@@ -425,7 +460,7 @@ fn cross_agent_model_search_finds_other_agents_models_and_switches_in_one_pick(c
     let composer = composer(&chat, cx);
     cx.update(|window, cx| composer.update(cx, |c, cx| c.toggle_popover(PopoverKind::Model, window, cx)));
     cx.run_until_parked();
-    let search = composer.read_with(cx, |c, _| c.popover.as_ref().and_then(|p| p.search.clone()).unwrap());
+    let search = model_search(&composer, cx);
     cx.update(|window, cx| search.update(cx, |s, cx| s.set_value("gpt-5", window, cx)));
     cx.run_until_parked();
 
@@ -503,4 +538,342 @@ fn swapping_session_mid_conversation_keeps_prior_turns_above_a_divider_and_hands
         ),
         "visible bubble keeps only the user's message"
     );
+}
+
+#[gpui::test]
+fn model_and_effort_share_one_chip_and_dropdown_with_effort_pane(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+
+    let model_chip = cx.debug_bounds("composer-model").expect("combined model + effort chip");
+    assert!(cx.debug_bounds("composer-traits").is_none(), "no separate effort chip when model is present");
+
+    cx.simulate_click(model_chip.center(), Modifiers::none());
+    cx.run_until_parked();
+    let composer = composer(&chat, cx);
+    assert_eq!(composer.read_with(cx, |c, _| c.popover.as_ref().map(|p| p.kind)), Some(PopoverKind::Model));
+    assert!(cx.debug_bounds("composer-effort-pane").is_some(), "effort pane renders inside model dropdown");
+
+    let high = cx.debug_bounds("composer-effort-1").expect("High effort row");
+    cx.simulate_click(high.center(), Modifiers::none());
+    settle(cx);
+
+    let picked = chat.agent.state().requests.iter().any(|(method, params)| {
+        method == "session/set_config_option" && params["configId"] == "thinking" && params["value"] == "high"
+    });
+    assert!(picked, "clicking effort row sends set_config_option");
+    assert!(composer.read_with(cx, |c, _| c.popover.is_some()), "the picker stays open");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(composer.read_with(cx, |c, _| c.popover.is_none()), "Escape closes it");
+    let focused =
+        cx.update(|window, cx| gpui::Focusable::focus_handle(composer.read(cx), cx).is_focused(window));
+    assert!(focused, "editor regains focus after Escape");
+}
+
+/// The open model picker's search field.
+fn model_search(
+    composer: &gpui::Entity<crate::ComposerView>,
+    cx: &mut VisualTestContext,
+) -> gpui::Entity<soprano_ui::InputState> {
+    composer.read_with(cx, |c, cx| {
+        let picker = c.popover.as_ref().and_then(|p| p.picker.as_ref()).expect("the model picker");
+        picker.read(cx).search_input().clone()
+    })
+}
+
+/// The effort column as painted, if it lists levels.
+fn effort_level(cx: &mut VisualTestContext) -> Option<gpui::Bounds<gpui::Pixels>> {
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.debug_bounds("composer-effort-pane").expect("the effort column is always there");
+    cx.debug_bounds("composer-effort-1")
+}
+
+fn set_options(chat: &Chat) -> Vec<(Value, Value)> {
+    let state = chat.agent.state();
+    let set = state.requests.iter().filter(|(method, _)| method == "session/set_config_option");
+    set.map(|(_, params)| (params["configId"].clone(), params["value"].clone())).collect()
+}
+
+#[gpui::test]
+fn browsing_another_agent_in_model_picker_keeps_the_effort_levels_in_view(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+    cx.update(|_, cx| {
+        chat.view.update(cx, |v, cx| v.set_available_agents(sample_available_agents(), cx));
+    });
+    settle(cx);
+
+    let composer = composer(&chat, cx);
+    cx.update(|window, cx| composer.update(cx, |c, cx| c.toggle_popover(PopoverKind::Model, window, cx)));
+    cx.run_until_parked();
+    assert!(effort_level(cx).is_some());
+
+    let codex_rail = cx.debug_bounds("composer-model-rail-codex").expect("codex rail button");
+    cx.simulate_click(codex_rail.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(effort_level(cx).is_some(), "the current model's levels stay");
+
+    cx.simulate_input("gem");
+    let search = model_search(&composer, cx);
+    assert_eq!(search.read_with(cx, |s, _| s.value().to_string()), "gem", "typing still searches");
+}
+
+#[gpui::test]
+fn the_model_picker_keeps_its_size_whatever_it_lists(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+    let mut agents = sample_available_agents();
+    agents[1].models = (0..40)
+        .map(|n| ConfigOptionValue { value: format!("m{n}"), name: format!("Model {n}"), detail: None })
+        .collect();
+    agents[2].models.clear();
+    cx.update(|_, cx| chat.view.update(cx, |v, cx| v.set_available_agents(agents, cx)));
+    settle(cx);
+    let composer = composer(&chat, cx);
+    cx.update(|window, cx| composer.update(cx, |c, cx| c.toggle_popover(PopoverKind::Model, window, cx)));
+    let picker = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.debug_bounds("composer-model-picker").expect("the picker")
+    };
+    let opened = picker(cx);
+    for rail in ["composer-model-rail-codex", "composer-model-rail-agy"] {
+        let button = cx.debug_bounds(rail).expect("rail button");
+        cx.simulate_click(button.center(), Modifiers::none());
+        assert_eq!(picker(cx), opened, "browsing {rail}");
+    }
+    cx.simulate_input("no such model");
+    assert_eq!(picker(cx), opened, "an empty search");
+
+    // A model without effort levels does not change it either.
+    chat.agent.send(json!({"sessionUpdate": "config_option_update", "configOptions": [
+        {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "a/one",
+         "options": [{"value": "a/one", "name": "One"}, {"value": "a/two", "name": "Two"}]},
+    ]}));
+    settle(cx);
+    assert_eq!(picker(cx).size, opened.size, "no effort levels");
+}
+
+#[gpui::test]
+fn picking_a_model_moves_the_keyboard_to_its_effort_levels(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+    let composer = composer(&chat, cx);
+    cx.update(|window, cx| composer.update(cx, |c, cx| c.toggle_popover(PopoverKind::Model, window, cx)));
+    cx.run_until_parked();
+
+    cx.simulate_keystrokes("down enter");
+    settle(cx);
+    assert_eq!(set_options(&chat), [(json!("model"), json!("a/two"))]);
+    cx.simulate_keystrokes("down enter");
+    settle(cx);
+    assert_eq!(set_options(&chat)[1..], [(json!("thinking"), json!("high"))]);
+
+    // ← returns to the models, → at the end of the search text goes back to the levels.
+    cx.simulate_keystrokes("left");
+    cx.simulate_input("one");
+    cx.run_until_parked();
+    let search = model_search(&composer, cx);
+    assert_eq!(search.read_with(cx, |s, _| s.value().to_string()), "one");
+    cx.simulate_keystrokes("right down enter");
+    settle(cx);
+    assert_eq!(set_options(&chat).len(), 3);
+    assert_eq!(set_options(&chat)[2], (json!("thinking"), json!("high")));
+}
+
+#[gpui::test]
+fn picking_another_agents_model_keeps_the_picker_open_on_its_effort_levels(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+    let composer = composer(&chat, cx);
+    cx.update(|window, cx| composer.update(cx, |c, cx| c.toggle_popover(PopoverKind::Model, window, cx)));
+    cx.run_until_parked();
+
+    // What the host does on `SwitchAgent`: the next session starts out with cached settings.
+    let mut next_session = session(&FakeAgent::default());
+    next_session.seed_config_options(AgentChatConfigOption::parse(Some(&json!([
+        {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "a/one",
+         "options": [{"value": "a/one", "name": "One"}, {"value": "a/two", "name": "Two"}]},
+        {"id": "thinking", "name": "Thinking", "category": "thought_level", "type": "select",
+         "currentValue": "low", "options": [{"value": "low", "name": "Low"}, {"value": "max", "name": "Max"}]},
+    ]))));
+    let picked_model = Some(("model".to_owned(), "a/two".to_owned()));
+    cx.update(|window, cx| {
+        chat.view.update(cx, |view, cx| {
+            view.swap_session(next_session, "Codex", picked_model, window, cx);
+            let session = view.session();
+            assert_eq!(session.borrow().config_options()[0].current_value, "a/two", "the pick shows at once");
+        });
+    });
+    settle(cx);
+
+    assert_eq!(composer.read_with(cx, |c, _| c.popover.as_ref().map(|p| p.kind)), Some(PopoverKind::Model));
+    assert!(effort_level(cx).is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(composer.read_with(cx, |c, _| c.popover.is_none()), "the picker still has the keyboard");
+}
+
+#[gpui::test]
+fn a_model_without_effort_levels_says_so_in_the_column(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+    chat.agent.send(json!({"sessionUpdate": "config_option_update", "configOptions": [
+        {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "a/one",
+         "options": [{"value": "a/one", "name": "One"}, {"value": "a/two", "name": "Two"}]},
+    ]}));
+    settle(cx);
+    let composer = composer(&chat, cx);
+    cx.update(|window, cx| composer.update(cx, |c, cx| c.toggle_popover(PopoverKind::Model, window, cx)));
+    cx.run_until_parked();
+    assert!(effort_level(cx).is_none());
+}
+
+#[gpui::test]
+fn effort_only_agent_still_shows_standalone_effort_chip(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+    chat.agent.send(json!({"sessionUpdate": "config_option_update", "configOptions": [
+        {"id": "thinking", "name": "Thinking", "category": "thought_level", "type": "select",
+         "currentValue": "low", "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]},
+    ]}));
+    settle(cx);
+
+    assert!(cx.debug_bounds("composer-model").is_none());
+    let traits_chip = cx.debug_bounds("composer-traits").expect("fallback effort chip");
+    cx.simulate_click(traits_chip.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        composer(&chat, cx).read_with(cx, |c, _| c.popover.as_ref().map(|p| p.kind)),
+        Some(PopoverKind::Traits)
+    );
+}
+
+/// A started chat whose composer records with a fake.
+fn open_dictating(cx: &mut TestAppContext) -> (Chat, std::rc::Rc<FakeRecorder>, &mut VisualTestContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+    let recorder = std::rc::Rc::new(FakeRecorder::default());
+    let composer = composer(&chat, cx);
+    let start = recorder.start();
+    cx.update(|_, cx| {
+        composer.read(cx).dictation().clone().update(cx, |dictation, cx| dictation.set_recorder(start, cx))
+    });
+    settle(cx);
+    (chat, recorder, cx)
+}
+
+fn click_microphone(cx: &mut VisualTestContext) {
+    let button = cx.debug_bounds("composer-dictation").expect("the microphone");
+    cx.simulate_click(button.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn dictation_phase(chat: &Chat, cx: &mut VisualTestContext) -> Phase {
+    composer(chat, cx).read_with(cx, |c, cx| c.dictation().read(cx).phase.clone())
+}
+
+#[gpui::test]
+fn without_the_voice_input_helper_there_is_no_microphone(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    resize(&chat, 1000.0, cx);
+    assert!(cx.debug_bounds("composer-dictation").is_none());
+}
+
+#[gpui::test]
+fn the_microphone_records_until_it_is_clicked_again_and_types_the_transcript(cx: &mut TestAppContext) {
+    let (chat, recorder, cx) = open_dictating(cx);
+    chat.type_text("Please", cx);
+    click_microphone(cx);
+    assert_eq!(dictation_phase(&chat, cx), Phase::Starting);
+    recorder.send(RecorderEvent::Recording);
+    recorder.send(RecorderEvent::Level(0.4));
+    settle(cx);
+    assert_eq!(dictation_phase(&chat, cx), Phase::Recording);
+    let meter = cx.debug_bounds("composer-dictation-meter").expect("the level meter");
+    let card = cx.debug_bounds("chat-composer-card").expect("card");
+    assert!(inside(meter, card));
+
+    click_microphone(cx);
+    assert_eq!(*recorder.log.borrow(), ["start", "finish"]);
+    recorder.send(RecorderEvent::Text("fix the redirect.".into()));
+    settle(cx);
+    assert_eq!(chat.composer_text(cx), "Please fix the redirect.");
+    assert_eq!(dictation_phase(&chat, cx), Phase::Idle);
+    assert!(chat.agent.sent_prompts().is_empty(), "it is not sent by itself");
+}
+
+#[gpui::test]
+fn return_while_recording_sends_the_message_with_its_transcript(cx: &mut TestAppContext) {
+    let (chat, recorder, cx) = open_dictating(cx);
+    click_microphone(cx);
+    recorder.send(RecorderEvent::Recording);
+    settle(cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert!(chat.agent.sent_prompts().is_empty(), "the transcript is not there yet");
+    recorder.send(RecorderEvent::Text("Run the tests.".into()));
+    settle(cx);
+    assert_eq!(chat.agent.sent_prompts(), ["session/prompt: Run the tests."]);
+    assert_eq!(chat.composer_text(cx), "");
+}
+
+#[gpui::test]
+fn escape_discards_a_recording_before_it_would_stop_the_turn(cx: &mut TestAppContext) {
+    let (chat, recorder, cx) = open_dictating(cx);
+    chat.type_text("Go", cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    click_microphone(cx);
+    recorder.send(RecorderEvent::Recording);
+    settle(cx);
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    assert_eq!(dictation_phase(&chat, cx), Phase::Idle);
+    assert_eq!(*recorder.log.borrow(), ["start", "drop"]);
+    assert_eq!(chat.phase(cx), soprano_chat::ChatPhase::Working, "the turn goes on");
+}
+
+#[gpui::test]
+fn a_recording_without_speech_or_with_a_failure_says_so_and_can_start_again(cx: &mut TestAppContext) {
+    let (chat, recorder, cx) = open_dictating(cx);
+    click_microphone(cx);
+    recorder.send(RecorderEvent::Recording);
+    settle(cx);
+    click_microphone(cx);
+    recorder.send(RecorderEvent::Text(" ".into()));
+    settle(cx);
+    assert_eq!(dictation_phase(&chat, cx), Phase::Failed("No speech heard".into()));
+    cx.executor().advance_clock(std::time::Duration::from_secs(3));
+    settle(cx);
+    assert_eq!(dictation_phase(&chat, cx), Phase::Idle, "the note goes away");
+
+    click_microphone(cx);
+    recorder.send(RecorderEvent::Failed("Allow the microphone.".into()));
+    settle(cx);
+    assert_eq!(dictation_phase(&chat, cx), Phase::Failed("Allow the microphone.".into()));
+    click_microphone(cx);
+    recorder.events.borrow_mut().take();
+    settle(cx);
+    assert!(matches!(dictation_phase(&chat, cx), Phase::Failed(_)), "a helper that vanished is a failure");
+}
+
+#[gpui::test]
+fn closing_the_chat_discards_its_recording(cx: &mut TestAppContext) {
+    let (chat, recorder, cx) = open_dictating(cx);
+    click_microphone(cx);
+    recorder.send(RecorderEvent::Recording);
+    settle(cx);
+    cx.update(|_, cx| chat.view.update(cx, |view, cx| view.close(cx)));
+    assert_eq!(*recorder.log.borrow(), ["start", "drop"]);
 }

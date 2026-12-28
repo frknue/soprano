@@ -70,17 +70,14 @@ fn register_app_id(identity: &AppIdentity) {
     };
     let link = start_menu::shortcut_path(Path::new(&appdata), &identity.name);
     let app_id = identity.id.clone();
-    // A thread of its own, so COM is initialized in a known apartment, independent of the UI
-    // thread's.
-    let result = thread::spawn(move || {
-        let result = ensure_shortcut(&link, &exe, &app_id);
-        result.map_err(|error| format!("{}: {error}", link.display()))
-    })
-    .join();
-    match result {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::warn!("Soprano: could not write the Start menu shortcut {error}"),
-        Err(_) => tracing::warn!("Soprano: writing the Start menu shortcut panicked"),
+    // Run on a detached background thread so COM initializes in its own apartment without
+    // blocking app startup while checking or writing the Start menu shortcut.
+    if let Err(error) = thread::Builder::new().name("soprano-start-menu-shortcut".into()).spawn(move || {
+        if let Err(error) = ensure_shortcut(&link, &exe, &app_id) {
+            tracing::warn!("Soprano: could not write the Start menu shortcut {}: {error}", link.display());
+        }
+    }) {
+        tracing::warn!("Soprano: could not start the Start menu shortcut thread: {error}");
     }
 }
 

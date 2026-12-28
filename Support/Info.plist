@@ -18,6 +18,8 @@
     <true/>
     <key>NSAppleEventsUsageDescription</key>
     <string>A program running within Soprano would like to use AppleScript.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Soprano records your voice input for a chat and transcribes it on this Mac. Programs running within Soprano may ask for the microphone too.</string>
     <key>NSSupportsAutomaticTermination</key>
     <false/>
 </dict>

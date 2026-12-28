@@ -4,6 +4,7 @@ import { enc, post } from '../api.js';
 import { approvalCard, questionCard } from '../cards.js';
 import { actionSheet, copyText, h, icon, iconButton, toastError } from '../dom.js';
 import { activeTurn } from '../model.js';
+import { go } from '../nav.js';
 import { openThread, refreshThread, showAllTurns, store, summaryFor } from '../store.js';
 import { renderTimeline } from '../timeline.js';
 import { failure, loading, statusPill, topbar } from './common.js';
@@ -182,6 +183,14 @@ export function mountThread(root, { id }) {
     actionSheet(summary?.title ?? 'Thread', [
       { label: 'Restart agent', icon: 'refresh', disabled: !summary?.can_restart, onSelect: () => act('restart', 'Could not restart') },
       { label: 'Stop agent', icon: 'stop', destructive: true, disabled: !summary?.can_stop, onSelect: () => act('stop', 'Could not stop') },
+      {
+        label: 'Close thread',
+        icon: 'x',
+        destructive: true,
+        onSelect: () => post(`/api/threads/${enc(id)}/close`)
+          .then(() => go('#/', { replace: true }))
+          .catch((error) => toastError(error, 'Could not close')),
+      },
     ]);
   };
 
@@ -241,7 +250,11 @@ export function mountThread(root, { id }) {
     }
     const wasAtBottom = atBottom;
     const fromBottom = scroller.scrollHeight - scroller.scrollTop;
-    renderTimeline(timeline, thread, { showAll: showAllTurns });
+    renderTimeline(timeline, thread, {
+      showAll: showAllTurns,
+      removeQueued: (index) => post(`/api/threads/${enc(id)}/queue/remove`, { index })
+        .catch((error) => toastError(error, 'Could not remove queued message')),
+    });
     renderPending(thread);
     // Earlier turns arrive above the ones on screen, which stay where they are.
     if (thread.earlier_turns < earlierTurns && !wasAtBottom) scroller.scrollTop = scroller.scrollHeight - fromBottom;

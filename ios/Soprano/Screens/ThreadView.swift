@@ -1,18 +1,30 @@
+import PhotosUI
 import SopranoKit
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
-/// One agent's conversation: timeline, pending approval or questions, composer.
+/// One agent's conversation: timeline, pending approval or questions, read aloud bar, composer.
 struct ThreadView: View {
     let threadID: String
     @Environment(AppModel.self) private var model
     @Environment(Router.self) private var router
     @Environment(Toasts.self) private var toasts
+    @Environment(ReadAloud.self) private var readAloud
     @Environment(\.palette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var timeline = TimelineState()
     @State private var position = ScrollPosition(edge: .bottom)
     /// The newest output is in view and stays there as it grows.
     @State private var follows = true
+    @State private var confirmsClose = false
+    @State private var editingQueueIndex: Int?
+    @State private var editingQueueText = ""
+    @State private var showsGitReview = false
+    @State private var showsFiles = false
+    @State private var showsHandoff = false
+    @State private var showsSubagents = false
+    @State private var showsTerminal = false
 
     private var feed: ThreadFeed? {
         model.feed?.id == threadID ? model.feed : nil
@@ -54,6 +66,51 @@ struct ThreadView: View {
         .environment(timeline)
         .onAppear { model.open(threadID) }
         .onDisappear { model.close(threadID) }
+        .confirmationDialog("Close this thread?", isPresented: $confirmsClose, titleVisibility: .visible) {
+            Button("Close thread", role: .destructive) { closeThread() }
+        } message: {
+            Text("This closes the agent tab in Soprano on your computer.")
+        }
+        .sheet(isPresented: Binding(
+            get: { editingQueueIndex != nil },
+            set: { if !$0 { editingQueueIndex = nil } }
+        )) {
+            editQueuedSheet
+                .environment(\.palette, palette)
+                .presentationDetents([.medium])
+        }
+        .sheet(isPresented: $showsGitReview) {
+            if let cwd = model.workingDirectory(for: summary) {
+                GitReviewSheet(cwd: cwd, threadID: threadID)
+                    .environment(\.palette, palette)
+            }
+        }
+        .sheet(isPresented: $showsFiles) {
+            if let cwd = model.workingDirectory(for: summary) {
+                FileBrowserSheet(cwd: cwd, title: summary?.project.isEmpty == false ? summary!.project : "Files")
+                    .environment(\.palette, palette)
+            }
+        }
+        .sheet(isPresented: $showsHandoff) {
+            if let summary {
+                HandoffSheet(threadID: threadID, currentProfileID: summary.profileId)
+                    .environment(\.palette, palette)
+                    .presentationDetents([.medium])
+            }
+        }
+        .sheet(isPresented: $showsSubagents) {
+            if let subagents = detail?.subagents, !subagents.isEmpty {
+                SubagentsSheet(subagents: subagents)
+                    .environment(\.palette, palette)
+                    .presentationDetents([.medium, .large])
+            }
+        }
+        .fullScreenCover(isPresented: $showsTerminal) {
+            if let cwd = model.workingDirectory(for: summary) {
+                TerminalSheet(cwd: cwd, title: summary?.project.isEmpty == false ? summary!.project : "Shell")
+                    .environment(\.palette, palette)
+            }
+        }
     }
 
     @ViewBuilder
@@ -87,13 +144,36 @@ struct ThreadView: View {
                     loading: detail.loading,
                     message: detail.loading ? "Reading the conversation…" : "Nothing in this conversation yet.")
             }
-            ForEach(Array(detail.queuedPrompts.enumerated()), id: \.offset) { _, text in
-                UserBubble(text: text, style: .queued)
+            ForEach(Array(detail.queuedPrompts.enumerated()), id: \.offset) { index, text in
+                UserBubble(
+                    text: text,
+                    style: .queued,
+                    onEdit: {
+                        editingQueueIndex = index
+                        editingQueueText = text
+                    },
+                    onRemove: {
+                        act(.removeQueued(index: index), "Could not remove queued prompt")
+                    }
+                )
+            }
+            ForEach(model.pendingMessages(for: threadID)) { pending in
+                UserBubble(
+                    text: pending.text,
+                    style: .offline,
+                    subtitle: pending.lastError ?? "Waiting for connection…",
+                    onRemove: { model.removePendingMessage(pending.id) },
+                    onRetry: { Task { await model.flushOutbox() } }
+                )
             }
         } else if let error = feed?.error {
             if error.isNotFound {
                 Placeholder(systemImage: "tray", message: "This thread is no longer open in Soprano.") {
-                    Button("Back to agents") { router.path = [] }.buttonStyle(QuietButtonStyle())
+                    Button("Back to agents") {
+                        router.path = []
+                        router.selectedThreadID = nil
+                    }
+                    .buttonStyle(QuietButtonStyle())
                 }
             } else {
                 Placeholder(systemImage: "exclamationmark.triangle", message: error.message) {
@@ -127,6 +207,29 @@ struct ThreadView: View {
                     .accessibilityLabel("Scroll to the latest message")
                 }
             }
+            if readAloud.isActive {
+                ReadAloudBar(reader: readAloud)
+            }
+            if let subagents = detail?.subagents, !subagents.isEmpty {
+                let running = subagents.filter { $0.state == "running" }.count
+                Button {
+                    showsSubagents = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "person.2.fill").foregroundStyle(running > 0 ? palette.working : palette.muted)
+                        Text(running > 0 ? "\(running) running · \(subagents.count) subagents" : "\(subagents.count) subagents")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(palette.foreground)
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(palette.dim)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(palette.popover, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(palette.border))
+                }
+                .buttonStyle(.plain)
+            }
             if let approval = detail?.pendingApproval {
                 ApprovalCard(threadID: threadID, approval: approval).id(approval)
             }
@@ -149,6 +252,35 @@ struct ThreadView: View {
                 startPoint: .top, endPoint: .bottom
             )
             .ignoresSafeArea()
+        }
+    }
+
+    private var editQueuedSheet: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                TextField("Queued prompt", text: $editingQueueText, axis: .vertical)
+                    .lineLimit(4...10)
+                    .fieldStyle()
+                Spacer()
+            }
+            .padding(16)
+            .background(palette.background.ignoresSafeArea())
+            .navigationTitle("Edit queued prompt")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { editingQueueIndex = nil }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        if let index = editingQueueIndex {
+                            let updated = editingQueueText
+                            editingQueueIndex = nil
+                            act(.editQueued(index: index, text: updated), "Could not update queued prompt")
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -176,13 +308,48 @@ struct ThreadView: View {
             }
             .accessibilityElement(children: .combine)
         }
-        if let summary, summary.canStop || summary.canRestart {
-            ToolbarItem(placement: .topBarTrailing) {
+        if let summary {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if model.workingDirectory(for: summary) != nil {
+                    Button {
+                        showsGitReview = true
+                    } label: {
+                        Image(systemName: "arrow.triangle.branch")
+                    }
+                    .accessibilityLabel("Source Control & Diff Review")
+                }
                 Menu {
-                    Button("Restart agent", systemImage: "arrow.clockwise") { act(.restart, "Could not restart") }
-                        .disabled(!summary.canRestart)
-                    Button("Stop agent", systemImage: "stop.circle", role: .destructive) { act(.stop, "Could not stop") }
-                        .disabled(!summary.canStop)
+                    if model.workingDirectory(for: summary) != nil {
+                        Button("Source Control & Diffs", systemImage: "arrow.triangle.branch") {
+                            showsGitReview = true
+                        }
+                        Button("Browse Files", systemImage: "folder") {
+                            showsFiles = true
+                        }
+                        Button("Open Terminal", systemImage: "terminal") {
+                            showsTerminal = true
+                        }
+                        Divider()
+                    }
+                    if summary.isChat {
+                        Button("Hand off to another agent…", systemImage: "arrow.left.arrow.right") {
+                            showsHandoff = true
+                        }
+                    }
+                    if summary.canRestart {
+                        Button("Restart agent", systemImage: "arrow.clockwise") { act(.restart, "Could not restart") }
+                    }
+                    if summary.canStop {
+                        Button("Stop agent", systemImage: "stop.circle") { act(.stop, "Could not stop") }
+                    }
+                    Divider()
+                    Button("Close thread", systemImage: "xmark.circle", role: .destructive) {
+                        if summary.status == "running" {
+                            confirmsClose = true
+                        } else {
+                            closeThread()
+                        }
+                    }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
@@ -200,6 +367,20 @@ struct ThreadView: View {
             }
         }
     }
+
+    private func closeThread() {
+        Task {
+            do {
+                try await model.send(.close, to: threadID)
+                router.path = []
+                if router.selectedThreadID == threadID {
+                    router.selectedThreadID = nil
+                }
+            } catch {
+                toasts.failed("Could not close", error)
+            }
+        }
+    }
 }
 
 private struct ScrollMetrics: Equatable {
@@ -208,7 +389,14 @@ private struct ScrollMetrics: Equatable {
     var atBottom: Bool
 }
 
-/// The message field, the agent's options, Send, and Stop while a chat's turn runs.
+private struct ComposerAttachment: Identifiable {
+    let id = UUID()
+    let filename: String
+    let data: Data
+    let thumbnail: UIImage?
+}
+
+/// The message field, attachments, `@` file mentions, voice dictation, agent options, Send, and Stop.
 struct Composer: View {
     let threadID: String
     let summary: ThreadSummary?
@@ -222,6 +410,23 @@ struct Composer: View {
     @State private var sending = false
     @State private var stopRequested = false
     @State private var sent = 0
+    @State private var dictation = VoiceDictation()
+    @State private var dictationPrefix = ""
+    @State private var attachments: [ComposerAttachment] = []
+    @State private var showsPhotoPicker = false
+    @State private var selectedPhoto: PhotosPickerItem?
+    @State private var showsFileImporter = false
+    @State private var showsMentionPicker = false
+    @State private var mentionSuggestions: [String] = []
+
+    private var cwd: String? {
+        model.workingDirectory(for: summary)
+    }
+
+    private var activeMentionQuery: String? {
+        guard let last = text.split(whereSeparator: \.isWhitespace).last, last.hasPrefix("@") else { return nil }
+        return String(last.dropFirst())
+    }
 
     var body: some View {
         let enabled = summary?.acceptsReplies == true
@@ -229,19 +434,97 @@ struct Composer: View {
         // Only a chat's turn can be interrupted; a terminal agent's Stop ends its tab (the menu's).
         let stoppable = summary?.isChat == true && turn != nil
         let stopping = turn?.stopping == true || stopRequested
-        let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
         VStack(alignment: .leading, spacing: 8) {
-            TextField(enabled ? "Message" : "This agent takes no message right now", text: $text, axis: .vertical)
-                .lineLimit(1...6)
-                .disabled(!enabled)
-                .foregroundStyle(palette.foreground)
-                .onKeyPress(keys: [.return], phases: .down) { press in
-                    // Hardware keyboards: ⌘↩ sends; plain Return makes a new line.
-                    guard press.modifiers.contains(.command) else { return .ignored }
-                    submit()
-                    return .handled
+            if !mentionSuggestions.isEmpty && activeMentionQuery != nil {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 6) {
+                        ForEach(mentionSuggestions.prefix(8), id: \.self) { path in
+                            Button {
+                                applyInlineMention(path)
+                            } label: {
+                                Label((path as NSString).lastPathComponent, systemImage: "doc.text")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(palette.foreground)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(palette.raised, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
+                .scrollIndicators(.hidden)
+            }
+
+            if !attachments.isEmpty {
+                ScrollView(.horizontal) {
+                    HStack(spacing: 8) {
+                        ForEach(attachments) { item in
+                            HStack(spacing: 6) {
+                                if let thumb = item.thumbnail {
+                                    Image(uiImage: thumb)
+                                        .resizable()
+                                        .scaledToFill()
+                                        .frame(width: 24, height: 24)
+                                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                                } else {
+                                    Image(systemName: "doc.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(palette.accent)
+                                }
+                                Text(item.filename)
+                                    .font(.caption)
+                                    .foregroundStyle(palette.foreground)
+                                    .lineLimit(1)
+                                Button {
+                                    attachments.removeAll { $0.id == item.id }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(palette.dim)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(palette.raised, in: RoundedRectangle(cornerRadius: 8))
+                        }
+                    }
+                }
+                .scrollIndicators(.hidden)
+            }
+
+            TextField(
+                dictation.isRecording ? "Listening…" : enabled ? "Message" : "This agent takes no message right now",
+                text: $text, axis: .vertical
+            )
+            .lineLimit(1...6)
+            .disabled(!enabled)
+            .foregroundStyle(palette.foreground)
+            .onKeyPress(keys: [.return], phases: .down) { press in
+                // Hardware keyboards: ⌘↩ sends; plain Return makes a new line.
+                guard press.modifiers.contains(.command) else { return .ignored }
+                submit()
+                return .handled
+            }
             HStack(spacing: 8) {
+                Menu {
+                    Button("Photo Library", systemImage: "photo") { showsPhotoPicker = true }
+                    Button("Attach File", systemImage: "paperclip") { showsFileImporter = true }
+                    if cwd != nil {
+                        Button("Mention File (@)", systemImage: "at") { showsMentionPicker = true }
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(palette.muted)
+                        .frame(width: 28, height: 28)
+                        .background(palette.raised, in: Circle())
+                }
+                .disabled(!enabled)
+                .accessibilityLabel("Attach or mention")
+
                 if let options = detail?.options, !options.isEmpty {
                     ScrollView(.horizontal) {
                         HStack(spacing: 6) {
@@ -251,6 +534,19 @@ struct Composer: View {
                     .scrollIndicators(.hidden)
                 }
                 Spacer(minLength: 0)
+                Button {
+                    toggleDictation()
+                } label: {
+                    Image(systemName: dictation.isRecording ? "waveform" : "mic")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(dictation.isRecording ? palette.solidForeground : palette.muted)
+                        .frame(width: 34, height: 34)
+                        .background(dictation.isRecording ? palette.failed : palette.raised, in: Circle())
+                }
+                .disabled(!enabled)
+                .opacity(enabled ? 1 : 0.4)
+                .accessibilityLabel(dictation.isRecording ? "Stop dictation" : "Dictate message")
+
                 if stoppable && !hasText {
                     Button {
                         stop()
@@ -289,15 +585,99 @@ struct Composer: View {
         .padding(.top, 12)
         .padding(.bottom, 8)
         .background(palette.popover, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(palette.border))
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(dictation.isRecording ? palette.failed.opacity(0.6) : palette.border)
+        )
         .sensoryFeedback(.impact(weight: .light), trigger: sent)
+        .photosPicker(isPresented: $showsPhotoPicker, selection: $selectedPhoto, matching: .images)
+        .fileImporter(isPresented: $showsFileImporter, allowedContentTypes: [.item]) { result in
+            importFile(result)
+        }
+        .sheet(isPresented: $showsMentionPicker) {
+            if let cwd {
+                FileMentionPickerSheet(cwd: cwd) { path in
+                    appendMention(path)
+                }
+                .environment(\.palette, palette)
+            }
+        }
         .onAppear {
             guard !loaded else { return }
             loaded = true
             text = model.draft(for: threadID)
         }
+        .onDisappear { dictation.stop() }
         .onChange(of: text) { _, now in model.setDraft(now, for: threadID) }
         .onChange(of: turn?.id) { _, _ in stopRequested = false }
+        .onChange(of: dictation.error) { _, error in
+            if let error { toasts.show(error, isError: true) }
+        }
+        .onChange(of: selectedPhoto) { _, item in
+            guard let item else { return }
+            selectedPhoto = nil
+            Task { await loadPhoto(item) }
+        }
+        .task(id: activeMentionQuery) {
+            guard let q = activeMentionQuery, let cwd else {
+                mentionSuggestions = []
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(150))
+            guard !Task.isCancelled else { return }
+            if let res = try? await model.withService({ try await $0.searchFiles(cwd: cwd, query: q) }) {
+                mentionSuggestions = res.matches
+            }
+        }
+    }
+
+    private func loadPhoto(_ item: PhotosPickerItem) async {
+        guard let raw = try? await item.loadTransferable(type: Data.self) else {
+            toasts.show("Could not load photo.", isError: true)
+            return
+        }
+        let image = UIImage(data: raw)
+        let data = image?.jpegData(compressionQuality: 0.82) ?? raw
+        let name = "photo-\(Int(Date().timeIntervalSince1970)).jpg"
+        attachments.append(ComposerAttachment(filename: name, data: data, thumbnail: image))
+    }
+
+    private func importFile(_ result: Result<URL, Error>) {
+        guard case .success(let url) = result else { return }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        guard let data = try? Data(contentsOf: url) else {
+            toasts.show("Could not read selected file.", isError: true)
+            return
+        }
+        let thumb = UIImage(data: data)
+        attachments.append(ComposerAttachment(filename: url.lastPathComponent, data: data, thumbnail: thumb))
+    }
+
+    private func appendMention(_ path: String) {
+        if text.isEmpty || text.hasSuffix(" ") || text.hasSuffix("\n") {
+            text += "@\(path) "
+        } else {
+            text += " @\(path) "
+        }
+    }
+
+    private func applyInlineMention(_ path: String) {
+        guard let range = text.range(of: "@[^\\s]*$", options: .regularExpression) else {
+            appendMention(path)
+            return
+        }
+        text.replaceSubrange(range, with: "@\(path) ")
+        mentionSuggestions = []
+    }
+
+    private func toggleDictation() {
+        if !dictation.isRecording {
+            dictationPrefix = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        dictation.toggle { spoken in
+            text = dictationPrefix.isEmpty ? spoken : "\(dictationPrefix) \(spoken)"
+        }
     }
 
     private func optionMenu(_ option: ConfigOption) -> some View {
@@ -334,14 +714,33 @@ struct Composer: View {
     }
 
     private func submit() {
-        let message = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !message.isEmpty, !sending, summary?.acceptsReplies == true else { return }
+        dictation.stop()
+        let baseText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pendingAttachments = attachments
+        guard (!baseText.isEmpty || !pendingAttachments.isEmpty), !sending, summary?.acceptsReplies == true else { return }
         sending = true
         Task {
             do {
-                try await model.send(.reply(message), to: threadID)
+                var uploadedPaths: [String] = []
+                for item in pendingAttachments {
+                    let saved = try await model.withService { try await $0.uploadAttachment(filename: item.filename, data: item.data) }
+                    uploadedPaths.append(saved.path.contains(" ") ? "\"\(saved.path)\"" : saved.path)
+                }
+                let combined: String
+                if uploadedPaths.isEmpty {
+                    combined = baseText
+                } else if baseText.isEmpty {
+                    combined = uploadedPaths.joined(separator: " ")
+                } else {
+                    combined = "\(baseText)\n\(uploadedPaths.joined(separator: " "))"
+                }
+                let queuedOffline = try await model.sendReplyOrQueue(combined, to: threadID)
                 text = ""
+                attachments = []
                 sent += 1
+                if queuedOffline {
+                    toasts.show("Offline — queued to send on reconnect")
+                }
                 onSent()
             } catch {
                 toasts.failed("Could not send", error)

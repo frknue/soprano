@@ -4,6 +4,7 @@
 //! paired device storage, and Settings UI observation via [`MobileSource`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use soprano_platform::StateStore;
@@ -77,6 +78,7 @@ pub struct MobileController {
 }
 
 struct MobileControllerInner {
+    enabled: AtomicBool,
     pairing: Arc<PairingStore>,
     runner: Arc<dyn TailscaleRunner>,
     data_snapshot: Arc<RwLock<MobileSnapshot>>,
@@ -101,6 +103,7 @@ impl MobileController {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         let controller = Self {
             inner: Arc::new(MobileControllerInner {
+                enabled: AtomicBool::new(false),
                 pairing: Arc::new(PairingStore::new(state)),
                 runner,
                 data_snapshot: Arc::new(RwLock::new(MobileSnapshot::default())),
@@ -122,13 +125,20 @@ impl MobileController {
         (controller, commands_rx)
     }
 
+    /// Whether Mobile Access is currently enabled in configuration.
+    pub fn is_enabled(&self) -> bool {
+        self.inner.enabled.load(Ordering::Relaxed)
+    }
+
     /// Reconciles the running server and `tailscale serve` against `settings.json`.
+    /// Never blocks the calling thread on Tokio runtime creation or loopback TCP binding.
     pub fn apply_config(&self, enabled: bool, port: u16) {
         let prev_serve_port;
         let generation;
+        let existing_local_port;
         {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.enabled == enabled && st.port == port && (st.server.is_some() == enabled) {
+            if st.enabled == enabled && st.port == port && ((st.server.is_some() || st.checking) == enabled) {
                 return;
             }
             st.generation = st.generation.wrapping_add(1);
@@ -136,14 +146,17 @@ impl MobileController {
             prev_serve_port = st.configured_serve_port.take();
             st.enabled = enabled;
             st.port = port;
+            self.inner.enabled.store(enabled, Ordering::Relaxed);
 
             if !enabled {
                 st.server = None;
                 st.checking = false;
                 st.tailscale = TailscaleStatus::Disabled;
                 self.inner.pairing.clear_offer();
+                existing_local_port = None;
             } else {
                 st.checking = true;
+                existing_local_port = st.server.as_ref().map(RunningServer::local_port);
             }
         }
 
@@ -161,22 +174,8 @@ impl MobileController {
             return;
         }
 
-        // Start loopback server if not already listening.
-        let local_port = match self.ensure_server_running() {
-            Ok(p) => p,
-            Err(message) => {
-                {
-                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.checking = false;
-                    st.tailscale = TailscaleStatus::Error { message };
-                }
-                self.notify_observers();
-                return;
-            }
-        };
-
         self.notify_observers();
-        self.spawn_tailscale_connect(generation, port, local_port, prev_serve_port);
+        self.spawn_start_and_connect(generation, port, existing_local_port, prev_serve_port);
     }
 
     /// Publishes the inbox snapshot to all connected mobile clients, unless it is the one
@@ -214,11 +213,7 @@ impl MobileController {
         st.server = None;
     }
 
-    fn ensure_server_running(&self) -> Result<u16, String> {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(server) = &st.server {
-            return Ok(server.local_port());
-        }
+    fn start_loopback_server(&self) -> Result<RunningServer, String> {
         let controller_paired = self.clone();
         let on_paired = Arc::new(move || {
             controller_paired.notify_observers();
@@ -227,7 +222,7 @@ impl MobileController {
         let on_clients = Arc::new(move || {
             controller_clients.notify_observers();
         });
-        let server = start_server(
+        start_server(
             self.inner.pairing.clone(),
             self.inner.data_snapshot.clone(),
             self.inner.events.clone(),
@@ -235,23 +230,59 @@ impl MobileController {
             self.inner.clients.clone(),
             on_paired,
             on_clients,
-        )?;
-        let port = server.local_port();
-        st.server = Some(server);
-        Ok(port)
+        )
     }
 
-    fn spawn_tailscale_connect(
+    fn spawn_start_and_connect(
         &self,
         generation: u64,
         https_port: u16,
-        local_port: u16,
+        existing_local_port: Option<u16>,
         previous_port: Option<u16>,
     ) {
         let controller = self.clone();
         std::thread::Builder::new()
             .name("soprano-tailscale-connect".into())
             .spawn(move || {
+                let local_port = match existing_local_port {
+                    Some(port) => port,
+                    None => match controller.start_loopback_server() {
+                        Ok(server) => {
+                            let port = server.local_port();
+                            let stale = {
+                                let mut st = controller.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                                if st.generation != generation {
+                                    Some(server)
+                                } else {
+                                    st.server = Some(server);
+                                    None
+                                }
+                            };
+                            if let Some(stale_server) = stale {
+                                drop(stale_server);
+                                return;
+                            }
+                            port
+                        }
+                        Err(message) => {
+                            let stale = {
+                                let mut st = controller.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                                if st.generation != generation {
+                                    true
+                                } else {
+                                    st.checking = false;
+                                    st.tailscale = TailscaleStatus::Error { message };
+                                    false
+                                }
+                            };
+                            if !stale {
+                                controller.notify_observers();
+                            }
+                            return;
+                        }
+                    },
+                };
+
                 if let Some(old_port) = previous_port
                     && old_port != https_port
                 {
@@ -321,34 +352,17 @@ impl MobileSource for MobileController {
     }
 
     fn refresh(&self) {
-        let (enabled, port, generation, local_port) = {
+        let (port, generation, local_port) = {
             let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.enabled {
                 return;
             }
             st.generation = st.generation.wrapping_add(1);
             st.checking = true;
-            (st.enabled, st.port, st.generation, st.server.as_ref().map(RunningServer::local_port))
-        };
-        if !enabled {
-            return;
-        }
-        let local_port = match local_port {
-            Some(p) => p,
-            None => match self.ensure_server_running() {
-                Ok(p) => p,
-                Err(message) => {
-                    let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                    st.checking = false;
-                    st.tailscale = TailscaleStatus::Error { message };
-                    drop(st);
-                    self.notify_observers();
-                    return;
-                }
-            },
+            (st.port, st.generation, st.server.as_ref().map(RunningServer::local_port))
         };
         self.notify_observers();
-        self.spawn_tailscale_connect(generation, port, local_port, None);
+        self.spawn_start_and_connect(generation, port, local_port, None);
     }
 
     fn regenerate_pairing(&self) {

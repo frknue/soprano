@@ -21,7 +21,7 @@ use gpui::{
     ParentElement, Render, ScrollDelta, ScrollEvent, ScrollHandle, StatefulInteractiveElement, Styled,
     Subscription, Window, div, prelude::*,
 };
-use soprano_explorer::{RightSidebar, RightSidebarTab};
+use soprano_explorer::RightSidebar;
 use soprano_model::Workspace;
 use soprano_ui::status::TabBadge;
 use soprano_ui::{ActiveSopranoTheme, ContextMenu, IconButton, IconName, PanelToggle, TabPill};
@@ -250,7 +250,7 @@ fn trailing_drop_area(id: &'static str, add: IconButton, cx: &App) -> gpui::Stat
         .debug_selector(move || id.to_owned())
 }
 
-/// The top row a page (Automations, Statistics) shows instead of the tab rows: it keeps
+/// The top row a page (Statistics) shows instead of the tab rows: it keeps
 /// what those rows carried for the window — the drag region, room for the traffic lights or
 /// the sidebar toggle while the sidebar is hidden, and the window buttons off macOS.
 pub fn page_top_row(shell: &Entity<Shell>, window: &Window, cx: &App) -> gpui::AnyElement {
@@ -491,23 +491,14 @@ impl LayoutTabRow {
         outcome
     }
 
-    /// Whether the Files (Explorer) or Changes (Source Control) toggle is on.
-    pub fn panel_shown(&self, tab: RightSidebarTab, cx: &App) -> bool {
-        let sidebar = self.right_sidebar.read(cx);
-        sidebar.is_open() && sidebar.tab() == tab
+    /// Whether the right sidebar is open.
+    pub fn right_sidebar_open(&self, cx: &App) -> bool {
+        self.right_sidebar.read(cx).is_open()
     }
 
-    /// A toggle that is on closes the sidebar; otherwise it shows its panel in the open sidebar.
-    pub fn toggle_panel(&mut self, tab: RightSidebarTab, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = self.panel_shown(tab, cx);
-        self.right_sidebar.update(cx, |sidebar, cx| {
-            if shown {
-                sidebar.set_open(false, window, cx);
-            } else {
-                sidebar.select_tab(tab, window, cx);
-                sidebar.set_open(true, window, cx);
-            }
-        });
+    /// Toggles the right sidebar open or closed.
+    pub fn toggle_right_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.right_sidebar.update(cx, |sidebar, cx| sidebar.toggle_open(window, cx));
     }
 
     fn on_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
@@ -595,13 +586,8 @@ impl Render for LayoutTabRow {
             })
             .collect();
 
-        let files_on = self.panel_shown(RightSidebarTab::Explorer, cx);
-        let changes_on = self.panel_shown(RightSidebarTab::SourceControl, cx);
-        let history_on = self.panel_shown(RightSidebarTab::History, cx);
-        let shell_state = self.shell.read(cx);
-        let files_shortcut = shell_state.shortcut(&["toggle-explorer"]);
-        let changes_shortcut = shell_state.shortcut(&["toggle-source-control"]);
-        let history_shortcut = shell_state.shortcut(&["toggle-session-history"]);
+        let right_sidebar_open = self.right_sidebar_open(cx);
+        let right_sidebar_shortcut = self.shell.read(cx).shortcut(&["toggle-right-sidebar"]);
         row_frame("layout-tab-row", chrome, is_top, cx)
             .on_scroll(cx.listener(|row, event: &ScrollEvent, _, cx| row.on_wheel(event, cx)))
             .when(chrome.sidebar_toggle, |row| row.child(sidebar_toggle(&self.shell)))
@@ -627,28 +613,12 @@ impl Render for LayoutTabRow {
                 })),
             )
             .child(
-                PanelToggle::new("files-toggle", IconName::Files, "Files")
-                    .keycaps(files_shortcut)
-                    .on(files_on)
-                    .on_click(cx.listener(|row, _, window, cx| {
-                        row.toggle_panel(RightSidebarTab::Explorer, window, cx)
-                    })),
-            )
-            .child(
-                PanelToggle::new("changes-toggle", IconName::Changes, "Changes")
-                    .keycaps(changes_shortcut)
-                    .on(changes_on)
-                    .on_click(cx.listener(|row, _, window, cx| {
-                        row.toggle_panel(RightSidebarTab::SourceControl, window, cx)
-                    })),
-            )
-            .child(
-                PanelToggle::new("history-toggle", IconName::Clock, "History")
-                    .keycaps(history_shortcut)
-                    .on(history_on)
-                    .on_click(cx.listener(|row, _, window, cx| {
-                        row.toggle_panel(RightSidebarTab::History, window, cx)
-                    })),
+                div().debug_selector(|| "right-sidebar-toggle".into()).child(
+                    PanelToggle::new("right-sidebar-toggle", IconName::PanelRight, "Right Panel")
+                        .keycaps(right_sidebar_shortcut)
+                        .on(right_sidebar_open)
+                        .on_click(cx.listener(|row, _, window, cx| row.toggle_right_sidebar(window, cx))),
+                ),
             )
             .when(chrome.window_buttons, |row| row.child(WindowButtons))
     }
@@ -1084,31 +1054,13 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_files_and_changes_toggles_open_select_and_close_the_right_sidebar(cx: &mut TestAppContext) {
+    fn the_single_right_panel_toggle_opens_and_closes_the_right_sidebar(cx: &mut TestAppContext) {
         let mut rows = rows(cx);
-        let layout = rows.layout.clone();
-        rows.cx.update(|window, cx| {
-            layout.update(cx, |row, cx| {
-                if row.panel_shown(RightSidebarTab::Explorer, cx) {
-                    row.toggle_panel(RightSidebarTab::Explorer, window, cx);
-                }
-            })
-        });
-        rows.cx.update(|window, cx| {
-            layout.update(cx, |row, cx| {
-                assert!(!row.panel_shown(RightSidebarTab::Explorer, cx));
-                row.toggle_panel(RightSidebarTab::Explorer, window, cx);
-                assert!(row.panel_shown(RightSidebarTab::Explorer, cx));
-                // The other toggle switches panels in the open sidebar.
-                row.toggle_panel(RightSidebarTab::SourceControl, window, cx);
-                assert!(row.panel_shown(RightSidebarTab::SourceControl, cx));
-                assert!(!row.panel_shown(RightSidebarTab::Explorer, cx));
-                // Pressed again, it closes the sidebar.
-                row.toggle_panel(RightSidebarTab::SourceControl, window, cx);
-                assert!(!row.panel_shown(RightSidebarTab::SourceControl, cx));
-                assert!(!row.right_sidebar.read(cx).is_open());
-            })
-        });
+        let initial = rows.cx.read(|cx| rows.layout.read(cx).right_sidebar_open(cx));
+        rows.click("right-sidebar-toggle");
+        rows.cx.read(|cx| assert_eq!(rows.layout.read(cx).right_sidebar_open(cx), !initial));
+        rows.click("right-sidebar-toggle");
+        rows.cx.read(|cx| assert_eq!(rows.layout.read(cx).right_sidebar_open(cx), initial));
     }
 
     #[gpui::test]

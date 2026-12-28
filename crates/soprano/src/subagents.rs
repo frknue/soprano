@@ -5,17 +5,21 @@
 use std::collections::HashMap;
 use std::time::SystemTime;
 
-use gpui::{Context, Subscription, Task};
+use gpui::{App, Context, Entity, Subscription, Task};
 use soprano_agents::{AgentTimeline, AgentTranscriptSource, SubagentMonitor, SubagentSnapshot};
 use soprano_model::Workspace;
 
+use crate::orchestrator::Orchestrator;
 use crate::workspace::WorkspaceHandle;
 
 pub struct SubagentFeed {
     monitor: SubagentMonitor,
     /// What the monitor follows, by tab id.
     sources: HashMap<String, AgentTranscriptSource>,
+    /// Optional live cross-provider orchestrator whose subagents merge into every tab's feed.
+    orchestrator: Option<Entity<Orchestrator>>,
     _workspace: Subscription,
+    _orchestrator: Option<Subscription>,
     _changes: Task<()>,
 }
 
@@ -35,9 +39,25 @@ impl SubagentFeed {
             }
         });
         let subscription = cx.observe(&workspace.model, |feed, model, cx| feed.track(model.read(cx)));
-        let mut feed = Self { monitor, sources: HashMap::new(), _workspace: subscription, _changes: task };
+        let mut feed = Self {
+            monitor,
+            sources: HashMap::new(),
+            orchestrator: None,
+            _workspace: subscription,
+            _orchestrator: None,
+            _changes: task,
+        };
         feed.track(workspace.read(cx));
         feed
+    }
+
+    /// Connects the live [`Orchestrator`] so orchestrated subagents appear alongside native CLI
+    /// subagents in every tab's feed and trigger change notifications.
+    pub fn set_orchestrator(&mut self, orchestrator: Entity<Orchestrator>, cx: &mut Context<Self>) {
+        let sub = cx.observe(&orchestrator, |_, _, cx| cx.notify());
+        self.orchestrator = Some(orchestrator);
+        self._orchestrator = Some(sub);
+        cx.notify();
     }
 
     /// Follows every agent tab whose conversation is known; re-tracks only when that set changed.
@@ -58,23 +78,30 @@ impl SubagentFeed {
         }
     }
 
-    /// The subagents of the agent in tab `tab_id`, as of the monitor's last discovery.
-    pub fn subagents(&self, tab_id: &str, now: SystemTime) -> Vec<SubagentSnapshot> {
-        if !self.sources.contains_key(tab_id) {
-            return Vec::new();
+    /// The subagents of the agent in tab `tab_id` (both live orchestrated subagents and native
+    /// CLI subagents discovered on disk).
+    pub fn subagents(&self, tab_id: &str, now: SystemTime, cx: &App) -> Vec<SubagentSnapshot> {
+        let mut all =
+            self.orchestrator.as_ref().map(|orch| orch.read(cx).subagents(tab_id)).unwrap_or_default();
+        if self.sources.contains_key(tab_id) {
+            all.extend(self.monitor.subagents(tab_id, now.into()));
         }
-        self.monitor.subagents(tab_id, now.into())
+        SubagentSnapshot::sort(&mut all);
+        all
     }
 
     /// Every followed tab that has subagents, by tab id.
-    pub fn by_tab(&self, now: SystemTime) -> HashMap<String, Vec<SubagentSnapshot>> {
-        self.sources
-            .keys()
-            .filter_map(|tab_id| {
-                let subagents = self.monitor.subagents(tab_id, now.into());
-                (!subagents.is_empty()).then(|| (tab_id.clone(), subagents))
-            })
-            .collect()
+    pub fn by_tab(&self, now: SystemTime, cx: &App) -> HashMap<String, Vec<SubagentSnapshot>> {
+        let mut merged = self.orchestrator.as_ref().map(|orch| orch.read(cx).by_parent()).unwrap_or_default();
+        for tab_id in self.sources.keys() {
+            let native = self.monitor.subagents(tab_id, now.into());
+            if !native.is_empty() {
+                let entry = merged.entry(tab_id.clone()).or_default();
+                entry.extend(native);
+                SubagentSnapshot::sort(entry);
+            }
+        }
+        merged
     }
 
     /// Keeps one subagent of `tab_id` followed while a chat view inspects its full transcript,

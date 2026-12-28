@@ -17,9 +17,9 @@ impl Workspace {
         self.tab(pane_id, tab_id)?.agent.as_ref()
     }
 
-    /// Direct access to an agent's runtime fields the host keeps (process id, last message,
-    /// automation run). Records no change; call [`Self::reload_agent_profiles`] or a status
-    /// update when views must refresh.
+    /// Direct access to an agent's runtime fields the host keeps (process id, last message).
+    /// Records no change; call [`Self::reload_agent_profiles`] or a status update when views
+    /// must refresh.
     pub fn agent_mut(&mut self, pane_id: &str, tab_id: &str) -> Option<&mut AgentInstance> {
         self.tab_mut(pane_id, tab_id)?.agent.as_mut()
     }
@@ -274,6 +274,15 @@ impl Workspace {
         }
         agent.conversation = Some(value);
         self.notify_model(false);
+    }
+
+    /// Records the model and thinking level the tab's chat is on, so it reopens with them.
+    pub fn record_chat_options(&mut self, options: Vec<(String, String)>, pane_id: &str, tab_id: &str) {
+        let Some(agent) = self.agent_mut(pane_id, tab_id) else { return };
+        if agent.chat_options != options {
+            agent.chat_options = options;
+            self.notify_model(false);
+        }
     }
 
     // MARK: - Codex readiness

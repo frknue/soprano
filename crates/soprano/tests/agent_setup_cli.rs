@@ -99,6 +99,7 @@ fn a_typed_agent_uses_its_library_and_leaves_cli_help_native() {
         login_shell: "/bin/sh".into(),
         resources: Resources::at(None),
         base_env: BTreeMap::from([("PATH".into(), paths.to_string_lossy().into())]),
+        shell_env: None,
         home: home.clone(),
         agent_setup: Some(library.clone()),
         platform: Platform::Unix,

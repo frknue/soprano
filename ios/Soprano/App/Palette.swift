@@ -70,6 +70,33 @@ struct Palette: Equatable {
         case .muted: muted
         }
     }
+
+    func syntax(_ kind: SyntaxTokenKind) -> Color {
+        switch kind {
+        case .plain: foreground
+        case .keyword: input
+        case .type: approval
+        case .string: done
+        case .comment: dim
+        case .number: failed
+        case .preprocessor: accent
+        case .function: accent
+        }
+    }
+
+    func highlight(_ code: String, language: String) -> AttributedString {
+        guard !language.isEmpty else { return AttributedString(code) }
+        let tokens = SyntaxHighlight.tokenize(code, language: language)
+        var result = AttributedString()
+        for token in tokens {
+            var part = AttributedString(token.text)
+            if token.kind != .plain {
+                part.foregroundColor = syntax(token.kind)
+            }
+            result.append(part)
+        }
+        return result
+    }
 }
 
 extension EnvironmentValues {

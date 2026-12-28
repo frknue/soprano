@@ -18,6 +18,7 @@ pub mod launch;
 pub mod machines;
 pub mod markdown;
 pub mod navigation;
+pub mod orchestrator;
 pub mod protocol;
 pub mod transport;
 

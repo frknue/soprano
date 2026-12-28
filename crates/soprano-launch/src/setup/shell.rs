@@ -1,12 +1,18 @@
 //! Commands typed in a Soprano shell share its library. The wrappers exist only on that pane's PATH.
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 #[cfg(unix)]
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{LazyLock, Mutex};
 
 use super::{AgentSetup, put};
 use anyhow::{Context, Result, ensure};
+
+/// Roots whose `.runtime/bin` wrapper scripts have already been materialized in this process.
+static MATERIALIZED_SHELL_BINS: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
 const PROGRAMS: [(&str, &str); 6] = [
     ("claude", "claude-code"),
@@ -19,8 +25,13 @@ const PROGRAMS: [(&str, &str); 6] = [
 
 impl AgentSetup {
     pub(crate) fn shell_bin(&self) -> Result<PathBuf> {
-        ensure!(self.root.is_dir(), "Shared library does not exist");
         let bin = self.root.join(".runtime").join("bin");
+        if MATERIALIZED_SHELL_BINS.lock().unwrap_or_else(|p| p.into_inner()).contains(&self.root)
+            && bin.is_dir()
+        {
+            return Ok(bin);
+        }
+        ensure!(self.root.is_dir(), "Shared library does not exist");
         for (program, _) in PROGRAMS {
             #[cfg(unix)]
             {
@@ -42,6 +53,7 @@ impl AgentSetup {
                 put(&bin.join(format!("{program}.cmd")), body.as_bytes())?;
             }
         }
+        MATERIALIZED_SHELL_BINS.lock().unwrap_or_else(|p| p.into_inner()).insert(self.root.clone());
         Ok(bin)
     }
 

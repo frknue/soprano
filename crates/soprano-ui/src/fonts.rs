@@ -65,22 +65,58 @@ pub fn font_files(dir: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// Registers every font in `<resources>/fonts` (Geist, Geist Mono, JetBrains Mono, Symbols
-/// Nerd Font) with GPUI's text system.
-pub fn register_fonts(cx: &mut App) -> Result<()> {
-    let resources = soprano_platform::paths::resources_dir().context("no resources folder")?;
-    register_fonts_from(&resources.join("fonts"), cx)
+/// Large Nerd Font glyph bundle loaded asynchronously on startup so core UI and mono text
+/// render immediately.
+const DEFERRED_FONT_FILE: &str = "SymbolsNerdFont-Regular.ttf";
+
+fn is_deferred_font(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name == DEFERRED_FONT_FILE)
 }
 
-/// Registers every `.ttf` in `dir`.
-pub fn register_fonts_from(dir: &Path, cx: &mut App) -> Result<()> {
-    let fonts = font_files(dir)?
-        .into_iter()
+fn read_font_files(paths: &[PathBuf]) -> Result<Vec<Cow<'static, [u8]>>> {
+    paths
+        .iter()
         .map(|path| {
-            std::fs::read(&path).map(Cow::Owned).with_context(|| format!("reading {}", path.display()))
+            std::fs::read(path).map(Cow::Owned).with_context(|| format!("reading {}", path.display()))
         })
-        .collect::<Result<Vec<_>>>()?;
-    cx.text_system().add_fonts(fonts)
+        .collect()
+}
+
+/// Registers every font in `<resources>/fonts` (Geist, Geist Mono, JetBrains Mono, Symbols
+/// Nerd Font) with GPUI's text system. Core UI and monospace fonts load synchronously so initial
+/// text renders immediately; the large Symbols Nerd Font bundle loads on the background executor
+/// and refreshes windows once registered.
+pub fn register_fonts(cx: &mut App) -> Result<()> {
+    let resources = soprano_platform::paths::resources_dir().context("no resources folder")?;
+    register_fonts_deferred(&resources.join("fonts"), cx)
+}
+
+fn register_fonts_deferred(dir: &Path, cx: &mut App) -> Result<()> {
+    let (deferred, immediate): (Vec<PathBuf>, Vec<PathBuf>) =
+        font_files(dir)?.into_iter().partition(|path| is_deferred_font(path));
+    if !immediate.is_empty() {
+        cx.text_system().add_fonts(read_font_files(&immediate)?)?;
+    }
+    if !deferred.is_empty() {
+        let load = cx.background_executor().spawn(async move { read_font_files(&deferred) });
+        cx.spawn(async move |cx| {
+            if let Ok(fonts) = load.await {
+                cx.update(|cx| {
+                    if cx.text_system().add_fonts(fonts).is_ok() {
+                        cx.refresh_windows();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+    Ok(())
+}
+
+/// Registers every `.ttf` in `dir` synchronously (used by tests and demos).
+pub fn register_fonts_from(dir: &Path, cx: &mut App) -> Result<()> {
+    let files = font_files(dir)?;
+    cx.text_system().add_fonts(read_font_files(&files)?)
 }
 
 #[cfg(test)]
@@ -164,5 +200,16 @@ mod tests {
         weights.sort_unstable();
         // Regular, MEDIUM labels, SEMIBOLD headings and table headers, BOLD strong text.
         assert_eq!(weights, [400, 500, 600, 700]);
+    }
+
+    #[test]
+    fn startup_font_partition_defers_only_symbols_nerd_font() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/fonts");
+        let (deferred, immediate): (Vec<_>, Vec<_>) =
+            font_files(&dir).expect("fonts folder").into_iter().partition(|p| is_deferred_font(p));
+        let deferred_names: Vec<_> =
+            deferred.iter().filter_map(|p| p.file_name().and_then(|n| n.to_str())).collect();
+        assert_eq!(deferred_names, [DEFERRED_FONT_FILE]);
+        assert!(immediate.len() >= 8);
     }
 }

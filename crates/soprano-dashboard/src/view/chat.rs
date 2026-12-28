@@ -6,10 +6,12 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div, img, prelude::*,
+    Anchor, AnyElement, Context, ExternalPaths, FontWeight, InteractiveElement, IntoElement, MouseDownEvent,
+    ObjectFit, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, anchored, deferred,
+    div, img, point, prelude::*,
 };
 use gpui_component::input::Textarea;
+use soprano_chat_ui::agent_glyph;
 use soprano_chat_ui::composer::EDITOR_LINE_HEIGHT;
 use soprano_chat_ui::mentions::{BranchTrigger, render_composer_context_bar, split_mention_path};
 use soprano_chat_ui::widgets::text_size;
@@ -17,9 +19,8 @@ use soprano_ui::button::IconButton;
 use soprano_ui::fonts::UI_FONT_FAMILY;
 use soprano_ui::status::StatusPill;
 use soprano_ui::tooltip::tooltip;
-use soprano_ui::{Icon, IconName, Monogram, SopranoTheme, agent_icon_stem, file_type_icon, icon};
+use soprano_ui::{IconName, Monogram, SopranoTheme, file_type_icon, icon};
 
-use super::sidebar::agent_glyph;
 use super::{AgentDashboard, DashboardEvent, Draft, TOPBAR_HEIGHT, drag_region, measure};
 use crate::attachments::{self, Attachment};
 use crate::state::{self, Controls, DashboardEntry, ThreadOption};
@@ -69,7 +70,7 @@ impl AgentDashboard {
                         .min_h_0()
                         .w_full()
                         .overflow_hidden()
-                        .child(self.timeline.clone()),
+                        .child(self.timeline.clone().cached(soprano_ui::fill_style())),
                 )
                 .child(
                     div()
@@ -168,12 +169,56 @@ impl AgentDashboard {
         let button = |selector: &'static str, button: IconButton| {
             div().debug_selector(move || selector.into()).child(button)
         };
+        let (sub_total, sub_running) = self.subagent_counts(cx);
+        let subagents_button = {
+            let hover = theme.hover;
+            let open = self.drawer_open;
+            div()
+                .id("agent-dashboard-subagents-toggle")
+                .debug_selector(|| "agent-dashboard-subagents-toggle".into())
+                .flex()
+                .flex_row()
+                .flex_none()
+                .items_center()
+                .gap(theme.z(5.))
+                .h(theme.z(28.))
+                .px(theme.z(7.))
+                .rounded(theme.z(6.))
+                .bg(if open { theme.selected } else { gpui::transparent_black() })
+                .text_size(theme.z(11.5))
+                .text_color(if open { theme.foreground } else { theme.muted })
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .tooltip(tooltip("Toggle subagents & orchestration panel (⇧⌘B)"))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_subagent_drawer(cx)))
+                .child(icon(IconName::SUBAGENT).size(14.).color(if sub_running > 0 {
+                    theme.working
+                } else if open {
+                    theme.foreground
+                } else {
+                    theme.muted
+                }))
+                .when(sub_total > 0, |btn| {
+                    btn.child(
+                        div()
+                            .text_color(if sub_running > 0 { theme.working } else { theme.muted })
+                            .font_weight(if sub_running > 0 {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .child(sub_total.to_string()),
+                    )
+                })
+        };
         let buttons = div()
             .flex()
             .flex_row()
             .flex_none()
             .items_center()
             .gap(theme.z(4.))
+            .child(subagents_button)
             .child(button(
                 "agent-dashboard-details",
                 IconButton::new("agent-dashboard-details", IconName::ListChecks)
@@ -322,13 +367,19 @@ impl AgentDashboard {
     }
 
     /// The floating composer: what the message brings along, the editor over the `+` attach
-    /// button, agent chip, hint, model/thinking chips and the round send button, plus Orca's
+    /// button, hint, the agent and model chip and the round send button, plus Orca's
     /// host/folder/branch strip underneath and `@` file-mention popup above.
     fn render_composer(&self, theme: &SopranoTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let enabled = self.composer_enabled();
         let can_send =
             enabled && attachments::message_text(&self.editor.read(cx).value(), &self.attachments).is_some();
-        let (hint, failed) = self.composer_hint();
+        let (hint, failed) = match self.dictation.read(cx).error() {
+            Some(error) => (error.to_owned(), true),
+            None => self.composer_hint(),
+        };
+        self.dictation.update(cx, |dictation, _| dictation.set_layout(enabled, false));
+        let microphone = self.dictation.read(cx).is_available().then(|| self.dictation.clone());
+        let can_send = can_send || self.dictation.read(cx).is_active();
         let dashboard = cx.entity().downgrade();
         let accent = theme.accent;
         let hover = theme.hover;
@@ -409,7 +460,6 @@ impl AgentDashboard {
                     .mx(theme.z(8.))
                     .mb(theme.z(8.))
                     .child(attach_button)
-                    .child(self.render_agent_chip(theme, cx))
                     .child(
                         div()
                             .id("agent-dashboard-composer-hint")
@@ -421,14 +471,8 @@ impl AgentDashboard {
                             .text_color(if failed { theme.failed } else { theme.muted })
                             .child(hint),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .children(self.render_option_chip(ThreadOption::Model, theme, cx))
-                            .children(self.render_option_chip(ThreadOption::Thinking, theme, cx)),
-                    )
+                    .children(self.render_model_chip(theme, cx))
+                    .children(microphone)
                     .child(div().ml(theme.z(4.)).child(send_button(can_send, theme, cx))),
             );
         div()
@@ -457,7 +501,7 @@ impl AgentDashboard {
 
     /// The `@` file-mention popup floating above the dashboard composer.
     fn render_mention_menu(&self, theme: &SopranoTheme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu = self.mention.as_ref()?;
+        let menu = &self.mention.as_ref()?.menu;
         let matches = self.shown_mentions();
         let empty = if menu.token.query.is_empty() {
             "No files found in this folder.".to_owned()
@@ -497,13 +541,13 @@ impl AgentDashboard {
                                 .child(empty),
                         );
                     }
-                    list.children(matches.into_iter().enumerate().map(|(index, path)| {
+                    list.children(matches.iter().enumerate().map(|(index, path)| {
                         let highlighted = menu.highlighted == Some(index);
-                        let (name, parent) = split_mention_path(&path);
+                        let (name, parent) = split_mention_path(path);
                         let name = name.to_owned();
                         let parent = parent.map(str::to_owned);
                         let icon_name = file_type_icon(&name);
-                        let insert = path;
+                        let insert = path.clone();
                         div()
                             .id(SharedString::from(format!("agent-dashboard-mention-{index}")))
                             .min_h(theme.z(28.))
@@ -610,101 +654,105 @@ impl AgentDashboard {
         )
     }
 
-    /// Who the composer writes to: the thread's agent, or for a new thread the agent it
-    /// starts with, which a click changes.
-    fn render_agent_chip(&self, theme: &SopranoTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let chip = div()
-            .id("agent-dashboard-agent")
-            .debug_selector(|| "agent-dashboard-agent".into())
-            .relative()
-            .flex()
-            .flex_row()
-            .flex_none()
-            .items_center()
-            .gap(theme.z(6.))
-            .h(theme.z(28.))
-            .pl(theme.z(7.))
-            .pr(theme.z(8.))
-            .rounded(theme.z(8.))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(theme.foreground.opacity(0.8));
-        let (hover, foreground) = (theme.hover, theme.foreground);
-        match (&self.draft, self.selected()) {
-            (Some(draft), _) => {
-                let glyph = match agent_icon_stem(&draft.agent.profile_id) {
-                    Some(stem) => Icon::program(stem),
-                    None => icon(IconName::Bot),
-                };
-                chip.child(measure(&self.agent_chip_bounds))
-                    .when(self.menu.is_some(), |chip| chip.bg(hover).text_color(foreground))
-                    .when(!draft.launching, |chip| {
-                        chip.cursor_pointer()
-                            .hover(move |chip| chip.bg(hover).text_color(foreground))
-                            .tooltip(tooltip("The agent the thread starts with"))
-                            .on_click(cx.listener(|this, _, window, cx| this.open_agent_menu(window, cx)))
-                    })
-                    .child(glyph.size(16.).color(theme.muted))
-                    .child(SharedString::from(draft.agent.name()))
-                    .child(icon(IconName::ChevronDown).size(12.).color(theme.muted))
-            }
-            (None, Some(entry)) => chip
-                .child(agent_glyph(&entry.entry).size(16.).color(theme.muted))
-                .child(SharedString::from(entry.entry.profile_name.clone())),
-            (None, None) => chip,
-        }
-    }
-
-    /// The thread's model or thinking level, when its agent offers a choice: a click opens
-    /// the choices.
-    fn render_option_chip(
+    /// Who the composer writes to, as one chip like the chat's: the agent's logo, its model and
+    /// how hard that thinks; the agent's name while no model is known. A click opens the picker
+    /// where there is something to pick.
+    fn render_model_chip(
         &self,
-        kind: ThreadOption,
         theme: &SopranoTheme,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
-        let option = kind.of(self.composer_options())?;
-        let (id, hint, slot) = match kind {
-            ThreadOption::Model => ("agent-dashboard-model", "The model the thread runs on", 0),
-            ThreadOption::Thinking => ("agent-dashboard-thinking", "How hard the model thinks", 1),
-        };
-        let has_thinking = ThreadOption::Thinking.of(self.composer_options()).is_some();
-        let show_chevron = kind == ThreadOption::Thinking || !has_thinking;
-        let text_color =
-            if kind == ThreadOption::Thinking { theme.muted } else { theme.foreground.opacity(0.88) };
+        let (profile_id, agent_name) = self.composer_agent()?;
+        let options = self.composer_options();
+        let label = |kind: ThreadOption| kind.of(options).map(|option| kind.label(option));
+        let (model, effort) = (label(ThreadOption::Model), label(ThreadOption::Thinking));
+        let tip = [Some(agent_name.clone()), model.clone(), effort.clone()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let (pickable, open) = (self.can_pick_model(), self.model_picker.is_some());
+        // A stopped thread's settings step back; an agent without any just names itself.
+        let stopped = !pickable && (model.is_some() || effort.is_some());
         let (hover, foreground) = (theme.hover, theme.foreground);
+        let muted = if open { foreground } else { theme.muted };
+        let glyph = agent_glyph(&profile_id, 14., muted, &theme.without_chat_zoom());
         Some(
             div()
-                .id(id)
-                .debug_selector(move || id.into())
+                .id("agent-dashboard-model")
+                .debug_selector(|| "agent-dashboard-model".into())
                 .relative()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(theme.z(4.))
+                .gap(theme.z(6.))
                 .h(theme.z(28.))
-                .pl(theme.z(if kind == ThreadOption::Thinking { 4. } else { 8. }))
+                .pl(theme.z(7.))
                 .pr(theme.z(8.))
+                // The model's name gives way first in a narrow composer.
+                .min_w(theme.z(64.))
                 .rounded(theme.z(8.))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(text_color)
-                // The model's name gives way first in a narrow composer.
-                .when(kind == ThreadOption::Model, |chip| chip.min_w(theme.z(48.)))
-                .when(kind == ThreadOption::Thinking, |chip| chip.flex_none())
-                .child(measure(&self.option_chip_bounds[slot]))
-                .when(self.options_enabled(), |chip| {
+                .text_color(if open { foreground } else { foreground.opacity(0.8) })
+                .tooltip(tooltip(tip))
+                .child(measure(&self.model_chip_bounds))
+                .when(open, |chip| chip.bg(hover))
+                .when(stopped, |chip| chip.opacity(0.55))
+                .when(pickable, |chip| {
                     chip.cursor_pointer()
                         .hover(move |chip| chip.bg(hover).text_color(foreground))
-                        .tooltip(tooltip(hint))
-                        .on_click(cx.listener(move |this, _, window, cx| match kind {
-                            ThreadOption::Model => this.open_model_picker(window, cx),
-                            ThreadOption::Thinking => this.open_thinking_menu(window, cx),
-                        }))
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_model_picker(window, cx)))
                 })
-                .when(!self.options_enabled(), |chip| chip.opacity(0.55))
-                .child(div().min_w_0().truncate().child(SharedString::from(kind.label(option))))
-                .when(show_chevron, |chip| {
-                    chip.child(icon(IconName::ChevronDown).size(11.).color(theme.muted))
-                }),
+                .child(glyph)
+                .child(div().min_w_0().truncate().child(SharedString::from(model.unwrap_or(agent_name))))
+                .when_some(effort, |chip, effort| {
+                    chip.child(
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_color(muted)
+                            .child(SharedString::from(effort)),
+                    )
+                })
+                .when(pickable, |chip| chip.child(icon(IconName::ChevronDown).size(11.).color(theme.muted))),
+        )
+    }
+
+    /// The open model picker, over the right end of its chip.
+    pub(super) fn render_model_picker(
+        &self,
+        theme: &SopranoTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement + use<>> {
+        let (picker, _) = self.model_picker.as_ref()?;
+        let context = self.model_picker_context(cx);
+        picker.update(cx, |picker, _| picker.set_context(context));
+        let chip = self.model_chip_bounds.get();
+        let card = div()
+            .id("agent-dashboard-model-picker")
+            // A press on the chip is the chip's: it toggles the picker closed.
+            .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                if !chip.contains(&event.position) {
+                    this.close_model_picker(window, cx);
+                }
+            }))
+            .occlude()
+            .rounded(theme.z(8.))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.popover)
+            .shadow_lg()
+            .overflow_hidden()
+            .child(picker.clone());
+        Some(
+            deferred(
+                anchored()
+                    .position(point(chip.right(), chip.top() - theme.z(6.)))
+                    .anchor(Anchor::BottomRight)
+                    .snap_to_window_with_margin(theme.z(8.))
+                    .child(card),
+            )
+            .with_priority(1),
         )
     }
 }

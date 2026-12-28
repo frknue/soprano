@@ -429,7 +429,10 @@ fn an_open_model_picker_or_menu_tells_the_host_to_leave_the_keys_to_the_chat(cx:
             method == "session/set_config_option" && params["value"] == json!("a/two")
         });
     assert!(set_model, "⌘2 picks the second model");
-    assert!(!captures(cx), "picking closes the picker");
+    assert!(captures(cx), "the picker stays open for the model's effort level");
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!captures(cx), "Escape closes it");
 
     chat.focus_composer(cx);
     chat.type_text("/", cx);
@@ -467,7 +470,7 @@ fn a_running_branch_checkout_keeps_the_switcher_through_escape_the_chip_and_othe
     switcher.update(cx, |s, _| s.set_switching(Some("feat/a".into())));
     let open = |cx: &mut VisualTestContext| composer.read_with(cx, |c, _| c.branch_switcher.is_some());
 
-    assert!(composer.update(cx, |c, cx| c.escape(cx)), "Escape is taken");
+    assert!(composer.update_in(cx, |c, window, cx| c.escape(window, cx)), "Escape is taken");
     assert!(open(cx), "Escape keeps a running checkout's switcher");
     cx.update(|window, cx| composer.update(cx, |c, cx| c.toggle_branch_switcher(window, cx)));
     assert!(open(cx), "the branch chip keeps it too");
@@ -478,7 +481,7 @@ fn a_running_branch_checkout_keeps_the_switcher_through_escape_the_chip_and_othe
     assert!(composer.read_with(cx, |c, _| c.popover.is_none()));
 
     switcher.update(cx, |s, _| s.set_switching(None));
-    assert!(composer.update(cx, |c, cx| c.escape(cx)));
+    assert!(composer.update_in(cx, |c, window, cx| c.escape(window, cx)));
     assert!(!open(cx), "once git answered, Escape closes it");
 }
 

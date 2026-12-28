@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -16,6 +17,7 @@ use gpui::{
     Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, canvas,
     div, prelude::FluentBuilder, px,
 };
+use soprano_chat_ui::{SubagentDrawer, SubagentDrawerEvent};
 use soprano_config::ConfigSnapshot;
 use soprano_dashboard::{AgentDashboard, DashboardEvent, DashboardHost};
 use soprano_explorer::{RightSidebar, SidebarEvent};
@@ -25,6 +27,7 @@ use soprano_keys::{
     BindingCommand, FocusedContent, KeyContext, KeyOutcome, KeybindingResolver, PaneNavigationClaimRegistry,
     Platform, ResolverChange,
 };
+use soprano_mobile::MobileSource as _;
 use soprano_model::{CloseOutcome, CloseRequest, WorkspaceChange};
 use soprano_notify::{Authorization, BannerClick, NotificationManager, TerminalNotification};
 use soprano_settings::{
@@ -37,12 +40,12 @@ use soprano_term::{
 use soprano_types::AgentCatalog;
 use soprano_types::TerminalTarget;
 use soprano_ui::{
-    ActiveSopranoTheme, Dialog, DialogButton, DialogContent, DialogResult, Picker, PickerEvent, SopranoTheme,
-    Toast, ToastLevel, ToastStack,
+    ActiveSopranoTheme, Dialog, DialogButton, DialogContent, DialogResult, Picker, PickerEvent,
+    STATUS_BAR_HEIGHT, SopranoTheme, Toast, ToastLevel, ToastStack, fill_style, fixed_height_row_style,
+    fixed_width_column_style,
 };
 
 use crate::agents_window::{self, AgentsWindowHandle};
-use crate::automations::{self, AutomationContext};
 use crate::content::{ContentEvent, ContentHost, PaneContent, terminal_theme};
 use crate::palette::{self, PaletteAction, PaletteEntry};
 use crate::services::Services;
@@ -51,11 +54,9 @@ use crate::views::pane_header::chat_toggle_hint;
 use crate::views::sidebar::Sidebar;
 use crate::views::split_tree::SplitTree;
 use crate::views::status_bar::StatusBar;
-use crate::views::tab_rows::{LayoutTabRow, WindowTabRow};
+use crate::views::tab_rows::{LayoutTabRow, TAB_ROW_HEIGHT, WindowTabRow};
 use crate::workspace::{WorkspaceHandle, WorkspaceUpdate};
 use crate::{menus, sizing, window_chrome};
-use soprano_automations::AutomationController;
-use soprano_automations_ui::{AutomationsPage, AutomationsPageEvent};
 use soprano_statistics::{StatisticsBoard, StatisticsEvent};
 use soprano_text::DocumentId;
 use soprano_text::editor_store::{
@@ -140,18 +141,24 @@ pub struct MainView {
     layout_tabs: Entity<LayoutTabRow>,
     status_bar: Entity<StatusBar>,
     right_sidebar: Entity<RightSidebar>,
+    /// Main window's Subagents & Orchestration drawer, mounted inside `right_sidebar`'s Subagents tab
+    /// so both terminal agent tabs and Chat UI tabs get the full side-by-side orchestration view.
+    subagent_drawer: Entity<SubagentDrawer>,
+    /// The focused tab id `subagent_drawer` is currently showing.
+    drawer_parent_tab: Option<String>,
     toasts: Entity<ToastStack>,
-    picker: Option<Entity<Picker>>,
+    picker: Option<(Entity<Picker>, Subscription)>,
+    /// Background tasks owned by the currently open picker (async directory completion and
+    /// cold-cache project discovery), cancelled immediately when the picker closes.
+    picker_tasks: Vec<Task<()>>,
     dialog: Option<Entity<Dialog>>,
     queued_dialogs: Vec<(DialogContent, DialogCompletion)>,
-    settings: Option<Entity<SettingsView>>,
+    settings: Option<(Entity<SettingsView>, Subscription)>,
     /// The Agents window while it is open, with the subscription to its dashboard.
     agents: Option<(AgentsWindowHandle, Subscription)>,
     /// This window: keys typed in the Agents window are not the workspace's.
     window_id: gpui::WindowId,
-    automations: AutomationContext,
-    automations_page: Option<Entity<AutomationsPage>>,
-    statistics: Option<Entity<StatisticsBoard>>,
+    statistics: Option<(Entity<StatisticsBoard>, Subscription)>,
     /// The focused tab's folder the right sidebar last followed.
     explorer_directory: Option<Option<String>>,
     notifications: Rc<RefCell<NotificationManager>>,
@@ -163,10 +170,15 @@ pub struct MainView {
     focus: FocusHandle,
     /// The sidebar edge is being dragged: the pointer's start and the width it started at.
     sidebar_drag: Option<(Pixels, f32)>,
+    /// The 8 px sidebar resize strip is hovered: kept local to `MainView` so hovering it does
+    /// not notify `Shell` and redraw unrelated chrome views.
+    sidebar_resize_highlighted: bool,
     /// The pending frame save while the window moves or resizes.
     frame_save: Option<Task<()>>,
     mobile_bridge: crate::mobile::MobileBridge,
     account_switch_observer_id: String,
+    /// 1 Hz mobile sync loop, active ONLY while Mobile Access is enabled and >= 1 phone is connected.
+    mobile_tick_task: Option<Task<()>>,
     _ipc_server: Option<IpcServer>,
     _subscriptions: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
@@ -194,6 +206,20 @@ impl MainView {
         let sidebar =
             cx.new(|cx| Sidebar::new(workspace.clone(), shell.clone(), services.clone(), window, cx));
         let right_sidebar = cx.new(|cx| RightSidebar::new(services.state.clone(), window, cx));
+        let drawer_initially_open = {
+            let sidebar = right_sidebar.read(cx);
+            sidebar.is_open() && sidebar.active_tab() == Some(soprano_explorer::RightSidebarTab::Subagents)
+        };
+        let subagent_drawer = cx.new(|cx| {
+            let mut drawer = SubagentDrawer::new(window, cx);
+            drawer.set_embedded(true);
+            drawer.set_open(drawer_initially_open);
+            drawer
+        });
+        right_sidebar
+            .update(cx, |sidebar, cx| sidebar.set_subagents_view(subagent_drawer.clone().into(), cx));
+        let surface_shortcuts = right_sidebar_shortcuts(shell.read(cx));
+        right_sidebar.update(cx, |sidebar, cx| sidebar.set_shortcuts(surface_shortcuts, cx));
         let window_tabs = cx
             .new(|cx| WindowTabRow::new(workspace.clone(), shell.clone(), right_sidebar.clone(), window, cx));
         let layout_tabs = cx
@@ -211,28 +237,11 @@ impl MainView {
         content.update(cx, |content, cx| {
             content.set_clipboard_coordinator(clipboard.clone(), cx);
             content.set_subagent_feed(services.subagents.clone(), cx);
+            content.set_orchestrator(services.orchestrator.clone(), cx);
         });
 
         let (quit_sender, quit_requests) = async_channel::unbounded::<()>();
         crate::terminate::install(content.read(cx).unsaved(), quit_sender);
-        let (wake_sender, wake_receiver) = async_channel::unbounded::<()>();
-        let controller = automations::create_controller(
-            &soprano_platform::AppIdentity::current(),
-            services.config.clone(),
-            &workspace,
-            &content,
-            &notifications,
-            move || {
-                let _ = wake_sender.try_send(());
-            },
-            cx,
-        );
-        let automations = AutomationContext {
-            controller,
-            workspace: workspace.clone(),
-            content: content.clone(),
-            notifications: notifications.clone(),
-        };
 
         let this_for_keys = cx.entity().downgrade();
         let mut subscriptions = vec![
@@ -248,8 +257,25 @@ impl MainView {
             cx.subscribe_in(&right_sidebar, window, |this, _, event: &SidebarEvent, window, cx| {
                 this.sidebar_event(event, window, cx)
             }),
+            cx.subscribe_in(&subagent_drawer, window, |this, _, event: &SubagentDrawerEvent, window, cx| {
+                this.main_subagent_drawer_event(event, window, cx);
+            }),
+            cx.subscribe_in(
+                &services.orchestrator,
+                window,
+                |this, _, event: &crate::orchestrator::OrchestratorEvent, window, cx| {
+                    this.orchestrator_event(event, window, cx);
+                },
+            ),
+            cx.observe(&services.subagents, |this, _, cx| {
+                this.sync_main_subagent_drawer(cx);
+                this.with_dashboard(cx, |dashboard, _, cx| dashboard.refresh_subagents(cx));
+            }),
             cx.observe(&shell, |_, _, cx| cx.notify()),
-            cx.observe(&right_sidebar, |_, _, cx| cx.notify()),
+            cx.observe(&right_sidebar, |this, _, cx| {
+                this.sync_main_subagent_drawer(cx);
+                cx.notify();
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 this.window_activation_changed(window, cx)
             }),
@@ -277,8 +303,28 @@ impl MainView {
         subscriptions.push(cx.on_release(|this, _| {
             this.services.accounts.remove_switch_observer(&this.account_switch_observer_id);
             this.notifications.borrow_mut().app_did_resign_active();
+            this.services.mobile.remove_observer("soprano-main-mobile");
             this.services.mobile.shutdown_local_server();
         }));
+
+        // Wake the UI thread whenever mobile enabled/client count changes so snapshots publish
+        // immediately on a 0 -> >0 connect and the 1 Hz tick stays off while idle.
+        let (mobile_wake_tx, mobile_wake_rx) = async_channel::bounded::<()>(1);
+        services.mobile.add_observer(
+            "soprano-main-mobile",
+            Arc::new(move |_| {
+                let _ = mobile_wake_tx.try_send(());
+            }),
+        );
+
+        // Pre-warm the configured project directories cache off the UI thread at startup.
+        let initial_roots = shell.read(cx).settings.project_directories.clone();
+        if !initial_roots.is_empty() {
+            cx.background_spawn(async move {
+                let _ = palette::refresh_projects(&initial_roots);
+            })
+            .detach();
+        }
 
         let mut tasks = Vec::new();
         tasks.push(cx.spawn_in(window, async move |this, cx| {
@@ -372,9 +418,9 @@ impl MainView {
             }
         }));
         tasks.push(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let alive = this.update(cx, |this, cx| this.tick_mobile(cx));
+            while mobile_wake_rx.recv().await.is_ok() {
+                while mobile_wake_rx.try_recv().is_ok() {}
+                let alive = this.update(cx, |this, cx| this.on_mobile_state_changed(cx));
                 if alive.is_err() {
                     break;
                 }
@@ -400,59 +446,8 @@ impl MainView {
                 }
             }
         }));
-        // Automations: due runs every half minute and right after the machine wakes
-        // (`didWakeNotification`), background results whenever the worker wakes us, and runs
-        // waiting for a display.
-        tasks.push(cx.spawn_in(window, async move |this, cx| {
-            let mut detector = crate::power::WakeDetector::new();
-            loop {
-                cx.background_executor().timer(crate::power::WAKE_SAMPLE_INTERVAL).await;
-                if !detector.observe(std::time::SystemTime::now()) {
-                    continue;
-                }
-                if this.update_in(cx, |this, window, cx| this.tick_automations(window, cx)).is_err() {
-                    break;
-                }
-            }
-        }));
-        tasks.push(cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(AutomationController::CHECK_INTERVAL).await;
-                if this.update_in(cx, |this, window, cx| this.tick_automations(window, cx)).is_err() {
-                    break;
-                }
-            }
-        }));
-        tasks.push(cx.spawn_in(window, async move |this, cx| {
-            while wake_receiver.recv().await.is_ok() {
-                let drained = this.update_in(cx, |this, window, cx| {
-                    automations::drive(&this.automations, window, cx, |controller, host| {
-                        controller.drain(host)
-                    });
-                });
-                if drained.is_err() {
-                    break;
-                }
-            }
-        }));
-        tasks.push(cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(AutomationController::DISPLAY_RETRY_INTERVAL).await;
-                let retried = this.update_in(cx, |this, window, cx| {
-                    if this.automations.controller.read(cx).is_waiting_for_display() {
-                        automations::drive(&this.automations, window, cx, |controller, host| {
-                            controller.retry_waiting_terminals(host)
-                        });
-                    }
-                });
-                if retried.is_err() {
-                    break;
-                }
-            }
-        }));
-        cx.defer_in(window, |this, window, cx| {
-            this.tick_automations(window, cx);
-            this.publish_mobile_snapshot(cx);
+        cx.defer_in(window, |this, _window, cx| {
+            this.on_mobile_state_changed(cx);
         });
 
         let mut view = Self {
@@ -466,15 +461,16 @@ impl MainView {
             layout_tabs,
             status_bar,
             right_sidebar,
+            subagent_drawer,
+            drawer_parent_tab: None,
             toasts,
             picker: None,
+            picker_tasks: Vec::new(),
             dialog: None,
             queued_dialogs: Vec::new(),
             settings: None,
             agents: None,
             window_id: window.window_handle().window_id(),
-            automations,
-            automations_page: None,
             statistics: None,
             explorer_directory: None,
             notifications,
@@ -485,9 +481,11 @@ impl MainView {
             clipboard_answers,
             focus: cx.focus_handle(),
             sidebar_drag: None,
+            sidebar_resize_highlighted: false,
             frame_save: None,
             mobile_bridge: crate::mobile::MobileBridge::default(),
             account_switch_observer_id,
+            mobile_tick_task: None,
             _ipc_server: ipc_server,
             _subscriptions: subscriptions,
             _tasks: tasks,
@@ -579,6 +577,11 @@ impl MainView {
                 self.right_sidebar.update(cx, |sidebar, cx| sidebar.toggle_history(window, cx));
                 self.after_right_sidebar_toggle(window, cx);
             }
+            Command::ToggleSubagents => {
+                self.right_sidebar.update(cx, |sidebar, cx| sidebar.toggle_subagents(window, cx));
+                self.sync_main_subagent_drawer(cx);
+                self.after_right_sidebar_toggle(window, cx);
+            }
             Command::OpenSettings => self.show_settings(None, window, cx),
             Command::OpenAccountsSettings => self.show_settings(Some(SettingsTab::Accounts), window, cx),
             Command::OpenSettingsFile => {
@@ -587,16 +590,8 @@ impl MainView {
                 }
             }
             Command::ToggleDashboard => self.toggle_agents_window(window, cx),
-            Command::ToggleAutomations => {
-                if self.shell.read(cx).page == Some(Page::Automations) {
-                    self.close_page(true, window, cx);
-                } else {
-                    self.show_page(Page::Automations, window, cx);
-                }
-            }
-            Command::OpenAutomations => self.show_page(Page::Automations, window, cx),
             Command::LeavePage => {
-                if matches!(self.shell.read(cx).page, Some(Page::Automations | Page::Statistics)) {
+                if self.shell.read(cx).page == Some(Page::Statistics) {
                     self.close_page(true, window, cx);
                 }
             }
@@ -607,7 +602,6 @@ impl MainView {
                     self.show_page(Page::Statistics, window, cx);
                 }
             }
-            Command::OpenAutomationRun(run_id) => self.open_automation_run(&run_id, window, cx),
             Command::OpenMarkdown(target) => self.choose_markdown_file(target, window, cx),
             Command::OpenChatFile(url) => self.open_chat_file(&url, window, cx),
             Command::OpenInSopranoGit => {
@@ -706,12 +700,20 @@ impl MainView {
             Command::OpenSubagent { pane_id, tab_id, subagent_id, reveal } => {
                 self.run(Command::LeavePage, window, cx);
                 self.workspace.update(cx, |ws| ws.focus_tab(&pane_id, &tab_id, reveal));
-                let target = TerminalTarget::new(&pane_id, &tab_id);
-                if let Some(chat) = self.content.read(cx).chat_for(&target) {
-                    chat.update(cx, |chat, cx| {
-                        chat.open_subagent(&subagent_id, window, cx);
-                    });
-                }
+                self.right_sidebar.update(cx, |sidebar, cx| {
+                    sidebar.select_tab(soprano_explorer::RightSidebarTab::Subagents, window, cx);
+                    sidebar.set_open(true, window, cx);
+                });
+                self.sync_main_subagent_drawer(cx);
+                let live = {
+                    let orch = self.services.orchestrator.read(cx);
+                    orch.session(&subagent_id).zip(orch.source(&subagent_id))
+                };
+                let native = self.services.subagents.read(cx).timeline(&tab_id, &subagent_id);
+                self.services.subagents.read(cx).pin(&tab_id, Some(&subagent_id));
+                self.subagent_drawer.update(cx, |drawer, cx| {
+                    drawer.open_subagent(&subagent_id, live, native, window, cx);
+                });
             }
             Command::ShowNotice { title, message } => {
                 self.present_dialog(DialogContent::alert(title, message), |_, _, _| {}, window, cx)
@@ -816,6 +818,7 @@ impl MainView {
             BindingCommand::ToggleExplorer => self.run(Command::ToggleExplorer, window, cx),
             BindingCommand::ToggleSourceControl => self.run(Command::ToggleSourceControl, window, cx),
             BindingCommand::ToggleSessionHistory => self.run(Command::ToggleSessionHistory, window, cx),
+            BindingCommand::ToggleSubagents => self.run(Command::ToggleSubagents, window, cx),
             BindingCommand::OpenSettings => self.run(Command::OpenSettings, window, cx),
             BindingCommand::OpenAgentDashboard => self.run(Command::ToggleDashboard, window, cx),
             BindingCommand::ToggleStatistics => self.run(Command::ToggleStatistics, window, cx),
@@ -1243,13 +1246,15 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.picker_tasks.clear();
         let on_confirm = Rc::new(on_confirm);
         let subscription =
             cx.subscribe_in(&picker, window, move |this, picker, event: &PickerEvent, window, cx| {
-                if this.picker.as_ref() != Some(picker) {
+                if this.picker.as_ref().map(|(current, _)| current) != Some(picker) {
                     return;
                 }
                 this.picker = None;
+                this.picker_tasks.clear();
                 let confirmed = match event {
                     PickerEvent::Confirmed { id, query } => Some((id.clone(), query.clone())),
                     PickerEvent::Dismissed => None,
@@ -1270,8 +1275,7 @@ impl MainView {
                     None => this.sync_keyboard_focus(window, cx),
                 }
             });
-        self._subscriptions.push(subscription);
-        self.picker = Some(picker);
+        self.picker = Some((picker, subscription));
         cx.notify();
     }
 
@@ -1308,9 +1312,12 @@ impl MainView {
     fn open_new_window_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let roots = self.shell.read(cx).settings.project_directories.clone();
         let caps = self.shell.read(cx).shortcut(&["new-window"]);
+        let cached_projects = palette::projects_cached_nonblocking(&roots);
+        let needs_project_scan = cached_projects.is_none();
+        let initial_projects = cached_projects.unwrap_or_default();
         let (items, base_dir) = {
             let ws = self.workspace.read(cx);
-            let items = palette::new_window_items(ws, &roots);
+            let items = palette::new_window_items_with_projects(ws, &initial_projects);
             let base_dir = ws
                 .machine_of_pane(ws.active_pane_id())
                 .is_none()
@@ -1320,16 +1327,100 @@ impl MainView {
                 .unwrap_or_else(soprano_platform::paths::home_dir);
             (items, base_dir)
         };
+
+        struct AsyncDirQuery {
+            last_requested: String,
+            completed_query: String,
+            completed_items: Vec<soprano_ui::PickerItem>,
+        }
+        let query_state = Rc::new(RefCell::new(AsyncDirQuery {
+            last_requested: String::new(),
+            completed_query: String::new(),
+            completed_items: Vec::new(),
+        }));
+        let (req_tx, req_rx) = async_channel::unbounded::<String>();
+
         let picker = Picker::new(items, window, cx);
+        let state_for_provider = query_state.clone();
         picker.update(cx, |picker, cx| {
             picker.set_placeholder("Choose directory or type a path…", window, cx);
             picker.set_search_keycaps(caps);
             picker.set_query_items(
-                move |query| palette::directory_query_items(query, Some(base_dir.as_path())),
+                move |query| {
+                    let trimmed = query.trim();
+                    if trimmed.is_empty() {
+                        return Vec::new();
+                    }
+                    let mut st = state_for_provider.borrow_mut();
+                    if st.completed_query == trimmed {
+                        return st.completed_items.clone();
+                    }
+                    if st.last_requested != trimmed {
+                        st.last_requested = trimmed.to_owned();
+                        let _ = req_tx.try_send(trimmed.to_owned());
+                    }
+                    Vec::new()
+                },
                 cx,
             );
             picker.set_tab_complete(palette::directory_tab_completion);
         });
+
+        let weak_picker = picker.downgrade();
+        let query_task = cx.spawn(async move |_, cx| {
+            while let Ok(mut query) = req_rx.recv().await {
+                // Coalesce rapid typing to the latest query before hitting disk.
+                while let Ok(newer) = req_rx.try_recv() {
+                    query = newer;
+                }
+                if weak_picker.upgrade().is_none() {
+                    break;
+                }
+                let query_bg = query.clone();
+                let base_bg = base_dir.clone();
+                let computed = cx
+                    .background_spawn(async move {
+                        palette::directory_query_items(&query_bg, Some(base_bg.as_path()))
+                    })
+                    .await;
+                if !req_rx.is_empty() {
+                    continue;
+                }
+                let should_apply = {
+                    let mut st = query_state.borrow_mut();
+                    if st.last_requested == query {
+                        st.completed_query = query;
+                        st.completed_items = computed;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_apply
+                    && weak_picker
+                        .update(cx, |picker, cx| {
+                            let items = picker.state().items().to_vec();
+                            picker.set_items(items, cx);
+                        })
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let project_scan_task = needs_project_scan.then(|| {
+            let weak_picker = picker.downgrade();
+            let workspace = self.workspace.clone();
+            cx.spawn(async move |_, cx| {
+                let listed = cx.background_spawn(async move { palette::refresh_projects(&roots) }).await;
+                let _ = weak_picker.update(cx, |picker, cx| {
+                    let items = palette::new_window_items_with_projects(workspace.read(cx), &listed);
+                    picker.set_items(items, cx);
+                });
+            })
+        });
+
         let workspace = self.workspace.clone();
         self.present_picker(
             picker,
@@ -1362,6 +1453,10 @@ impl MainView {
             window,
             cx,
         );
+        self.picker_tasks.push(query_task);
+        if let Some(task) = project_scan_task {
+            self.picker_tasks.push(task);
+        }
     }
 
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1374,27 +1469,54 @@ impl MainView {
 
     fn open_project_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let roots = self.shell.read(cx).settings.project_directories.clone();
-        let workspace = self.workspace.clone();
-        let choose: PaletteAction = Rc::new(move |_, _, cx| {
-            let workspace = workspace.clone();
-            let paths = cx.prompt_for_paths(PathPromptOptions {
-                files: false,
-                directories: true,
-                multiple: false,
-                prompt: Some("Open".into()),
-            });
-            cx.spawn(async move |cx| {
-                if let Ok(Ok(Some(paths))) = paths.await
-                    && let Some(path) = paths.first()
-                {
-                    let path = path.to_string_lossy().into_owned();
-                    cx.update(|cx| workspace.update(cx, |ws| ws.spawn_terminal(Some(&path))));
-                }
-            })
-            .detach();
+        let cached_projects = palette::projects_cached_nonblocking(&roots);
+        let needs_project_scan = cached_projects.is_none();
+        let initial_projects = cached_projects.unwrap_or_default();
+        let items = palette::project_picker_items(&initial_projects);
+        let picker = Picker::new(items, window, cx);
+        picker.update(cx, |picker, cx| {
+            picker.set_placeholder("Search projects...", window, cx);
         });
-        let entries = palette::project_items(&self.workspace, &roots, choose);
-        self.show_picker(entries, Some("Search projects..."), Vec::new(), window, cx);
+        let scan_task = needs_project_scan.then(|| {
+            let weak_picker = picker.downgrade();
+            cx.spawn(async move |_, cx| {
+                let listed = cx.background_spawn(async move { palette::refresh_projects(&roots) }).await;
+                let _ = weak_picker.update(cx, |picker, cx| {
+                    picker.set_items(palette::project_picker_items(&listed), cx);
+                });
+            })
+        });
+        let workspace = self.workspace.clone();
+        self.present_picker(
+            picker,
+            move |id, _, _, cx| {
+                if id == palette::CHOOSE_PROJECT_DIR_ID {
+                    let workspace = workspace.clone();
+                    let paths = cx.prompt_for_paths(PathPromptOptions {
+                        files: false,
+                        directories: true,
+                        multiple: false,
+                        prompt: Some("Open".into()),
+                    });
+                    cx.spawn(async move |cx| {
+                        if let Ok(Ok(Some(paths))) = paths.await
+                            && let Some(path) = paths.first()
+                        {
+                            let path = path.to_string_lossy().into_owned();
+                            cx.update(|cx| workspace.update(cx, |ws| ws.spawn_terminal(Some(&path))));
+                        }
+                    })
+                    .detach();
+                } else if let Some(path) = id.strip_prefix(palette::OPEN_PROJECT_PATH_PREFIX) {
+                    workspace.update(cx, |ws| ws.spawn_terminal(Some(path)));
+                }
+            },
+            window,
+            cx,
+        );
+        if let Some(task) = scan_task {
+            self.picker_tasks.push(task);
+        }
     }
 
     fn open_chat_file(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1480,7 +1602,7 @@ impl MainView {
         }
         self.notifications.borrow().refresh_authorization();
         let view = match &self.settings {
-            Some(view) => {
+            Some((view, _)) => {
                 view.update(cx, |view, cx| view.reload(window, cx));
                 view.clone()
             }
@@ -1510,8 +1632,7 @@ impl MainView {
                         }
                     },
                 );
-                self._subscriptions.push(subscription);
-                self.settings = Some(view.clone());
+                self.settings = Some((view.clone(), subscription));
                 view
             }
         };
@@ -1534,27 +1655,8 @@ impl MainView {
         if self.settings.is_some() {
             self.close_settings(window, cx);
         }
-        if page != Page::Automations {
-            self.automations_page = None;
-        }
         if page != Page::Statistics {
             self.statistics = None;
-        }
-        if page == Page::Automations && self.automations_page.is_none() {
-            let controller = self.automations.controller.clone();
-            let model = self.workspace.model.clone();
-            let automations = cx.new(|cx| AutomationsPage::new(controller, model, window, cx));
-            let subscription = cx.subscribe_in(
-                &automations,
-                window,
-                |this, page, event: &AutomationsPageEvent, window, cx| {
-                    this.automations_event(page.clone(), event, window, cx)
-                },
-            );
-            self._subscriptions.push(subscription);
-            let handle = automations.focus_handle(cx);
-            window.focus(&handle, cx);
-            self.automations_page = Some(automations);
         }
         if page == Page::Statistics && self.statistics.is_none() {
             let host = crate::statistics::host(self.workspace.model.clone());
@@ -1563,9 +1665,8 @@ impl MainView {
                 cx.subscribe_in(&board, window, |this, _, event: &StatisticsEvent, window, cx| match event {
                     StatisticsEvent::Close => this.close_page(true, window, cx),
                 });
-            self._subscriptions.push(subscription);
             let handle = board.focus_handle(cx);
-            self.statistics = Some(board);
+            self.statistics = Some((board, subscription));
             window.focus(&handle, cx);
         }
         self.shell.update(cx, |shell, cx| {
@@ -1575,7 +1676,6 @@ impl MainView {
     }
 
     fn close_page(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.automations_page = None;
         self.statistics = None;
         self.shell.update(cx, |shell, cx| {
             shell.page = None;
@@ -1621,16 +1721,31 @@ impl MainView {
 
     fn open_agents_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let content = self.content.clone();
-        let (thread_content, draft_content) = (content.clone(), content.clone());
+        let (thread_content, draft_content, available_content) =
+            (content.clone(), content.clone(), content.clone());
         let branches = self.services.branches.clone();
         let workspace = self.workspace.clone();
         let shell = self.shell.clone();
+        let subagents_feed = self.services.subagents.clone();
+        let subagents_timeline_feed = self.services.subagents.clone();
+        let orchestrator = self.services.orchestrator.clone();
         let host = DashboardHost::new()
             .accepts_replies(move |target, cx| content.read(cx).accepts_prompt(target, cx))
             .thread_options(move |target, cx| thread_content.read(cx).chat_options(target, cx))
             .draft_options(move |profile_id, opening, cx| {
                 draft_content.read(cx).thread_options_probe(profile_id, opening, cx)
             })
+            .subagents(move |tab_id, cx| {
+                subagents_feed.read(cx).subagents(tab_id, std::time::SystemTime::now(), cx)
+            })
+            .subagent_session(move |task_id, cx| {
+                let orch = orchestrator.read(cx);
+                Some((orch.session(task_id)?, orch.source(task_id)?))
+            })
+            .subagent_timeline(move |tab_id, sub_id, cx| {
+                subagents_timeline_feed.read(cx).timeline(tab_id, sub_id)
+            })
+            .available_agents(move |cx| available_content.read(cx).available_chat_agents_snapshot(cx))
             .notable_branch(move |cwd, _| branches.notable_branch(cwd))
             .projects(move |cx| {
                 agents_window::project_choices(
@@ -1756,52 +1871,96 @@ impl MainView {
                 })
                 .detach();
             }
+            DashboardEvent::InspectSubagent { tab_id, subagent_id } => {
+                self.services.subagents.read(cx).pin(tab_id, subagent_id.as_deref());
+            }
+            DashboardEvent::DelegateSubagent { parent, provider, model, thinking, title, task, worktree } => {
+                let Some(profile_id) = crate::orchestrator::Orchestrator::resolve_profile_id(provider) else {
+                    self.with_dashboard(cx, |dashboard, _, cx| {
+                        dashboard.subagent_delegate_failed(format!("Unsupported provider {provider}."), cx)
+                    });
+                    return;
+                };
+                let Some(profile) = AgentCatalog::shared().profile(&profile_id) else {
+                    self.with_dashboard(cx, |dashboard, _, cx| {
+                        dashboard.subagent_delegate_failed(format!("Unknown agent profile {profile_id}."), cx)
+                    });
+                    return;
+                };
+                let parent_cwd = self
+                    .workspace
+                    .read(cx)
+                    .tab(&parent.pane_id, &parent.tab_id)
+                    .and_then(|t| t.effective_working_directory());
+                let available = self.content.read(cx).available_chat_agents_snapshot(cx);
+                let Some(launch) = self.content.read(cx).chat_launch(&profile, parent_cwd.as_deref()) else {
+                    self.with_dashboard(cx, |dashboard, _, cx| {
+                        dashboard.subagent_delegate_failed(
+                            format!("Could not prepare chat launch for {}.", profile.name),
+                            cx,
+                        )
+                    });
+                    return;
+                };
+                let opening = crate::orchestrator::Orchestrator::resolve_opening_options(
+                    &available,
+                    &profile_id,
+                    model.as_deref(),
+                    thinking.as_deref(),
+                );
+                let req = crate::orchestrator::DelegateRequest {
+                    parent_pane_id: Some(parent.pane_id.clone()),
+                    parent_tab_id: parent.tab_id.clone(),
+                    task: task.clone(),
+                    title: title.clone(),
+                    role: None,
+                    profile_id,
+                    model: model.clone(),
+                    thinking: thinking.clone(),
+                    isolation: if *worktree {
+                        crate::orchestrator::IsolationMode::Worktree
+                    } else {
+                        crate::orchestrator::IsolationMode::Shared
+                    },
+                    notify_parent_on_complete: false,
+                };
+                let delegate_task =
+                    self.services.orchestrator.update(cx, |orch, cx| orch.delegate(req, launch, opening, cx));
+                cx.spawn(async move |this, cx| {
+                    let result = delegate_task.await;
+                    let _ = this.update(cx, |this, cx| match result {
+                        Ok(task_id) => {
+                            this.with_dashboard(cx, |dashboard, window, cx| {
+                                dashboard.subagent_delegated(&task_id, window, cx);
+                            });
+                        }
+                        Err(err) => {
+                            this.with_dashboard(cx, |dashboard, _, cx| {
+                                dashboard.subagent_delegate_failed(err, cx);
+                            });
+                        }
+                    });
+                })
+                .detach();
+            }
+            DashboardEvent::SubagentFollowUp { task_id, message } => {
+                if let Err(err) = self
+                    .services
+                    .orchestrator
+                    .update(cx, |orch, cx| orch.send_follow_up(task_id, message, false, cx))
+                {
+                    self.toast(ToastLevel::Error, err, cx);
+                }
+            }
+            DashboardEvent::CancelSubagent { task_id } => {
+                if let Err(err) = self.services.orchestrator.update(cx, |orch, cx| orch.cancel(task_id, cx)) {
+                    self.toast(ToastLevel::Error, err, cx);
+                }
+            }
             DashboardEvent::Close => {
                 self.close_agents_window(cx);
                 window.activate_window();
             }
-        }
-    }
-
-    /// The Automations page's requests (`AutomationsViewController`'s callbacks).
-    fn automations_event(
-        &mut self,
-        page: Entity<AutomationsPage>,
-        event: &AutomationsPageEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            AutomationsPageEvent::Dismiss => self.close_page(true, window, cx),
-            AutomationsPageEvent::RunNow { automation_id } => {
-                automations::drive(&self.automations, window, cx, |controller, host| {
-                    controller.run_now(host, automation_id)
-                });
-            }
-            AutomationsPageEvent::OpenRun { run_id } => {
-                let opened = automations::drive(&self.automations, window, cx, |controller, host| {
-                    controller.open_run(host, run_id)
-                });
-                if opened {
-                    self.close_page(true, window, cx);
-                }
-            }
-            AutomationsPageEvent::Delete { automation_id } => {
-                let deleted = automations::drive(&self.automations, window, cx, |controller, host| {
-                    controller.delete(host, automation_id)
-                });
-                if !deleted {
-                    page.update(cx, |page, cx| page.show_write_failure(window, cx));
-                }
-            }
-        }
-    }
-
-    /// A banner of an automation run: the Automations page on that run.
-    fn open_automation_run(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_page(Page::Automations, window, cx);
-        if let Some(page) = self.automations_page.clone() {
-            page.update(cx, |page, cx| page.show_run(run_id, window, cx));
         }
     }
 
@@ -1907,31 +2066,31 @@ impl MainView {
     // MARK: - Workspace and content
 
     fn workspace_changed(&mut self, update: &WorkspaceUpdate, window: &mut Window, cx: &mut Context<Self>) {
-        // Passthrough claims of closed tabs go; a restored workspace drops them all.
-        let (valid, generation) = {
-            let ws = self.workspace.read(cx);
-            let valid: HashSet<soprano_types::TerminalTarget> = ws
-                .panes()
-                .values()
-                .flat_map(|pane| {
-                    pane.tabs.iter().map(|tab| soprano_types::TerminalTarget::new(&pane.id, &tab.id))
-                })
-                .collect();
-            (valid, ws.workspace_restore_generation())
-        };
-        self.claims.synchronize(&valid, generation as i64);
-        let changes = update.changes.clone();
-        let notifications = self.notifications.clone();
-        if changes.iter().any(|c| matches!(c, WorkspaceChange::Model | WorkspaceChange::Layout)) {
+        let has_model_or_layout =
+            update.changes.iter().any(|c| matches!(c, WorkspaceChange::Model | WorkspaceChange::Layout));
+        if has_model_or_layout {
+            // Passthrough claims of closed tabs go; a restored workspace drops them all.
+            let (valid, generation) = {
+                let ws = self.workspace.read(cx);
+                let valid: HashSet<soprano_types::TerminalTarget> = ws
+                    .panes()
+                    .values()
+                    .flat_map(|pane| {
+                        pane.tabs.iter().map(|tab| soprano_types::TerminalTarget::new(&pane.id, &tab.id))
+                    })
+                    .collect();
+                (valid, ws.workspace_restore_generation())
+            };
+            self.claims.synchronize(&valid, generation as i64);
+            let changes = update.changes.clone();
+            let notifications = self.notifications.clone();
             self.workspace.update(cx, |ws| notifications.borrow_mut().workspace_did_change(ws, &changes));
         }
         if self.services.sessions.update(cx, |sessions, _| sessions.take_changed()) {
             cx.notify();
         }
-        automations::drive(&self.automations, window, cx, |controller, host| {
-            controller.workspace_changed(host)
-        });
         self.sync_right_sidebar(window, cx);
+        self.sync_main_subagent_drawer(cx);
         if self.picker.is_none() && self.dialog.is_none() && self.settings.is_none() {
             self.sync_keyboard_focus(window, cx);
         }
@@ -2038,11 +2197,6 @@ impl MainView {
         cx.activate(true);
         match click {
             BannerClick::Tab(target) => self.show_tab(&target, false, window, cx),
-            BannerClick::AutomationRun(run_id) => {
-                // The run opens in this window, which may be behind the Agents window.
-                window.activate_window();
-                self.run(Command::OpenAutomationRun(run_id), window, cx)
-            }
         }
     }
 
@@ -2084,22 +2238,32 @@ impl MainView {
         self.content.update(cx, |host, _| host.set_agent_setup(setup));
         let editor_vim_mode = settings.editor_vim_mode;
         self.content.update(cx, |host, cx| host.set_editor_vim_mode(editor_vim_mode, cx));
+        let project_roots = settings.project_directories.clone();
         self.shell.update(cx, |shell, cx| {
             shell.settings = settings;
             shell.keybindings = keybindings;
             shell.machines = snapshot.resolved.machines.clone();
             cx.notify();
         });
-        if let Some(view) = &self.settings {
+        if !project_roots.is_empty() {
+            cx.background_spawn(async move {
+                let _ = palette::refresh_projects(&project_roots);
+            })
+            .detach();
+        }
+        let surface_shortcuts = right_sidebar_shortcuts(self.shell.read(cx));
+        self.right_sidebar.update(cx, |sidebar, cx| sidebar.set_shortcuts(surface_shortcuts, cx));
+        if let Some((view, _)) = &self.settings {
             view.update(cx, |view, cx| view.reload(window, cx));
         }
         self.apply_resolver_changes(window, cx);
-        // settings.json may have added, changed or removed automations.
-        self.tick_automations(window, cx);
-        self.publish_mobile_snapshot(cx);
+        self.on_mobile_state_changed(cx);
     }
 
     fn publish_mobile_snapshot(&mut self, cx: &mut Context<Self>) {
+        if !self.services.mobile.is_enabled() || self.services.mobile.connected_clients() == 0 {
+            return;
+        }
         let snapshot = crate::mobile::with_status_clock(cx, |clock, cx| {
             crate::mobile::build_snapshot(
                 self.workspace.read(cx),
@@ -2113,12 +2277,37 @@ impl MainView {
         self.services.mobile.publish_snapshot(snapshot);
     }
 
-    /// Every second: while a phone is connected, keeps its inbox and the threads it shows
-    /// current.
-    fn tick_mobile(&mut self, cx: &mut Context<Self>) {
-        if self.services.mobile.connected_clients() == 0 {
+    /// Starts or stops the 1 Hz mobile sync loop when Mobile Access or client count changes,
+    /// publishing a fresh snapshot immediately as soon as the first phone connects.
+    fn on_mobile_state_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.services.mobile.is_enabled() || self.services.mobile.connected_clients() == 0 {
+            self.mobile_tick_task = None;
             self.mobile_bridge.release();
             return;
+        }
+        self.publish_mobile_snapshot(cx);
+        if self.mobile_tick_task.is_none() {
+            self.mobile_tick_task = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    let Ok(keep_going) = this.update(cx, |this, cx| this.tick_mobile(cx)) else {
+                        break;
+                    };
+                    if !keep_going {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    /// Every second while a phone is connected: keeps its inbox and the threads it shows
+    /// current. Returns false once mobile is disabled or no clients remain.
+    fn tick_mobile(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.services.mobile.is_enabled() || self.services.mobile.connected_clients() == 0 {
+            self.mobile_tick_task = None;
+            self.mobile_bridge.release();
+            return false;
         }
         self.publish_mobile_snapshot(cx);
         crate::mobile::with_status_clock(cx, |clock, cx| {
@@ -2130,12 +2319,7 @@ impl MainView {
                 cx,
             );
         });
-    }
-
-    /// `AutomationController.tick` now.
-    fn tick_automations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let now = chrono::Utc::now();
-        automations::drive(&self.automations, window, cx, |controller, host| controller.tick(host, now));
+        true
     }
 
     fn theme_changed(&mut self, cx: &mut Context<Self>) {
@@ -2190,14 +2374,6 @@ impl MainView {
 
     /// What has the keyboard, for chords a content view keeps (`keybindingFocusedContent`).
     fn focused_content(&self, window: &Window, cx: &App) -> FocusedContent {
-        // The Automations page keeps its own chords (⌘N), as `AutomationsRootView` did.
-        if self
-            .automations_page
-            .as_ref()
-            .is_some_and(|page| page.focus_handle(cx).contains_focused(window, cx))
-        {
-            return FocusedContent::Automations;
-        }
         self.content.read(cx).focused_content(window, cx)
     }
 
@@ -2207,7 +2383,7 @@ impl MainView {
             || self
                 .settings
                 .as_ref()
-                .is_some_and(|view| view.read(cx).captures_keys() || view.read(cx).is_confirming())
+                .is_some_and(|(view, _)| view.read(cx).captures_keys() || view.read(cx).is_confirming())
             // A chat's model picker and menus keep their keys (⌘1–⌘9 pick a model there).
             || self.content.read(cx).active_chat(cx).is_some_and(|chat| {
                 let chat = chat.read(cx);
@@ -2508,6 +2684,48 @@ impl MainView {
                     respond(Response::failure(reason))
                 }
             }
+            Request::Orchestrator {
+                action,
+                arguments_json,
+                parent_pane_id,
+                parent_tab_id,
+                parent_cwd,
+                parent_profile_id,
+            } => {
+                let resolved_cwd = parent_cwd.or_else(|| {
+                    let ws = self.workspace.read(cx);
+                    match (parent_pane_id.as_deref(), parent_tab_id.as_deref()) {
+                        (Some(pane), Some(tab)) => {
+                            ws.tab(pane, tab).and_then(|t| t.effective_working_directory())
+                        }
+                        _ => None,
+                    }
+                });
+                let available = self.content.read(cx).available_chat_agents_snapshot(cx);
+                let content = self.content.clone();
+                let reply = self.services.orchestrator.update(cx, |orch, cx| {
+                    orch.handle_ipc(
+                        &action,
+                        &arguments_json,
+                        parent_pane_id,
+                        parent_tab_id,
+                        resolved_cwd,
+                        parent_profile_id,
+                        &available,
+                        |profile, cwd, cx| content.read(cx).chat_launch(profile, cwd),
+                        cx,
+                    )
+                });
+                match reply {
+                    crate::orchestrator::OrchestratorIpcReply::Ready(response) => respond(response),
+                    crate::orchestrator::OrchestratorIpcReply::Pending(task) => {
+                        cx.spawn(async move |_, _| {
+                            respond(task.await);
+                        })
+                        .detach();
+                    }
+                }
+            }
             Request::Browser { command, arguments, target_pane_id, .. } => {
                 if soprano_browser::is_open_command(&command) {
                     let response = self.workspace.update(cx, |ws| crate::ipc::open_browser(ws, &arguments));
@@ -2535,6 +2753,231 @@ impl MainView {
                     })
                     .detach();
                 });
+            }
+        }
+    }
+
+    /// Keeps the main window's Right Sidebar Subagents drawer synced to the active tab (both
+    /// terminal-mode agents and Chat UI tabs). Skips syncing while the drawer is closed.
+    fn sync_main_subagent_drawer(&mut self, cx: &mut Context<Self>) {
+        let drawer_open = {
+            let sidebar = self.right_sidebar.read(cx);
+            sidebar.is_open() && sidebar.active_tab() == Some(soprano_explorer::RightSidebarTab::Subagents)
+        };
+        if self.subagent_drawer.read(cx).is_open() != drawer_open {
+            self.subagent_drawer.update(cx, |drawer, _| drawer.set_open(drawer_open));
+        }
+        if !drawer_open {
+            return;
+        }
+        let active_tab = {
+            let ws = self.workspace.read(cx);
+            ws.pane(ws.active_pane_id()).and_then(|pane| pane.active_tab()).map(|tab| tab.id.clone())
+        };
+        if active_tab != self.drawer_parent_tab {
+            self.drawer_parent_tab = active_tab.clone();
+            self.subagent_drawer.update(cx, |drawer, cx| drawer.reset_for_parent(cx));
+        }
+        let available = self.content.read(cx).available_chat_agents_snapshot(cx);
+        let subagents = active_tab
+            .as_deref()
+            .map(|tab_id| {
+                self.services.subagents.read(cx).subagents(tab_id, std::time::SystemTime::now(), cx)
+            })
+            .unwrap_or_default();
+        let open_id = self.subagent_drawer.read(cx).active_detail_id().map(str::to_owned);
+        let native_timeline = match (active_tab.as_deref(), open_id.as_deref()) {
+            (Some(tab), Some(sub)) => self.services.subagents.read(cx).timeline(tab, sub),
+            _ => None,
+        };
+        self.subagent_drawer.update(cx, |drawer, cx| {
+            drawer.set_available_agents(available, cx);
+            drawer.set_subagents(subagents, cx);
+            if let Some(sub_id) = open_id.as_deref() {
+                drawer.set_native_timeline(sub_id, native_timeline, cx);
+            }
+            drawer.refresh_live_timelines(cx);
+        });
+    }
+
+    fn main_subagent_drawer_event(
+        &mut self,
+        event: &SubagentDrawerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = {
+            let ws = self.workspace.read(cx);
+            let pane_id = ws.active_pane_id().to_owned();
+            ws.pane(&pane_id)
+                .and_then(|p| p.active_tab())
+                .map(|t| (pane_id, t.id.clone(), t.effective_working_directory()))
+        };
+        match event {
+            SubagentDrawerEvent::OpenRequested(id) => {
+                let live = {
+                    let orch = self.services.orchestrator.read(cx);
+                    orch.session(id).zip(orch.source(id))
+                };
+                let native = active
+                    .as_ref()
+                    .and_then(|(_, tab_id, _)| self.services.subagents.read(cx).timeline(tab_id, id));
+                self.subagent_drawer.update(cx, |drawer, cx| {
+                    drawer.open_subagent(id, live, native, window, cx);
+                });
+                if let Some((_, tab_id, _)) = active {
+                    self.services.subagents.read(cx).pin(&tab_id, Some(id));
+                }
+            }
+            SubagentDrawerEvent::InspectChanged(sub_id) => {
+                if let Some((_, tab_id, _)) = active {
+                    self.services.subagents.read(cx).pin(&tab_id, sub_id.as_deref());
+                }
+            }
+            SubagentDrawerEvent::Delegate { provider, model, thinking, title, task, worktree } => {
+                let Some((pane_id, tab_id, parent_cwd)) = active else {
+                    self.subagent_drawer.update(cx, |drawer, cx| {
+                        drawer.set_delegate_error("No active tab to attach this subagent to.".into(), cx)
+                    });
+                    return;
+                };
+                let Some(profile_id) = crate::orchestrator::Orchestrator::resolve_profile_id(provider) else {
+                    self.subagent_drawer.update(cx, |drawer, cx| {
+                        drawer.set_delegate_error(format!("Unsupported provider {provider}."), cx)
+                    });
+                    return;
+                };
+                let Some(profile) = AgentCatalog::shared().profile(&profile_id) else {
+                    self.subagent_drawer.update(cx, |drawer, cx| {
+                        drawer.set_delegate_error(format!("Unknown agent profile {profile_id}."), cx)
+                    });
+                    return;
+                };
+                let available = self.content.read(cx).available_chat_agents_snapshot(cx);
+                let Some(launch) = self.content.read(cx).chat_launch(&profile, parent_cwd.as_deref()) else {
+                    self.subagent_drawer.update(cx, |drawer, cx| {
+                        drawer.set_delegate_error(
+                            format!("Could not prepare chat launch for {}.", profile.name),
+                            cx,
+                        )
+                    });
+                    return;
+                };
+                let opening = crate::orchestrator::Orchestrator::resolve_opening_options(
+                    &available,
+                    &profile_id,
+                    model.as_deref(),
+                    thinking.as_deref(),
+                );
+                let req = crate::orchestrator::DelegateRequest {
+                    parent_pane_id: Some(pane_id),
+                    parent_tab_id: tab_id,
+                    task: task.clone(),
+                    title: title.clone(),
+                    role: None,
+                    profile_id,
+                    model: model.clone(),
+                    thinking: thinking.clone(),
+                    isolation: if *worktree {
+                        crate::orchestrator::IsolationMode::Worktree
+                    } else {
+                        crate::orchestrator::IsolationMode::Shared
+                    },
+                    notify_parent_on_complete: false,
+                };
+                let delegate_task =
+                    self.services.orchestrator.update(cx, |orch, cx| orch.delegate(req, launch, opening, cx));
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = delegate_task.await;
+                    let _ = this.update_in(cx, |this, window, cx| match result {
+                        Ok(task_id) => {
+                            let live = {
+                                let orch = this.services.orchestrator.read(cx);
+                                orch.session(&task_id).zip(orch.source(&task_id))
+                            };
+                            this.sync_main_subagent_drawer(cx);
+                            this.subagent_drawer.update(cx, |drawer, cx| {
+                                drawer.delegate_succeeded(&task_id, live, window, cx);
+                            });
+                        }
+                        Err(err) => {
+                            this.subagent_drawer.update(cx, |drawer, cx| drawer.set_delegate_error(err, cx));
+                        }
+                    });
+                })
+                .detach();
+            }
+            SubagentDrawerEvent::SendFollowUp { task_id, message } => {
+                if let Err(err) = self
+                    .services
+                    .orchestrator
+                    .update(cx, |orch, cx| orch.send_follow_up(task_id, message, false, cx))
+                {
+                    self.toast(ToastLevel::Error, err, cx);
+                }
+            }
+            SubagentDrawerEvent::Cancel { task_id } => {
+                if let Err(err) = self.services.orchestrator.update(cx, |orch, cx| orch.cancel(task_id, cx)) {
+                    self.toast(ToastLevel::Error, err, cx);
+                }
+            }
+            SubagentDrawerEvent::CloseDrawer => {
+                self.right_sidebar.update(cx, |sidebar, cx| sidebar.set_open(false, window, cx));
+                self.after_right_sidebar_toggle(window, cx);
+            }
+        }
+    }
+
+    fn orchestrator_event(
+        &mut self,
+        event: &crate::orchestrator::OrchestratorEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            crate::orchestrator::OrchestratorEvent::TaskCompleted {
+                parent_pane_id,
+                parent_tab_id,
+                task_id,
+                title,
+                state,
+                duration_secs,
+                summary,
+                error,
+            } => {
+                let target = parent_pane_id
+                    .as_deref()
+                    .map(|pane_id| TerminalTarget::new(pane_id, parent_tab_id))
+                    .or_else(|| {
+                        let ws = self.workspace.read(cx);
+                        ws.panes().values().find_map(|pane| {
+                            pane.tabs
+                                .iter()
+                                .any(|tab| tab.id == *parent_tab_id)
+                                .then(|| TerminalTarget::new(&pane.id, parent_tab_id))
+                        })
+                    });
+                let message = crate::orchestrator::Orchestrator::format_completion_notification(
+                    task_id,
+                    title,
+                    *state,
+                    *duration_secs,
+                    summary.as_deref(),
+                    error.as_deref(),
+                );
+                if let Some(target) = target {
+                    let delivered = self
+                        .content
+                        .update(cx, |content, cx| content.reply_to_agent(&message, &target, window, cx));
+                    if !delivered {
+                        let level = if *state == soprano_types::SubagentState::Failed {
+                            ToastLevel::Error
+                        } else {
+                            ToastLevel::Success
+                        };
+                        self.toast(level, format!("Subagent finished: {title}"), cx);
+                    }
+                }
             }
         }
     }
@@ -2570,8 +3013,8 @@ impl MainView {
         let theme = cx.soprano_theme();
         let shell = self.shell.read(cx);
         let width = theme.z(shell.sidebar_width);
-        let highlighted = shell.sidebar_resize_highlighted || self.sidebar_drag.is_some();
-        let border = theme.border;
+        let highlighted = self.sidebar_resize_highlighted || self.sidebar_drag.is_some();
+        let border = if highlighted { theme.input } else { theme.border };
         let handle_color = if highlighted { theme.input } else { gpui::transparent_black() };
         let handle_width = theme.z(SIDEBAR_HANDLE_WIDTH);
         let dragging = self.sidebar_drag.is_some();
@@ -2583,7 +3026,14 @@ impl MainView {
             .h_full()
             .w(width)
             .flex()
-            .child(div().flex_1().min_w_0().h_full().bg(theme.chrome).child(self.sidebar.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(theme.chrome)
+                    .child(self.sidebar.clone().cached(fill_style())),
+            )
             .child(div().w(px(1.)).h_full().flex_none().bg(border))
             .child(
                 div()
@@ -2605,12 +3055,9 @@ impl MainView {
                     )
                     .tooltip(soprano_ui::tooltip("Drag to resize the sidebar, double-click to reset"))
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        if this.sidebar_drag.is_none() {
-                            let hovered = *hovered;
-                            this.shell.update(cx, |shell, cx| {
-                                shell.sidebar_resize_highlighted = hovered;
-                                cx.notify();
-                            });
+                        if this.sidebar_drag.is_none() && this.sidebar_resize_highlighted != *hovered {
+                            this.sidebar_resize_highlighted = *hovered;
+                            cx.notify();
                         }
                     }))
                     .on_mouse_down(
@@ -2683,11 +3130,9 @@ impl MainView {
 
     fn end_sidebar_drag(&mut self, cx: &mut Context<Self>) {
         if self.sidebar_drag.take().is_some() {
-            self.shell.update(cx, |shell, cx| {
-                shell.save_sidebar_width();
-                shell.sidebar_resize_highlighted = false;
-                cx.notify();
-            });
+            self.shell.read(cx).save_sidebar_width();
+            self.sidebar_resize_highlighted = false;
+            cx.notify();
         }
     }
 
@@ -2698,6 +3143,9 @@ impl MainView {
         let page = shell.page;
         let show_window_tabs = !shell.settings.hide_window_tabs;
         let _ = window;
+        let tab_row_height = theme.z(TAB_ROW_HEIGHT);
+        let status_bar_height = theme.z(STATUS_BAR_HEIGHT);
+        let right_sidebar_width = theme.z(self.right_sidebar.read(cx).width());
         let body: AnyElement = match page {
             Some(page) => div()
                 .flex()
@@ -2712,8 +3160,10 @@ impl MainView {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .when(show_window_tabs, |work| work.child(self.window_tabs.clone()))
-                .child(self.layout_tabs.clone())
+                .when(show_window_tabs, |work| {
+                    work.child(self.window_tabs.clone().cached(fixed_height_row_style(tab_row_height)))
+                })
+                .child(self.layout_tabs.clone().cached(fixed_height_row_style(tab_row_height)))
                 .child(
                     div()
                         .flex()
@@ -2721,9 +3171,19 @@ impl MainView {
                         .min_h_0()
                         .p(gap)
                         .gap(gap)
-                        .child(div().flex_1().min_w_0().h_full().child(self.split_tree.clone()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .child(self.split_tree.clone().cached(fill_style())),
+                        )
                         .when(self.right_sidebar.read(cx).is_open(), |body| {
-                            body.child(self.right_sidebar.clone())
+                            body.child(
+                                self.right_sidebar
+                                    .clone()
+                                    .cached(fixed_width_column_style(right_sidebar_width)),
+                            )
                         }),
                 )
                 .into_any_element(),
@@ -2735,17 +3195,21 @@ impl MainView {
             .min_w_0()
             .h_full()
             .child(body)
-            .child(self.status_bar.clone())
+            .child(self.status_bar.clone().cached(fixed_height_row_style(status_bar_height)))
             .into_any_element()
     }
 
     fn render_page(&mut self, page: Page, cx: &mut Context<Self>) -> AnyElement {
         let view: Option<gpui::AnyView> = match page {
-            Page::Automations => self.automations_page.clone().map(Into::into),
-            Page::Statistics => self.statistics.clone().map(Into::into),
+            Page::Statistics => self.statistics.as_ref().map(|(board, _)| board.clone().into()),
         };
         let theme = cx.soprano_theme();
-        div().flex_1().min_h_0().bg(theme.canvas).children(view).into_any_element()
+        div()
+            .flex_1()
+            .min_h_0()
+            .bg(theme.canvas)
+            .children(view.map(|view| view.cached(fill_style())))
+            .into_any_element()
     }
 }
 
@@ -2789,9 +3253,6 @@ impl Render for MainView {
             .on_action(cx.listener(|this, action: &menus::AgentDashboard, window, cx| {
                 this.menu_action(action, window, cx)
             }))
-            .on_action(cx.listener(|this, action: &menus::Automations, window, cx| {
-                this.menu_action(action, window, cx)
-            }))
             .on_action(cx.listener(|this, action: &menus::Statistics, window, cx| {
                 this.menu_action(action, window, cx)
             }))
@@ -2823,8 +3284,8 @@ impl Render for MainView {
             }))
             .children(sidebar)
             .child(work)
-            .when_some(self.settings.clone(), |root, settings| root.child(settings))
-            .when_some(self.picker.clone(), |root, picker| root.child(picker))
+            .when_some(self.settings.as_ref().map(|(v, _)| v.clone()), |root, settings| root.child(settings))
+            .when_some(self.picker.as_ref().map(|(v, _)| v.clone()), |root, picker| root.child(picker))
             .when_some(popup, |root, popup| root.child(popup))
             .when_some(self.dialog.clone(), |root, dialog| root.child(dialog))
             .child(self.toasts.clone())
@@ -2863,4 +3324,20 @@ pub fn is_markdown(path: &std::path::Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| matches!(ext.to_lowercase().as_str(), "md" | "markdown"))
+}
+
+fn right_sidebar_shortcuts(shell: &Shell) -> HashMap<soprano_explorer::RightSidebarTab, String> {
+    use soprano_explorer::RightSidebarTab;
+    [
+        (RightSidebarTab::Explorer, "toggle-explorer"),
+        (RightSidebarTab::SourceControl, "toggle-source-control"),
+        (RightSidebarTab::History, "toggle-session-history"),
+        (RightSidebarTab::Subagents, "toggle-subagents"),
+    ]
+    .into_iter()
+    .filter_map(|(tab, id)| {
+        let caps = shell.shortcut(&[id]);
+        (!caps.is_empty()).then(|| (tab, caps.join(" ")))
+    })
+    .collect()
 }

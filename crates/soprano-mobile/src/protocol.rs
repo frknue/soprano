@@ -78,6 +78,39 @@ pub struct MobileSnapshot {
     pub threads: Vec<MobileThreadSummary>,
     pub projects: Vec<MobileProject>,
     pub agents: Vec<MobileAgentProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<MobileAccountGroup>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileAccountGroup {
+    pub provider_id: String,
+    pub provider_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_account_id: Option<String>,
+    pub accounts: Vec<MobileAccount>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileAccount {
+    pub id: String,
+    pub email: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_notice: Option<String>,
+    pub windows: Vec<MobileUsageWindow>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobileUsageWindow {
+    pub label: String,
+    /// Whole percent used (`0..=100`, can exceed 100 on overage).
+    pub used_percent: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_ms: Option<i64>,
 }
 
 /// One agent thread row in the mobile inbox.
@@ -104,6 +137,9 @@ pub struct MobileThreadSummary {
     pub can_restart: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// Working directory on the host machine when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     /// Unix epoch milliseconds when the agent entered its current status.
     pub since_ms: i64,
 }
@@ -119,6 +155,9 @@ pub struct MobileProject {
 pub struct MobileAgentProfile {
     pub id: String,
     pub name: String,
+    /// Cached model / effort / mode options for starting a new thread with this agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_options: Vec<MobileConfigOption>,
 }
 
 /// Full conversation state for one open thread (`GET /api/threads/{id}`).
@@ -138,6 +177,32 @@ pub struct MobileThreadDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_input: Option<MobileUserInput>,
     pub queued_prompts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<MobileSubagent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct MobileSubagent {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    /// `"running" | "completed" | "failed" | "stopped"`
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at_ms: Option<i64>,
 }
 
 impl MobileThreadDetail {
@@ -376,16 +441,38 @@ pub enum MobileAction {
     Cancel {
         thread_id: String,
     },
+    Close {
+        thread_id: String,
+    },
+    RemoveQueuedPrompt {
+        thread_id: String,
+        index: usize,
+    },
+    EditQueuedPrompt {
+        thread_id: String,
+        index: usize,
+        text: String,
+    },
     SetOption {
         thread_id: String,
         id: String,
         value: String,
+    },
+    Handoff {
+        thread_id: String,
+        profile_id: String,
+        model: Option<(String, String)>,
     },
     NewThread {
         profile_id: String,
         cwd: String,
         prompt: String,
         options: Vec<(String, String)>,
+    },
+    RefreshAccounts,
+    SelectAccount {
+        provider: String,
+        account_id: String,
     },
 }
 
@@ -688,6 +775,7 @@ mod tests {
                 can_stop: true,
                 can_restart: true,
                 branch: None,
+                cwd: None,
                 since_ms: 0,
             },
             loading: false,
@@ -698,6 +786,7 @@ mod tests {
             pending_approval: None,
             pending_input: None,
             queued_prompts: vec![text.to_owned()],
+            subagents: Vec::new(),
         };
         assert_eq!(detail("a").revision(), detail("a").revision());
         assert_ne!(detail("a").revision(), detail("b").revision());

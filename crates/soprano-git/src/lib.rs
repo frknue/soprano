@@ -7,6 +7,7 @@ pub mod launcher;
 pub mod natural;
 pub mod reader;
 pub mod status;
+pub mod worktree;
 
 pub use branch::GitBranchMonitor;
 pub use changes::{
@@ -15,3 +16,4 @@ pub use changes::{
 };
 pub use reader::{BranchInfo, BranchList};
 pub use status::{GitFileStatus, GitStatusSnapshot};
+pub use worktree::{WorktreeInfo, branch_name, create_worktree, remove_worktree};

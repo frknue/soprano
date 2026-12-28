@@ -8,6 +8,7 @@ use gpui::{
     AnyElement, Context, FontWeight, Hsla, IntoElement, ObjectFit, ParentElement, PathBuilder, SharedString,
     Styled, Window, canvas, div, img, point, prelude::*, px,
 };
+use gpui_component::input::{Escape, Input};
 use soprano_agents::ApprovalOptions;
 use soprano_chat::{AgentChatPlanEntry, ChatInteraction, ChatPhase, PlanEntryStatus};
 use soprano_ui::button::{ButtonSize, IconButtonSize};
@@ -23,7 +24,9 @@ use crate::composer_logic::{
     ComposerPrimaryAction, ContextLevel, MODE_CATEGORY, MODEL_CATEGORY, THINKING_CATEGORY,
     current_value_entry, option_of, option_title, slash_empty_text,
 };
+use crate::format;
 use crate::mentions::{is_bypass_permission_mode, split_mention_path};
+use crate::notes::NoteSubject;
 use crate::popovers::PopoverKind;
 use crate::widgets::text_size;
 use crate::work_log::timeline_icon;
@@ -54,7 +57,7 @@ fn remove_attachment_button(
 
 /// The agent's mark in the model picker: its program icon (Claude Code, Codex, …); omp
 /// (oh-my-pi) gets a heavy "π" in the UI font, an agent without an icon the bot glyph.
-pub(crate) fn agent_glyph(profile_id: &str, size: f32, color: Hsla, t: &SopranoTheme) -> AnyElement {
+pub fn agent_glyph(profile_id: &str, size: f32, color: Hsla, t: &SopranoTheme) -> AnyElement {
     let side = size * t.chat_zoom_factor();
     match agent_icon_stem(profile_id) {
         _ if profile_id == "omp" => div()
@@ -454,6 +457,237 @@ impl ComposerView {
         )
     }
 
+    // MARK: Usage limit
+
+    /// The agent's account ran out: when that ends, and going on then or now.
+    pub(crate) fn render_usage_limit(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let limit = self.session.borrow().usage_limit()?.clone();
+        let t = cx.soprano_theme().clone();
+        let zoom = t.chat_zoom_factor();
+        let waits = limit.resets_at.filter(|at| *at > chrono::Utc::now());
+        let detail = match (waits, limit.resets_at) {
+            (Some(at), _) if limit.resumes => format!("Resumes {}", format::upcoming(at)),
+            (Some(at), _) => format!("Resets {}", format::upcoming(at)),
+            (None, Some(_)) => "It has reset".to_owned(),
+            (None, None) => "Reset time unknown".to_owned(),
+        };
+        let tip = format::tooltip(limit.resets_at);
+        let resumes = limit.resumes;
+        Some(
+            div()
+                .id("composer-usage-limit")
+                .debug_selector(|| "composer-usage-limit".into())
+                .pl(t.cz(16.0))
+                .pr(t.cz(12.0))
+                .pt(t.cz(12.0))
+                .pb(t.cz(2.0))
+                .min_h(t.cz(38.0))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(t.cz(8.0))
+                .child(icon(IconName::ClockFading).size(13.0 * zoom).color(t.approval))
+                .child(text("Usage limit reached", text_size::ROW, FontWeight::MEDIUM, t.foreground, &t))
+                .child(
+                    div()
+                        .id("composer-usage-limit-reset")
+                        .when_some(tip, |detail, tip| detail.tooltip(soprano_ui::tooltip(tip)))
+                        .child(text(detail, text_size::SMALL, FontWeight::NORMAL, t.muted, &t)),
+                )
+                .child(
+                    div()
+                        .ml_auto()
+                        .flex()
+                        .items_center()
+                        .gap(t.cz(6.0))
+                        .when(waits.is_some(), |buttons| {
+                            buttons.child(
+                                Button::new(
+                                    "composer-limit-resume-at-reset",
+                                    if resumes { "Cancel auto-resume" } else { "Resume at reset" },
+                                )
+                                .size(ButtonSize::Xs)
+                                .scale(zoom)
+                                .tooltip(if resumes {
+                                    "Wait for you after the reset"
+                                } else {
+                                    "Go on by itself once the limit has reset, while Soprano is open"
+                                })
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.set_resume_at_reset(!resumes, cx)),
+                                ),
+                            )
+                        })
+                        .child(
+                            Button::new("composer-limit-resume-now", "Resume now")
+                                .size(ButtonSize::Xs)
+                                .scale(zoom)
+                                .map(|button| if waits.is_some() { button.ghost() } else { button.primary() })
+                                .on_click(cx.listener(|this, _, _, cx| this.resume_after_limit(cx))),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    // MARK: Editing a queued message
+
+    /// Says that the editor holds a queued message, whose edit Return saves.
+    pub(crate) fn render_queued_edit(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.is_editing_queued() || self.question_request_id.is_some() {
+            return None;
+        }
+        let t = cx.soprano_theme().clone();
+        let zoom = t.chat_zoom_factor();
+        Some(
+            div()
+                .id("composer-queued-edit")
+                .debug_selector(|| "composer-queued-edit".into())
+                .pl(t.cz(16.0))
+                .pr(t.cz(12.0))
+                .pt(t.cz(10.0))
+                .flex()
+                .items_center()
+                .gap(t.cz(8.0))
+                .child(icon(IconName::SquarePen).size(13.0 * zoom).color(t.accent))
+                .child(div().flex_1().min_w_0().truncate().child(text(
+                    "Editing queued message",
+                    text_size::ROW,
+                    FontWeight::MEDIUM,
+                    t.foreground,
+                    &t,
+                )))
+                .child(
+                    Button::new("composer-queued-edit-cancel", "Cancel")
+                        .ghost()
+                        .size(ButtonSize::Xs)
+                        .scale(zoom)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.cancel_queued_edit(window, cx);
+                            this.focus_editor(window, cx);
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    // MARK: Quotes and comments
+
+    /// The quotes and commented lines, a card each: what it refers to, the comment on it (a
+    /// click edits it) and ✕.
+    pub(crate) fn render_notes(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.question_request_id.is_some() || self.notes.is_empty() {
+            return None;
+        }
+        let t = cx.soprano_theme().clone();
+        let zoom = t.chat_zoom_factor();
+        let open = self.note_editor.as_ref().map(|editor| (editor.index, editor.input.clone()));
+        let cards = self.notes.iter().enumerate().map(|(index, note)| {
+            let input = open.as_ref().filter(|(at, _)| *at == index).map(|(_, input)| input.clone());
+            let (glyph, is_quote) = match note.subject {
+                NoteSubject::Quote(_) => (IconName::TextQuote, true),
+                NoteSubject::Lines(_) => (IconName::MessageSquare, false),
+            };
+            let comment = note.comment.trim().to_owned();
+            div()
+                .id(("composer-note", index))
+                .debug_selector(move || format!("composer-note-{index}"))
+                .w_full()
+                .flex_none()
+                .pl(t.cz(10.0))
+                .pr(t.cz(6.0))
+                .py(t.cz(5.0))
+                .rounded(t.cz(8.0))
+                .bg(t.hover)
+                .flex()
+                .items_start()
+                .gap(t.cz(8.0))
+                .font_family(UI_FONT_FAMILY)
+                .child(
+                    div()
+                        .h(t.cz(20.0))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .child(icon(glyph).size(13.0 * zoom).color(t.muted)),
+                )
+                .child(
+                    div()
+                        .id(("composer-note-text", index))
+                        .flex_1()
+                        .min_w_0()
+                        .when(input.is_none(), |texts| {
+                            texts.cursor_pointer().on_click(
+                                cx.listener(move |this, _, window, cx| this.open_note(index, window, cx)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(("composer-note-subject", index))
+                                .text_size(t.cz(text_size::SMALL))
+                                .line_height(t.cz(20.0))
+                                .text_color(t.muted)
+                                .when(is_quote, |subject| subject.italic())
+                                .truncate()
+                                .tooltip(soprano_ui::tooltip(note.subject_text()))
+                                .child(note.title()),
+                        )
+                        .when(input.is_none() && !comment.is_empty(), |texts| {
+                            texts.child(
+                                div()
+                                    .text_size(t.cz(text_size::ROW))
+                                    .line_height(t.cz(20.0))
+                                    .text_color(t.foreground)
+                                    .line_clamp(3)
+                                    .child(comment),
+                            )
+                        })
+                        .when_some(input, |texts, input| {
+                            texts.child(
+                                div()
+                                    .debug_selector(|| "composer-note-input".into())
+                                    .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                                        cx.stop_propagation();
+                                        this.close_note(window, cx);
+                                    }))
+                                    .child(
+                                        Input::new(&input)
+                                            .appearance(false)
+                                            .cleanable(false)
+                                            .px(px(0.0))
+                                            .py(px(0.0))
+                                            .h(t.cz(22.0))
+                                            .text_size(t.cz(text_size::ROW)),
+                                    ),
+                            )
+                        }),
+                )
+                .child(
+                    IconButton::new(("composer-note-remove", index), IconName::X)
+                        .size(IconButtonSize::Pane)
+                        .scale(zoom)
+                        .tooltip("Remove")
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.remove_note(index, window, cx)),
+                        ),
+                )
+        });
+        Some(
+            div()
+                .id("composer-notes")
+                .debug_selector(|| "composer-notes".into())
+                .mx(t.cz(12.0))
+                .mt(t.cz(12.0))
+                .max_h(t.cz(190.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(t.cz(6.0))
+                .children(cards)
+                .into_any_element(),
+        )
+    }
+
     // MARK: Attachments
 
     /// What the message brings along, over the editor: images as thumbnails, other files by
@@ -526,6 +760,8 @@ impl ComposerView {
         let options = self.session.borrow().config_options().to_vec();
         let profile_id = self.session.borrow().launch.profile_id.clone();
         let anchors = self.anchors.clone();
+        let footer_error =
+            self.attach_error.clone().or_else(|| self.dictation.read(cx).error().map(str::to_owned));
 
         let attach_button = div()
             .id("composer-attach")
@@ -549,8 +785,12 @@ impl ComposerView {
         let can_switch_agent = self.can_switch_agent();
         let multiple_agents = self.available_agents.len() > 1;
         let is_working = *self.session.borrow().phase() == ChatPhase::Working;
+        let model_option = option_of(&options, MODEL_CATEGORY);
+        let thinking_option = option_of(&options, THINKING_CATEGORY);
+        // As in T3 Code, one chip stands for the agent, its model and its effort, and its picker
+        // switches agents too. The agent has a chip of its own only while no models are known.
         let agent_chip =
-            (!self.available_agents.is_empty()).then(|| {
+            (model_option.is_none() && !self.available_agents.is_empty()).then(|| {
                 let anchors = anchors.clone();
                 let show_label = compaction < 2;
                 let tip = if multiple_agents && is_working {
@@ -642,44 +882,71 @@ impl ComposerView {
                 )
         });
 
-        let has_thinking = option_of(&options, THINKING_CATEGORY).is_some();
-        let model_chip = option_of(&options, MODEL_CATEGORY).map(|model| {
+        let model_chip = model_option.map(|model| {
             let value = current_value_entry(model);
-            let title = (compaction < 3)
-                .then(|| value.map(|v| v.name.clone()).unwrap_or_else(|| model.current_value.clone()));
-            let tip = format!("Model: {}", value.map_or(model.current_value.as_str(), |v| v.name.as_str()));
+            let model_name = value.map(|v| v.name.clone()).unwrap_or_else(|| model.current_value.clone());
+            let effort_title = thinking_option.map(|thinking| option_title(thinking.current_name()));
+            let title = (compaction < 3).then(|| model_name.clone());
+            let shown_effort = (compaction < 2).then(|| effort_title.clone()).flatten();
+            let tip = match (thinking_option, effort_title.as_deref()) {
+                (Some(thinking), Some(effort)) => {
+                    format!("{} · {model_name} · {}: {effort}", self.agent_name, thinking.name)
+                }
+                _ => format!("{} · {model_name}", self.agent_name),
+            };
+            // A stopped agent takes no settings, but the chat can still go to another one.
+            let enabled = running || can_switch_agent;
+            let menu = if running { PopoverKind::Model } else { PopoverKind::Agent };
             let anchors = anchors.clone();
-            // Without its title the model shows as the agent's mark and a chevron, so the chip
-            // stays findable rather than an empty box.
+            let is_open = matches!(open, Some(PopoverKind::Model | PopoverKind::Agent));
             let glyph_only = title.is_none();
-            let leading = glyph_only.then(|| agent_glyph(&profile_id, 14.0, t.muted, &t));
-            chip("composer-model", title, leading, false, open == Some(PopoverKind::Model), running, &t)
-                .when(!has_thinking || glyph_only, |c| {
-                    c.child(icon(IconName::ChevronDown).size(11.0 * zoom).color(t.muted))
+            let glyph_color = if is_open { t.foreground } else { t.muted };
+            let glyph_color = if enabled { glyph_color } else { glyph_color.opacity(0.64) };
+            let effort_color = if is_open { t.foreground } else { t.muted };
+            let effort_color = if enabled { effort_color } else { effort_color.opacity(0.64) };
+            let leading = Some(agent_glyph(&profile_id, 14.0, glyph_color, &t));
+            let has_thinking = thinking_option.is_some();
+            chip("composer-model", title, leading, false, is_open, enabled, &t)
+                .debug_selector(|| "composer-model".into())
+                .when_some(shown_effort, |c, effort| {
+                    c.child(div().flex_none().whitespace_nowrap().text_color(effort_color).child(effort))
                 })
+                .child(icon(IconName::ChevronDown).size(11.0 * zoom).color(t.muted))
                 // Only a title can give way; the mark and chevron keep their size.
                 .when(glyph_only, |c| c.flex_none())
                 .tooltip(soprano_ui::tooltip(tip))
-                .on_click(
-                    cx.listener(|this, _, window, cx| this.toggle_popover(PopoverKind::Model, window, cx)),
-                )
+                .on_click(cx.listener(move |this, _, window, cx| this.toggle_popover(menu, window, cx)))
                 .child(
-                    canvas(move |bounds, _, _| anchors.model.set(bounds), |_, _, _, _| {})
-                        .absolute()
-                        .size_full(),
+                    canvas(
+                        move |bounds, _, _| {
+                            anchors.model.set(bounds);
+                            anchors.agent.set(bounds);
+                            if has_thinking {
+                                anchors.traits.set(bounds);
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
                 )
         });
-        // A narrow composer keeps the thinking level as its glyph alone: it has no other way in.
-        let traits_chip = option_of(&options, THINKING_CATEGORY).map(|thinking| {
+        // When an agent exposes thinking/effort without a model list, keep a standalone effort
+        // chip that opens the effort menu.
+        let traits_chip = model_option.is_none().then_some(thinking_option).flatten().map(|thinking| {
             let title = option_title(thinking.current_name());
             let tip = format!("{}: {title}", thinking.name);
             let anchors = anchors.clone();
-            let glyph = (compaction >= 1)
-                .then(|| icon(IconName::Brain).size(14.0 * zoom).color(t.muted).into_any_element());
-            let title = (compaction < 1).then_some(title);
-            chip("composer-traits", title, glyph, true, open == Some(PopoverKind::Traits), running, &t)
+            let is_open = open == Some(PopoverKind::Traits);
+            let glyph_color = if is_open { t.foreground } else { t.muted };
+            let glyph_color = if running { glyph_color } else { glyph_color.opacity(0.64) };
+            // Beside an agent chip, which shows the logo, the title stays at every width.
+            let logo_shown = agent_chip.is_some();
+            let leading = (!logo_shown).then(|| agent_glyph(&profile_id, 14.0, glyph_color, &t));
+            let title = (logo_shown || compaction < 3).then_some(title);
+            chip("composer-traits", title, leading, true, is_open, running, &t)
+                .debug_selector(|| "composer-traits".into())
                 .flex_none()
-                .pl(t.cz(4.0))
                 .child(icon(IconName::ChevronDown).size(11.0 * zoom).color(t.muted))
                 .tooltip(soprano_ui::tooltip(tip))
                 .on_click(
@@ -702,9 +969,8 @@ impl ComposerView {
                     .items_center()
                     .gap(t.cz(4.0))
                     .child(attach_button)
-                    .children(agent_chip)
                     .children(permissions_chip)
-                    .child(div().flex_1().min_w_0().when_some(self.attach_error.clone(), |slot, error| {
+                    .child(div().flex_1().min_w_0().when_some(footer_error, |slot, error| {
                         slot.pl(t.cz(6.0))
                             .truncate()
                             .font_family(UI_FONT_FAMILY)
@@ -721,6 +987,7 @@ impl ComposerView {
                             .flex()
                             .items_center()
                             .gap(t.cz(0.0))
+                            .children(agent_chip)
                             .children(model_chip)
                             .children(traits_chip),
                     )
@@ -779,6 +1046,7 @@ impl ComposerView {
                     .into_any_element(),
             );
             actions.extend(self.render_meter(cx));
+            actions.extend(self.render_dictation(cx));
             if *self.session.borrow().phase() == ChatPhase::Working {
                 let stopping = self.is_stopping();
                 actions.push(primary_button(
@@ -793,10 +1061,18 @@ impl ComposerView {
             return actions;
         }
         actions.extend(self.render_meter(cx));
+        actions.extend(self.render_dictation(cx));
         let action = self.primary_action(cx);
         let stopping = action == ComposerPrimaryAction::Stop && self.is_stopping();
         actions.push(primary_button(action, &agent_name, can_steer, stopping, &t, cx));
         actions
+    }
+
+    /// The microphone, where this computer has voice input.
+    fn render_dictation(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let compact = self.chip_compaction() >= 2;
+        self.dictation.update(cx, |dictation, _| dictation.set_layout(true, compact));
+        self.dictation.read(cx).is_available().then(|| self.dictation.clone().into_any_element())
     }
 
     /// The context ring: a 16 px ring in a 28 px ghost button, the full muted track under an arc
@@ -987,10 +1263,11 @@ impl ComposerView {
     /// The `@` file-mention menu: floats above the composer; the editor keeps the keyboard and
     /// forwards ↑/↓, Return, Tab and Escape.
     pub(crate) fn render_mention_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu = self.mention.clone()?;
+        let cached = self.mention.as_ref()?;
+        let menu = cached.menu.clone();
+        let matches = cached.matches.clone();
         let t = cx.soprano_theme().clone();
         let zoom = t.chat_zoom_factor();
-        let matches = self.shown_mentions();
         let empty = mention_empty_text(&menu.token.query, self.indexing_files());
         Some(
             div()

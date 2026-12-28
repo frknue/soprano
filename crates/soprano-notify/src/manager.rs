@@ -131,7 +131,7 @@ impl NotificationManager {
     /// The manager on the running OS's notification service. `sound` is read for every banner
     /// (`settings.notification_sound`), so a `settings.json` edit applies to the very next one.
     /// `on_banner_clicked` runs on the OS's thread: hop to the UI thread, activate the app,
-    /// then [`BannerClick::focus`] (or open the automation run).
+    /// then [`BannerClick::focus`].
     pub fn new(
         identity: &AppIdentity,
         state: StateStore,
@@ -239,16 +239,25 @@ impl NotificationManager {
     }
 
     /// Call with the changes drained from the workspace: a model change may have brought a
-    /// tab to focus, and that tab's marks and banners go.
+    /// tab to focus, and that tab's marks and banners go. Also prunes closed tabs from
+    /// `hook_reported` so it does not grow unboundedly over long sessions.
     pub fn workspace_did_change(&mut self, workspace: &mut Workspace, changes: &[WorkspaceChange]) {
         if changes.iter().any(|change| matches!(change, WorkspaceChange::Model | WorkspaceChange::Layout)) {
             self.clear_for_focused_target(workspace);
+            if !self.hook_reported.is_empty() {
+                self.hook_reported.retain(|target| workspace.tab(&target.pane_id, &target.tab_id).is_some());
+            }
         }
     }
 
     /// The tab that counts as focused: keyboard focus inside the frontmost app.
     pub fn focused_target(&self) -> Option<TerminalTarget> {
         self.shared.focused_target()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hook_reported_count(&self) -> usize {
+        self.hook_reported.len()
     }
 
     fn is_focused(&self, target: &TerminalTarget) -> bool {
@@ -398,7 +407,6 @@ impl NotificationManager {
             agent.last_message = Some(message.clone());
         }
         let profile_id = agent.profile_id.clone();
-        let runs_automation = agent.automation_run_id.is_some();
         // Identity must survive even if the status/message is a duplicate, or if the event is
         // SessionEnd just before the workspace is saved.
         if let Some(conversation) = &event.conversation {
@@ -455,11 +463,9 @@ impl NotificationManager {
             event.reason,
         );
 
-        // An automation's run announces itself, naming the automation, once it has the run's
-        // outcome; a banner for its pane would name a window nobody opened.
-        if needs_attention && !runs_automation && !echoes {
+        if needs_attention && !echoes {
             let (title, body) = agent_banner(workspace, &event, &profile_id);
-            self.deliver(title, body, None, target, None);
+            self.deliver(title, body, None, target);
         }
     }
 
@@ -494,7 +500,7 @@ impl NotificationManager {
                 return;
             }
             let subtitle = location_subtitle_for(workspace, &target);
-            self.deliver(title, body, subtitle, target, None);
+            self.deliver(title, body, subtitle, target);
             return;
         };
 
@@ -553,6 +559,9 @@ impl NotificationManager {
     pub fn tick(&mut self, now: Instant, workspace: &mut Workspace) {
         self.recent_events.retain(|_, (_, at)| now.saturating_duration_since(*at) < DUPLICATE_WINDOW);
         self.recent_notifications.retain(|_, (_, at)| now.saturating_duration_since(*at) < DUPLICATE_WINDOW);
+        if !self.hook_reported.is_empty() {
+            self.hook_reported.retain(|target| workspace.tab(&target.pane_id, &target.tab_id).is_some());
+        }
         let monitored: Vec<TerminalTarget> = workspace
             .panes()
             .values()
@@ -572,18 +581,6 @@ impl NotificationManager {
         }
     }
 
-    /// A banner for an automation run; clicking it opens the run in Automations rather than
-    /// its terminal, which may already be closed.
-    pub fn deliver_automation_notification(&self, title: &str, body: &str, run_id: &str) {
-        self.deliver(
-            title.to_owned(),
-            body.to_owned(),
-            Some(Workspace::AUTOMATION_SESSION_NAME.to_owned()),
-            TerminalTarget::new(format!("automation-{run_id}"), run_id),
-            Some(run_id.to_owned()),
-        );
-    }
-
     /// Names the session, window, and pane asking for attention: `Session ▸ Window ▸ Tab`,
     /// skipping missing and empty parts.
     pub fn location_subtitle(
@@ -599,14 +596,7 @@ impl NotificationManager {
         (!parts.is_empty()).then(|| parts.join(" ▸ "))
     }
 
-    fn deliver(
-        &self,
-        title: String,
-        body: String,
-        subtitle: Option<String>,
-        target: TerminalTarget,
-        automation_run_id: Option<String>,
-    ) {
+    fn deliver(&self, title: String, body: String, subtitle: Option<String>, target: TerminalTarget) {
         let Some(backend) = self.shared.backend.clone() else { return };
         let banner = Banner {
             identifier: Banner::identifier(&target),
@@ -616,7 +606,6 @@ impl NotificationManager {
             plays_sound: (self.sound)(),
             thread_identifier: target.pane_id.clone(),
             target,
-            automation_run_id,
         };
         let shared = self.shared.clone();
         backend.clone().authorization_status(Box::new(move |status| match status {
@@ -645,12 +634,10 @@ impl NotificationManager {
 }
 
 impl BannerClick {
-    /// Focuses the banner's tab (Swift `focusTab`); an automation run's banner is the host's
-    /// to open in Automations.
+    /// Focuses the banner's tab (Swift `focusTab`).
     pub fn focus(&self, workspace: &mut Workspace) {
-        if let Self::Tab(target) = self {
-            workspace.focus_tab(&target.pane_id, &target.tab_id, false);
-        }
+        let Self::Tab(target) = self;
+        workspace.focus_tab(&target.pane_id, &target.tab_id, false);
     }
 }
 

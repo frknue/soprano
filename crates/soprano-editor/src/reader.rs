@@ -168,6 +168,7 @@ pub struct MarkdownReaderView {
     document: ReaderDocument,
     blocks: Arc<[MarkdownBlock]>,
     loaded: bool,
+    load_generation: u64,
     history: ReaderHistory,
     /// The listening task drops before the watcher (tuple fields drop in order).
     watcher: Option<(Task<()>, BackgroundWatch<FileWatcher>)>,
@@ -193,6 +194,14 @@ fn standardized(path: &Path) -> PathBuf {
     soprano_platform::paths::normalize(&absolute)
 }
 
+fn read_and_parse_markdown(path: &Path) -> Arc<[MarkdownBlock]> {
+    match std::fs::read_to_string(path) {
+        // A byte order mark is not text (swift-cmark skips it too).
+        Ok(source) => model::parse(source.strip_prefix('\u{FEFF}').unwrap_or(&source), false).into(),
+        Err(error) => model::unreadable_document(path, &cocoa_error(path, &error)).into(),
+    }
+}
+
 impl MarkdownReaderView {
     /// Shows `path`, the first entry of the reader's history.
     pub fn new(path: impl AsRef<Path>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -204,6 +213,7 @@ impl MarkdownReaderView {
             path: path.clone(),
             blocks: Arc::from(Vec::new()),
             loaded: false,
+            load_generation: 0,
             history: ReaderHistory::default(),
             watcher: None,
             scroll: ScrollHandle::new(),
@@ -273,12 +283,28 @@ impl MarkdownReaderView {
     }
 
     fn read(&mut self) {
-        self.blocks = match std::fs::read_to_string(&self.path) {
-            // A byte order mark is not text (swift-cmark skips it too).
-            Ok(source) => model::parse(source.strip_prefix('\u{FEFF}').unwrap_or(&source), false).into(),
-            Err(error) => model::unreadable_document(&self.path, &cocoa_error(&self.path, &error)).into(),
-        };
+        self.load_generation += 1;
+        self.blocks = read_and_parse_markdown(&self.path);
         self.loaded = true;
+    }
+
+    /// Reads and parses the file off the UI thread (used for file-watcher reloads),
+    /// applying the result only if no newer open/reload superseded it.
+    fn reload_in_background(&mut self, cx: &mut Context<Self>) {
+        self.load_generation += 1;
+        let generation = self.load_generation;
+        let path = self.path.clone();
+        cx.spawn(async move |this, cx| {
+            let blocks = cx.background_executor().spawn(async move { read_and_parse_markdown(&path) }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.load_generation == generation {
+                    this.blocks = blocks;
+                    this.loaded = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Brings the heading `anchor` to the top, on the next frame (when it has been drawn).
@@ -291,7 +317,7 @@ impl MarkdownReaderView {
         let watcher = crate::watch_file(self.path.clone(), Duration::from_millis(WATCH_DEBOUNCE_MS), sender);
         let task = cx.spawn(async move |this, cx| {
             while receiver.recv().await.is_ok() {
-                if this.update(cx, |this, cx| this.reload(cx)).is_err() {
+                if this.update(cx, |this, cx| this.reload_in_background(cx)).is_err() {
                     break;
                 }
             }

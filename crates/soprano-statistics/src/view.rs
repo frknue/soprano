@@ -34,7 +34,7 @@ use soprano_ui::{IconName, SopranoTheme};
 use crate::chart::{self, CENTERED_LABEL_LIMIT, STACK_ORDER};
 use crate::format;
 use crate::keys::{KeyAction, key_action};
-use crate::state::{self, BreakdownRow, Tile};
+use crate::state::{self, BreakdownRow, ModelRow, Tile};
 
 /// The page header.
 const HEADER_HEIGHT: f32 = 48.0;
@@ -119,6 +119,16 @@ impl StatisticsHost {
     }
 }
 
+/// Derived breakdown data cached whenever `summary`, `metric`, or `folder_titles` changes so
+/// chart bar hover repaints never re-aggregate `HashMap`s or re-sort breakdown rows.
+struct DerivedBreakdown {
+    tiles: [Tile; 4],
+    model_rows: Vec<ModelRow>,
+    project_rows: Vec<BreakdownRow>,
+    agent_rows: Vec<BreakdownRow>,
+    chart_scale: f64,
+}
+
 /// The statistics page. Create it with [`StatisticsBoard::new`] (which syncs omp's history
 /// and reads the last 7 days), render it over the workspace, focus it ([`Focusable`]) when it
 /// opens and drop it when it closes.
@@ -130,6 +140,8 @@ pub struct StatisticsBoard {
     history: Option<UsageHistory>,
     /// `history` under `model_filter`.
     summary: Option<UsageSummary>,
+    /// Cached tiles, breakdown rows, and chart ceiling for `summary` + `metric`.
+    derived: Option<DerivedBreakdown>,
     /// Stats folder → project title, as of the last read.
     folder_titles: HashMap<String, String>,
     /// Why the last read failed; `history` is then the same period's earlier read, if any.
@@ -171,6 +183,7 @@ impl StatisticsBoard {
             model_filter: None,
             history: None,
             summary: None,
+            derived: None,
             folder_titles: HashMap::new(),
             load_error: None,
             is_loading: false,
@@ -254,6 +267,21 @@ impl StatisticsBoard {
 
     fn refresh_summary(&mut self) {
         self.summary = self.history.as_ref().map(|history| history.summary(self.model_filter.as_ref()));
+        self.refresh_derived();
+    }
+
+    fn refresh_derived(&mut self) {
+        self.derived = self.summary.as_ref().map(|summary| {
+            let peak =
+                summary.buckets.iter().map(|bucket| bucket.totals.value(self.metric)).fold(0.0, f64::max);
+            DerivedBreakdown {
+                tiles: state::tiles(&summary.totals, self.metric),
+                model_rows: state::model_rows(summary, self.metric),
+                project_rows: state::project_rows(summary, self.metric, &self.folder_titles),
+                agent_rows: state::agent_rows(summary, self.metric),
+                chart_scale: chart::nice_ceiling(peak),
+            }
+        });
     }
 
     // MARK: - Choices
@@ -270,6 +298,7 @@ impl StatisticsBoard {
     pub fn select_metric(&mut self, metric: UsageMetric, cx: &mut Context<Self>) {
         if metric != self.metric {
             self.metric = metric;
+            self.refresh_derived();
             cx.notify();
         }
     }
@@ -357,10 +386,7 @@ impl StatisticsBoard {
 
     /// The project lines as shown.
     pub fn project_rows(&self) -> Vec<BreakdownRow> {
-        self.summary
-            .as_ref()
-            .map(|summary| state::project_rows(summary, self.metric, &self.folder_titles))
-            .unwrap_or_default()
+        self.derived.as_ref().map(|derived| derived.project_rows.clone()).unwrap_or_default()
     }
 }
 
@@ -472,7 +498,8 @@ impl StatisticsBoard {
     }
 
     fn render_sections(&self, theme: &SopranoTheme, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let (Some(history), Some(summary)) = (&self.history, &self.summary) else {
+        let (Some(history), Some(summary), Some(derived)) = (&self.history, &self.summary, &self.derived)
+        else {
             return vec![match (&self.load_error, self.is_loading) {
                 (Some(error), false) => {
                     self.render_notice("statistics-retry-read", error.clone(), theme, cx).into_any_element()
@@ -490,9 +517,11 @@ impl StatisticsBoard {
             let message = format!("Couldn’t update from omp, showing what was recorded before: {error}");
             sections.push(self.render_notice("statistics-retry-sync", message, theme, cx).into_any_element());
         }
-        sections.push(self.render_tiles(summary, theme).into_any_element());
-        sections.push(self.render_chart_card(history, summary, theme, cx).into_any_element());
-        sections.push(self.render_models(summary, theme, cx).into_any_element());
+        sections.push(self.render_tiles(&derived.tiles, theme).into_any_element());
+        sections.push(
+            self.render_chart_card(history, summary, derived.chart_scale, theme, cx).into_any_element(),
+        );
+        sections.push(self.render_models(&derived.model_rows, theme, cx).into_any_element());
         sections.push(
             div()
                 .flex()
@@ -500,8 +529,8 @@ impl StatisticsBoard {
                 .flex_wrap()
                 .items_start()
                 .gap(theme.z(12.))
-                .child(self.render_projects(summary, theme))
-                .child(self.render_agents(summary, theme))
+                .child(self.render_projects(&derived.project_rows, theme))
+                .child(self.render_agents(&derived.agent_rows, theme))
                 .into_any_element(),
         );
         sections.push(
@@ -544,10 +573,8 @@ impl StatisticsBoard {
             })
     }
 
-    fn render_tiles(&self, summary: &UsageSummary, theme: &SopranoTheme) -> impl IntoElement {
-        let tiles = state::tiles(&summary.totals, self.metric);
-        div().flex().flex_row().gap(theme.z(12.)).children(tiles.into_iter().map(|tile| {
-            let Tile { title, value, detail } = tile;
+    fn render_tiles(&self, tiles: &[Tile; 4], theme: &SopranoTheme) -> impl IntoElement {
+        div().flex().flex_row().gap(theme.z(12.)).children(tiles.iter().map(|tile| {
             Card::new()
                 .flex_1()
                 .min_w_0()
@@ -559,12 +586,22 @@ impl StatisticsBoard {
                         .text_size(theme.z(size::META))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.muted)
-                        .child(title),
+                        .child(tile.title),
                 )
                 .child(
-                    div().truncate().text_size(theme.z(22.)).font_weight(FontWeight::SEMIBOLD).child(value),
+                    div()
+                        .truncate()
+                        .text_size(theme.z(22.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(tile.value.clone()),
                 )
-                .child(div().truncate().text_size(theme.z(size::META)).text_color(theme.muted).child(detail))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(theme.z(size::META))
+                        .text_color(theme.muted)
+                        .child(tile.detail.clone()),
+                )
         }))
     }
 
@@ -604,6 +641,7 @@ impl StatisticsBoard {
         &self,
         history: &UsageHistory,
         summary: &UsageSummary,
+        chart_scale: f64,
         theme: &SopranoTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -649,7 +687,7 @@ impl StatisticsBoard {
                             .child(readout),
                     ),
             )
-            .child(self.render_chart(history, summary, theme, cx))
+            .child(self.render_chart(history, summary, chart_scale, theme, cx))
             .child(
                 div()
                     .flex()
@@ -669,13 +707,12 @@ impl StatisticsBoard {
         &self,
         history: &UsageHistory,
         summary: &UsageSummary,
+        scale: f64,
         theme: &SopranoTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let metric = self.metric;
         let count = summary.buckets.len();
-        let peak = summary.buckets.iter().map(|bucket| bucket.totals.value(metric)).fold(0.0, f64::max);
-        let scale = chart::nice_ceiling(peak);
         let plot_height = CHART_HEIGHT - CHART_TOP_INSET - CHART_LABEL_HEIGHT - CHART_LABEL_GAP;
         let grid = theme.border.opacity(0.6);
         let label = || {
@@ -811,15 +848,14 @@ impl StatisticsBoard {
     /// board to it, a second one shows every model again.
     fn render_models(
         &self,
-        summary: &UsageSummary,
+        models: &[ModelRow],
         theme: &SopranoTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let models = state::model_rows(summary, self.metric);
         let count = models.len();
         let hover = theme.hover;
         let rows: Vec<AnyElement> = models
-            .into_iter()
+            .iter()
             .enumerate()
             .map(|(index, model)| {
                 let selected = self.model_filter.as_ref() == Some(&model.key);
@@ -838,7 +874,7 @@ impl StatisticsBoard {
                         tint,
                         subtitle: Some(model.key.provider.clone()),
                         bar_width: 96.0,
-                        columns: vec![(model.requests, 72.0), (model.cached, 84.0)],
+                        columns: vec![(model.requests.clone(), 72.0), (model.cached.clone(), 84.0)],
                         value_muted: model.unpriced,
                     },
                     theme,
@@ -854,13 +890,11 @@ impl StatisticsBoard {
         breakdown_card("Models", count, (count > 0).then_some("Click a model to filter"), rows, theme)
     }
 
-    fn render_projects(&self, summary: &UsageSummary, theme: &SopranoTheme) -> impl IntoElement {
-        let rows = state::project_rows(summary, self.metric, &self.folder_titles);
+    fn render_projects(&self, rows: &[BreakdownRow], theme: &SopranoTheme) -> impl IntoElement {
         plain_breakdown_card("Projects", "statistics-project", rows, theme)
     }
 
-    fn render_agents(&self, summary: &UsageSummary, theme: &SopranoTheme) -> impl IntoElement {
-        let rows = state::agent_rows(summary, self.metric);
+    fn render_agents(&self, rows: &[BreakdownRow], theme: &SopranoTheme) -> impl IntoElement {
         plain_breakdown_card("Agents", "statistics-agent", rows, theme)
     }
 }
@@ -966,7 +1000,7 @@ fn breakdown_row(
 fn plain_breakdown_card(
     title: &'static str,
     id: &'static str,
-    rows: Vec<BreakdownRow>,
+    rows: &[BreakdownRow],
     theme: &SopranoTheme,
 ) -> Card {
     let count = rows.len();

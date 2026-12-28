@@ -40,18 +40,12 @@ mod system {
 pub enum BannerClick {
     /// The pane tab that asked for attention: activate the app and focus it.
     Tab(TerminalTarget),
-    /// An automation run's banner: activate the app and open the run in Automations (its
-    /// terminal may already be closed).
-    AutomationRun(String),
 }
 
 impl BannerClick {
-    /// Decodes a banner's user info (`paneId`, `tabId`, `automationRunId`), the keys the Swift
+    /// Decodes a banner's user info (`paneId`, `tabId`), the keys the Swift
     /// app wrote, so banners it delivered still open their tab.
-    pub fn from_user_info(pane_id: Option<&str>, tab_id: Option<&str>, run_id: Option<&str>) -> Option<Self> {
-        if let Some(run_id) = run_id {
-            return Some(Self::AutomationRun(run_id.to_owned()));
-        }
+    pub fn from_user_info(pane_id: Option<&str>, tab_id: Option<&str>) -> Option<Self> {
         Some(Self::Tab(TerminalTarget::new(pane_id?, tab_id?)))
     }
 }
@@ -70,9 +64,8 @@ pub struct Banner {
     pub plays_sound: bool,
     /// Groups a pane's banners in the notification list (macOS thread identifier).
     pub thread_identifier: String,
-    /// The tab (or automation run) the banner stands for.
+    /// The tab the banner stands for.
     pub target: TerminalTarget,
-    pub automation_run_id: Option<String>,
 }
 
 impl Banner {
@@ -81,10 +74,7 @@ impl Banner {
     }
 
     pub fn click(&self) -> BannerClick {
-        match &self.automation_run_id {
-            Some(run_id) => BannerClick::AutomationRun(run_id.clone()),
-            None => BannerClick::Tab(self.target.clone()),
-        }
+        BannerClick::Tab(self.target.clone())
     }
 }
 

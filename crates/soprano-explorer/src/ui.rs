@@ -24,6 +24,31 @@ pub(crate) fn card(t: &SopranoTheme) -> gpui::Div {
         .text_color(t.foreground)
 }
 
+/// Flush panel container used when embedded inside `RightSidebar`'s outer card frame.
+pub(crate) fn embedded_container(t: &SopranoTheme) -> gpui::Div {
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(t.background)
+        .text_size(t.z(size::UI))
+        .text_color(t.foreground)
+}
+
+/// Compact sub-toolbar used beneath the surface tab bar when embedded inside `RightSidebar`.
+pub(crate) fn sub_header(t: &SopranoTheme) -> gpui::Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(t.z(34.))
+        .px(t.z(10.))
+        .gap(t.z(6.))
+        .border_b_1()
+        .border_color(t.border)
+}
+
 /// The card header: h 42, px 14, gap 8, border below; the title semibold 13.
 pub(crate) fn header(t: &SopranoTheme, title: &'static str) -> gpui::Div {
     div()

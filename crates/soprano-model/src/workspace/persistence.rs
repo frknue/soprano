@@ -32,6 +32,11 @@ impl Workspace {
                         content_kind: tab.content_kind.clone(),
                         preview_owner_pane_id: tab.preview_owner_pane_id.clone(),
                         conversation: tab.agent.as_ref().and_then(|agent| agent.conversation.clone()),
+                        chat_options: tab
+                            .agent
+                            .as_ref()
+                            .map(|agent| agent.chat_options.clone())
+                            .unwrap_or_default(),
                         remote: tab.remote.clone(),
                     })
                     .collect(),
@@ -133,6 +138,7 @@ impl Workspace {
                 );
                 if let Some(agent) = tab.agent.as_mut() {
                     agent.conversation = conversation;
+                    agent.chat_options = saved_tab.chat_options.clone();
                 }
                 tabs.push(tab);
             }

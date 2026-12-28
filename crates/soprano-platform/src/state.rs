@@ -6,7 +6,8 @@
 //! the Swift types took an injectable `UserDefaults`.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -14,15 +15,44 @@ use serde_json::{Map, Value};
 
 use crate::{AppIdentity, paths};
 
+/// Coalesces rapid bursts of state mutations (e.g. window resize, tab switches) into one
+/// atomic write to `state.json` on a background thread.
+const FLUSH_DEBOUNCE: Duration = Duration::from_millis(150);
+
 /// A shared handle to one state file; clones see the same values.
 #[derive(Clone)]
 pub struct StateStore {
-    inner: Arc<Mutex<Inner>>,
+    handle: Arc<StoreHandle>,
+}
+
+/// Separate ref-counted guard so dropping the last `StateStore` handle synchronously flushes
+/// pending mutations and stops the background writer thread (which holds `Arc<Shared>`).
+struct StoreHandle {
+    shared: Arc<Shared>,
+}
+
+impl Drop for StoreHandle {
+    fn drop(&mut self) {
+        self.shared.shutdown_and_flush();
+    }
+}
+
+struct Shared {
+    state: Mutex<Inner>,
+    cond: Condvar,
+    /// Serializes disk writes so a synchronous [`StateStore::flush`] and the background writer
+    /// never race on the sibling temp file or overwrite newer data with an older snapshot.
+    write_lock: Mutex<()>,
 }
 
 struct Inner {
     path: Option<PathBuf>,
     values: Map<String, Value>,
+    generation: u64,
+    flushed_generation: u64,
+    dirty_since: Option<Instant>,
+    writer_spawned: bool,
+    closed: bool,
 }
 
 impl StateStore {
@@ -52,16 +82,38 @@ impl StateStore {
             },
             Err(_) => Map::new(),
         };
-        Self { inner: Arc::new(Mutex::new(Inner { path: Some(path), values })) }
+        Self::from_inner(Inner {
+            path: Some(path),
+            values,
+            generation: 0,
+            flushed_generation: 0,
+            dirty_since: None,
+            writer_spawned: false,
+            closed: false,
+        })
     }
 
     /// A store that never touches disk.
     pub fn in_memory() -> Self {
-        Self { inner: Arc::new(Mutex::new(Inner { path: None, values: Map::new() })) }
+        Self::from_inner(Inner {
+            path: None,
+            values: Map::new(),
+            generation: 0,
+            flushed_generation: 0,
+            dirty_since: None,
+            writer_spawned: false,
+            closed: false,
+        })
+    }
+
+    fn from_inner(inner: Inner) -> Self {
+        let shared =
+            Arc::new(Shared { state: Mutex::new(inner), cond: Condvar::new(), write_lock: Mutex::new(()) });
+        Self { handle: Arc::new(StoreHandle { shared }) }
     }
 
     pub fn path(&self) -> Option<PathBuf> {
-        self.inner.lock().unwrap().path.clone()
+        self.handle.shared.state.lock().unwrap_or_else(|p| p.into_inner()).path.clone()
     }
 
     pub fn get<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
@@ -70,34 +122,51 @@ impl StateStore {
     }
 
     pub fn get_raw(&self, key: &str) -> Option<Value> {
-        self.inner.lock().unwrap().values.get(key).cloned()
+        self.handle.shared.state.lock().unwrap_or_else(|p| p.into_inner()).values.get(key).cloned()
     }
 
     pub fn contains(&self, key: &str) -> bool {
-        self.inner.lock().unwrap().values.contains_key(key)
+        self.handle.shared.state.lock().unwrap_or_else(|p| p.into_inner()).values.contains_key(key)
     }
 
-    /// Stores `value` under `key` and writes the file. A value that fails to serialize is a
-    /// programming error and is dropped (with the key left unchanged) rather than panicking.
+    /// Stores `value` under `key` and schedules a debounced write to disk. A value that fails
+    /// to serialize is a programming error and is dropped (with the key left unchanged) rather
+    /// than panicking.
     pub fn set<T: Serialize + ?Sized>(&self, key: &str, value: &T) {
         let Ok(value) = serde_json::to_value(value) else { return };
         self.set_raw(key, value);
     }
 
     pub fn set_raw(&self, key: &str, value: Value) {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.values.get(key) == Some(&value) {
-            return;
+        let should_spawn = {
+            let mut inner = self.handle.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.values.get(key) == Some(&value) {
+                return;
+            }
+            inner.values.insert(key.to_owned(), value);
+            inner.mark_dirty(&self.handle.shared.cond)
+        };
+        if should_spawn {
+            self.handle.shared.spawn_writer();
         }
-        inner.values.insert(key.to_owned(), value);
-        inner.flush();
     }
 
     pub fn remove(&self, key: &str) {
-        let mut inner = self.inner.lock().unwrap();
-        if inner.values.remove(key).is_some() {
-            inner.flush();
+        let should_spawn = {
+            let mut inner = self.handle.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.values.remove(key).is_none() {
+                return;
+            }
+            inner.mark_dirty(&self.handle.shared.cond)
+        };
+        if should_spawn {
+            self.handle.shared.spawn_writer();
         }
+    }
+
+    /// Synchronously writes any pending dirty mutations to disk right now.
+    pub fn flush(&self) {
+        self.handle.shared.flush_to_disk();
     }
 
     /// Copies the Swift build's `soprano-*` preferences into this store. `UserDefaults`
@@ -107,16 +176,26 @@ impl StateStore {
     fn import_user_defaults(&self, domain: &str) {
         let plist_path = paths::home_dir().join("Library/Preferences").join(format!("{domain}.plist"));
         let Ok(plist::Value::Dictionary(dict)) = plist::Value::from_file(&plist_path) else { return };
-        let mut inner = self.inner.lock().unwrap();
-        for (key, value) in dict {
-            if !key.starts_with("soprano-") {
-                continue;
+        let mut changed = false;
+        {
+            let mut inner = self.handle.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            for (key, value) in dict {
+                if !key.starts_with("soprano-") {
+                    continue;
+                }
+                if let Some(json) = legacy_value(value) {
+                    inner.values.insert(imported_key(key), json);
+                    changed = true;
+                }
             }
-            if let Some(json) = legacy_value(value) {
-                inner.values.insert(imported_key(key), json);
+            if changed {
+                inner.generation = inner.generation.wrapping_add(1);
+                inner.dirty_since.get_or_insert_with(Instant::now);
             }
         }
-        inner.flush();
+        if changed {
+            self.flush();
+        }
     }
 }
 
@@ -150,13 +229,107 @@ fn legacy_value(value: plist::Value) -> Option<Value> {
 }
 
 impl Inner {
-    fn flush(&self) {
-        let Some(path) = &self.path else { return };
-        let Ok(bytes) = serde_json::to_vec_pretty(&self.values) else { return };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    /// Marks the store dirty, wakes the background writer, and returns whether the caller
+    /// needs to spawn the writer thread.
+    fn mark_dirty(&mut self, cond: &Condvar) -> bool {
+        if self.path.is_none() {
+            return false;
         }
-        let _ = write_atomically(path, &bytes);
+        self.generation = self.generation.wrapping_add(1);
+        self.dirty_since.get_or_insert_with(Instant::now);
+        cond.notify_one();
+        if !self.writer_spawned && !self.closed {
+            self.writer_spawned = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+enum WriterAction {
+    Flush,
+    Exit,
+}
+
+impl Shared {
+    fn spawn_writer(self: &Arc<Self>) {
+        let shared = Arc::clone(self);
+        if std::thread::Builder::new()
+            .name("soprano-state-writer".into())
+            .spawn(move || writer_loop(shared))
+            .is_err()
+        {
+            // Fall back to a synchronous write if spawning a background thread fails.
+            self.state.lock().unwrap_or_else(|p| p.into_inner()).writer_spawned = false;
+            self.flush_to_disk();
+        }
+    }
+
+    fn flush_to_disk(&self) {
+        let _write_guard = self.write_lock.lock().unwrap_or_else(|p| p.into_inner());
+        let snapshot = {
+            let mut inner = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(path) = inner.path.clone() else { return };
+            if inner.generation == inner.flushed_generation {
+                return;
+            }
+            let generation = inner.generation;
+            let values = inner.values.clone();
+            inner.dirty_since = None;
+            (path, generation, values)
+        };
+        let (path, generation, values) = snapshot;
+        if let Ok(bytes) = serde_json::to_vec_pretty(&values) {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = write_atomically(&path, &bytes);
+        }
+        let mut inner = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if generation != inner.flushed_generation
+            && generation.wrapping_sub(inner.flushed_generation) < (u64::MAX / 2)
+        {
+            inner.flushed_generation = generation;
+        }
+    }
+
+    fn shutdown_and_flush(&self) {
+        {
+            let mut inner = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            inner.closed = true;
+            self.cond.notify_all();
+        }
+        self.flush_to_disk();
+    }
+}
+
+fn writer_loop(shared: Arc<Shared>) {
+    loop {
+        let action = {
+            let mut inner = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                if inner.closed {
+                    break WriterAction::Exit;
+                }
+                if inner.generation == inner.flushed_generation {
+                    inner = shared.cond.wait(inner).unwrap_or_else(|p| p.into_inner());
+                    continue;
+                }
+                let deadline = inner.dirty_since.unwrap_or_else(Instant::now) + FLUSH_DEBOUNCE;
+                let now = Instant::now();
+                if now >= deadline {
+                    break WriterAction::Flush;
+                }
+                let (next, _) =
+                    shared.cond.wait_timeout(inner, deadline - now).unwrap_or_else(|p| p.into_inner());
+                inner = next;
+            }
+        };
+        match action {
+            WriterAction::Flush => shared.flush_to_disk(),
+            WriterAction::Exit => break,
+        }
     }
 }
 
@@ -183,6 +356,7 @@ mod tests {
         let store = StateStore::open(path.clone());
         store.set("soprano-sidebar-visible", &false);
         store.set("soprano-sessions", &vec!["a", "b"]);
+        drop(store);
         let reopened = StateStore::open(path);
         assert_eq!(reopened.get::<bool>("soprano-sidebar-visible"), Some(false));
         assert_eq!(reopened.get::<Vec<String>>("soprano-sessions"), Some(vec!["a".into(), "b".into()]));
@@ -207,7 +381,29 @@ mod tests {
         store.set("k", &1);
         assert_eq!(clone.get::<i32>("k"), Some(1));
         clone.remove("k");
+        clone.flush();
         assert!(StateStore::open(path).get_raw("k").is_none());
+    }
+
+    #[test]
+    fn mutations_are_coalesced_and_flushed_asynchronously_on_background_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let store = StateStore::open(path.clone());
+        store.set("first", &1);
+        store.set("second", &2);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Ok(bytes) = std::fs::read(&path)
+                && let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&bytes)
+                && map.get("second") == Some(&Value::from(2))
+            {
+                assert_eq!(map.get("first"), Some(&Value::from(1)));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("debounced StateStore write did not land on disk in time");
     }
 
     #[cfg(target_os = "macos")]

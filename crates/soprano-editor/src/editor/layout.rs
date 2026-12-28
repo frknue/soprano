@@ -19,6 +19,10 @@ pub const FONT_SIZE: f32 = 12.0;
 /// The gutter's numbers.
 pub const GUTTER_FONT_SIZE: f32 = 11.0;
 
+/// Longest prefix of a single line shaped for display so minified files (e.g. a 200 KB
+/// single line) do not freeze frame layout.
+pub const MAX_DISPLAY_CHARS: usize = 4096;
+
 /// One buffer line as drawn: its text without the line break, tabs expanded.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DisplayLine {
@@ -30,10 +34,28 @@ pub struct DisplayLine {
 impl DisplayLine {
     /// `raw` is the line's text without its break; offsets are relative to the line start.
     pub fn new(raw: &str) -> Self {
-        let mut text = String::with_capacity(raw.len());
-        let mut stops = Vec::with_capacity(raw.len() + 1);
+        Self::build(raw, usize::MAX)
+    }
+
+    /// Like [`Self::new`], capping the shaped prefix at [`MAX_DISPLAY_CHARS`] characters so
+    /// ultra-long minified lines stay responsive.
+    pub fn new_capped(raw: &str) -> Self {
+        Self::build(raw, MAX_DISPLAY_CHARS)
+    }
+
+    fn build(raw: &str, max_chars: usize) -> Self {
+        let slice = if raw.len() <= max_chars {
+            raw
+        } else {
+            match raw.char_indices().nth(max_chars) {
+                Some((end, _)) => &raw[..end],
+                None => raw,
+            }
+        };
+        let mut text = String::with_capacity(slice.len());
+        let mut stops = Vec::with_capacity(slice.len() + 1);
         let mut column = 0;
-        for (offset, character) in raw.char_indices() {
+        for (offset, character) in slice.char_indices() {
             stops.push((offset, text.len()));
             if character == '\t' {
                 let spaces = TAB_WIDTH - column % TAB_WIDTH;
@@ -44,7 +66,7 @@ impl DisplayLine {
                 column += 1;
             }
         }
-        stops.push((raw.len(), text.len()));
+        stops.push((slice.len(), text.len()));
         Self { text, stops }
     }
 

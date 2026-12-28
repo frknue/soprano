@@ -21,8 +21,6 @@
 //! - [`crash_log`]: every panic's cause, written to `panic.log` in the data folder.
 //! - [`agents_window`]: the Agent Dashboard's own OS window, its frame, and the folders it
 //!   offers a new thread.
-//! - [`automations`]: the `AutomationHost` over the workspace and content host, and `drive`,
-//!   the one way the main view calls the automation controller.
 //! - [`statistics`]: the statistics board's host: omp's usage history and the workspace's
 //!   folders.
 //! - [`subagents`]: the app-wide subagent monitor, following every agent tab's conversation
@@ -36,7 +34,6 @@
 mod agent_setup;
 mod agents_window;
 mod app;
-mod automations;
 mod content;
 mod crash_log;
 #[cfg(feature = "visual-snapshot")]
@@ -46,8 +43,8 @@ mod keyboard;
 mod main_view;
 mod menus;
 mod mobile;
+mod orchestrator;
 mod palette;
-mod power;
 mod services;
 mod shell;
 mod sizing;

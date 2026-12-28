@@ -413,7 +413,7 @@ fn series_index(key: &str) -> Option<(&str, u64)> {
     Some((prefix, key[prefix.len()..].parse().ok()?))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ConfigOptionValue {
     pub value: String,
     pub name: String,
@@ -423,7 +423,7 @@ pub struct ConfigOptionValue {
 
 /// One of the session settings the agent offers, such as the model, the thinking level or the
 /// mode.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AgentChatConfigOption {
     pub id: String,
     pub name: String,
@@ -550,6 +550,9 @@ pub enum AgentChatEvent {
         cwd: String,
     },
     Title(String),
+    /// The model, thinking level and permissions the conversation is on now, as (option id, value), for
+    /// going back to them after a restart ([`AgentChatSession::set_kept_options`]).
+    Settings(Vec<(String, String)>),
 }
 
 impl AgentChatEvent {
@@ -573,6 +576,28 @@ pub enum ChatInteraction {
     Question(AgentChatQuestion),
 }
 
+/// The agent's account ran out: the turn ended and queued messages wait.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatUsageLimit {
+    /// When the account can run again, when the agent said so.
+    pub resets_at: Option<Date>,
+    /// The person asked for the turn to go on by itself once the limit has reset.
+    pub resumes: bool,
+}
+
+/// What going back to an earlier message can do, as the agent's `initialize` reported it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RewindSupport {
+    /// The agent can also put back the files its tools changed since.
+    pub files: bool,
+}
+
+/// What a turn that goes on after a usage limit says to the agent.
+const LIMIT_CONTINUATION: &str = "Continue where you left off.";
+/// How long after the reported reset a turn goes on by itself: the account's clock and this
+/// computer's may differ a little.
+const LIMIT_RESET_MARGIN: chrono::TimeDelta = chrono::TimeDelta::seconds(20);
+
 /// What a request this session sent is for.
 #[derive(Clone, Debug)]
 enum Pending {
@@ -591,6 +616,10 @@ enum Pending {
     },
     SetConfig {
         id: String,
+    },
+    /// Going back to before `turn_id`.
+    Rewind {
+        turn_id: String,
     },
 }
 
@@ -639,6 +668,8 @@ pub struct AgentChatSession {
     builder: AcpTurnBuilder,
     interaction: Option<ChatInteraction>,
     config_options: Vec<AgentChatConfigOption>,
+    /// True while `config_options` holds cached options seeded before `session/new` responded.
+    config_options_seeded: bool,
     plan: Vec<AgentChatPlanEntry>,
     /// Messages waiting for the running turn, oldest first.
     queue: Vec<UserMessage>,
@@ -648,6 +679,9 @@ pub struct AgentChatSession {
     /// The opening option that is with the agent; prompts wait for its answer. An agent that
     /// goes away first leaves it for the next conversation ([`Self::retire_opening_option`]).
     opening_in_flight: Option<(String, String)>,
+    /// The model, thinking level and permissions the conversation is on, as (option id, value), model first.
+    /// Agents reopen a conversation on their defaults, so every start applies these again.
+    kept_options: Vec<(String, String)>,
     /// Opening handoff context prepended to the first wire prompt when this session continues a
     /// conversation from another agent. Consumed once sent; never shown in the visible user bubble.
     handoff_context: Option<String>,
@@ -657,6 +691,25 @@ pub struct AgentChatSession {
     context_usage: Option<(i64, i64)>,
     session_id: Option<String>,
     supports_steering: bool,
+    rewind_support: Option<RewindSupport>,
+    /// A request to go back is with the agent; prompts wait for its answer.
+    rewinding: bool,
+    /// A message was sent while going back; it goes out after the answer.
+    sent_while_rewinding: bool,
+    /// The message the conversation went back to, for the composer to take.
+    rewound_prompt: Option<String>,
+    /// The turn whose prompt carried the handoff context, and that context: going back past it
+    /// sends the context again.
+    handoff_sent: Option<(String, String)>,
+    /// The queued message the person is editing; the queue does not move past it.
+    editing_queued: Option<String>,
+    /// The queue would have moved on, but its next message was being edited.
+    queue_waits_for_edit: bool,
+    usage_limit: Option<ChatUsageLimit>,
+    /// The agent said the running turn hit a usage limit, and when that resets.
+    limit_report: Option<Option<Date>>,
+    /// The running turn went on by itself after a limit: a new one is waited for as well.
+    resumed_by_itself: bool,
     turn_started_at: Option<Date>,
 
     on_change: Option<Box<dyn FnMut()>>,
@@ -706,15 +759,27 @@ impl AgentChatSession {
             builder,
             interaction: None,
             config_options: Vec::new(),
+            config_options_seeded: false,
             plan: Vec::new(),
             queue: Vec::new(),
             opening_options: VecDeque::new(),
             opening_in_flight: None,
+            kept_options: Vec::new(),
             handoff_context: None,
             commands: Vec::new(),
             context_usage: None,
             session_id: None,
             supports_steering: false,
+            rewind_support: None,
+            rewinding: false,
+            sent_while_rewinding: false,
+            rewound_prompt: None,
+            handoff_sent: None,
+            editing_queued: None,
+            queue_waits_for_edit: false,
+            usage_limit: None,
+            limit_report: None,
+            resumed_by_itself: false,
             turn_started_at: None,
             on_change: None,
             on_event: None,
@@ -771,6 +836,32 @@ impl AgentChatSession {
         &self.config_options
     }
 
+    /// Pre-populates the session's config options from a prior session's cache so the composer
+    /// can render interactive model, effort, and permission chips immediately while the agent
+    /// is still starting. Replaced once the live server reports its own `configOptions`.
+    pub fn seed_config_options(&mut self, options: Vec<AgentChatConfigOption>) {
+        if !self.config_options.is_empty() || options.is_empty() {
+            return;
+        }
+        self.config_options = options;
+        self.config_options_seeded = true;
+        self.show_opening_options_in_seed();
+    }
+
+    /// Shows the choices waiting in `opening_options` as current in the seeded options.
+    fn show_opening_options_in_seed(&mut self) {
+        if !self.config_options_seeded {
+            return;
+        }
+        for (id, value) in &self.opening_options {
+            if let Some(option) = self.config_options.iter_mut().find(|o| &o.id == id)
+                && option.values.iter().any(|v| &v.value == value)
+            {
+                option.current_value = value.clone();
+            }
+        }
+    }
+
     pub fn plan(&self) -> &[AgentChatPlanEntry] {
         &self.plan
     }
@@ -790,6 +881,31 @@ impl AgentChatSession {
 
     pub fn supports_steering(&self) -> bool {
         self.supports_steering
+    }
+
+    /// What going back to an earlier message can do; `None` when the agent cannot go back.
+    pub fn rewind_support(&self) -> Option<RewindSupport> {
+        self.rewind_support
+    }
+
+    /// Whether the conversation can go back to before `turn_id` right now.
+    pub fn can_rewind_to(&self, turn_id: &str) -> bool {
+        self.rewind_support.is_some()
+            && self.phase == ChatPhase::Ready
+            && !self.rewinding
+            && self.interaction.is_none()
+            && self.opening_in_flight.is_none()
+            && self.builder.prompt_id(turn_id).is_some()
+    }
+
+    /// The usage limit that ended the last turn, until the next one starts.
+    pub fn usage_limit(&self) -> Option<&ChatUsageLimit> {
+        self.usage_limit.as_ref()
+    }
+
+    /// The queued message being edited.
+    pub fn editing_queued(&self) -> Option<&str> {
+        self.editing_queued.as_deref()
     }
 
     pub fn turn_started_at(&self) -> Option<Date> {
@@ -901,6 +1017,8 @@ impl AgentChatSession {
     pub fn start(&mut self, resuming: Option<&str>) {
         self.phase = ChatPhase::Starting;
         self.open_failure = None;
+        self.usage_limit = None;
+        self.rewinding = false;
         self.report(AgentChatEvent::status(AgentStatus::Starting));
         self.changed();
         // A start while an agent still runs replaces it: that process is asked to end and
@@ -915,6 +1033,7 @@ impl AgentChatSession {
             self.builder.set_replaying(false);
         }
         self.retire_opening_option();
+        self.requeue_kept_options();
         self.retiring.retain(|_, peer| !peer.has_exited());
         // A stop or another start while waiting wins.
         self.pending_start = Some(resuming.map(str::to_owned));
@@ -975,6 +1094,28 @@ impl AgentChatSession {
         self.start(conversation_id.as_deref());
     }
 
+    /// Whether a restart for another account interrupts nothing: no turn, question or way back
+    /// is under way, and no message waits for something other than a usage limit.
+    pub fn can_switch_account(&self) -> bool {
+        self.phase == ChatPhase::Ready
+            && self.interaction.is_none()
+            && !self.rewinding
+            && (self.queue.is_empty() || self.usage_limit.is_some())
+    }
+
+    /// [`restart`](Self::restart) after the agent's account changed. Messages a usage limit held
+    /// go out on the new account, and so does a turn that was to go on after the reset: the
+    /// limit was the old account's.
+    pub fn restart_on_new_account(&mut self, fallback: Option<&str>) {
+        let resumes = self.usage_limit.as_ref().is_some_and(|limit| limit.resumes);
+        self.restart(fallback);
+        if resumes {
+            let id = self.local_id("queued");
+            self.queue.insert(0, UserMessage::new(id, LIMIT_CONTINUATION, Some(now())));
+            self.changed();
+        }
+    }
+
     /// Ends the process and whatever it was doing; later messages from it are ignored. An
     /// unanswered request dies with the process, which the next `start` waits for.
     fn shutdown(&mut self) {
@@ -991,6 +1132,10 @@ impl AgentChatSession {
         self.interaction_reply = None;
         self.interaction_item_id = None;
         self.queued_interactions.clear();
+        self.rewinding = false;
+        self.usage_limit = None;
+        self.limit_report = None;
+        self.resumed_by_itself = false;
         // A conversation still reopening never gets its `session/load` answer, which ends the
         // replay: its last turn would show as running forever.
         self.builder.set_replaying(false);
@@ -1011,6 +1156,12 @@ impl AgentChatSession {
                         .and_then(|s| s.get("supported"))
                         .and_then(Value::as_bool)
                         == Some(true);
+                    self.rewind_support = initialized
+                        .pointer("/_meta/rewind")
+                        .filter(|rewind| rewind.get("supported").and_then(Value::as_bool) == Some(true))
+                        .map(|rewind| RewindSupport {
+                            files: rewind.get("files").and_then(Value::as_bool) == Some(true),
+                        });
                     let can_load = initialized
                         .get("agentCapabilities")
                         .and_then(|c| c.get("loadSession"))
@@ -1089,12 +1240,14 @@ impl AgentChatSession {
                 }
                 _ => {}
             },
+            Pending::Rewind { turn_id } => self.finish_rewind(&turn_id, result),
             Pending::SetConfig { id } => {
                 match result {
                     Ok(result) => {
                         let options = AgentChatConfigOption::parse(result.get("configOptions"));
                         if !options.is_empty() {
                             self.config_options = options;
+                            self.config_options_seeded = false;
                         }
                         self.changed();
                     }
@@ -1112,6 +1265,7 @@ impl AgentChatSession {
                     self.opening_in_flight = None;
                     self.apply_opening_options();
                 }
+                self.keep_options();
             }
         }
     }
@@ -1122,14 +1276,19 @@ impl AgentChatSession {
     }
 
     fn finish_open(&mut self, opened: &Value) {
-        self.config_options = AgentChatConfigOption::parse(opened.get("configOptions"));
+        let parsed = AgentChatConfigOption::parse(opened.get("configOptions"));
+        if !parsed.is_empty() || !self.config_options_seeded {
+            self.config_options = parsed;
+            self.config_options_seeded = false;
+        }
         if let Some(id) = self.session_id.clone() {
             self.report(AgentChatEvent::Conversation { id, cwd: self.launch.working_directory() });
         }
         self.phase = ChatPhase::Ready;
+        self.keep_options();
         self.report(AgentChatEvent::status(AgentStatus::Idle));
-        self.changed();
         self.apply_opening_options();
+        self.changed();
     }
 
     fn open_failed(&mut self, error: &JsonRpcError) {
@@ -1201,7 +1360,12 @@ impl AgentChatSession {
         if text.is_empty() || !self.is_running() {
             return false;
         }
-        if self.phase != ChatPhase::Ready || self.interaction.is_some() || self.opening_in_flight.is_some() {
+        if self.phase != ChatPhase::Ready
+            || self.interaction.is_some()
+            || self.opening_in_flight.is_some()
+            || self.rewinding
+        {
+            self.sent_while_rewinding |= self.rewinding;
             let id = self.local_id("queued");
             self.queue.push(UserMessage::new(id, text, Some(now())));
             self.changed();
@@ -1255,8 +1419,67 @@ impl AgentChatSession {
     /// Drops a queued prompt before it is sent.
     pub fn remove_queued_prompt_at(&mut self, index: usize) {
         if index < self.queue.len() {
-            self.queue.remove(index);
+            let removed = self.queue.remove(index);
+            if self.editing_queued.as_ref() == Some(&removed.id) {
+                self.end_queued_edit();
+            }
             self.changed();
+        }
+    }
+
+    /// Replaces a queued prompt's text in place; an empty text removes it.
+    pub fn replace_queued_prompt_at(&mut self, index: usize, text: &str) -> bool {
+        if index >= self.queue.len() {
+            return false;
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            self.remove_queued_prompt_at(index);
+            return true;
+        }
+        self.queue[index].text = trimmed.to_owned();
+        self.changed();
+        true
+    }
+
+    /// Starts editing a queued message: returns its text, and the queue waits at it until
+    /// [`finish_queued_edit`](Self::finish_queued_edit) or
+    /// [`cancel_queued_edit`](Self::cancel_queued_edit). `None` when it already went out.
+    pub fn edit_queued_prompt(&mut self, id: &str) -> Option<String> {
+        let text = self.queue.iter().find(|m| m.id == id)?.text.clone();
+        self.editing_queued = Some(id.to_owned());
+        self.changed();
+        Some(text)
+    }
+
+    /// Replaces the edited message where it waits; an empty text removes it.
+    pub fn finish_queued_edit(&mut self, text: &str) {
+        let Some(id) = self.editing_queued.clone() else { return };
+        let text = text.trim();
+        if text.is_empty() {
+            self.remove_queued_prompt(&id);
+            return;
+        }
+        if let Some(message) = self.queue.iter_mut().find(|m| m.id == id) {
+            message.text = text.to_owned();
+        }
+        self.end_queued_edit();
+        self.changed();
+    }
+
+    /// Leaves the edited message as it was.
+    pub fn cancel_queued_edit(&mut self) {
+        if self.editing_queued.is_some() {
+            self.end_queued_edit();
+            self.changed();
+        }
+    }
+
+    /// The queue moves on when the edit was all it waited for.
+    fn end_queued_edit(&mut self) {
+        self.editing_queued = None;
+        if std::mem::take(&mut self.queue_waits_for_edit) {
+            self.send_next_queued_prompt();
         }
     }
 
@@ -1271,9 +1494,136 @@ impl AgentChatSession {
         if self.phase != ChatPhase::Working || !self.supports_steering {
             return;
         }
+        if self.editing_queued.as_deref() == Some(id) {
+            return;
+        }
         let Some(index) = self.queue.iter().position(|m| m.id == id) else { return };
         let message = self.queue.remove(index);
         self.steer(&message.text);
+    }
+
+    // MARK: - Going back
+
+    /// Takes the conversation back to before `turn_id`'s message; with `restore_files`, the
+    /// agent first puts back the files its tools changed since. The message is then
+    /// [`take_rewound_prompt`](Self::take_rewound_prompt)'s. False when that cannot be done now.
+    pub fn rewind_to(&mut self, turn_id: &str, restore_files: bool) -> bool {
+        if !self.can_rewind_to(turn_id) || self.peer.is_none() {
+            return false;
+        }
+        let Some(session_id) = self.session_id.clone() else { return false };
+        let turns = &self.builder.thread().turns;
+        let Some(index) = turns.iter().position(|turn| turn.id == turn_id) else { return false };
+        // Newest first: an agent that only drops its last message goes back one at a time.
+        let prompt_ids: Vec<&str> =
+            turns[index..].iter().rev().filter_map(|turn| self.builder.prompt_id(&turn.id)).collect();
+        let params = json!({
+            "sessionId": session_id,
+            "promptIds": prompt_ids,
+            "restoreFiles": restore_files && self.rewind_support.is_some_and(|support| support.files),
+        });
+        self.rewinding = true;
+        self.changed();
+        self.send_request("_session/rewind", params, Pending::Rewind { turn_id: turn_id.to_owned() });
+        true
+    }
+
+    /// The message the conversation went back to, once.
+    pub fn take_rewound_prompt(&mut self) -> Option<String> {
+        self.rewound_prompt.take()
+    }
+
+    fn finish_rewind(&mut self, turn_id: &str, result: Result<Value, JsonRpcError>) {
+        self.rewinding = false;
+        if result.as_ref().is_err_and(JsonRpcError::is_closed) {
+            return;
+        }
+        let (rewound_to, error, files_restored) = match &result {
+            Ok(outcome) => (
+                outcome.get("rewoundTo").and_then(Value::as_str),
+                outcome.get("error").and_then(Value::non_empty_string).map(str::to_owned),
+                outcome.get("filesRestored").and_then(Value::as_bool) == Some(true),
+            ),
+            Err(error) => (None, Some(error.message.clone()), false),
+        };
+        // The agent may stop on the way: the chat then shows what the agent still knows.
+        let reached = rewound_to.and_then(|prompt_id| {
+            let turns = &self.builder.thread().turns;
+            turns
+                .iter()
+                .find(|turn| self.builder.prompt_id(&turn.id) == Some(prompt_id))
+                .map(|turn| turn.id.clone())
+        });
+        if let Some(reached) = &reached {
+            let removed = self.builder.rewind_to(reached);
+            if let Some((carrier, context)) = self.handoff_sent.take() {
+                if removed.iter().any(|turn| turn.id == carrier) {
+                    self.handoff_context = Some(context);
+                } else {
+                    self.handoff_sent = Some((carrier, context));
+                }
+            }
+            if reached == turn_id {
+                self.rewound_prompt = removed.first().map(|turn| turn.user_message.text.clone());
+            }
+            self.context_usage = None;
+            self.plan.clear();
+            self.usage_limit = None;
+        }
+        if reached.as_deref() != Some(turn_id) {
+            let reason = error.unwrap_or_else(|| "the agent did not say why".to_owned());
+            let what = match (&reached, files_restored) {
+                (Some(_), _) => "Could only go back part of the way",
+                (None, true) => "The files were restored, but the chat could not go back",
+                (None, false) => "Could not go back to that message",
+            };
+            self.builder.add_notice(&format!("{what}: {reason}"), true, Some(now()));
+        }
+        self.changed();
+        if std::mem::take(&mut self.sent_while_rewinding) {
+            self.send_next_queued_prompt();
+        }
+    }
+
+    // MARK: - Usage limits
+
+    /// Whether the turn a usage limit ended goes on by itself once the limit has reset. Only
+    /// with a known reset time.
+    pub fn set_resume_at_reset(&mut self, resumes: bool) {
+        if let Some(limit) = &mut self.usage_limit
+            && limit.resets_at.is_some()
+            && limit.resumes != resumes
+        {
+            limit.resumes = resumes;
+            self.changed();
+        }
+    }
+
+    /// Lets the turn a usage limit ended go on; queued messages follow it.
+    pub fn resume_after_limit(&mut self) -> bool {
+        if self.usage_limit.is_none()
+            || self.phase != ChatPhase::Ready
+            || self.interaction.is_some()
+            || self.opening_in_flight.is_some()
+            || self.rewinding
+        {
+            return false;
+        }
+        self.prompt(LIMIT_CONTINUATION);
+        true
+    }
+
+    /// Goes on when the person asked for it and the limit has reset by `now`. The host calls
+    /// this from time to time while [`usage_limit`](Self::usage_limit) says it resumes.
+    pub fn resume_if_reset(&mut self, now: Date) -> bool {
+        let due = self.usage_limit.as_ref().is_some_and(|limit| {
+            limit.resumes && limit.resets_at.is_some_and(|resets_at| resets_at + LIMIT_RESET_MARGIN <= now)
+        });
+        if !due || !self.resume_after_limit() {
+            return false;
+        }
+        self.resumed_by_itself = true;
+        true
     }
 
     /// Stops the running turn. Queued prompts stay queued and go out after the next turn the
@@ -1310,13 +1660,20 @@ impl AgentChatSession {
         }
         self.builder.add_prompt(text, started);
         self.phase = ChatPhase::Working;
+        self.usage_limit = None;
+        self.limit_report = None;
+        self.resumed_by_itself = false;
         self.turn_started_at = Some(started);
         self.report(AgentChatEvent::status(AgentStatus::Running));
         self.changed();
         let wire_text = if text != "/compact"
             && let Some(context) = self.handoff_context.take()
         {
-            format!("{context}\n\n{text}")
+            let wire_text = format!("{context}\n\n{text}");
+            if let Some(turn) = self.builder.thread().turns.last() {
+                self.handoff_sent = Some((turn.id.clone(), context));
+            }
+            wire_text
         } else {
             text.to_owned()
         };
@@ -1334,6 +1691,8 @@ impl AgentChatSession {
         self.phase = ChatPhase::Ready;
         // A stop holds the queue: sending it now would undo the stop.
         let mut sends_queue = true;
+        let limit_report = self.limit_report.take();
+        let resumed_by_itself = std::mem::take(&mut self.resumed_by_itself);
         match outcome {
             Ok(result) => {
                 let stop_reason = result.get("stopReason").and_then(Value::as_str);
@@ -1341,7 +1700,7 @@ impl AgentChatSession {
                 // The next queued message goes out at once: the agent keeps working, so the
                 // turn's end is no news (`send_next_queued_prompt` reports it running).
                 let continues = self.peer.is_some()
-                    && !self.queue.is_empty()
+                    && self.queue.first().is_some_and(|m| self.editing_queued.as_ref() != Some(&m.id))
                     && self.interaction.is_none()
                     && self.opening_in_flight.is_none();
                 if stop_reason == Some("cancelled") {
@@ -1359,6 +1718,12 @@ impl AgentChatSession {
             }
             Err(error) => {
                 self.builder.finish_turn(None, Some(&error.message), now());
+                if let Some(resets_at) = limit_report {
+                    // Every further message would be refused too: the queue waits.
+                    sends_queue = false;
+                    let resumes = resumed_by_itself && resets_at.is_some_and(|at| at > now());
+                    self.usage_limit = Some(ChatUsageLimit { resets_at, resumes });
+                }
                 self.report(AgentChatEvent::Status {
                     status: AgentStatus::Error,
                     waiting_reason: None,
@@ -1377,8 +1742,13 @@ impl AgentChatSession {
         if self.phase != ChatPhase::Ready
             || self.interaction.is_some()
             || self.opening_in_flight.is_some()
+            || self.rewinding
             || self.queue.is_empty()
         {
+            return;
+        }
+        if self.editing_queued.as_ref() == Some(&self.queue[0].id) {
+            self.queue_waits_for_edit = true;
             return;
         }
         let message = self.queue.remove(0);
@@ -1446,6 +1816,7 @@ impl AgentChatSession {
     /// A value the agent does not offer is skipped.
     pub fn set_opening_options(&mut self, options: Vec<(String, String)>) {
         self.opening_options = options.into();
+        self.show_opening_options_in_seed();
         if self.phase == ChatPhase::Ready && self.opening_in_flight.is_none() {
             self.apply_opening_options();
         }
@@ -1468,10 +1839,56 @@ impl AgentChatSession {
             if changes && self.peer.is_some() {
                 self.opening_in_flight = Some((id.clone(), value.clone()));
                 self.set_config_option(&id, &value);
+                // Keep the user's pre-selected choice visible while SetConfig is in flight.
+                if let Some(option) = self.config_options.iter_mut().find(|o| o.id == id) {
+                    option.current_value = value;
+                }
                 return;
             }
         }
+        self.keep_options();
         self.send_next_queued_prompt();
+    }
+
+    /// The model and thinking level the conversation was on when it was last open, as an
+    /// earlier session reported them ([`AgentChatEvent::Settings`]). Set before `start`.
+    pub fn set_kept_options(&mut self, options: Vec<(String, String)>) {
+        self.kept_options = options;
+    }
+
+    /// Puts the kept settings before the waiting ones, model first (it changes which thinking
+    /// levels there are). A choice made since wins over the kept value.
+    fn requeue_kept_options(&mut self) {
+        let mut waiting = std::mem::take(&mut self.opening_options);
+        for (id, kept) in &self.kept_options {
+            let chosen = waiting.iter().position(|(option, _)| option == id);
+            let value = chosen.and_then(|index| waiting.remove(index)).map_or(kept.clone(), |(_, v)| v);
+            self.opening_options.push_back((id.clone(), value));
+        }
+        self.opening_options.append(&mut waiting);
+        self.show_opening_options_in_seed();
+    }
+
+    /// Remembers and reports the model, thinking level and permissions once the agent's own report of them
+    /// is settled: not while options still wait, when it still shows its defaults.
+    fn keep_options(&mut self) {
+        if !matches!(self.phase, ChatPhase::Ready | ChatPhase::Working)
+            || self.config_options_seeded
+            || self.has_opening_options()
+        {
+            return;
+        }
+        let kept: Vec<_> = ["model", "thought_level", "mode"]
+            .into_iter()
+            .filter_map(|category| {
+                self.config_options.iter().find(|o| o.category.as_deref() == Some(category))
+            })
+            .map(|option| (option.id.clone(), option.current_value.clone()))
+            .collect();
+        if !kept.is_empty() && kept != self.kept_options {
+            self.kept_options = kept.clone();
+            self.report(AgentChatEvent::Settings(kept));
+        }
     }
 
     /// The agent is gone, or about to be replaced, before it answered an opening option: its
@@ -1641,6 +2058,19 @@ impl AgentChatSession {
                     self.apply(update);
                 }
             }
+            "_session/prompt_id" => {
+                if let Some(prompt_id) = params.get("promptId").and_then(Value::as_str) {
+                    self.builder.set_prompt_id(prompt_id);
+                    self.changed();
+                }
+            }
+            "_session/usage_limit" => {
+                let resets_at = params
+                    .get("resetsAt")
+                    .and_then(JsonValueExt::int)
+                    .and_then(|seconds| Date::from_timestamp(seconds, 0));
+                self.limit_report = Some(resets_at);
+            }
             "_omp/compaction/start" => {
                 let notice = self.builder.add_notice("Compacting context…", false, Some(now()));
                 self.compaction_notice = Some(notice);
@@ -1707,6 +2137,8 @@ impl AgentChatSession {
                 let options = AgentChatConfigOption::parse(update.get("configOptions"));
                 if !options.is_empty() {
                     self.config_options = options;
+                    self.config_options_seeded = false;
+                    self.keep_options();
                     self.changed();
                 }
             }

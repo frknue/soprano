@@ -173,11 +173,48 @@ impl Batch {
     }
 }
 
+const POLL_SKIPPED_DIRS: [&str; 3] = [".git", "node_modules", "target"];
+
+fn is_poll_skipped_dir(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|s| POLL_SKIPPED_DIRS.contains(&s))
+}
+
 fn poll_watcher(path: &Path, sender: mpsc::Sender<EventResult>) -> Option<PollWatcher> {
     let config = notify::Config::default().with_poll_interval(POLL_INTERVAL);
     let mut poller = PollWatcher::new(sender, config).ok()?;
-    poller.watch(path, RecursiveMode::Recursive).ok()?;
+    if !watch_poll_tree(&mut poller, path, 0) {
+        return None;
+    }
     Some(poller)
+}
+
+/// Watches `dir` with `poller` while avoiding polling inside `.git`, `node_modules`, and
+/// `target` directories (inspecting up to depth 2 for nested build/dependency trees).
+fn watch_poll_tree(poller: &mut PollWatcher, dir: &Path, depth: usize) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return poller.watch(dir, RecursiveMode::Recursive).is_ok();
+    };
+    let mut subdirs = Vec::new();
+    let mut has_skipped = false;
+    for entry in entries.flatten() {
+        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+        if !is_dir {
+            continue;
+        }
+        if is_poll_skipped_dir(&entry.file_name()) {
+            has_skipped = true;
+        } else {
+            subdirs.push(entry.path());
+        }
+    }
+    if !has_skipped && (depth >= 2 || subdirs.is_empty()) {
+        return poller.watch(dir, RecursiveMode::Recursive).is_ok();
+    }
+    let mut ok = poller.watch(dir, RecursiveMode::NonRecursive).is_ok();
+    for sub in subdirs {
+        ok |= watch_poll_tree(poller, &sub, depth + 1);
+    }
+    ok
 }
 
 /// Watches a root's parent for the root itself being renamed or deleted, which a
@@ -322,5 +359,39 @@ mod tests {
 
         assert_eq!(batch.paths, ["/a", "/b", "/c"].map(PathBuf::from));
         assert!(batch.needs_rescan);
+    }
+
+    #[test]
+    fn poll_watcher_skips_git_node_modules_and_target_while_watching_source() {
+        let (_temp, base) = canonical_tempdir();
+        let root = base.join("root");
+        std::fs::create_dir_all(root.join(".git")).expect("mkdir");
+        std::fs::create_dir_all(root.join("node_modules/pkg")).expect("mkdir");
+        std::fs::create_dir_all(root.join("target/debug")).expect("mkdir");
+        std::fs::create_dir_all(root.join("src")).expect("mkdir");
+
+        let (seen, handler) = recorder();
+        let _watcher =
+            FileSystemWatcher::start(vec![root.clone()], DEFAULT_LATENCY, handler, Backend::Polling)
+                .expect("watcher");
+        std::thread::sleep(Duration::from_millis(300));
+
+        let ignored_git = root.join(".git/index.lock");
+        let ignored_nm = root.join("node_modules/pkg/a.js");
+        let ignored_target = root.join("target/debug/bin");
+        let watched_src = root.join("src/lib.rs");
+        std::fs::write(&ignored_git, "x").expect("write");
+        std::fs::write(&ignored_nm, "x").expect("write");
+        std::fs::write(&ignored_target, "x").expect("write");
+        std::fs::write(&watched_src, "x").expect("write");
+
+        let timeout = POLL_INTERVAL * 5;
+        assert!(wait_for(&seen, timeout, |batches| batches.iter().any(|(p, _)| p.contains(&watched_src))));
+        let batches = seen.lock().expect("lock");
+        for (paths, _) in batches.iter() {
+            assert!(!paths.contains(&ignored_git), "should not poll .git: {paths:?}");
+            assert!(!paths.contains(&ignored_nm), "should not poll node_modules: {paths:?}");
+            assert!(!paths.contains(&ignored_target), "should not poll target: {paths:?}");
+        }
     }
 }

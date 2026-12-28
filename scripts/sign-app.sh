@@ -54,6 +54,13 @@ if [[ -n "$signing_keychain" ]]; then
     codesign_arguments+=(--keychain "$signing_keychain")
 fi
 
+# Nested code is signed before the bundle that seals it.
+dictation_helper="$app_path/Contents/MacOS/SopranoDictation"
+if [[ -f "$dictation_helper" ]] &&
+    ! /usr/bin/codesign "${codesign_arguments[@]}" "$dictation_helper"; then
+    echo "Soprano app signing: could not sign $dictation_helper with identity $signing_identity." >&2
+    exit 1
+fi
 if ! /usr/bin/codesign "${codesign_arguments[@]}" "$app_path"; then
     echo "Soprano app signing: could not sign $app_path with identity $signing_identity." >&2
     exit 1

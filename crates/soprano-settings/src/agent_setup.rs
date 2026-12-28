@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, IntoElement, ParentElement, SharedString, Styled, Window, div,
+    AnyElement, ClickEvent, Context, IntoElement, ParentElement, SharedString, Styled, Task, Window, div,
     prelude::*,
 };
 use soprano_launch::setup::{AgentSetup, Inventory};
@@ -15,8 +15,10 @@ use crate::view::{SettingsEvent, SettingsView};
 #[derive(Default)]
 pub(crate) struct LibraryPage {
     inventory: Option<Result<Inventory, String>>,
+    pub(crate) has_import_notes: bool,
     importing: bool,
     messages: Vec<String>,
+    read_task: Option<Task<()>>,
 }
 
 impl SettingsView {
@@ -24,10 +26,24 @@ impl SettingsView {
         AgentSetup::beside(self.store.file_path())
     }
 
-    pub(crate) fn read_library(&mut self) {
+    pub(crate) fn read_library(&mut self, cx: &mut Context<Self>) {
         let library = self.library();
-        self.library_page.inventory =
-            library.root.exists().then(|| library.inventory().map_err(|e| format!("{e:#}")));
+        let read = cx.background_spawn(async move {
+            if !library.root.exists() {
+                return (None, false);
+            }
+            let inventory = Some(library.inventory().map_err(|e| format!("{e:#}")));
+            let has_import_notes = library.root.join("import-notes.txt").is_file();
+            (inventory, has_import_notes)
+        });
+        self.library_page.read_task = Some(cx.spawn(async move |this, cx| {
+            let (inventory, has_import_notes) = read.await;
+            let _ = this.update(cx, |this, cx| {
+                this.library_page.inventory = inventory;
+                this.library_page.has_import_notes = has_import_notes;
+                cx.notify();
+            });
+        }));
     }
 
     fn create_library(&mut self, import: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -57,7 +73,7 @@ impl SettingsView {
                     }
                     Err(error) => this.library_page.messages.push(format!("{error:#}")),
                 }
-                this.read_library();
+                this.read_library(cx);
                 this.reload(window, cx);
             });
         })
@@ -127,8 +143,7 @@ impl SettingsView {
         }
         let refresh = Button::new("setup-reload", "Refresh").size(ButtonSize::Sm).on_click(cx.listener(
             |this, _, _, cx| {
-                this.read_library();
-                cx.notify();
+                this.read_library(cx);
             },
         ));
         sections.push(form.section("Library").rows(vec![
@@ -145,8 +160,8 @@ impl SettingsView {
                     .control(refresh)
                     .render(t),
             ]));
-        let notes = library.root.join("import-notes.txt");
-        if notes.is_file() {
+        if self.library_page.has_import_notes {
+            let notes = library.root.join("import-notes.txt");
             sections.push(
                 form.group(vec![
                     form.row("Import notes")
@@ -170,12 +185,12 @@ impl SettingsView {
                     .size(ButtonSize::Sm)
                     .on_click(cx.listener({
                         let name = name.clone();
-                        move |this, _, _, cx| {
-                            match this.library().set_server_enabled(&name, !enabled) {
-                                Ok(()) => this.read_library(),
-                                Err(error) => this.library_page.messages = vec![format!("{error:#}")],
+                        move |this, _, _, cx| match this.library().set_server_enabled(&name, !enabled) {
+                            Ok(()) => this.read_library(cx),
+                            Err(error) => {
+                                this.library_page.messages = vec![format!("{error:#}")];
+                                cx.notify();
                             }
-                            cx.notify();
                         }
                     }));
                     form.row(name).control(toggle).render(t)
@@ -199,7 +214,7 @@ impl SettingsView {
                                         Ok(path) => {
                                             this.skill_name_input
                                                 .update(cx, |field, cx| field.set_value("", window, cx));
-                                            this.read_library();
+                                            this.read_library(cx);
                                             cx.emit(SettingsEvent::EditLibraryFile(path));
                                         }
                                         Err(error) => {

@@ -8,10 +8,11 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, AppContext as _, Context, DismissEvent, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledText, Subscription, Window,
-    anchored, deferred, div, point, prelude::*, px,
+    AnyElement, App, AppContext as _, AvailableSpace, Context, DismissEvent, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, HighlightStyle, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, ParentElement, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement,
+    Styled, StyledText, Subscription, WeakEntity, Window, anchored, canvas, deferred, div, point, prelude::*,
+    px,
 };
 use gpui_component::input::{self as component_input, InputEvent, InputState};
 
@@ -115,6 +116,10 @@ fn normalized(query: &str) -> String {
 /// original order. An empty query keeps every item in order.
 pub fn filter(items: &[PickerItem], query: &str) -> Vec<usize> {
     let needle = normalized(query);
+    filter_normalized(items, &needle)
+}
+
+fn filter_normalized(items: &[PickerItem], needle: &str) -> Vec<usize> {
     if needle.is_empty() {
         return (0..items.len()).collect();
     }
@@ -126,7 +131,7 @@ pub fn filter(items: &[PickerItem], query: &str) -> Vec<usize> {
                 [item.label.as_ref(), item.description.as_ref(), item.search_text.as_deref().unwrap_or("")];
             fields.iter().enumerate().find_map(|(field_priority, text)| {
                 let haystack = fold(text);
-                let byte = haystack.find(&needle)?;
+                let byte = haystack.find(needle)?;
                 // Swift counts the offset in Characters.
                 let offset = haystack[..byte].graphemes(true).count();
                 let match_priority = if haystack == needle {
@@ -148,6 +153,10 @@ pub fn filter(items: &[PickerItem], query: &str) -> Vec<usize> {
 /// the characters a row draws in `accent` semibold. None for an empty query or no match.
 pub fn match_range(text: &str, query: &str) -> Option<Range<usize>> {
     let needle = normalized(query);
+    match_range_normalized(text, &needle)
+}
+
+fn match_range_normalized(text: &str, needle: &str) -> Option<Range<usize>> {
     if needle.is_empty() {
         return None;
     }
@@ -158,12 +167,37 @@ pub fn match_range(text: &str, query: &str) -> Option<Range<usize>> {
         spans.push((byte..byte + grapheme.len(), folded.len()));
         folded.push_str(&fold(grapheme));
     }
-    let start = folded.find(&needle)?;
+    let start = folded.find(needle)?;
     let end = start + needle.len();
     let containing = |at: usize| spans.iter().rposition(|(_, folded_start)| *folded_start <= at);
     let first = containing(start)?;
     let last = containing(end - 1)?;
     Some(spans[first].0.start..spans[last].0.end)
+}
+
+fn build_rows(
+    items: &[PickerItem],
+    extra_items: &[PickerItem],
+    results: &[PickerResult],
+    grouped: bool,
+) -> Vec<PickerRow> {
+    let mut rows = Vec::with_capacity(results.len() + 4);
+    let mut group: Option<&SharedString> = None;
+    for (position, &result) in results.iter().enumerate() {
+        let item = match result {
+            PickerResult::Extra(i) => &extra_items[i],
+            PickerResult::Static(i) => &items[i],
+        };
+        if grouped
+            && let Some(item_group) = &item.group
+            && group != Some(item_group)
+        {
+            rows.push(PickerRow::Head(item_group.clone()));
+            group = Some(item_group);
+        }
+        rows.push(PickerRow::Item(position));
+    }
+    rows
 }
 
 /// A row of the list: a group head or an item (its index into the filtered results).
@@ -186,14 +220,28 @@ pub struct PickerState {
     items: Vec<PickerItem>,
     extra_items: Vec<PickerItem>,
     query: String,
+    normalized_query: String,
     results: Vec<PickerResult>,
+    highlights: Vec<Option<Range<usize>>>,
+    rows: Vec<PickerRow>,
     selected: usize,
 }
 
 impl PickerState {
     pub fn new(items: Vec<PickerItem>) -> Self {
-        let results = (0..items.len()).map(PickerResult::Static).collect();
-        Self { items, extra_items: Vec::new(), query: String::new(), results, selected: 0 }
+        let results: Vec<PickerResult> = (0..items.len()).map(PickerResult::Static).collect();
+        let highlights = vec![None; results.len()];
+        let rows = build_rows(&items, &[], &results, true);
+        Self {
+            items,
+            extra_items: Vec::new(),
+            query: String::new(),
+            normalized_query: String::new(),
+            results,
+            highlights,
+            rows,
+            selected: 0,
+        }
     }
 
     pub fn items(&self) -> &[PickerItem] {
@@ -211,6 +259,18 @@ impl PickerState {
         }
     }
 
+    fn is_typing(&self) -> bool {
+        !self.normalized_query.is_empty()
+    }
+
+    fn highlight(&self, position: usize) -> Option<Range<usize>> {
+        self.highlights.get(position).cloned().flatten()
+    }
+
+    fn rows_slice(&self) -> &[PickerRow] {
+        &self.rows
+    }
+
     /// Filters for `query` and selects the first result.
     pub fn set_query(&mut self, query: &str) {
         self.set_query_with_extra(query, Vec::new());
@@ -219,9 +279,10 @@ impl PickerState {
     /// Updates `query` with dynamic items shown ahead of matching static items; static items
     /// sharing an `id` with a dynamic item are omitted so nothing appears twice.
     pub fn set_query_with_extra(&mut self, query: &str, extra_items: Vec<PickerItem>) {
+        let needle = normalized(query);
         self.query = query.to_owned();
         self.extra_items = extra_items;
-        let filtered = filter(&self.items, query);
+        let filtered = filter_normalized(&self.items, &needle);
         let mut results = Vec::with_capacity(self.extra_items.len() + filtered.len());
         results.extend((0..self.extra_items.len()).map(PickerResult::Extra));
         results.extend(
@@ -230,7 +291,25 @@ impl PickerState {
                 .filter(|&i| !self.extra_items.iter().any(|extra| extra.id == self.items[i].id))
                 .map(PickerResult::Static),
         );
+        let highlights = if needle.is_empty() {
+            vec![None; results.len()]
+        } else {
+            results
+                .iter()
+                .map(|&r| {
+                    let item = match r {
+                        PickerResult::Extra(i) => &self.extra_items[i],
+                        PickerResult::Static(i) => &self.items[i],
+                    };
+                    match_range_normalized(&item.label, &needle)
+                })
+                .collect()
+        };
+        let rows = build_rows(&self.items, &self.extra_items, &results, needle.is_empty());
+        self.normalized_query = needle;
         self.results = results;
+        self.highlights = highlights;
+        self.rows = rows;
         self.selected = 0;
     }
 
@@ -285,20 +364,7 @@ impl PickerState {
     /// The list rows: with an empty query, a head before each run of one group; while
     /// typing, the ranked results alone.
     pub fn rows(&self) -> Vec<PickerRow> {
-        let grouped = normalized(&self.query).is_empty();
-        let mut rows = Vec::with_capacity(self.results.len() + 4);
-        let mut group: Option<&SharedString> = None;
-        for (position, &result) in self.results.iter().enumerate() {
-            if grouped
-                && let Some(item_group) = &self.item(result).group
-                && group != Some(item_group)
-            {
-                rows.push(PickerRow::Head(item_group.clone()));
-                group = Some(item_group);
-            }
-            rows.push(PickerRow::Item(position));
-        }
-        rows
+        self.rows.clone()
     }
 }
 
@@ -449,7 +515,7 @@ impl Picker {
 
     fn scroll_to_selection(&mut self) {
         let selected = self.state.selected_index();
-        if let Some(row) = self.state.rows().iter().position(|row| *row == PickerRow::Item(selected)) {
+        if let Some(row) = self.state.rows_slice().iter().position(|row| *row == PickerRow::Item(selected)) {
             self.scroll.scroll_to_item(row);
         }
     }
@@ -505,14 +571,64 @@ impl Picker {
         self.closed
     }
 
-    fn render_row(&self, position: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
+    /// Reserves a fixed-height slot so `ScrollHandle::scroll_to_item` keeps exact indices while
+    /// building and prepainting only rows intersecting the visible scroll viewport.
+    fn row_slot(
+        entity: WeakEntity<Self>,
+        height: Pixels,
+        render: impl FnOnce(&Self, &App) -> AnyElement + 'static,
+    ) -> AnyElement {
+        canvas(
+            move |bounds, window, cx| {
+                let viewport = window.content_mask().bounds;
+                if bounds.bottom() <= viewport.top() || bounds.top() >= viewport.bottom() {
+                    return None;
+                }
+                let mut row = entity.read_with(cx, render).ok()?;
+                row.prepaint_as_root(bounds.origin, bounds.size.map(AvailableSpace::Definite), window, cx);
+                Some(row)
+            },
+            |_, row, window, cx| {
+                if let Some(mut row) = row {
+                    row.paint(window, cx);
+                }
+            },
+        )
+        .flex_none()
+        .w_full()
+        .h(height)
+        .into_any_element()
+    }
+
+    fn render_head(group: &SharedString, cx: &App) -> AnyElement {
+        let theme = cx.soprano_theme();
+        div()
+            .flex()
+            .flex_none()
+            .items_end()
+            .size_full()
+            .px(theme.z(14.))
+            .pb(theme.z(4.))
+            .text_size(theme.z(size::SMALL))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme.dim)
+            .child(group.clone())
+            .into_any_element()
+    }
+
+    fn render_row(&self, position: usize, entity: WeakEntity<Self>, cx: &App) -> AnyElement {
+        let Some(&result) = self.state.results.get(position) else {
+            return div().into_any_element();
+        };
         let theme = cx.soprano_theme();
         let z = |v: f32| theme.z(v);
-        let item = self.state.item(self.state.results[position]);
+        let item = self.state.item(result);
         let selected = position == self.state.selected_index();
-        let typing = !normalized(self.state.query()).is_empty();
+        let typing = self.state.is_typing();
         let title_color = if selected { theme.foreground } else { theme.muted };
-        let highlights = match_range(&item.label, self.state.query())
+        let highlights = self
+            .state
+            .highlight(position)
             .map(|range| {
                 (
                     range,
@@ -527,51 +643,67 @@ impl Picker {
         let title = StyledText::new(item.label.clone()).with_highlights(highlights);
         let hover = theme.hover;
         div()
-            .id(ElementId::NamedInteger("picker-row".into(), position as u64))
-            .flex()
-            .flex_row()
-            .flex_none()
-            .items_center()
-            .gap(z(10.))
-            .h(z(ROW_HEIGHT))
-            .mx(z(6.))
-            .px(z(10.))
-            .rounded(z(7.))
-            .text_size(z(size::ROW))
-            .text_color(title_color)
-            .cursor_pointer()
-            .map(|row| if selected { row.bg(theme.selected) } else { row.hover(move |s| s.bg(hover)) })
-            .when_some(item.icon.clone(), |row, glyph| {
-                row.child(glyph.size(14.).color(if selected { theme.foreground } else { theme.muted }))
-            })
+            .size_full()
+            .px(z(6.))
             .child(
                 div()
+                    .id(ElementId::NamedInteger("picker-row".into(), position as u64))
                     .flex()
                     .flex_row()
-                    .flex_1()
-                    .min_w_0()
-                    .items_baseline()
-                    .gap(z(8.))
-                    .child(div().flex_none().max_w(gpui::relative(0.7)).truncate().child(title))
-                    .when(!item.description.is_empty(), |text| {
-                        text.child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(z(size::SMALL))
-                                .text_color(theme.dim)
-                                .child(item.description.clone()),
+                    .flex_none()
+                    .items_center()
+                    .gap(z(10.))
+                    .size_full()
+                    .px(z(10.))
+                    .rounded(z(7.))
+                    .text_size(z(size::ROW))
+                    .text_color(title_color)
+                    .cursor_pointer()
+                    .map(
+                        |row| {
+                            if selected { row.bg(theme.selected) } else { row.hover(move |s| s.bg(hover)) }
+                        },
+                    )
+                    .when_some(item.icon.clone(), |row, glyph| {
+                        row.child(glyph.size(14.).color(if selected {
+                            theme.foreground
+                        } else {
+                            theme.muted
+                        }))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_1()
+                            .min_w_0()
+                            .items_baseline()
+                            .gap(z(8.))
+                            .child(div().flex_none().max_w(gpui::relative(0.7)).truncate().child(title))
+                            .when(!item.description.is_empty(), |text| {
+                                text.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(z(size::SMALL))
+                                        .text_color(theme.dim)
+                                        .child(item.description.clone()),
+                                )
+                            }),
+                    )
+                    .when_some(item.group.clone().filter(|_| typing), |row, group| {
+                        row.child(
+                            div().flex_none().text_size(z(size::SECTION)).text_color(theme.dim).child(group),
                         )
+                    })
+                    .when(!item.keycaps.is_empty(), |row| row.child(Keycaps::new(item.keycaps.clone())))
+                    .on_click(move |_, window, cx| {
+                        let _ = entity.update(cx, |this, cx| {
+                            this.state.select(position);
+                            this.confirm(window, cx);
+                        });
                     }),
             )
-            .when_some(item.group.clone().filter(|_| typing), |row, group| {
-                row.child(div().flex_none().text_size(z(size::SECTION)).text_color(theme.dim).child(group))
-            })
-            .when(!item.keycaps.is_empty(), |row| row.child(Keycaps::new(item.keycaps.clone())))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.state.select(position);
-                this.confirm(window, cx);
-            }))
             .into_any_element()
     }
 }
@@ -581,31 +713,29 @@ impl Render for Picker {
         if self.closed {
             return div().into_any_element();
         }
-        let rows: Vec<gpui::AnyElement> = self
-            .state
-            .rows()
-            .into_iter()
-            .map(|row| match row {
-                PickerRow::Head(group) => {
-                    let theme = cx.soprano_theme();
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_end()
-                        .h(theme.z(HEAD_HEIGHT))
-                        .px(theme.z(14.))
-                        .pb(theme.z(4.))
-                        .text_size(theme.z(size::SMALL))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.dim)
-                        .child(group)
-                        .into_any_element()
-                }
-                PickerRow::Item(position) => self.render_row(position, cx),
-            })
-            .collect();
+        let entity = cx.entity().downgrade();
         let theme = cx.soprano_theme();
         let z = |v: f32| theme.z(v);
+        let row_height = z(ROW_HEIGHT);
+        let head_height = z(HEAD_HEIGHT);
+        let rows: Vec<AnyElement> = self
+            .state
+            .rows_slice()
+            .iter()
+            .map(|row| match row {
+                PickerRow::Head(group) => {
+                    let group = group.clone();
+                    Self::row_slot(entity.clone(), head_height, move |_, cx| Self::render_head(&group, cx))
+                }
+                PickerRow::Item(position) => {
+                    let position = *position;
+                    let click_entity = entity.clone();
+                    Self::row_slot(entity.clone(), row_height, move |this, cx| {
+                        this.render_row(position, click_entity, cx)
+                    })
+                }
+            })
+            .collect();
         let empty = rows.is_empty();
         let search_icon = if KeyPlatform::current() == KeyPlatform::Mac {
             icon(IconName::Command).size(16.).color(theme.dim)
@@ -960,6 +1090,43 @@ mod tests {
             assert_eq!(
                 *events.borrow(),
                 [PickerEvent::Confirmed { id: "path:/tmp/git/soprano".into(), query: "~/git/".into() }]
+            );
+        }
+
+        #[gpui::test]
+        fn precomputed_highlights_and_viewport_culled_list_support_many_items(cx: &mut TestAppContext) {
+            let mut state = PickerState::new(vec![
+                PickerItem::new("a", "Open Terminal"),
+                PickerItem::new("b", "Split Right"),
+            ]);
+            assert_eq!(state.highlight(0), None);
+            state.set_query_with_extra("term", vec![PickerItem::new("extra", "Terminal Extra")]);
+            assert_eq!(state.highlight(0), Some(0..4));
+            assert_eq!(state.highlight(1), Some(5..9));
+            state.set_query("");
+            assert_eq!(state.highlight(0), None);
+
+            cx.update(crate::init_for_tests);
+            let many: Vec<PickerItem> = (0..50)
+                .map(|i| PickerItem::new(format!("item-{i}"), format!("Command {i}")).group("Commands"))
+                .collect();
+            let (host, cx) = cx.add_window_view(|window, cx| Host { picker: Picker::new(many, window, cx) });
+            cx.simulate_resize(size(px(1200.), px(800.)));
+            let picker = host.read_with(cx, |host, _| host.picker.clone());
+            let events = Rc::new(RefCell::new(Vec::new()));
+            let sink = events.clone();
+            cx.update(|_, cx| {
+                cx.subscribe(&picker, move |_, event: &PickerEvent, _| sink.borrow_mut().push(event.clone()))
+                    .detach()
+            });
+            cx.run_until_parked();
+
+            picker.update(cx, |picker, cx| picker.select_id("item-45", cx));
+            cx.run_until_parked();
+            cx.simulate_keystrokes("enter");
+            assert_eq!(
+                *events.borrow(),
+                [PickerEvent::Confirmed { id: "item-45".into(), query: String::new() }]
             );
         }
     }

@@ -22,8 +22,8 @@ use soprano_chat::ChatPhase;
 use soprano_chat::session::{AgentChatConfigOption, AgentChatEvent, ConfigOptionValue};
 use soprano_chat_ui::{AvailableChatAgent, ChatView, ChatViewEvent};
 use soprano_editor::{
-    DiffEvent, DiffView, DocumentsEvent, EditorDocuments, EditorEvent, EditorView, MarkdownReaderView,
-    ReaderEvent,
+    DiffEvent, DiffView, DocumentsEvent, EditorDocuments, EditorEvent, EditorView, LineComment,
+    MarkdownReaderView, ReaderEvent,
 };
 use soprano_ipc::AgentEventState;
 use soprano_launch::{
@@ -50,13 +50,19 @@ use crate::workspace::{WorkspaceHandle, WorkspaceUpdate};
 /// `runningCommandSampleInterval`). Shell integration reports the end of a command at once;
 /// the sample catches the start.
 pub const RUNNING_COMMAND_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
-/// How long, and how often, a command that just started is checked for being an agent.
+/// How long, and with what progressive backoff, a command that just started is checked for being an agent.
 const TYPED_AGENT_WATCH: Duration = Duration::from_secs(3);
-const TYPED_AGENT_POLL: Duration = Duration::from_millis(25);
+const TYPED_AGENT_BACKOFF: [Duration; 4] = [
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(350),
+];
 /// How long a starting Codex agent may stay "starting" before it counts as ready.
 pub const CODEX_READINESS_DELAY: Duration = Duration::from_millis(2500);
 /// How long an agent gets to say what a new thread would offer: its login shell starts first.
 const THREAD_OPTIONS_TIMEOUT: Duration = Duration::from_secs(20);
+const CHAT_CONFIG_CACHE_KEY: &str = "soprano-chat-config-options";
 /// How long a fresh shell opened from Chat UI via double `Ctrl+C` drops follow-up `Ctrl+C`
 /// presses (unless another key is typed first) so extra taps from habit cannot abort startup.
 const RETURN_TO_TERMINAL_CTRL_C_GRACE: Duration = Duration::from_millis(1500);
@@ -290,6 +296,8 @@ pub struct ContentHost {
     /// Every tab's remote session (tmux session name → machine) as of the last update: one
     /// that disappears had its tab closed, and ends on the machine too.
     remote_sessions: HashMap<String, Machine>,
+    /// The chat last worked in: comments on files and diffs go to it while its session shows.
+    last_chat: Option<TerminalTarget>,
     /// Tabs whose next launch is a restart.
     restarting: HashSet<TerminalTarget>,
     /// Running chat tabs waiting to restart with newly selected provider credentials once idle.
@@ -297,14 +305,20 @@ pub struct ContentHost {
     /// Tabs whose `Chat` view is being replaced by a plain shell after double `Ctrl+C`.
     returning_from_chat: HashSet<TerminalTarget>,
     last_restore_generation: u64,
+    /// Last synced `(maximized_pane_id, visible_targets)` so status/title-only workspace updates
+    /// can skip redundant orphan pruning, visibility syncs, and notifications.
+    last_visible_state: Option<(Option<String>, Vec<TerminalTarget>)>,
     copy_mode_target: Option<TerminalTarget>,
     /// The subagent monitor chat views show their tab agent's subagents from.
     subagents: Option<(Entity<SubagentFeed>, Subscription)>,
+    /// The app-wide cross-provider orchestrator for manual delegation and live subagent detail.
+    orchestrator: Option<Entity<crate::orchestrator::Orchestrator>>,
     /// Installed chat-capable agent profile ids in catalog order (`None` until discovered).
     installed_chat_agents: Option<Vec<String>>,
-    /// Cached model option (`(option_id, values)`) per chat agent profile id, populated from
-    /// live sessions and background probes for cross-agent model search.
-    chat_model_cache: HashMap<String, (String, Vec<ConfigOptionValue>)>,
+    /// Cached config options (models, effort levels, permission modes) per chat agent profile id,
+    /// persisted in `StateStore` and updated from live sessions so new chats render interactive
+    /// composer chips immediately and cross-agent model search works without re-probing.
+    chat_config_cache: HashMap<String, Vec<AgentChatConfigOption>>,
     /// Profile ids whose models are currently being probed in the background.
     #[cfg_attr(test, allow(dead_code))]
     probing_chat_models: HashSet<String>,
@@ -342,6 +356,7 @@ impl ContentHost {
         let predicate = close_confirmation(unsaved.clone());
         workspace.model.update(cx, |ws, _| ws.set_close_confirmation(Some(predicate)));
         let last_restore_generation = workspace.read(cx).workspace_restore_generation();
+        let chat_config_cache = state.get(CHAT_CONFIG_CACHE_KEY).unwrap_or_default();
         let mut host = Self {
             workspace,
             shell,
@@ -356,14 +371,17 @@ impl ContentHost {
             contents: HashMap::new(),
             subscriptions: HashMap::new(),
             remote_sessions: HashMap::new(),
+            last_chat: None,
             restarting: HashSet::new(),
             pending_account_restarts: HashSet::new(),
             returning_from_chat: HashSet::new(),
             last_restore_generation,
+            last_visible_state: None,
             copy_mode_target: None,
             subagents: None,
+            orchestrator: None,
             installed_chat_agents: None,
-            chat_model_cache: HashMap::new(),
+            chat_config_cache,
             probing_chat_models: HashSet::new(),
             agent_discovery_started: false,
             _bus: bus,
@@ -371,8 +389,39 @@ impl ContentHost {
             _sampler: None,
         };
         host.remote_sessions = host.current_remote_sessions(cx);
+        host.capture_login_shell_env_async(cx);
         host.sync_visible_contents(window, cx);
+        host.last_visible_state = Some(host.visible_content_state(cx));
+        host.sync_comment_targets(cx);
         host
+    }
+
+    /// Captures the user's login-shell environment once on a background thread so subsequent
+    /// chat sessions can spawn directly without paying interactive shell startup on every tab.
+    fn capture_login_shell_env_async(&self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            let _ = cx;
+        }
+        #[cfg(not(test))]
+        {
+            if self.launch_context.shell_env.is_some() {
+                return;
+            }
+            let login_shell = self.launch_context.login_shell.clone();
+            cx.spawn(async move |this, cx| {
+                let captured = cx
+                    .background_executor()
+                    .spawn(async move { soprano_launch::capture_login_shell_env(&login_shell) })
+                    .await;
+                if let Some(env) = captured {
+                    let _ = this.update(cx, |host, _| {
+                        host.launch_context.shell_env = Some(env);
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     /// The unsaved-documents mirror (Send + Sync, for the model and the system quit check).
@@ -408,18 +457,32 @@ impl ContentHost {
         self.push_subagents(cx);
     }
 
+    pub fn set_orchestrator(
+        &mut self,
+        orchestrator: Entity<crate::orchestrator::Orchestrator>,
+        _cx: &mut Context<Self>,
+    ) {
+        self.orchestrator = Some(orchestrator);
+    }
+
     fn push_subagents(&self, cx: &mut Context<Self>) {
         let Some((feed, _)) = &self.subagents else { return };
         let now = SystemTime::now();
         for (target, content) in &self.contents {
             if let PaneContent::Chat(view) = content {
-                let subagents = feed.read(cx).subagents(&target.tab_id, now);
+                let subagents = feed.read(cx).subagents(&target.tab_id, now, cx);
                 let open_id = view.read(cx).open_subagent_id().map(str::to_owned);
+                let drawer_id = view.read(cx).drawer_detail_id(cx);
                 let timeline = open_id.as_deref().and_then(|id| feed.read(cx).timeline(&target.tab_id, id));
+                let drawer_timeline =
+                    drawer_id.as_deref().and_then(|id| feed.read(cx).timeline(&target.tab_id, id));
                 view.update(cx, |view, cx| {
                     view.set_subagents(subagents, cx);
                     if let Some(id) = open_id.as_deref() {
                         view.set_subagent_timeline(id, timeline, cx);
+                    }
+                    if let Some(id) = drawer_id.as_deref() {
+                        view.set_drawer_native_timeline(id, drawer_timeline, cx);
                     }
                 });
             }
@@ -557,27 +620,98 @@ impl ContentHost {
     // MARK: - Workspace changes
 
     fn handle_update(&mut self, update: &WorkspaceUpdate, window: &mut Window, cx: &mut Context<Self>) {
+        let did_lifecycle = !update.events.is_empty();
         for event in &update.events {
             match event {
                 WorkspaceEvent::Terminal(action) => self.handle_lifecycle(action, window, cx),
             }
         }
+        let mut did_document = false;
         for change in &update.changes {
             if let WorkspaceChange::Document(target) = change {
+                did_document = true;
                 self.handle_document_change(target, cx);
             }
         }
-        self.cancel_copy_mode_outside_active_terminal(cx);
         let generation = self.workspace.read(cx).workspace_restore_generation();
-        if generation != self.last_restore_generation {
+        let did_restore = generation != self.last_restore_generation;
+        if did_restore {
             self.last_restore_generation = generation;
             self.invalidate_all(cx);
         }
-        self.prune_orphans(cx);
-        self.sync_visible_contents(window, cx);
-        self.sync_content_visibility(window, cx);
+        // Pure title / working-directory / browser-URL changes never alter tab existence,
+        // visibility, or copy mode.
+        if !did_lifecycle
+            && !did_document
+            && !did_restore
+            && update.changes.iter().all(|c| {
+                matches!(
+                    c,
+                    WorkspaceChange::TabTitle(_)
+                        | WorkspaceChange::TabWorkingDirectory(_)
+                        | WorkspaceChange::BrowserUrl(_)
+                )
+            })
+        {
+            return;
+        }
+        self.cancel_copy_mode_outside_active_terminal(cx);
+        let has_orphans = did_restore || self.has_orphans(cx);
+        let visible_state = self.visible_content_state(cx);
+        let all_visible_present = visible_state.1.iter().all(|target| self.contents.contains_key(target));
+        let visible_changed = self.last_visible_state.as_ref() != Some(&visible_state);
+        // Status-only `WorkspaceChange::Model` updates leave the tab set and visible contents
+        // unchanged; skip expensive pruning, visibility updates, and redundant redraws.
+        if !did_lifecycle
+            && !did_document
+            && !did_restore
+            && !has_orphans
+            && all_visible_present
+            && !visible_changed
+        {
+            return;
+        }
+        if has_orphans {
+            self.prune_orphans(cx);
+        }
+        if !all_visible_present || visible_changed || did_lifecycle || did_document || did_restore {
+            self.sync_visible_contents(window, cx);
+            self.sync_content_visibility(window, cx);
+            self.last_visible_state = Some(self.visible_content_state(cx));
+        }
+        self.sync_comment_targets(cx);
         self.refresh_unsaved(cx);
         cx.notify();
+    }
+
+    fn visible_content_state(&self, cx: &App) -> (Option<String>, Vec<TerminalTarget>) {
+        let workspace = self.workspace.read(cx);
+        let maximized = workspace.maximized_pane_id().map(str::to_owned);
+        let targets = workspace
+            .layout()
+            .map(|layout| {
+                layout
+                    .leaf_ids()
+                    .into_iter()
+                    .filter_map(|pane_id| {
+                        let tab = workspace.pane(&pane_id)?.active_tab()?;
+                        Some(TerminalTarget::new(&pane_id, &tab.id))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (maximized, targets)
+    }
+
+    fn has_orphans(&self, cx: &App) -> bool {
+        let workspace = self.workspace.read(cx);
+        if self.contents.keys().any(|target| workspace.tab(&target.pane_id, &target.tab_id).is_none()) {
+            return true;
+        }
+        if !self.remote_sessions.is_empty() {
+            return true;
+        }
+        workspace.panes().values().any(|pane| pane.tabs.iter().any(|tab| tab.remote.is_some()))
     }
 
     /// A file tab now shows another file (a rename or move, a reused preview): a reader
@@ -641,6 +775,59 @@ impl ContentHost {
         }
     }
 
+    /// The chat that takes comments on lines of files and diffs: the one last worked in, else
+    /// one on screen, else any open one of the session on screen.
+    fn comment_chat(&self, cx: &App) -> Option<(TerminalTarget, Entity<ChatView>)> {
+        let workspace = self.workspace.read(cx);
+        let panes: HashSet<String> =
+            workspace.active_session_windows().iter().flat_map(|window| window.pane_ids()).collect();
+        let shown = |target: &TerminalTarget| {
+            workspace.layout().is_some_and(|layout| layout.contains_leaf(&target.pane_id))
+                && workspace
+                    .pane(&target.pane_id)
+                    .and_then(|pane| pane.active_tab())
+                    .is_some_and(|tab| tab.id == target.tab_id)
+        };
+        self.contents
+            .iter()
+            .filter_map(|(target, content)| Some((target, content.chat()?)))
+            .filter(|(target, _)| panes.contains(&target.pane_id))
+            .min_by_key(|(target, _)| {
+                (
+                    self.last_chat.as_ref() != Some(*target),
+                    !shown(target),
+                    target.pane_id.clone(),
+                    target.tab_id.clone(),
+                )
+            })
+            .map(|(target, view)| (target.clone(), view.clone()))
+    }
+
+    /// Tells the files and diffs which agent's chat takes their comments.
+    fn sync_comment_targets(&mut self, cx: &mut Context<Self>) {
+        let agent =
+            self.comment_chat(cx).map(|(_, view)| SharedString::from(view.read(cx).agent_name().to_owned()));
+        for content in self.contents.values() {
+            match content {
+                PaneContent::Diff(view) => {
+                    view.update(cx, |view, cx| view.set_comment_target(agent.clone(), cx))
+                }
+                PaneContent::Editor(view) => {
+                    view.update(cx, |view, cx| view.set_comment_target(agent.clone(), cx))
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// A comment on lines of a file or diff goes into the chat's composer.
+    fn comment_added(&mut self, comment: &LineComment, cx: &mut Context<Self>) {
+        match self.comment_chat(cx) {
+            Some((_, chat)) => chat.update(cx, |chat, cx| chat.add_line_comment(comment.clone(), cx)),
+            None => cx.emit(ContentEvent::ShowError("Open a chat to comment on these lines.".to_owned())),
+        }
+    }
+
     fn handle_lifecycle(
         &mut self,
         action: &TerminalLifecycleAction,
@@ -672,6 +859,7 @@ impl ContentHost {
                 // Rebuild the whole view: a restart resumes the old session, and switching
                 // agents would keep the earlier turns and handoff in the timeline.
                 self.remember_chat(target, cx);
+                self.harvest_chat_options(target, cx);
                 let options = self.chat_options(target, cx);
                 self.remove_content(target, cx);
                 if let PaneContent::Chat(view) = self.ensure_content(&tab, &target.pane_id, None, window, cx)
@@ -760,14 +948,17 @@ impl ContentHost {
         let orphans: Vec<TerminalTarget> =
             self.contents.keys().filter(|target| !live.contains(*target)).cloned().collect();
         for target in orphans {
+            cx.default_global::<soprano_ui::StatusClock>().forget(&target.tab_id);
             self.remove_content(&target, cx);
         }
         self.end_orphaned_remote_sessions(cx);
     }
 
     fn invalidate_all(&mut self, cx: &mut Context<Self>) {
+        self.last_visible_state = None;
         let targets: Vec<TerminalTarget> = self.contents.keys().cloned().collect();
         for target in targets {
+            cx.default_global::<soprano_ui::StatusClock>().forget(&target.tab_id);
             self.remove_content(&target, cx);
         }
         self.end_orphaned_remote_sessions(cx);
@@ -819,6 +1010,7 @@ impl ContentHost {
 
     fn remove_content(&mut self, target: &TerminalTarget, cx: &mut Context<Self>) {
         self.pending_account_restarts.remove(target);
+        self.last_visible_state = None;
         self.subscriptions.remove(target);
         match self.contents.remove(target) {
             Some(PaneContent::Terminal(view)) => view.update(cx, |view, cx| view.destroy(cx)),
@@ -873,7 +1065,7 @@ impl ContentHost {
             }
         };
         if let PaneContent::Chat(view) = &content {
-            // A dashboard or automation can start a thread directly in a background tab.
+            // A dashboard can start a thread directly in a background tab.
             let ws = self.workspace.read(cx);
             let visible = ws.maximized_pane_id().is_none_or(|id| id == pane_id)
                 && ws.layout().is_some_and(|layout| layout.leaf_ids().iter().any(|id| id == pane_id))
@@ -924,6 +1116,7 @@ impl ContentHost {
                         cx.emit(ContentEvent::ShowError(soprano_explorer::NO_ROOM_MESSAGE.to_owned()));
                     }
                 }
+                DiffEvent::CommentAdded(comment) => host.comment_added(comment, cx),
                 DiffEvent::FocusRequested => host.focus_tab(&events_target, cx),
             });
             (PaneContent::Diff(view), subscription)
@@ -960,6 +1153,7 @@ impl ContentHost {
             EditorEvent::OpenMarkdownPreview(path) => {
                 self.workspace.update(cx, |ws| preview_markdown_in_file_pane(ws, path));
             }
+            EditorEvent::CommentAdded(comment) => self.comment_added(comment, cx),
             EditorEvent::FocusRequested => self.focus_tab(target, cx),
         }
     }
@@ -1012,8 +1206,10 @@ impl ContentHost {
         let agent = tab.agent.as_ref()?;
         let profile = AgentCatalog::shared().profile(&agent.profile_id)?;
         let cwd = agent.conversation.as_ref().and_then(|c| c.cwd.clone()).or_else(|| tab.cwd.clone());
-        let chat_launch = self.chat_launch(&profile, cwd.as_deref())?;
-        let session = soprano_chat::session::AgentChatSession::new(chat_launch);
+        let chat_launch = self.chat_launch_for_parent(&profile, cwd.as_deref(), Some(target))?;
+        let mut session = soprano_chat::session::AgentChatSession::new(chat_launch);
+        session.seed_config_options(self.cached_config_options(&profile.id, cx));
+        session.set_kept_options(agent.chat_options.clone());
         let agent_name = profile.name.clone();
         let attachments = soprano_platform::paths::data_dir(&soprano_platform::AppIdentity::current())
             .join(crate::agents_window::ATTACHMENTS_FOLDER);
@@ -1022,7 +1218,7 @@ impl ContentHost {
         let subagents = self
             .subagents
             .as_ref()
-            .map(|(feed, _)| feed.read(cx).subagents(&target.tab_id, SystemTime::now()))
+            .map(|(feed, _)| feed.read(cx).subagents(&target.tab_id, SystemTime::now(), cx))
             .unwrap_or_default();
         let available_agents = self.available_chat_agents(Some(&profile.id), cx);
         view.update(cx, |view, cx| {
@@ -1043,6 +1239,46 @@ impl ContentHost {
                     let agent_name = view.read(cx).agent_name().to_owned();
                     host.handle_chat_event(&target_for_events, &agent_name, event, cx);
                     host.maybe_finish_pending_account_restart(&target_for_events, view, *status, window, cx);
+                }
+                ChatViewEvent::DrawerOpenSubagent(id) => {
+                    let live = host.orchestrator.as_ref().and_then(|orch| {
+                        let o = orch.read(cx);
+                        Some((o.session(id)?, o.source(id)?))
+                    });
+                    let native = host
+                        .subagents
+                        .as_ref()
+                        .and_then(|(feed, _)| feed.read(cx).timeline(&target_for_events.tab_id, id));
+                    view.update(cx, |view, cx| view.open_subagent_in_drawer(id, live, native, window, cx));
+                }
+                ChatViewEvent::DelegateSubagent { provider, model, thinking, title, task, worktree } => {
+                    host.delegate_from_chat(
+                        &target_for_events,
+                        view,
+                        provider,
+                        model.as_deref(),
+                        thinking.as_deref(),
+                        title.as_deref(),
+                        task,
+                        *worktree,
+                        window,
+                        cx,
+                    );
+                }
+                ChatViewEvent::SubagentFollowUp { task_id, message } => {
+                    if let Some(orch) = host.orchestrator.clone()
+                        && let Err(err) =
+                            orch.update(cx, |o, cx| o.send_follow_up(task_id, message, false, cx))
+                    {
+                        cx.emit(ContentEvent::ShowError(err));
+                    }
+                }
+                ChatViewEvent::CancelSubagent { task_id } => {
+                    if let Some(orch) = host.orchestrator.clone()
+                        && let Err(err) = orch.update(cx, |o, cx| o.cancel(task_id, cx))
+                    {
+                        cx.emit(ContentEvent::ShowError(err));
+                    }
                 }
                 _ => {
                     let agent_name = view.read(cx).agent_name().to_owned();
@@ -1100,15 +1336,38 @@ impl ContentHost {
         chosen
             .into_iter()
             .map(|profile| {
-                let cached = live_models.get(&profile.id).or_else(|| self.chat_model_cache.get(&profile.id));
+                let cached = live_models.get(&profile.id).cloned().or_else(|| {
+                    self.chat_config_cache
+                        .get(&profile.id)
+                        .and_then(|opts| {
+                            opts.iter()
+                                .find(|o| o.category.as_deref() == Some("model") && !o.values.is_empty())
+                        })
+                        .map(|o| (o.id.clone(), o.values.clone()))
+                });
                 AvailableChatAgent {
                     profile_id: profile.id.clone(),
                     name: profile.name.clone(),
-                    model_option_id: cached.map(|(id, _)| id.clone()),
-                    models: cached.map(|(_, models)| models.clone()).unwrap_or_default(),
+                    model_option_id: cached.as_ref().map(|(id, _)| id.clone()),
+                    models: cached.map(|(_, models)| models).unwrap_or_default(),
                 }
             })
             .collect()
+    }
+
+    /// Best-known config options for `profile_id`: a live chat's options if one is already open,
+    /// otherwise the persisted cache. Used to seed new chats so composer chips show immediately.
+    fn cached_config_options(&self, profile_id: &str, cx: &App) -> Vec<AgentChatConfigOption> {
+        for content in self.contents.values() {
+            if let PaneContent::Chat(view) = content {
+                let session_rc = view.read(cx).session();
+                let session = session_rc.borrow();
+                if session.launch.profile_id == profile_id && !session.config_options().is_empty() {
+                    return session.config_options().to_vec();
+                }
+            }
+        }
+        self.chat_config_cache.get(profile_id).cloned().unwrap_or_default()
     }
 
     fn sync_chat_available_agents(&self, cx: &mut Context<Self>) {
@@ -1129,28 +1388,35 @@ impl ContentHost {
         }
     }
 
-    /// Harvests the model list from a live chat view into `chat_model_cache` and pushes updates
-    /// to every open chat view so cross-agent model search stays current.
-    fn harvest_chat_models(&mut self, target: &TerminalTarget, cx: &mut Context<Self>) {
+    /// Harvests the config options from a live chat view into `chat_config_cache` (persisted in
+    /// `StateStore`) and pushes model updates to every open chat view.
+    fn harvest_chat_options(&mut self, target: &TerminalTarget, cx: &mut Context<Self>) {
         let Some(PaneContent::Chat(view)) = self.contents.get(target) else { return };
         let extracted = {
             let session_rc = view.read(cx).session();
             let session = session_rc.borrow();
-            session
-                .config_options()
-                .iter()
-                .find(|o| o.category.as_deref() == Some("model") && !o.values.is_empty())
-                .map(|o| (session.launch.profile_id.clone(), o.id.clone(), o.values.clone()))
+            let options = session.config_options();
+            (!options.is_empty()).then(|| (session.launch.profile_id.clone(), options.to_vec()))
         };
-        let Some((profile_id, option_id, values)) = extracted else { return };
-        let changed = self
-            .chat_model_cache
-            .get(&profile_id)
-            .is_none_or(|(id, cached)| *id != option_id || *cached != values);
-        if changed {
-            self.chat_model_cache.insert(profile_id, (option_id, values));
-            self.sync_chat_available_agents(cx);
+        let Some((profile_id, options)) = extracted else { return };
+        self.record_chat_config_options(profile_id, options, cx);
+    }
+
+    fn record_chat_config_options(
+        &mut self,
+        profile_id: String,
+        options: Vec<AgentChatConfigOption>,
+        cx: &mut Context<Self>,
+    ) {
+        if options.is_empty() {
+            return;
         }
+        if self.chat_config_cache.get(&profile_id) == Some(&options) {
+            return;
+        }
+        self.chat_config_cache.insert(profile_id, options);
+        self.state.set(CHAT_CONFIG_CACHE_KEY, &self.chat_config_cache);
+        self.sync_chat_available_agents(cx);
     }
 
     /// Discovers which chat-capable CLIs are installed (checking PATH and, in real builds, the
@@ -1204,7 +1470,7 @@ impl ContentHost {
                 })
                 .collect();
             for profile_id in installed {
-                if self.chat_model_cache.contains_key(&profile_id)
+                if self.chat_config_cache.contains_key(&profile_id)
                     || self.probing_chat_models.contains(&profile_id)
                     || live_profiles.contains(&profile_id)
                 {
@@ -1216,13 +1482,7 @@ impl ContentHost {
                     let options = task.await;
                     let _ = this.update(cx, |host, cx| {
                         host.probing_chat_models.remove(&profile_id);
-                        if let Some(model) = options
-                            .into_iter()
-                            .find(|o| o.category.as_deref() == Some("model") && !o.values.is_empty())
-                        {
-                            host.chat_model_cache.insert(profile_id, (model.id, model.values));
-                            host.sync_chat_available_agents(cx);
-                        }
+                        host.record_chat_config_options(profile_id, options, cx);
                     });
                 })
                 .detach();
@@ -1254,7 +1514,9 @@ impl ContentHost {
                 .and_then(|agent| agent.conversation.as_ref().and_then(|c| c.cwd.clone()))
                 .or_else(|| tab.cwd.clone())
         });
-        let Some(chat_launch) = self.chat_launch(&profile, cwd.as_deref()) else { return };
+        let Some(chat_launch) = self.chat_launch_for_parent(&profile, cwd.as_deref(), Some(target)) else {
+            return;
+        };
         let switched =
             self.workspace.update(cx, |ws| ws.switch_chat_agent(&target.pane_id, &target.tab_id, profile_id));
         if !switched {
@@ -1262,18 +1524,33 @@ impl ContentHost {
         }
         self.pending_account_restarts.remove(target);
         self.remember_chat(target, cx);
+        self.harvest_chat_options(target, cx);
         self.shell.read(cx).record_last_chat_agent(profile_id);
-        let next_session = soprano_chat::session::AgentChatSession::new(chat_launch);
+        let mut next_session = soprano_chat::session::AgentChatSession::new(chat_launch);
+        next_session.seed_config_options(self.cached_config_options(profile_id, cx));
         view.update(cx, |view, cx| view.swap_session(next_session, profile.name.clone(), model, window, cx));
         self.sync_chat_available_agents(cx);
         self.ensure_chat_agents_discovered(cx);
     }
 
-    /// How `profile`'s chat server starts in `cwd`; `None` for an agent without one.
-    fn chat_launch(
+    /// How `profile`'s chat server starts in `cwd` as a standalone/child session (without
+    /// injecting the orchestrator MCP server, avoiding recursive delegation loops).
+    pub fn chat_launch(
         &self,
         profile: &soprano_types::AgentProfile,
         cwd: Option<&str>,
+    ) -> Option<soprano_chat::session::AgentChatLaunch> {
+        self.chat_launch_for_parent(profile, cwd, None)
+    }
+
+    /// How `profile`'s chat server starts in `cwd`; when `parent_target` is `Some`, injects
+    /// Soprano's built-in `soprano-orchestrator` MCP server so the agent can delegate tasks
+    /// across installed providers.
+    fn chat_launch_for_parent(
+        &self,
+        profile: &soprano_types::AgentProfile,
+        cwd: Option<&str>,
+        parent_target: Option<&TerminalTarget>,
     ) -> Option<soprano_chat::session::AgentChatLaunch> {
         let adjustments = soprano_accounts::AccountLaunchState::shared().adjustments(&profile.id);
         let accounts = soprano_launch::AccountAdjustments {
@@ -1281,7 +1558,23 @@ impl ContentHost {
             arguments: adjustments.arguments,
         };
         let ctx = &self.launch_context;
-        let launch = soprano_launch::ChatLaunch::in_context(profile, cwd, &accounts, ctx)?;
+        let orch_mcp = parent_target.and_then(|target| {
+            let socket = ctx.socket.clone()?;
+            Some(soprano_launch::OrchestratorMcp {
+                soprano_bin: ctx.soprano_bin.clone(),
+                socket,
+                parent_pane_id: target.pane_id.clone(),
+                parent_tab_id: target.tab_id.clone(),
+                parent_cwd: cwd.map(str::to_owned),
+                parent_profile_id: profile.id.clone(),
+            })
+        });
+        let mut launch_profile = profile.clone();
+        if let Some(mcp) = &orch_mcp {
+            let mcp_dir = std::env::temp_dir().join("soprano-orch-mcp");
+            mcp.apply_to_profile(&mut launch_profile, &mcp_dir);
+        }
+        let launch = soprano_launch::ChatLaunch::in_context(&launch_profile, cwd, &accounts, ctx)?;
         let mut argv = vec![launch.shell.clone()];
         argv.extend(launch.arguments.iter().cloned());
         let spec = soprano_chat::session::LaunchSpec {
@@ -1289,7 +1582,7 @@ impl ContentHost {
             cwd: PathBuf::from(&launch.working_directory),
             env: launch.environment.clone().into_iter().collect(),
         };
-        let mut chat = soprano_chat::session::AgentChatLaunch::new(profile, spec)?;
+        let mut chat = soprano_chat::session::AgentChatLaunch::new(&launch_profile, spec)?;
         if profile.id == "agy"
             && let Some(library) = &ctx.agent_setup
         {
@@ -1298,7 +1591,54 @@ impl ContentHost {
                 .acp_servers(std::path::Path::new(&ctx.soprano_bin), &chat.spec.cwd)
                 .unwrap_or_default();
         }
+        if let Some(mcp) = &orch_mcp
+            && chat.protocol() == soprano_chat::ChatProtocol::Acp
+        {
+            chat.mcp_servers.push(mcp.acp_server_value());
+        }
         Some(chat)
+    }
+
+    /// Snapshot of all installed chat-capable agents and their discovered models, for the
+    /// orchestrator's `orchestrator_capabilities` tool and manual delegation picker.
+    pub fn available_chat_agents_snapshot(&self, cx: &App) -> Vec<AvailableChatAgent> {
+        self.available_chat_agents(None, cx)
+    }
+
+    /// Cached or live config options (model, effort, mode) for `profile_id`.
+    pub fn cached_chat_options(&self, profile_id: &str, cx: &App) -> Vec<AgentChatConfigOption> {
+        for content in self.contents.values() {
+            if let PaneContent::Chat(view) = content {
+                let session_rc = view.read(cx).session();
+                let session = session_rc.borrow();
+                if session.launch.profile_id == profile_id && !session.config_options().is_empty() {
+                    return session.config_options().to_vec();
+                }
+            }
+        }
+        self.chat_config_cache.get(profile_id).cloned().unwrap_or_default()
+    }
+
+    /// Hands off a live chat tab to `profile_id` in place (with optional model selection).
+    pub fn handoff_chat_agent(
+        &mut self,
+        target: &TerminalTarget,
+        profile_id: &str,
+        model: Option<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(view) = self.chat_for(target) else { return false };
+        self.switch_chat_agent(target, &view, profile_id, model, window, cx);
+        true
+    }
+
+    /// Current subagent snapshots for a thread tab.
+    pub fn subagents_for(&self, target: &TerminalTarget, cx: &App) -> Vec<soprano_agents::SubagentSnapshot> {
+        self.subagents
+            .as_ref()
+            .map(|(feed, _)| feed.read(cx).subagents(&target.tab_id, SystemTime::now(), cx))
+            .unwrap_or_default()
     }
 
     /// What a new thread of `profile_id` would offer (its models, its thinking levels) once
@@ -1319,7 +1659,10 @@ impl ContentHost {
         ));
         let launch = AgentCatalog::shared().profile(profile_id).and_then(|mut profile| {
             profile.args.extend(soprano_launch::ChatLaunch::throwaway_arguments_for(profile_id, &folder));
-            self.chat_launch(&profile, Some(&folder.to_string_lossy()))
+            let mut chat = self.chat_launch(&profile, Some(&folder.to_string_lossy()))?;
+            // A throwaway options probe only reads configOptions and never needs MCP servers.
+            chat.mcp_servers.clear();
+            Some(chat)
         });
         let Some(launch) = launch else { return Task::ready(Vec::new()) };
         cx.background_executor().spawn(async move {
@@ -1365,12 +1708,7 @@ impl ContentHost {
             let (is_stopped, ready_to_restart) = {
                 let session = view.read(cx).session();
                 let session = session.borrow();
-                (
-                    matches!(session.phase(), ChatPhase::Stopped(_)),
-                    *session.phase() == ChatPhase::Ready
-                        && session.queued_messages().is_empty()
-                        && session.interaction().is_none(),
-                )
+                (matches!(session.phase(), ChatPhase::Stopped(_)), session.can_switch_account())
             };
             if is_stopped {
                 self.pending_account_restarts.remove(&target);
@@ -1397,13 +1735,7 @@ impl ContentHost {
             self.pending_account_restarts.remove(target);
             return;
         }
-        let ready = {
-            let session = view.read(cx).session();
-            let session = session.borrow();
-            *session.phase() == ChatPhase::Ready
-                && session.queued_messages().is_empty()
-                && session.interaction().is_none()
-        };
+        let ready = view.read(cx).session().borrow().can_switch_account();
         if ready {
             self.restart_chat_for_account_switch(target, view, window, cx);
         }
@@ -1423,7 +1755,7 @@ impl ContentHost {
             .tab(&target.pane_id, &target.tab_id)
             .and_then(|tab| tab.agent.as_ref()?.conversation.as_ref())
             .map(|c| c.id.clone());
-        view.update(cx, |view, cx| view.restart(conversation.as_deref(), window, cx));
+        view.update(cx, |view, cx| view.restart_on_new_account(conversation.as_deref(), window, cx));
     }
 
     /// What a chat session reports turns into the tab's status, conversation and title
@@ -1438,8 +1770,8 @@ impl ContentHost {
         let (pane, tab) = (target.pane_id.as_str(), target.tab_id.as_str());
         match event {
             ChatViewEvent::Agent(AgentChatEvent::Status { status, waiting_reason, notify, message }) => {
-                if *status == AgentStatus::Idle {
-                    self.harvest_chat_models(target, cx);
+                if matches!(status, AgentStatus::Idle | AgentStatus::Waiting) {
+                    self.harvest_chat_options(target, cx);
                 }
                 let state = match status {
                     AgentStatus::Idle => AgentEventState::Ready,
@@ -1473,12 +1805,16 @@ impl ContentHost {
                 let mut conversation = AgentConversation::new(id.clone());
                 conversation.cwd = Some(cwd.clone());
                 self.workspace.update(cx, |ws| ws.record_agent_conversation(conversation, pane, tab, None));
-                self.harvest_chat_models(target, cx);
+                self.harvest_chat_options(target, cx);
+            }
+            ChatViewEvent::Agent(AgentChatEvent::Settings(options)) => {
+                self.workspace.update(cx, |ws| ws.record_chat_options(options.clone(), pane, tab))
             }
             ChatViewEvent::Agent(AgentChatEvent::Title(title)) => {
                 self.workspace.update(cx, |ws| ws.rename_tab(pane, tab, title))
             }
             ChatViewEvent::FocusRequested => {
+                self.last_chat = Some(target.clone());
                 self.workspace.update(cx, |ws| ws.focus_tab(pane, tab, false));
                 // The chat is now the surface you are reading, as a focused terminal is: its
                 // own turn ends post no banner, and the terminal you left gets them again.
@@ -1488,7 +1824,11 @@ impl ContentHost {
             ChatViewEvent::ReturnToTerminalRequested => {
                 self.workspace.update(cx, |ws| ws.return_chat_to_terminal(pane, tab));
             }
-            ChatViewEvent::SwitchAgent { .. } => {}
+            ChatViewEvent::SwitchAgent { .. }
+            | ChatViewEvent::DrawerOpenSubagent(_)
+            | ChatViewEvent::DelegateSubagent { .. }
+            | ChatViewEvent::SubagentFollowUp { .. }
+            | ChatViewEvent::CancelSubagent { .. } => {}
             ChatViewEvent::SubagentOpened(id) => {
                 if let Some((feed, _)) = &self.subagents {
                     feed.read(cx).pin(tab, id.as_deref());
@@ -1496,11 +1836,98 @@ impl ContentHost {
                         && let Some(timeline) = feed.read(cx).timeline(tab, id)
                         && let Some(PaneContent::Chat(view)) = self.contents.get(target).cloned()
                     {
-                        view.update(cx, |view, cx| view.set_subagent_timeline(id, Some(timeline), cx));
+                        view.update(cx, |view, cx| {
+                            view.set_subagent_timeline(id, Some(timeline.clone()), cx);
+                            view.set_drawer_native_timeline(id, Some(timeline), cx);
+                        });
                     }
                 }
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn delegate_from_chat(
+        &mut self,
+        target: &TerminalTarget,
+        view: &Entity<ChatView>,
+        provider: &str,
+        model: Option<&str>,
+        thinking: Option<&str>,
+        title: Option<&str>,
+        task: &str,
+        worktree: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(orch) = self.orchestrator.clone() else {
+            view.update(cx, |v, cx| v.subagent_delegate_failed("Orchestrator is unavailable.".into(), cx));
+            return;
+        };
+        let Some(profile_id) = crate::orchestrator::Orchestrator::resolve_profile_id(provider) else {
+            view.update(cx, |v, cx| {
+                v.subagent_delegate_failed(format!("Unsupported provider {provider}."), cx)
+            });
+            return;
+        };
+        let Some(profile) = AgentCatalog::shared().profile(&profile_id) else {
+            view.update(cx, |v, cx| {
+                v.subagent_delegate_failed(format!("Unknown agent profile {profile_id}."), cx)
+            });
+            return;
+        };
+        let parent_cwd = self
+            .workspace
+            .read(cx)
+            .tab(&target.pane_id, &target.tab_id)
+            .and_then(|t| t.effective_working_directory());
+        let available = self.available_chat_agents_snapshot(cx);
+        let Some(launch) = self.chat_launch(&profile, parent_cwd.as_deref()) else {
+            view.update(cx, |v, cx| {
+                v.subagent_delegate_failed(format!("Could not prepare chat launch for {}.", profile.name), cx)
+            });
+            return;
+        };
+        let opening = crate::orchestrator::Orchestrator::resolve_opening_options(
+            &available,
+            &profile_id,
+            model,
+            thinking,
+        );
+        let req = crate::orchestrator::DelegateRequest {
+            parent_pane_id: Some(target.pane_id.clone()),
+            parent_tab_id: target.tab_id.clone(),
+            task: task.to_owned(),
+            title: title.map(str::to_owned),
+            role: None,
+            profile_id,
+            model: model.map(str::to_owned),
+            thinking: thinking.map(str::to_owned),
+            isolation: if worktree {
+                crate::orchestrator::IsolationMode::Worktree
+            } else {
+                crate::orchestrator::IsolationMode::Shared
+            },
+            notify_parent_on_complete: false,
+        };
+        let task = orch.update(cx, |o, cx| o.delegate(req, launch, opening, cx));
+        let view = view.downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |v, window, cx| match result {
+                Ok(task_id) => {
+                    let live = {
+                        let o = orch.read(cx);
+                        o.session(&task_id).zip(o.source(&task_id))
+                    };
+                    v.subagent_delegated(&task_id, live, window, cx);
+                }
+                Err(err) => {
+                    v.subagent_delegate_failed(err, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn make_terminal(
@@ -1680,7 +2107,8 @@ impl ContentHost {
 
     /// A command started in a terminal: if it turns out to be an agent that opens in Chat UI by
     /// default (Settings ▸ Chat UI), the tab becomes its chat. Shell functions and launchers run
-    /// other programs first, so the foreground is looked at for a moment.
+    /// other programs first, so the foreground is looked at briefly off the UI thread with
+    /// progressive backoff, stopping early for commands that are not shells/wrappers/agents.
     fn watch_for_typed_agent(
         &mut self,
         target: &TerminalTarget,
@@ -1698,49 +2126,68 @@ impl ContentHost {
         let view = view.downgrade();
         cx.spawn(async move |this, cx| {
             let started = std::time::Instant::now();
+            let mut attempt = 0usize;
             while started.elapsed() < TYPED_AGENT_WATCH {
                 let Ok(Some(pid)) = view
                     .update(cx, |view, _| view.is_running_command().then(|| view.foreground_pid()).flatten())
                 else {
                     return;
                 };
-                if let Some(profile_id) = soprano_term::os::process_arguments(pid).and_then(|argv| {
-                    soprano_launch::typed_chat_agent(&argv).or_else(|| {
-                        let env = soprano_term::os::process_environment(pid)?;
-                        let marker = format!("SOPRANO_TYPED_CHAT={pid}:");
-                        let name = env.iter().find_map(|v| v.strip_prefix(&marker))?;
-                        soprano_launch::setup::PROFILES.iter().copied().find(|p| *p == name)
-                    })
-                }) {
-                    let _ = this.update(cx, |this, cx| this.open_typed_agent(&target, profile_id, pid, cx));
-                    return;
+                let probe = cx.background_spawn(async move { probe_typed_agent(pid) }).await;
+                match probe {
+                    TypedAgentProbe::Matched(profile_id) => {
+                        let Ok(Some(base_env)) = this.read_with(cx, |this, cx| {
+                            this.shell
+                                .read(cx)
+                                .launches_as_chat(profile_id)
+                                .then(|| this.launch_context.base_env.clone())
+                        }) else {
+                            return;
+                        };
+                        let outcome = cx
+                            .background_spawn(async move {
+                                if shell_has_other_jobs(pid) {
+                                    return None;
+                                }
+                                let env = soprano_term::os::process_environment(pid)?;
+                                if soprano_launch::typed_account_differs(&env, &base_env) {
+                                    return None;
+                                }
+                                Some(
+                                    soprano_term::os::process_cwd(pid)
+                                        .map(|cwd| cwd.to_string_lossy().into_owned()),
+                                )
+                            })
+                            .await;
+                        if let Some(cwd) = outcome {
+                            let _ = this.update(cx, |this, cx| {
+                                this.workspace.update(cx, |ws| {
+                                    ws.open_typed_agent_as_chat(
+                                        &target.pane_id,
+                                        &target.tab_id,
+                                        profile_id,
+                                        cwd.as_deref(),
+                                    )
+                                });
+                            });
+                        }
+                        return;
+                    }
+                    TypedAgentProbe::Stop => return,
+                    TypedAgentProbe::KeepWatching => {}
                 }
-                cx.background_executor().timer(TYPED_AGENT_POLL).await;
+                let delay = TYPED_AGENT_BACKOFF[attempt.min(TYPED_AGENT_BACKOFF.len() - 1)];
+                attempt += 1;
+                cx.background_executor().timer(delay).await;
             }
         })
         .detach();
     }
 
-    /// Opens the chat of the agent running as `pid` in `target`'s terminal.
-    fn open_typed_agent(
-        &mut self,
-        target: &TerminalTarget,
-        profile_id: &str,
-        pid: u32,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.opens_typed_agent(profile_id, pid, cx) {
-            return;
-        }
-        let cwd = soprano_term::os::process_cwd(pid).map(|cwd| cwd.to_string_lossy().into_owned());
-        self.workspace.update(cx, |ws| {
-            ws.open_typed_agent_as_chat(&target.pane_id, &target.tab_id, profile_id, cwd.as_deref())
-        });
-    }
-
     /// Whether the agent running as `pid` opens as a chat: not when its CLI is the default, when
     /// ending the shell would end other jobs of it, or when it runs with another account. An
     /// unreadable environment could name any account.
+    #[cfg(test)]
     fn opens_typed_agent(&self, profile_id: &str, pid: u32, cx: &App) -> bool {
         self.shell.read(cx).launches_as_chat(profile_id)
             && !shell_has_other_jobs(pid)
@@ -1784,10 +2231,10 @@ impl ContentHost {
         cx.emit(ContentEvent::CopyModeChanged(KeybindingState::Normal));
     }
 
-    // MARK: - Host queries (dashboard, automations)
+    // MARK: - Host queries (dashboard)
 
-    /// Starts the agent of a tab in a window or tab nobody is looking at (an automation's run,
-    /// a thread opened from the Agent Dashboard), where laying out the pane would not.
+    /// Starts the agent of a tab in a window or tab nobody is looking at (a thread opened
+    /// from the Agent Dashboard), where laying out the pane would not.
     pub fn start_background_terminal(
         &mut self,
         target: &TerminalTarget,
@@ -1951,6 +2398,80 @@ impl ContentHost {
     }
 }
 
+/// Outcome of inspecting a foreground process off the UI thread for [`ContentHost::watch_for_typed_agent`].
+enum TypedAgentProbe {
+    Matched(&'static str),
+    KeepWatching,
+    Stop,
+}
+
+fn probe_typed_agent(pid: u32) -> TypedAgentProbe {
+    let Some(argv) = soprano_term::os::process_arguments(pid) else {
+        return TypedAgentProbe::KeepWatching;
+    };
+    if let Some(profile_id) = soprano_launch::typed_chat_agent(&argv) {
+        return TypedAgentProbe::Matched(profile_id);
+    }
+    if let Some(env) = soprano_term::os::process_environment(pid) {
+        let marker = format!("SOPRANO_TYPED_CHAT={pid}:");
+        if let Some(name) = env.iter().find_map(|v| v.strip_prefix(&marker))
+            && let Some(profile_id) = soprano_launch::setup::PROFILES.iter().copied().find(|p| *p == name)
+        {
+            return TypedAgentProbe::Matched(profile_id);
+        }
+    }
+    if argv_could_become_typed_agent(&argv) { TypedAgentProbe::KeepWatching } else { TypedAgentProbe::Stop }
+}
+
+/// True only when `argv[0]` is a shell, version-manager/shim/wrapper, or JS runtime that might
+/// still `exec` into a chat agent. Ordinary commands (`git`, `cargo`, `vim`, `ls`, …) and agent
+/// binaries already invoked with non-chat flags (`claude -p …`, `codex exec …`) stop early.
+fn argv_could_become_typed_agent(argv: &[String]) -> bool {
+    let Some(program) = argv.first() else {
+        return false;
+    };
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let name = name.strip_prefix('-').unwrap_or(name);
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "ash"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "nu"
+            | "nushell"
+            | "pwsh"
+            | "elvish"
+            | "env"
+            | "nohup"
+            | "time"
+            | "nice"
+            | "timeout"
+            | "mise"
+            | "asdf"
+            | "volta"
+            | "fnm"
+            | "nvm"
+            | "nodenv"
+            | "nix"
+            | "direnv"
+            | "npx"
+            | "pnpx"
+            | "bunx"
+            | "node"
+            | "bun"
+            | "deno"
+            | "soprano"
+            | "soprano-dev"
+    )
+}
+
 /// Whether the shell that runs `pid` in its foreground has background jobs too. Copies of the
 /// shell itself are its prompt's helpers. Unknown counts as yes: the jobs would end unasked.
 fn shell_has_other_jobs(pid: u32) -> bool {
@@ -1984,11 +2505,13 @@ pub fn launch_spec(ctx: &LaunchContext, tab: &PaneTab, pane_id: &str) -> LaunchS
             environment: adjustments.environment,
             arguments: adjustments.arguments,
         };
+        let mcp_dir = std::env::temp_dir().join("soprano-orch-mcp");
         let mut request = AgentRequest::new(&profile, pane_id, &tab.id);
         request.cwd = cwd;
         request.conversation = agent.conversation.as_ref();
         request.launch = agent.launch.as_ref();
         request.accounts = &accounts;
+        request.orchestrator_mcp_dir = Some(&mcp_dir);
         return LaunchSpec::for_agent(ctx, &request);
     }
     LaunchSpec::default_shell(ctx, cwd, pane_id, &tab.id)
@@ -2131,8 +2654,13 @@ fn is_agent_on_path(ctx: &LaunchContext, profile: &soprano_types::AgentProfile) 
     if program_path.is_absolute() {
         return program_path.is_file();
     }
-    let mut dirs: Vec<PathBuf> =
-        ctx.base_env.get("PATH").map(|path| std::env::split_paths(path).collect()).unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = ctx
+        .shell_env
+        .as_ref()
+        .and_then(|env| env.get("PATH"))
+        .or_else(|| ctx.base_env.get("PATH"))
+        .map(|path| std::env::split_paths(path).collect())
+        .unwrap_or_default();
     for extra in [
         ctx.home.join(".local/bin"),
         ctx.home.join(".bun/bin"),
@@ -2164,7 +2692,7 @@ fn discover_installed_chat_agents(
         .collect();
     let missing: Vec<&soprano_types::AgentProfile> =
         profiles.iter().filter(|profile| !found.contains(&profile.id)).collect();
-    if !missing.is_empty() {
+    if !missing.is_empty() && ctx.shell_env.is_none() {
         let output = match soprano_launch::ShellFlavor::of(&ctx.login_shell) {
             soprano_launch::ShellFlavor::Posix => {
                 let script: Vec<String> = missing
@@ -2272,6 +2800,7 @@ pub(crate) mod tests {
             login_shell: "/bin/zsh".into(),
             resources: Resources::none(),
             base_env: BTreeMap::from([("PATH".to_owned(), "/usr/bin:/bin".to_owned())]),
+            shell_env: None,
             home: "/Users/test".into(),
             platform: soprano_launch::spec::Platform::Unix,
             shell_integration: soprano_launch::ShellIntegrationConfig::default(),
@@ -2558,6 +3087,84 @@ pub(crate) mod tests {
             assert!(session.borrow().session_id().is_none());
             assert!(session.borrow().thread().turns.is_empty());
             assert!(terminals.created.borrow().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn comments_on_a_files_lines_go_to_the_chat_last_worked_in(cx: &mut TestAppContext) {
+        cx.update(soprano_ui::init_for_tests);
+        let folder = tempfile::tempdir().expect("folder");
+        let code = folder.path().join("main.rs");
+        std::fs::write(&code, "fn main() {}\n").expect("write");
+        let mut model = Workspace::new();
+        let chat = |profile: &str, model: &mut Workspace| {
+            let pane = model.spawn_agent(profile, Some("/work/repo"), true).expect("chat");
+            let target = TerminalTarget::new(&pane, &model.pane(&pane).unwrap().tabs[0].id);
+            // Stopped, so no real agent process runs in this test.
+            model.stop_agent(&target);
+            target
+        };
+        let claude = chat("claude-code", &mut model);
+        let codex = chat("codex", &mut model);
+        let editor = model.open_editor(&code, false, None).expect("editor");
+        model.take_changes();
+        model.take_events();
+        let (workspace, host, _, cx) = host(model, cx);
+        for target in [&claude, &codex, &editor] {
+            cx.update(|_, cx| {
+                workspace.update(cx, |ws| ws.focus_tab(&target.pane_id, &target.tab_id, false))
+            });
+            cx.run_until_parked();
+        }
+        let comment = LineComment {
+            path: code.clone(),
+            lines: 1..=1,
+            before_change: false,
+            code: "fn main() {}".into(),
+            is_diff: false,
+            comment: "Say hello".into(),
+        };
+        let notes = |target: &TerminalTarget, cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                let chat = host.read(cx).chat_for(target).expect("chat");
+                chat.read(cx).composer().read(cx).notes().len()
+            })
+        };
+        for (worked_in, expected) in [(&codex, (0, 1)), (&claude, (1, 1))] {
+            cx.update(|_, cx| {
+                host.update(cx, |host, cx| {
+                    host.handle_chat_event(worked_in, "agent", &ChatViewEvent::FocusRequested, cx)
+                })
+            });
+            cx.run_until_parked();
+            let Some(PaneContent::Editor(view)) = cx.update(|_, cx| host.read(cx).content(&editor).cloned())
+            else {
+                panic!("no editor")
+            };
+            cx.update(|_, cx| {
+                view.update(cx, |_, cx| cx.emit(EditorEvent::CommentAdded(comment.clone())));
+            });
+            cx.run_until_parked();
+            assert_eq!((notes(&claude, cx), notes(&codex, cx)), expected);
+        }
+    }
+
+    #[gpui::test]
+    fn a_chats_model_and_effort_are_saved_with_its_tab(cx: &mut TestAppContext) {
+        cx.update(soprano_ui::init_for_tests);
+        let mut model = Workspace::new();
+        let pane = model.spawn_agent("claude-code", Some("/work/repo"), true).expect("chat");
+        let target = TerminalTarget::new(&pane, &model.pane(&pane).unwrap().tabs[0].id);
+        // Stopped, so no real agent process runs in this test.
+        model.stop_agent(&target);
+        let (workspace, host, _, cx) = host(model, cx);
+        let options = vec![("model".to_owned(), "opus".to_owned()), ("effort".to_owned(), "high".to_owned())];
+        let event = ChatViewEvent::Agent(AgentChatEvent::Settings(options.clone()));
+        cx.update(|_, cx| {
+            host.update(cx, |host, cx| host.handle_chat_event(&target, "Claude Code", &event, cx));
+            let saved = workspace.read(cx).snapshot_workspace();
+            let tab = saved.panes.iter().flat_map(|p| &p.tabs).find(|t| t.id == target.tab_id).unwrap();
+            assert_eq!(tab.chat_options, options);
         });
     }
 
@@ -3571,5 +4178,20 @@ pub(crate) mod tests {
 
         assert_eq!(*working_state.starts.lock().unwrap(), 2, "working agy chat must restart once idle");
         assert_eq!(*working_state.loaded_sessions.lock().unwrap(), vec!["conv-1".to_owned()]);
+    }
+
+    #[test]
+    fn typed_agent_watch_stops_early_for_non_wrapper_commands() {
+        let args = |parts: &[&str]| parts.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(argv_could_become_typed_agent(&args(&["/bin/zsh", "-c", "claude"])));
+        assert!(argv_could_become_typed_agent(&args(&["-bash"])));
+        assert!(argv_could_become_typed_agent(&args(&["node", "/opt/bin/wrapper.js"])));
+        assert!(argv_could_become_typed_agent(&args(&["mise", "exec", "--", "codex"])));
+        assert!(argv_could_become_typed_agent(&args(&["soprano", "chat"])));
+        assert!(!argv_could_become_typed_agent(&args(&["git", "status"])));
+        assert!(!argv_could_become_typed_agent(&args(&["cargo", "test"])));
+        assert!(!argv_could_become_typed_agent(&args(&["vim", "README.md"])));
+        assert!(!argv_could_become_typed_agent(&args(&["claude", "-p", "hi"])));
+        assert!(!argv_could_become_typed_agent(&[]));
     }
 }

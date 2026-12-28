@@ -501,7 +501,7 @@ pub fn timeline_empty_text(entry: &DashboardEntry, has_conversation: bool) -> St
         AgentStatus::Running if has_conversation || entry.entry.conversation.is_none() => {
             format!("{name} is working…")
         }
-        _ if has_conversation => "Send a message to start the conversation.".to_owned(),
+        _ if has_conversation => String::new(),
         _ if entry.entry.conversation.is_none() => format!("{name} has not started a conversation yet."),
         _ => format!("{name}'s conversation cannot be read here. Open it in its window."),
     }
@@ -968,9 +968,9 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_timeline_invites_a_message_or_says_where_the_conversation_is() {
+    fn an_empty_timeline_stays_blank_when_ready_or_says_where_the_conversation_is() {
         let mut thread = entry("a", AgentStatus::Idle);
-        assert_eq!(timeline_empty_text(&thread, true), "Send a message to start the conversation.");
+        assert_eq!(timeline_empty_text(&thread, true), "");
         assert_eq!(timeline_empty_text(&thread, false), "Codex has not started a conversation yet.");
         thread.entry.conversation = Some(soprano_types::AgentConversation::new("c1"));
         assert_eq!(

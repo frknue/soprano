@@ -6,10 +6,9 @@
 //! the git working tree containing its directory, or the directory itself outside a
 //! repository. Nothing is read, watched, or run while the panel is inactive.
 
-use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -25,8 +24,9 @@ use soprano_files::root::{
     absolute_path, child_path, external_git_directory, parent_path, real_path, relative_path_in_roots,
 };
 use soprano_files::tree::{
-    DropOperation, ENUMERATED_FILE_LIMIT, FilterNode, build_filter_tree, copied_paths, drop_folder,
-    drop_operation, enumerate_files, route_events, top_level_selection,
+    DropOperation, ENUMERATED_FILE_LIMIT, FilterNode, IndexedFilterFile, build_filter_tree_indexed,
+    copied_paths, drop_folder, drop_operation, enumerate_files, index_filter_files, route_events,
+    top_level_selection,
 };
 use soprano_files::{
     ExplorerPreferences, ExplorerRoot, FileExplorerOperations, FileExplorerTree, VisibilityRules,
@@ -134,12 +134,15 @@ struct DragHover {
     _timer: Task<()>,
 }
 
+/// Debounce for building the filtered tree while typing in the file search box.
+const FILTER_BUILD_DEBOUNCE: Duration = Duration::from_millis(70);
+
 pub struct FilesPanel {
     focus_handle: FocusHandle,
     window_handle: AnyWindowHandle,
     prefs: ExplorerPreferences,
-    operations: FileExplorerOperations,
-    operation_events: Rc<RefCell<Vec<OperationEvent>>>,
+    operations: Arc<Mutex<FileExplorerOperations>>,
+    operation_events: Arc<Mutex<Vec<OperationEvent>>>,
     is_active: bool,
     desired_root: Option<ExplorerRoot>,
     last_working_directory: Option<String>,
@@ -163,8 +166,10 @@ pub struct FilesPanel {
     manual_refresh_spinner: bool,
     filter_input: Entity<InputState>,
     filter_tokens: Vec<String>,
-    filter_files: Option<Vec<PathBuf>>,
+    filter_files: Option<Arc<Vec<IndexedFilterFile>>>,
     filter_generation: u64,
+    filter_build_generation: u64,
+    filter_build_task: Option<Task<()>>,
     filter_root: Option<FilterNode>,
     filter_collapsed: HashSet<String>,
     filter_timer: Option<Task<()>>,
@@ -173,14 +178,15 @@ pub struct FilesPanel {
     type_select: (String, Option<Instant>),
     scroll: UniformListScrollHandle,
     focus_tree_on_render: bool,
+    embedded: bool,
     context_menu: Option<(Entity<ContextMenu>, Subscription)>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl FilesPanel {
     pub fn new(store: StateStore, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let operation_events = Rc::new(RefCell::new(Vec::new()));
-        let operations = make_operations(&operation_events);
+        let operation_events = Arc::new(Mutex::new(Vec::new()));
+        let operations = Arc::new(Mutex::new(make_operations(&operation_events)));
 
         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search files"));
         let subscriptions =
@@ -237,6 +243,8 @@ impl FilesPanel {
             filter_tokens: Vec::new(),
             filter_files: None,
             filter_generation: 0,
+            filter_build_generation: 0,
+            filter_build_task: None,
             filter_root: None,
             filter_collapsed: HashSet::new(),
             filter_timer: None,
@@ -245,6 +253,7 @@ impl FilesPanel {
             type_select: (String::new(), None),
             scroll: UniformListScrollHandle::new(),
             focus_tree_on_render: false,
+            embedded: false,
             context_menu: None,
             _subscriptions: subscriptions,
         }
@@ -254,6 +263,10 @@ impl FilesPanel {
 
     pub fn is_active(&self) -> bool {
         self.is_active
+    }
+
+    pub fn set_embedded(&mut self, embedded: bool) {
+        self.embedded = embedded;
     }
 
     /// The folder shown, if any.
@@ -279,8 +292,8 @@ impl FilesPanel {
         self.selection.in_order(self.rows.iter().map(|row| row.id.as_str()))
     }
 
-    pub fn operations(&self) -> &FileExplorerOperations {
-        &self.operations
+    pub fn operations(&self) -> std::sync::MutexGuard<'_, FileExplorerOperations> {
+        self.operations.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Whether the keyboard is in the panel: the tree, the filter, or an inline name field.
@@ -344,8 +357,22 @@ impl FilesPanel {
         if self.last_working_directory.as_deref() == Some(cwd) {
             return;
         }
-        self.last_working_directory = Some(cwd.to_owned());
         let root = explorer_root(cwd);
+        self.set_working_directory_with_root(cwd, root, cx);
+    }
+
+    /// Sets the working directory using a pre-resolved [`ExplorerRoot`] shared by
+    /// `RightSidebar`, avoiding duplicate upward `.git` walks.
+    pub(crate) fn set_working_directory_with_root(
+        &mut self,
+        cwd: &str,
+        root: ExplorerRoot,
+        cx: &mut Context<Self>,
+    ) {
+        if self.last_working_directory.as_deref() == Some(cwd) {
+            return;
+        }
+        self.last_working_directory = Some(cwd.to_owned());
         self.desired_root = Some(root.clone());
         let unchanged = self.state.as_ref().is_some_and(|state| state.root == root);
         if self.is_active && !unchanged {
@@ -389,7 +416,8 @@ impl FilesPanel {
         self.in_flight_loads = 0;
         self.finish_manual_refresh();
         // A new root starts with an empty undo history.
-        self.operations = make_operations(&self.operation_events);
+        self.operation_events = Arc::new(Mutex::new(Vec::new()));
+        self.operations = Arc::new(Mutex::new(make_operations(&self.operation_events)));
         self.clear_filter(cx);
         self.filter_files = None;
         self.selection.clear();
@@ -738,7 +766,7 @@ impl FilesPanel {
             let ignored_changed = snapshot.ignored_paths != self.git_status.ignored_paths;
             self.git_status = snapshot;
             if ignored_changed && !self.prefs.shows_ignored_files() {
-                self.reload_visibility();
+                self.reload_visibility(cx);
             }
             cx.notify();
         }
@@ -761,7 +789,9 @@ impl FilesPanel {
         if self.filter_tokens.is_empty() {
             self.filter_root = None;
             self.filter_generation += 1;
+            self.filter_build_generation += 1;
             self.filter_timer = None;
+            self.filter_build_task = None;
             if was_filtering {
                 self.rebuild_rows();
             }
@@ -769,13 +799,13 @@ impl FilesPanel {
             // Show the last listing at once, but re-read it: files may have come and gone
             // since the previous search.
             if self.filter_files.is_some() {
-                self.rebuild_filter_tree();
+                self.schedule_filter_build(false, cx);
             } else {
                 self.rebuild_rows();
             }
             self.schedule_filter_reload(true, cx);
         } else if self.filter_files.is_some() {
-            self.rebuild_filter_tree();
+            self.schedule_filter_build(false, cx);
         }
         cx.notify();
     }
@@ -808,16 +838,17 @@ impl FilesPanel {
             let files = cx
                 .background_executor()
                 .spawn(async move {
-                    is_git
+                    let raw = is_git
                         .then(|| soprano_git::reader::list_files(&root))
                         .flatten()
-                        .unwrap_or_else(|| enumerate_files(&root, ENUMERATED_FILE_LIMIT))
+                        .unwrap_or_else(|| enumerate_files(&root, ENUMERATED_FILE_LIMIT));
+                    Arc::new(index_filter_files(raw))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 if generation == this.filter_generation && this.is_filtering() {
                     this.filter_files = Some(files);
-                    this.rebuild_filter_tree();
+                    this.schedule_filter_build(true, cx);
                     cx.notify();
                 }
             })
@@ -826,29 +857,64 @@ impl FilesPanel {
         .detach();
     }
 
-    fn rebuild_filter_tree(&mut self) {
+    /// Builds the filtered tree on `background_executor`, debouncing interactive typing.
+    fn schedule_filter_build(&mut self, immediately: bool, cx: &mut Context<Self>) {
         if self.editing.is_some() {
             self.display_refresh_deferred = true;
             return;
         }
-        let Some(files) = self.filter_files.as_ref() else { return };
-        let Some(rules) = self.rules() else { return };
-        let root = self.state.as_ref().map(|state| state.root.path.clone()).unwrap_or_default();
-        let root = build_filter_tree(&root, files, &self.filter_tokens, &rules);
-        self.filter_root = Some(root);
-        self.filter_collapsed.clear();
-        self.rebuild_rows();
+        let Some(files) = self.filter_files.clone() else { return };
+        let Some(state) = self.state.as_ref() else { return };
+        self.filter_build_generation += 1;
+        let build_generation = self.filter_build_generation;
+        let root = state.root.path.clone();
+        let tokens = self.filter_tokens.clone();
+        let shows_dotfiles = self.prefs.shows_dotfiles(&root);
+        let shows_ignored_files = self.prefs.shows_ignored_files();
+        let is_git_repository = state.root.is_git_repository;
+        let git_status = self.git_status.clone();
+        self.filter_build_task = Some(cx.spawn(async move |this, cx| {
+            if !immediately {
+                cx.background_executor().timer(FILTER_BUILD_DEBOUNCE).await;
+            }
+            let built = cx
+                .background_executor()
+                .spawn(async move {
+                    let rules = VisibilityRules {
+                        shows_dotfiles,
+                        shows_ignored_files,
+                        is_git_repository,
+                        git_status: &git_status,
+                    };
+                    build_filter_tree_indexed(&root, &files, &tokens, &rules)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if build_generation != this.filter_build_generation || !this.is_filtering() {
+                    return;
+                }
+                if this.editing.is_some() {
+                    this.display_refresh_deferred = true;
+                    return;
+                }
+                this.filter_root = Some(built);
+                this.filter_collapsed.clear();
+                this.rebuild_rows();
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// Re-reads every visible folder's rows after the visibility rules or the ignored set
     /// changed.
-    fn reload_visibility(&mut self) {
+    fn reload_visibility(&mut self, cx: &mut Context<Self>) {
         if self.editing.is_some() {
             self.display_refresh_deferred = true;
             return;
         }
         if self.is_filtering() {
-            self.rebuild_filter_tree();
+            self.schedule_filter_build(true, cx);
         } else {
             self.rebuild_rows();
         }
@@ -862,7 +928,7 @@ impl FilesPanel {
         };
         if self.is_filtering() {
             return match &self.filter_root {
-                _ if self.filter_files.is_none() => Some(Status::Loading),
+                _ if self.filter_files.is_none() || self.filter_root.is_none() => Some(Status::Loading),
                 Some(root) if !root.children.is_empty() => None,
                 _ => Some(Status::Message("No files match this filter".to_owned())),
             };
@@ -1026,9 +1092,25 @@ impl FilesPanel {
         if paths.is_empty() {
             return;
         }
-        let result = self.operations.trash(&paths);
-        self.report(result.map(|_| ()), cx);
-        self.drain_operation_events(cx);
+        let operations = self.operations.clone();
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    operations.lock().unwrap_or_else(std::sync::PoisonError::into_inner).trash(&paths)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                this.report(result, cx);
+                this.drain_operation_events(cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn copy_paths(&mut self, relative: bool, cx: &mut Context<Self>) {
@@ -1057,15 +1139,32 @@ impl FilesPanel {
 
     fn duplicate(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(path) = self.absolute(id) else { return };
-        match self.operations.duplicate(&path) {
-            Ok(copy) => {
-                if let Some(relative) = self.state.as_ref().and_then(|state| state.relative(&copy)) {
-                    self.pending_selection = vec![relative];
+        let operations = self.operations.clone();
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    operations.lock().unwrap_or_else(std::sync::PoisonError::into_inner).duplicate(&path)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
                 }
-            }
-            Err(error) => self.show_error(&error, cx),
-        }
-        self.drain_operation_events(cx);
+                match result {
+                    Ok(copy) => {
+                        if let Some(relative) = this.state.as_ref().and_then(|state| state.relative(&copy)) {
+                            this.pending_selection = vec![relative];
+                        }
+                    }
+                    Err(error) => this.show_error(&error, cx),
+                }
+                this.drain_operation_events(cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn reveal_selection(&mut self, cx: &mut Context<Self>) {
@@ -1078,14 +1177,42 @@ impl FilesPanel {
 
     /// ⌘Z in the tree.
     pub fn undo(&mut self, cx: &mut Context<Self>) {
-        self.operations.undo();
-        self.drain_operation_events(cx);
+        let operations = self.operations.clone();
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .spawn(async move {
+                    operations.lock().unwrap_or_else(std::sync::PoisonError::into_inner).undo();
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.generation == generation {
+                    this.drain_operation_events(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// ⇧⌘Z in the tree.
     pub fn redo(&mut self, cx: &mut Context<Self>) {
-        self.operations.redo();
-        self.drain_operation_events(cx);
+        let operations = self.operations.clone();
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .spawn(async move {
+                    operations.lock().unwrap_or_else(std::sync::PoisonError::into_inner).redo();
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.generation == generation {
+                    this.drain_operation_events(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Renames the item at `path` (an absolute path in the shown root) to `name`.
@@ -1095,7 +1222,8 @@ impl FilesPanel {
         name: &str,
         cx: &mut Context<Self>,
     ) -> Result<PathBuf, OperationError> {
-        let result = self.operations.rename(path, name);
+        let result =
+            self.operations.lock().unwrap_or_else(std::sync::PoisonError::into_inner).rename(path, name);
         self.drain_operation_events(cx);
         result
     }
@@ -1111,7 +1239,9 @@ impl FilesPanel {
     }
 
     fn drain_operation_events(&mut self, cx: &mut Context<Self>) {
-        let events = std::mem::take(&mut *self.operation_events.borrow_mut());
+        let events = std::mem::take(
+            &mut *self.operation_events.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         let mut directories_changed = false;
         for event in events {
             match event {
@@ -1304,9 +1434,13 @@ impl FilesPanel {
                     && let Some(name) = committed_name(&text, None)
                     && let Some(directory) = self.absolute(&folder)
                 {
-                    let result = match kind {
-                        EntryKind::File => self.operations.create_file(&name, &directory),
-                        EntryKind::Folder => self.operations.create_folder(&name, &directory),
+                    let result = {
+                        let mut ops =
+                            self.operations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        match kind {
+                            EntryKind::File => ops.create_file(&name, &directory),
+                            EntryKind::Folder => ops.create_folder(&name, &directory),
+                        }
                     };
                     match result {
                         Ok(created) => {
@@ -1329,7 +1463,12 @@ impl FilesPanel {
             }
             EditTarget::Rename { id, original, path } => {
                 if commit && let Some(name) = committed_name(&text, Some(&original)) {
-                    match self.operations.rename(&path, &name) {
+                    let result = self
+                        .operations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .rename(&path, &name);
+                    match result {
                         Ok(renamed) => {
                             let new_name = renamed
                                 .file_name()
@@ -1345,7 +1484,7 @@ impl FilesPanel {
         // Changes held back while typing apply now; otherwise the rows (and folders the
         // user collapsed in filter results) stay as they are.
         if std::mem::take(&mut self.display_refresh_deferred) {
-            self.reload_visibility();
+            self.reload_visibility(cx);
         } else {
             self.rebuild_rows();
         }
@@ -1369,32 +1508,51 @@ impl FilesPanel {
             return;
         }
         let Some(target) = self.absolute(&folder) else { return };
-        let targets: Vec<PathBuf> = match drop_operation(&target, &sources, from_explorer, copy_modifier) {
-            DropOperation::None => return,
-            DropOperation::Move => match self.operations.move_items(&sources, &target) {
-                Ok(moved) => moved.into_iter().map(|(_, target)| target).collect(),
-                Err(error) => {
-                    self.show_error(&error, cx);
-                    Vec::new()
-                }
-            },
-            DropOperation::Copy => match self.operations.copy_items(&sources, &target) {
-                Ok(copied) => copied,
-                Err(error) => {
-                    self.show_error(&error, cx);
-                    Vec::new()
-                }
-            },
-        };
-        if let Some(state) = self.state.as_mut() {
-            self.pending_selection = targets.iter().filter_map(|path| state.relative(path)).collect();
-        }
-        if !folder.is_empty() {
-            self.set_expanded(&folder, true, cx);
+        let op = drop_operation(&target, &sources, from_explorer, copy_modifier);
+        if op == DropOperation::None {
+            return;
         }
         self.drag_hover = None;
-        self.drain_operation_events(cx);
-        self.rebuild_rows();
+        let operations = self.operations.clone();
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            let result: Result<Vec<PathBuf>, OperationError> = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut ops = operations.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match op {
+                        DropOperation::None => Ok(Vec::new()),
+                        DropOperation::Move => ops
+                            .move_items(&sources, &target)
+                            .map(|moved| moved.into_iter().map(|(_, dst)| dst).collect()),
+                        DropOperation::Copy => ops.copy_items(&sources, &target),
+                    }
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                let targets = match result {
+                    Ok(targets) => targets,
+                    Err(error) => {
+                        this.show_error(&error, cx);
+                        Vec::new()
+                    }
+                };
+                if let Some(state) = this.state.as_mut() {
+                    this.pending_selection = targets.iter().filter_map(|path| state.relative(path)).collect();
+                }
+                if !folder.is_empty() {
+                    this.set_expanded(&folder, true, cx);
+                }
+                this.drain_operation_events(cx);
+                this.rebuild_rows();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Hovering a drag over a collapsed folder for half a second opens it.
@@ -1437,6 +1595,9 @@ impl FilesPanel {
     /// What a drag starting on a selected row carries: the selection's top-level items.
     /// Computed once per frame, not per row.
     fn selection_drag_items(&self) -> Vec<(PathBuf, bool)> {
+        if self.selection.is_empty() {
+            return Vec::new();
+        }
         let selected = self.selected_items();
         let top: HashSet<String> = top_level_selection(&selected).into_iter().collect();
         selected
@@ -1446,15 +1607,12 @@ impl FilesPanel {
             .collect()
     }
 
-    /// The items a drag starting on `id` carries: the selection when `id` is in it.
-    fn drag_items(&self, id: &str, selection_items: &[(PathBuf, bool)]) -> Vec<(PathBuf, bool)> {
-        if self.selection.contains(id) {
+    /// The items a drag starting on `row` carries: the selection when `row` is in it.
+    fn drag_items(&self, row: &Row, selection_items: &[(PathBuf, bool)]) -> Vec<(PathBuf, bool)> {
+        if self.selection.contains(&row.id) {
             return selection_items.to_vec();
         }
-        self.row(id)
-            .and_then(|row| self.absolute(&row.id).map(|path| (path, row.is_directory)))
-            .into_iter()
-            .collect()
+        self.absolute(&row.id).map(|path| (path, row.is_directory)).into_iter().collect()
     }
 
     /// Whether dropping `sources` on `folder` would do anything (refused targets don't
@@ -1680,7 +1838,7 @@ impl FilesPanel {
                 move |_, cx: &mut App| {
                     this.update(cx, |panel, cx| {
                         panel.prefs.toggle_dotfiles(&root);
-                        panel.reload_visibility();
+                        panel.reload_visibility(cx);
                         cx.notify();
                     })
                     .ok();
@@ -1693,7 +1851,7 @@ impl FilesPanel {
                     move |_, cx: &mut App| {
                         this.update(cx, |panel, cx| {
                             panel.prefs.toggle_ignored_files();
-                            panel.reload_visibility();
+                            panel.reload_visibility(cx);
                             cx.notify();
                         })
                         .ok();
@@ -1854,19 +2012,28 @@ impl FilesPanel {
 }
 
 /// File operations whose callbacks queue their events for [`FilesPanel::drain_operation_events`].
-fn make_operations(events: &Rc<RefCell<Vec<OperationEvent>>>) -> FileExplorerOperations {
+fn make_operations(events: &Arc<Mutex<Vec<OperationEvent>>>) -> FileExplorerOperations {
     let mut operations = FileExplorerOperations::new();
     let queue = events.clone();
     operations.on_directories_changed = Some(Box::new(move |directories| {
-        queue.borrow_mut().push(OperationEvent::DirectoriesChanged(directories.iter().cloned().collect()));
+        queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(OperationEvent::DirectoriesChanged(directories.iter().cloned().collect()));
     }));
     let queue = events.clone();
     operations.on_undo_failure = Some(Box::new(move |error| {
-        queue.borrow_mut().push(OperationEvent::UndoFailure(error.to_string()));
+        queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(OperationEvent::UndoFailure(error.to_string()));
     }));
     let queue = events.clone();
     operations.on_item_moved = Some(Box::new(move |from, to| {
-        queue.borrow_mut().push(OperationEvent::ItemMoved(from.to_path_buf(), to.to_path_buf()));
+        queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(OperationEvent::ItemMoved(from.to_path_buf(), to.to_path_buf()));
     }));
     operations
 }
@@ -2015,7 +2182,7 @@ impl FilesPanel {
             return element.into_any_element();
         }
         let source = cx.entity_id();
-        let items = self.drag_items(&row.id, selection_items);
+        let items = self.drag_items(row, selection_items);
         let label: SharedString = match items.as_slice() {
             [(path, _)] => {
                 path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default().into()
@@ -2129,20 +2296,20 @@ impl Render for FilesPanel {
         let has_root = self.state.is_some();
         let can_collapse = self.can_collapse_all();
 
-        let header = ui::header(&t, "Files")
-            .child(
-                div()
-                    .id("files-root-label")
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_right()
-                    .text_size(t.z(size::META))
-                    .text_color(t.dim)
-                    .when_some(root_label, |label, (name, full)| {
-                        label.child(name).tooltip(soprano_ui::tooltip::tooltip(full))
-                    }),
-            )
+        let root_text = div()
+            .id("files-root-label")
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .when(!self.embedded, |label| label.text_right())
+            .text_size(t.z(size::META))
+            .text_color(t.dim)
+            .when_some(root_label, |label, (name, full)| {
+                label.child(name).tooltip(soprano_ui::tooltip::tooltip(full))
+            });
+
+        let header = (if self.embedded { ui::sub_header(&t) } else { ui::header(&t, "Files") })
+            .child(root_text)
             .child(ui::icon_button(
                 "files-collapse-all",
                 IconName::Minimize2,
@@ -2288,7 +2455,8 @@ impl Render for FilesPanel {
                 }))
                 .child(body);
 
-        ui::card(&t)
+        let container = if self.embedded { ui::embedded_container(&t) } else { ui::card(&t) };
+        container
             .child(header)
             .child(filter)
             .child(tree)

@@ -122,8 +122,13 @@ pub fn run() {
         mobile.apply_config(settings.mobile.enabled, settings.mobile.effective_port(identity.is_dev()));
 
         let branches = Arc::new(GitBranchMonitor::new());
+        let orchestrator =
+            cx.new(|_| crate::orchestrator::Orchestrator::new(crate::orchestrator::default_worktrees_dir()));
         let subagents = cx.new(|cx| {
-            crate::subagents::SubagentFeed::new(&workspace, soprano_agents::SubagentMonitor::new(), cx)
+            let mut feed =
+                crate::subagents::SubagentFeed::new(&workspace, soprano_agents::SubagentMonitor::new(), cx);
+            feed.set_orchestrator(orchestrator.clone(), cx);
+            feed
         });
         let services = Services {
             state: state.clone(),
@@ -133,6 +138,7 @@ pub fn run() {
             branches,
             sessions: cx.new(|_| SessionManager::new(state.clone())),
             subagents,
+            orchestrator,
         };
         let machines = config.resolved().machines;
         let shell = cx.new(|_| {
@@ -158,6 +164,7 @@ pub fn run() {
         launch_context.agent_setup = settings
             .shared_agent_setup
             .then(|| soprano_launch::setup::AgentSetup::beside(config.file_path()));
+        let quit_state = state.clone();
         let opened = cx.open_window(window_chrome::main_window_options(frame), move |window, cx| {
             let theme = terminal_theme(soprano_ui::SopranoTheme::global(cx).theme());
             let mut terminal_settings = TerminalSettings { theme, ..TerminalSettings::default() };
@@ -222,6 +229,7 @@ pub fn run() {
                     }
                 })
                 .ok();
+            quit_state.flush();
             async {}
         })
         .detach();

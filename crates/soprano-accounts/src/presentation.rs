@@ -232,14 +232,22 @@ pub struct UsageCardRow {
     pub name: String,
     pub is_selected: bool,
     pub has_problem: bool,
+    /// Actionable problem shown in error tone instead of usage bars (for example,
+    /// "Session expired; re-authenticate").
+    pub problem: Option<String>,
+    /// Secondary line shown when connected (`problem` is `None`) and `windows` is empty.
+    pub status_note: Option<String>,
     pub tooltip: String,
     /// Present when clicking this row switches to it in one click.
     pub select_action: Option<PageAction>,
-    /// Empty: show "no usage data".
+    /// Present when this row has a problem and supports in-app re-authentication.
+    pub reauth_action: Option<PageAction>,
+    pub reauth_enabled: bool,
+    /// Empty when usage isn't available yet or the row has a problem.
     pub windows: Vec<UsageCardLine>,
 }
 
-pub const USAGE_CARD_NO_USAGE: &str = "no usage data";
+pub const USAGE_CARD_NO_USAGE: &str = "Connected · no usage data";
 
 /// One window: its label, a bar filled to `fraction`, the percentage in the
 /// severity color, and the time until it resets.
@@ -257,7 +265,7 @@ impl UsageCard {
         let mut providers: Vec<UsageCardProvider> = Vec::new();
         for provider in AccountProvider::ALL {
             let Some(list) = snapshot.lists.get(&provider) else { continue };
-            let rows = card_rows(list, now);
+            let rows = card_rows(list, snapshot, now);
             let error = snapshot.errors.get(&provider).cloned();
             if rows.is_empty() && error.is_none() {
                 continue;
@@ -281,23 +289,32 @@ impl UsageCard {
     }
 }
 
-fn card_rows(list: &AccountList, now: &Timestamp) -> Vec<UsageCardRow> {
+fn card_rows(list: &AccountList, snapshot: &AccountsSnapshot, now: &Timestamp) -> Vec<UsageCardRow> {
     let selected_id = list.selected_row().map(|row| row.id.as_str());
     list.accounts
         .iter()
         .map(|row| {
             let is_selected = selected_id == Some(row.id.as_str());
-            card_row(list.provider, row, is_selected, now)
+            card_row(list.provider, row, is_selected, snapshot, now)
         })
         .collect()
 }
 
-fn card_row(provider: AccountProvider, row: &AccountRow, is_selected: bool, now: &Timestamp) -> UsageCardRow {
+fn card_row(
+    provider: AccountProvider,
+    row: &AccountRow,
+    is_selected: bool,
+    snapshot: &AccountsSnapshot,
+    now: &Timestamp,
+) -> UsageCardRow {
     let problem = row.problem.clone().filter(|problem| !problem.is_empty());
     let email = &row.identity.email;
     let name = if email.is_empty() { problem.clone().unwrap_or_default() } else { email.clone() };
     let can_select = !is_selected && problem.is_none();
     let select_action = can_select.then(|| PageAction::Select(provider, row.id.clone()));
+    let reauth_action =
+        (problem.is_some() && row.removable).then(|| PageAction::Reauthenticate(provider, row.id.clone()));
+    let reauth_enabled = snapshot.pending_login.is_none();
     let tooltip = match (&problem, can_select, &row.organization_name) {
         (Some(problem), _, _) => problem.clone(),
         (None, true, Some(org)) => format!("Switch to {name} · {org}"),
@@ -305,18 +322,37 @@ fn card_row(provider: AccountProvider, row: &AccountRow, is_selected: bool, now:
         (None, false, Some(org)) => format!("{name} · {org}"),
         (None, false, None) => name.clone(),
     };
+    let windows: Vec<UsageCardLine> = if problem.is_some() {
+        Vec::new()
+    } else {
+        row.usage
+            .as_ref()
+            .map(|usage| usage.windows.iter().map(|window| card_line(window, now)).collect())
+            .unwrap_or_default()
+    };
+    let status_note = if problem.is_none() && windows.is_empty() {
+        if snapshot.is_refreshing {
+            Some("Loading usage…".to_owned())
+        } else if let Some(notice) = row.usage_notice.as_deref().filter(|n| !n.is_empty()) {
+            Some(format!("Connected · {notice}"))
+        } else {
+            Some(USAGE_CARD_NO_USAGE.to_owned())
+        }
+    } else {
+        None
+    };
     UsageCardRow {
         id: row.id.clone(),
         name,
         is_selected,
         has_problem: problem.is_some(),
+        problem,
+        status_note,
         tooltip,
         select_action,
-        windows: row
-            .usage
-            .as_ref()
-            .map(|usage| usage.windows.iter().map(|window| card_line(window, now)).collect())
-            .unwrap_or_default(),
+        reauth_action,
+        reauth_enabled,
+        windows,
     }
 }
 
@@ -596,10 +632,16 @@ fn build_entry(
     if let Some(org) = row.organization_name.as_deref().filter(|o| !o.is_empty()) {
         meta.push(org.to_owned());
     }
-    if let Some(usage) = &row.usage {
-        let summary = usage_format::summary(usage);
-        if !summary.is_empty() {
-            meta.push(summary);
+    if problem.is_none() {
+        if let Some(usage) = &row.usage {
+            let summary = usage_format::summary(usage);
+            if !summary.is_empty() {
+                meta.push(summary);
+            }
+        } else if snapshot.is_refreshing {
+            meta.push("loading usage…".to_owned());
+        } else if let Some(notice) = row.usage_notice.as_deref().filter(|n| !n.is_empty()) {
+            meta.push(notice.to_owned());
         }
     }
     let resets = if provider == AccountProvider::Codex && problem.is_none() {
@@ -616,6 +658,7 @@ fn build_entry(
     if row.removable {
         buttons.push(AccountButton {
             is_enabled: !any_pending,
+            is_primary: problem.is_some(),
             ..AccountButton::plain("Re-authenticate", PageAction::Reauthenticate(provider, row.id.clone()))
         });
         buttons.push(AccountButton {
@@ -634,10 +677,18 @@ fn build_entry(
         });
     }
 
+    let badge = if problem.is_some() {
+        Some("Disconnected")
+    } else if is_selected {
+        Some("Active")
+    } else {
+        Some("Connected")
+    };
+
     AccountEntry {
         id: row.id.clone(),
         title,
-        badge: None,
+        badge,
         subtitle,
         has_problem: problem.is_some(),
         problem,
@@ -753,5 +804,75 @@ mod tests {
         let page = AccountsPage::build(&AccountsSnapshot::default(), &now);
         let titles: Vec<&str> = page.sections.iter().map(|s| s.title).collect();
         assert_eq!(titles, ["Claude", "Codex", "Antigravity"]);
+    }
+
+    #[test]
+    fn usage_card_and_accounts_page_surface_expired_session_and_connected_usage_notices() {
+        let now = timestamp_from_seconds(1_000.0).unwrap();
+        let mut snapshot = AccountsSnapshot::default();
+        let mut claude = AccountList::new(AccountProvider::Claude);
+        claude.accounts.push(AccountRow {
+            id: "active".into(),
+            identity: AccountIdentity::new("active@example.com", None),
+            plan: Some("max".into()),
+            usage: Some(AccountUsage {
+                windows: vec![UsageWindow { label: "5h".into(), used_fraction: 0.12, resets_at: None }],
+                resets: None,
+                fetched_at: now,
+            }),
+            removable: true,
+            ..AccountRow::default()
+        });
+        claude.accounts.push(AccountRow {
+            id: "limited".into(),
+            identity: AccountIdentity::new("limited@example.com", None),
+            plan: Some("pro".into()),
+            usage_notice: Some("usage rate-limited".into()),
+            removable: true,
+            ..AccountRow::default()
+        });
+        claude.accounts.push(AccountRow {
+            id: "expired".into(),
+            identity: AccountIdentity::new("backend@datora.de", None),
+            plan: Some("max".into()),
+            problem: Some("Session expired; re-authenticate".into()),
+            removable: true,
+            ..AccountRow::default()
+        });
+        claude.selected_account_id = Some("active".into());
+        snapshot.lists.insert(AccountProvider::Claude, claude);
+
+        let card = UsageCard::build(&snapshot, &now);
+        let rows = &card.providers[0].rows;
+        assert_eq!(rows[0].problem, None);
+        assert_eq!(rows[0].status_note, None);
+        assert_eq!(rows[0].reauth_action, None);
+
+        assert_eq!(rows[1].problem, None);
+        assert_eq!(rows[1].status_note.as_deref(), Some("Connected · usage rate-limited"));
+        assert_eq!(
+            rows[1].select_action,
+            Some(PageAction::Select(AccountProvider::Claude, "limited".into()))
+        );
+        assert_eq!(rows[1].reauth_action, None);
+
+        assert_eq!(rows[2].problem.as_deref(), Some("Session expired; re-authenticate"));
+        assert_eq!(rows[2].status_note, None);
+        assert_eq!(rows[2].select_action, None);
+        assert_eq!(
+            rows[2].reauth_action,
+            Some(PageAction::Reauthenticate(AccountProvider::Claude, "expired".into()))
+        );
+        assert!(rows[2].reauth_enabled);
+
+        let page = AccountsPage::build(&snapshot, &now);
+        let SectionBody::Rows(entries) = &page.sections[0].body else { panic!("expected rows") };
+        assert_eq!(entries[0].badge, Some("Active"));
+        assert_eq!(entries[1].badge, Some("Connected"));
+        assert_eq!(entries[1].subtitle.as_deref(), Some("pro · usage rate-limited"));
+        assert_eq!(entries[2].badge, Some("Disconnected"));
+        assert_eq!(entries[2].problem.as_deref(), Some("Session expired; re-authenticate"));
+        assert!(entries[2].buttons[0].is_primary);
+        assert_eq!(entries[2].select_action, None);
     }
 }

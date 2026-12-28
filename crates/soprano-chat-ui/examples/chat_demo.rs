@@ -8,18 +8,23 @@
 //! the `/` menu and the model picker) as PNGs instead of opening a window to use.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use gpui::{App, AppContext as _, AsyncWindowContext, Bounds, Entity, WindowBounds, WindowOptions, px, size};
+use gpui::{
+    App, AppContext as _, AsyncWindowContext, Bounds, Entity, WindowBounds, WindowOptions, point, px, size,
+};
 use serde_json::{Value, json};
 use soprano_agents::subagents::SubagentSnapshot;
 use soprano_chat::{
-    AcpToolStyle, AgentChatLaunch, AgentChatSession, JsonRpcError, JsonRpcPeer, LaunchSpec, PeerEvent,
-    PeerSink,
+    AcpToolStyle, AgentChatLaunch, AgentChatSession, ConfigOptionValue, JsonRpcError, JsonRpcPeer,
+    LaunchSpec, PeerEvent, PeerSink,
 };
-use soprano_chat_ui::{ChatView, PopoverKind};
+use soprano_chat_ui::dictation::{Recorder, RecorderEvent};
+use soprano_chat_ui::{AvailableChatAgent, ChatView, ComposerNote, PopoverKind};
+use soprano_editor::LineComment;
 use soprano_types::SubagentState;
 use soprano_ui::snapshot::{self, Args};
 
@@ -45,6 +50,14 @@ fn demo_subagents(now: chrono::DateTime<chrono::Utc>) -> Vec<SubagentSnapshot> {
         steps: Vec::new(),
         steps_recorded: true,
         has_transcript: true,
+        profile_id: Some("claude-code".into()),
+        model: Some("Opus 5.6".into()),
+        branch: Some("main".into()),
+        worktree_path: None,
+        is_orchestrated: true,
+        summary: Some(task.into()),
+        error: (state == SubagentState::Failed).then(|| "Timed out verifying script".into()),
+        context_usage: Some((48_200, 200_000)),
     };
     vec![
         agent("a", "RouteScout", "Find every caller of redirect()", SubagentState::Running, minutes(2), None),
@@ -58,6 +71,24 @@ fn demo_subagents(now: chrono::DateTime<chrono::Utc>) -> Vec<SubagentSnapshot> {
         ),
         agent("c", "Checker", "Check the analytics script", SubagentState::Failed, minutes(6), minutes(5)),
     ]
+}
+
+struct DemoRecorder;
+
+impl Recorder for DemoRecorder {
+    fn finish(&mut self) {}
+}
+
+/// Voice input without a microphone: a recording that has been going on for a moment.
+fn demo_recording() -> std::io::Result<(async_channel::Receiver<RecorderEvent>, Box<dyn Recorder>)> {
+    let (events, received) = async_channel::unbounded();
+    let _ = events.try_send(RecorderEvent::Recording);
+    for step in 0..18 {
+        let _ = events.try_send(RecorderEvent::Level(0.45 + 0.4 * (step as f32 * 0.9).sin()));
+    }
+    // Keeps going until it is discarded.
+    std::mem::forget(events);
+    Ok((received, Box::new(DemoRecorder)))
 }
 
 /// Writes the chat before, during and after the recorded turn, and its menus.
@@ -111,6 +142,37 @@ async fn write_snapshots(
     shot("approved-running", cx).await?;
     wait(3000, cx).await;
     shot("finished", cx).await?;
+    cx.update(|window, cx| {
+        snapshot::drag(point(px(200.), px(187.)), point(px(400.), px(187.)), window, cx);
+    })?;
+    shot("quote-pill", cx).await?;
+    // The "Edit from here" button under the message.
+    cx.update(|window, cx| snapshot::click(point(px(782.), px(102.)), window, cx))?;
+    shot("edit-from-here", cx).await?;
+    cx.update(|window, cx| snapshot::press("escape", window, cx))?;
+    let comment = LineComment {
+        path: "/work/shop/src/redirect.rs".into(),
+        lines: 12..=14,
+        before_change: false,
+        code: "+    let target = request.uri().path();".into(),
+        is_diff: true,
+        comment: "Keep the query string too.".into(),
+    };
+    cx.update(|window, cx| {
+        let composer = chat.read(cx).composer().clone();
+        composer.update(cx, |composer, cx| {
+            composer.add_note(ComposerNote::lines(comment), cx);
+            composer.quote("The redirect now keeps the page the person came from.", window, cx);
+        });
+    })?;
+    shot("notes", cx).await?;
+    cx.update(|window, cx| {
+        let composer = chat.read(cx).composer().clone();
+        composer.update(cx, |composer, cx| {
+            composer.remove_note(1, window, cx);
+            composer.remove_note(0, window, cx);
+        });
+    })?;
     cx.update(|_, cx| {
         let timeline = chat.read(cx).timeline().clone();
         timeline.update(cx, |timeline, cx| timeline.set_detailed(true, cx));
@@ -130,9 +192,10 @@ async fn write_snapshots(
     shot("slash-menu-filtered", cx).await?;
     cx.update(|window, cx| {
         let composer = chat.read(cx).composer().clone();
-        composer.update(cx, |composer, cx| composer.set_text("", window, cx));
-        chat.update(cx, |chat, cx| chat.focus_composer(window, cx));
-        snapshot::press("cmd-shift-m", window, cx);
+        composer.update(cx, |composer, cx| {
+            composer.set_text("", window, cx);
+            composer.toggle_popover(PopoverKind::Model, window, cx);
+        });
     })?;
     shot("model-picker", cx).await?;
     cx.update(|window, cx| snapshot::press("escape", window, cx))?;
@@ -181,6 +244,16 @@ async fn write_snapshots(
             composer.remove_attachment(0, cx);
         });
     })?;
+    cx.update(|_, cx| {
+        let dictation = chat.read(cx).composer().read(cx).dictation().clone();
+        dictation.update(cx, |dictation, cx| dictation.start(cx));
+    })?;
+    wait(200, cx).await;
+    shot("voice-recording", cx).await?;
+    cx.update(|_, cx| {
+        let dictation = chat.read(cx).composer().read(cx).dictation().clone();
+        dictation.update(cx, |dictation, cx| dictation.cancel(cx));
+    })?;
     for (kind, name) in [
         (PopoverKind::Traits, "popover-thinking"),
         (PopoverKind::Permissions, "popover-permissions"),
@@ -215,6 +288,18 @@ async fn write_snapshots(
         snapshot::press("enter", window, cx);
     })?;
     shot("queued", cx).await?;
+    cx.update(|window, cx| {
+        let queued = chat.read(cx).session().borrow().queued_messages().first().map(|m| m.id.clone());
+        let composer = chat.read(cx).composer().clone();
+        composer.update(cx, |composer, cx| {
+            composer.edit_queued(&queued.unwrap_or_default(), window, cx);
+        });
+    })?;
+    shot("queued-editing", cx).await?;
+    cx.update(|window, cx| {
+        let composer = chat.read(cx).composer().clone();
+        composer.update(cx, |composer, cx| composer.cancel_queued_edit(window, cx));
+    })?;
     wait(2200, cx).await;
     shot("question", cx).await?;
     cx.update(|window, cx| snapshot::press("2", window, cx))?;
@@ -222,7 +307,13 @@ async fn write_snapshots(
     shot("question-second", cx).await?;
     cx.update(|window, cx| snapshot::press("1 3 enter", window, cx))?;
     wait(2500, cx).await;
-    shot("edge-finished", cx).await?;
+    // The queued message ran into the limit.
+    shot("usage-limit", cx).await?;
+    cx.update(|_, cx| chat.read(cx).session().borrow_mut().set_resume_at_reset(true))?;
+    shot("usage-limit-resumes", cx).await?;
+    // Under the message it belongs to, once the pointer is there.
+    cx.update(|window, cx| snapshot::click(point(px(720.), px(444.)), window, cx))?;
+    shot("own-message-actions", cx).await?;
     for step in 1..=3 {
         cx.update(|_, cx| {
             let timeline = chat.read(cx).timeline().clone();
@@ -244,7 +335,8 @@ async fn write_snapshots(
 struct State {
     sink: Option<PeerSink>,
     next_id: u64,
-    /// How many prompts were sent; the second one replays [`EDGE_RECORDING`].
+    /// How many prompts were sent; the second one replays [`EDGE_RECORDING`],
+    /// the third hits the usage limit.
     prompts: usize,
     /// The request waiting for its answer, by our id for it: where its recording resumes.
     waiting: Option<(Value, &'static str, usize, u64)>,
@@ -314,7 +406,10 @@ impl JsonRpcPeer for ReplayAgent {
             "initialize" => json!({
                 "protocolVersion": 1,
                 "agentCapabilities": {"loadSession": true},
-                "_meta": {"steering": {"supported": true}},
+                "_meta": {
+                    "steering": {"supported": true},
+                    "rewind": {"supported": true, "files": true},
+                },
             }),
             "session/new" | "session/load" => json!({"sessionId": "demo", "configOptions": [
                 {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "anthropic/claude-opus-5-5",
@@ -329,10 +424,12 @@ impl JsonRpcPeer for ReplayAgent {
                     {"value": "medium", "name": "medium"},
                     {"value": "high", "name": "high", "description": "Think it through"},
                  ]},
-                {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "default",
+                {"id": "permissions", "name": "Permissions", "category": "mode", "type": "select", "currentValue": "bypassPermissions",
                  "options": [
-                    {"value": "default", "name": "Default", "description": "Ask before commands"},
-                    {"value": "plan", "name": "Plan"},
+                    {"value": "bypassPermissions", "name": "Full access", "description": "Runs everything without asking"},
+                    {"value": "acceptEdits", "name": "Accept edits", "description": "Changes files freely and asks before other commands"},
+                    {"value": "default", "name": "Ask first", "description": "Asks before changing files or running commands"},
+                    {"value": "plan", "name": "Plan", "description": "Reads and plans without changing anything"},
                  ]},
             ]}),
             "session/prompt" => {
@@ -340,7 +437,27 @@ impl JsonRpcPeer for ReplayAgent {
                     s.prompts += 1;
                     s.prompts
                 });
-                self.replay(if prompts.is_ok_and(|n| n == 2) { EDGE_RECORDING } else { RECORDING }, 0, id);
+                self.send(PeerEvent::Notification {
+                    method: "_session/prompt_id".into(),
+                    params: json!({"promptId": format!("prompt-{id}")}),
+                });
+                match prompts.unwrap_or_default() {
+                    2 => self.replay(EDGE_RECORDING, 0, id),
+                    // The third prompt hits the account's usage limit.
+                    3 => {
+                        let resets_at = chrono::Utc::now().timestamp() + 2 * 60 * 60;
+                        self.send(PeerEvent::Notification {
+                            method: "_session/usage_limit".into(),
+                            params: json!({"resetsAt": resets_at}),
+                        });
+                        let message = "You've hit your session limit.";
+                        self.send(PeerEvent::Response {
+                            id,
+                            result: Err(JsonRpcError::new(JsonRpcError::INTERNAL_ERROR, message)),
+                        });
+                    }
+                    _ => self.replay(RECORDING, 0, id),
+                }
                 return Ok(id);
             }
             _ => json!({}),
@@ -396,10 +513,10 @@ fn main() {
                 WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
                 |window, cx| {
                     let launch = AgentChatLaunch {
-                        profile_id: "omp".into(),
-                        agent_name: "omp".into(),
+                        profile_id: "claude-code".into(),
+                        agent_name: "Claude Code".into(),
                         spec: LaunchSpec {
-                            argv: vec!["omp".into(), "acp".into()],
+                            argv: vec!["claude".into()],
                             cwd: PathBuf::from("/work/shop"),
                             env: Vec::new(),
                         },
@@ -411,7 +528,51 @@ fn main() {
                         Box::new(|_| Box::new(ReplayAgent::default()) as Box<dyn JsonRpcPeer>),
                     );
                     let chat = cx.new(|cx| {
-                        let mut chat = ChatView::new(session, "omp", window, cx);
+                        let mut chat = ChatView::new(session, "Claude Code", window, cx);
+                        chat.set_available_agents(
+                            vec![
+                                AvailableChatAgent {
+                                    profile_id: "claude-code".into(),
+                                    name: "Claude Code".into(),
+                                    model_option_id: Some("model".into()),
+                                    models: Vec::new(),
+                                },
+                                AvailableChatAgent {
+                                    profile_id: "codex".into(),
+                                    name: "Codex".into(),
+                                    model_option_id: Some("model".into()),
+                                    models: Vec::new(),
+                                },
+                                AvailableChatAgent {
+                                    profile_id: "opencode".into(),
+                                    name: "Open Code".into(),
+                                    model_option_id: Some("model".into()),
+                                    models: Vec::new(),
+                                },
+                                AvailableChatAgent {
+                                    profile_id: "agy".into(),
+                                    name: "Antigravity".into(),
+                                    model_option_id: Some("model".into()),
+                                    models: ["Gemini Neon", "Gemini Carbon", "Gemini Helium"]
+                                        .map(|name| ConfigOptionValue {
+                                            value: name.into(),
+                                            name: name.into(),
+                                            detail: None,
+                                        })
+                                        .into(),
+                                },
+                                AvailableChatAgent {
+                                    profile_id: "omp".into(),
+                                    name: "omp".into(),
+                                    model_option_id: Some("model".into()),
+                                    models: Vec::new(),
+                                },
+                            ],
+                            cx,
+                        );
+                        let dictation = chat.composer().read(cx).dictation().clone();
+                        dictation
+                            .update(cx, |dictation, cx| dictation.set_recorder(Rc::new(demo_recording), cx));
                         chat.start(None, window, cx);
                         chat
                     });

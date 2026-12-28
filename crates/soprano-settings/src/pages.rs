@@ -466,7 +466,7 @@ impl SettingsView {
                 .row(directory.clone())
                 .mono_title()
                 .leading(icon(IconName::Folder).size(15.).color(t.muted));
-            if !general::is_reachable_directory(directory) {
+            if self.directory_reachability.get(directory) == Some(&false) {
                 row = row.badge(form.badge("Not found", t.approval));
             }
             rows.push(
@@ -1757,7 +1757,11 @@ impl SettingsView {
                                     .when(entry.is_selected, |title| title.font_weight(FontWeight::MEDIUM))
                                     .child(entry.title.clone()),
                             )
-                            .when_some(entry.badge, |row, badge| row.child(form.badge(badge, t.muted))),
+                            .when_some(entry.badge, |row, badge| {
+                                row.child(
+                                    form.badge(badge, if entry.has_problem { t.failed } else { t.muted }),
+                                )
+                            }),
                     )
                     .when_some(entry.subtitle.clone(), |col, subtitle| {
                         col.child(

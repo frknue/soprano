@@ -145,6 +145,11 @@ impl AccountUsage {
     }
 }
 
+/// Shown on an account row whose stored login is missing.
+pub const PROBLEM_SIGNED_OUT: &str = "Signed out; re-authenticate";
+/// Shown on an account row whose refresh token or session expired or was rejected.
+pub const PROBLEM_SESSION_EXPIRED: &str = "Session expired; re-authenticate";
+
 /// One account row for a provider.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AccountRow {
@@ -155,7 +160,11 @@ pub struct AccountRow {
     pub plan: Option<String>,
     pub added_at: Option<Timestamp>,
     pub usage: Option<AccountUsage>,
-    /// Something the user has to act on, such as "Signed out; re-authenticate".
+    /// Why usage could not be loaded while the account itself is still signed in
+    /// (for example, rate-limited or offline).
+    pub usage_notice: Option<String>,
+    /// Something the user has to act on, such as "Signed out; re-authenticate"
+    /// or "Session expired; re-authenticate".
     pub problem: Option<String>,
     /// Whether this account can be re-authenticated and removed from Soprano's list
     /// (`false` for Codex's `~/.codex` login, which lives in the user's home folder).

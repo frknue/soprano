@@ -457,6 +457,91 @@ pub struct FilterNode {
     pub children: Vec<FilterNode>,
 }
 
+/// Pre-indexed file entry for fast repeated filter queries: `relative_path` and its
+/// lowercased form are computed once when the listing loads instead of on every keystroke.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexedFilterFile {
+    pub path: PathBuf,
+    pub relative_path: String,
+    pub lowercase_path: String,
+}
+
+/// Pre-computes tree paths and lowercased match strings once for a file listing.
+pub fn index_filter_files(files: Vec<PathBuf>) -> Vec<IndexedFilterFile> {
+    files
+        .into_iter()
+        .filter_map(|path| {
+            let relative_path = tree_path(&path).filter(|p| !p.is_empty())?;
+            let lowercase_path = relative_path.to_lowercase();
+            Some(IndexedFilterFile { path, relative_path, lowercase_path })
+        })
+        .collect()
+}
+
+struct FilterDirBuilder {
+    name: String,
+    relative_path: String,
+    path: PathBuf,
+    dir_indices: HashMap<std::ffi::OsString, usize>,
+    subdirs: Vec<FilterDirBuilder>,
+    files: Vec<FilterNode>,
+}
+
+impl FilterDirBuilder {
+    fn new(name: String, relative_path: String, path: PathBuf) -> Self {
+        Self {
+            name,
+            relative_path,
+            path,
+            dir_indices: HashMap::new(),
+            subdirs: Vec::new(),
+            files: Vec::new(),
+        }
+    }
+
+    fn insert(&mut self, file: &Path, relative_path: String) {
+        let segments: Vec<&std::ffi::OsStr> = file.iter().collect();
+        let Some((file_name, folders)) = segments.split_last() else { return };
+        let mut parent = self;
+        for segment in folders {
+            let index = if let Some(&existing) = parent.dir_indices.get(*segment) {
+                existing
+            } else {
+                let name = segment.to_string_lossy().into_owned();
+                let segment_path = parent.path.join(segment);
+                let rel = child_path(&parent.relative_path, &name);
+                let idx = parent.subdirs.len();
+                parent.subdirs.push(FilterDirBuilder::new(name, rel, segment_path));
+                parent.dir_indices.insert((*segment).to_os_string(), idx);
+                idx
+            };
+            parent = &mut parent.subdirs[index];
+        }
+        let child = parent.path.join(file_name);
+        parent.files.push(FilterNode {
+            name: file_name.to_string_lossy().into_owned(),
+            relative_path,
+            path: child,
+            is_directory: false,
+            children: vec![],
+        });
+    }
+
+    fn into_sorted_node(self) -> FilterNode {
+        let mut children = Vec::with_capacity(self.subdirs.len() + self.files.len());
+        children.extend(self.subdirs.into_iter().map(Self::into_sorted_node));
+        children.extend(self.files);
+        children.sort_by(|a, b| listing::compare((&a.name, a.is_directory), (&b.name, b.is_directory)));
+        FilterNode {
+            name: self.name,
+            relative_path: self.relative_path,
+            path: self.path,
+            is_directory: true,
+            children,
+        }
+    }
+}
+
 /// The tree the name filter shows: every listed file (exact root-relative paths, from
 /// [`enumerate_files`] or `soprano_git::reader::list_files`) matching all `tokens`, minus
 /// deleted, hidden-dotfile and hidden-ignored files, at most [`FILTER_RESULT_LIMIT`],
@@ -467,13 +552,7 @@ pub fn build_filter_tree(
     tokens: &[String],
     rules: &VisibilityRules<'_>,
 ) -> FilterNode {
-    let mut tree = FilterNode {
-        name: String::new(),
-        relative_path: String::new(),
-        path: root.to_path_buf(),
-        is_directory: true,
-        children: vec![],
-    };
+    let mut builder = FilterDirBuilder::new(String::new(), String::new(), root.to_path_buf());
     let mut matches = 0;
     for file in files {
         if matches >= FILTER_RESULT_LIMIT {
@@ -488,48 +567,42 @@ pub fn build_filter_tree(
             continue;
         }
         matches += 1;
-        let segments: Vec<&std::ffi::OsStr> = file.iter().collect();
-        let Some((file_name, folders)) = segments.split_last() else { continue };
-        let mut parent = &mut tree;
-        for segment in folders {
-            let name = segment.to_string_lossy().into_owned();
-            let segment_path = parent.path.join(segment);
-            let index = match parent.children.iter().position(|c| c.is_directory && c.path == segment_path) {
-                Some(index) => index,
-                None => {
-                    parent.children.push(FilterNode {
-                        relative_path: child_path(&parent.relative_path, &name),
-                        name,
-                        path: segment_path,
-                        is_directory: true,
-                        children: vec![],
-                    });
-                    parent.children.len() - 1
-                }
-            };
-            parent = &mut parent.children[index];
-        }
-        let child = parent.path.join(file_name);
-        parent.children.push(FilterNode {
-            name: file_name.to_string_lossy().into_owned(),
-            relative_path: path,
-            path: child,
-            is_directory: false,
-            children: vec![],
-        });
+        builder.insert(file, path);
     }
-    sort_filter_tree(&mut tree);
-    tree
+    builder.into_sorted_node()
 }
 
-fn sort_filter_tree(node: &mut FilterNode) {
-    node.children.sort_by(|a, b| listing::compare((&a.name, a.is_directory), (&b.name, b.is_directory)));
-    node.children.iter_mut().for_each(sort_filter_tree);
+/// Like [`build_filter_tree`], operating on pre-indexed (pre-lowercased) files with O(1)
+/// `HashMap` folder lookups so incremental typing avoids re-lowercasing every path.
+pub fn build_filter_tree_indexed(
+    root: &Path,
+    files: &[IndexedFilterFile],
+    tokens: &[String],
+    rules: &VisibilityRules<'_>,
+) -> FilterNode {
+    let mut builder = FilterDirBuilder::new(String::new(), String::new(), root.to_path_buf());
+    let mut matches = 0;
+    for file in files {
+        if matches >= FILTER_RESULT_LIMIT {
+            break;
+        }
+        if !listing::filter_matches_lowercase(&file.lowercase_path, tokens)
+            || rules.git_status.file_statuses.get(&file.relative_path)
+                == Some(&soprano_git::GitFileStatus::Deleted)
+            || (!rules.shows_dotfiles && listing::is_dotfile(&file.relative_path))
+            || (!rules.shows_ignored_files && rules.git_status.is_ignored(&file.relative_path))
+        {
+            continue;
+        }
+        matches += 1;
+        builder.insert(&file.path, file.relative_path.clone());
+    }
+    builder.into_sorted_node()
 }
 
 /// Every file under `root` outside git as exact root-relative paths, skipping the
-/// always-hidden folders, at most `limit`. Inside a repository the filter lists files
-/// with `soprano_git::reader::list_files`.
+/// always-hidden folders and `target`, at most `limit`. Inside a repository the filter lists
+/// files with `soprano_git::reader::list_files`.
 pub fn enumerate_files(root: &Path, limit: usize) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -542,21 +615,28 @@ pub fn enumerate_files(root: &Path, limit: usize) -> Vec<PathBuf> {
                 return files;
             }
             let name = entry.file_name();
-            if listing::is_always_hidden(&name.to_string_lossy()) {
+            let name_lossy = name.to_string_lossy();
+            if listing::is_always_hidden(&name_lossy) || name_lossy == "target" {
                 continue;
             }
             let path = entry.path();
             // Symlinked folders are not followed, so a link loop cannot run forever.
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                // Like Foundation's `.skipsPackageDescendants`: an app or project bundle is
-                // one item to the user, not a folder of files.
-                if !listing::is_package(&path) {
-                    stack.push(path);
+            // Regular files avoid an extra `stat` syscall since `file_type()` already knows.
+            match entry.file_type() {
+                Ok(ft) if ft.is_dir() => {
+                    // Like Foundation's `.skipsPackageDescendants`: an app or project bundle is
+                    // one item to the user, not a folder of files.
+                    if !listing::is_package(&path) {
+                        stack.push(path);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if std::fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
-                continue;
+                Ok(ft) if ft.is_file() => {}
+                _ => {
+                    if std::fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
+                        continue;
+                    }
+                }
             }
             if let Ok(relative) = path.strip_prefix(root) {
                 files.push(relative.to_path_buf());
@@ -934,5 +1014,26 @@ mod tests {
             tree.node("a b/c.txt").map(|n| n.path.clone()),
             Some(temp.path().join("a b").join("c.txt"))
         );
+    }
+
+    #[test]
+    fn enumerate_files_skips_target_and_indexed_filter_matches_plain_filter() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(temp.path().join("src/views")).expect("mkdir");
+        std::fs::create_dir_all(temp.path().join("target/debug")).expect("mkdir");
+        std::fs::create_dir_all(temp.path().join("node_modules/pkg")).expect("mkdir");
+        std::fs::write(temp.path().join("src/views/Tree.rs"), "").expect("write");
+        std::fs::write(temp.path().join("target/debug/app"), "").expect("write");
+        std::fs::write(temp.path().join("node_modules/pkg/index.js"), "").expect("write");
+
+        let files = enumerate_files(temp.path(), ENUMERATED_FILE_LIMIT);
+        assert_eq!(files, [PathBuf::from("src/views/Tree.rs")]);
+
+        let snapshot = GitStatusSnapshot::empty();
+        let tokens = listing::filter_tokens("views tree");
+        let plain = build_filter_tree(temp.path(), &files, &tokens, &rules(&snapshot));
+        let indexed = index_filter_files(files);
+        let fast = build_filter_tree_indexed(temp.path(), &indexed, &tokens, &rules(&snapshot));
+        assert_eq!(fast, plain);
     }
 }

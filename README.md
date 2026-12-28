@@ -168,7 +168,7 @@ See [Keyboard shortcuts](#keyboard-shortcuts) for pane navigation, splits, and s
 |---|---|
 | Use the terminal | [Shortcuts](#keyboard-shortcuts) · [Pane navigation](#knowing-where-you-are) · [Copy mode](#terminal-copy-mode) · [omp web](#omp-web) |
 | Organize your workspace | [Sessions and windows](#sessions-and-windows) · [Tabs](#tabs) · [Nested panes](#nested-pane-navigation) · [Remote terminals](#terminals-on-other-machines) |
-| Run agents | [Status and hooks](#agents-that-report-in) · [Dashboard](#agent-dashboard) · [Chat](#agent-chat) · [History](#session-history) · [Automations](#automations) |
+| Run agents | [Status and hooks](#agents-that-report-in) · [Dashboard](#agent-dashboard) · [Chat](#agent-chat) · [History](#session-history) |
 | Inspect changes | [Explorer](#file-explorer) · [Editor](#file-editor) · [Source control](#source-control) · [Markdown](#markdown-reader) · [Browser](#in-app-browser) |
 | Configure Soprano | [Settings](#settings) · [Themes](#themes) · [Shared agent setup](#shared-agent-setup) · [Accounts](#accounts--usage) · [Statistics](#statistics) |
 | Contribute | [Development](#development) · [Contributor guide](AGENTS.md) · [License](#license) |
@@ -362,6 +362,7 @@ there; bind one in `settings.json`).
 | `⇧⌘E` | Show and focus the file explorer; press again while it has focus to hide it |
 | `⇧⌘G` | Show and focus Source Control; press again while it has focus to hide it (the file editor keeps `⇧⌘G` for find) |
 | `⇧⌘H` | Show and focus Session History search; press again while it has focus to hide it |
+| `⇧⌘B` | Toggle the Subagents & Orchestration sidebar (in both the main window and Agent Dashboard) |
 | `⌃A` → `G` | Open the active tab's Git repository in Soprano Git |
 | `⌘S` / `⌘F` | Save / find in the file editor |
 | `⇧⌘S` | Save workspace as… (all sessions and their layouts) |
@@ -444,7 +445,7 @@ in the background.
 ### Agent permissions
 
 Soprano’s built-in launchers skip approval prompts for new tabs, dashboard threads,
-automations, restarts, and remote agents. They replace conflicting approval or sandbox
+restarts, and remote agents. They replace conflicting approval or sandbox
 options in the profile’s `args`.
 
 | Agent | Launch flag |
@@ -454,6 +455,12 @@ options in the profile’s `args`.
 | OpenCode | `--auto` |
 | omp | `--auto-approve` in the terminal, `--approval-mode=yolo` in chat |
 | Hermes | `--yolo` |
+
+A Claude Code chat shows this as **Full access** behind the shield button in its composer.
+There, Soprano also answers the safety checks Claude Code still makes with prompts skipped,
+such as an `rm` on a path with variables. Pick **Accept edits**, **Ask first**, or **Plan** to
+be asked again; the chat keeps your choice when it reopens. Your own `ask` rules and hooks
+always reach you.
 
 Commands you run directly in a shell, profiles with a custom ID, and agents started
 through a `launchScript` keep their own approval settings.
@@ -587,14 +594,15 @@ kept as a file in `attachments/` in the app's data folder
 
 Choose **New thread** (the pencil button, `N`, or `⌘N`) to start an agent from the
 dashboard. Click the project name to choose an open project, a folder from
-`projectDirectories`, or another directory. The agent picker remembers your last choice
+`projectDirectories`, or another directory. The model button beside the send button also
+picks the agent, by its icon on the left of the picker, and remembers your last choice
 across Codex, Claude Code, OpenCode, omp, Antigravity, and Hermes. Your first message
 starts the thread in a background tab in the project’s window. If the project has no
 window yet, Soprano creates one. Choose **Open** to switch to the new tab.
 
 Dashboard threads use [Chat UI](#agent-chat) for omp and follow **Settings ▸ Chat UI**
 for other agents. When a chat offers a model or thinking level, press `⇧⌘M` to search
-models or `⇧⌘E` to choose a level. Each agent remembers the options you used to start
+models or `⇧⌘E` to choose a level in the same picker. Each agent remembers the options you used to start
 its last thread. For a terminal thread, choose the model in the agent’s CLI.
 
 Use `J` / `K` or the arrow keys to move through threads, `Tab` (or `R`) to focus the
@@ -689,7 +697,8 @@ jump to its diff. Local `file://` links to Markdown open in Soprano’s
 
 ### Switching agents and views
 
-Use the composer’s **Agent** chip or search the **Model** picker to switch agents.
+Click the model button in the composer, then pick an agent’s icon on the left of the
+picker, or search for a model of any agent.
 Earlier turns stay visible above a `Switched to <Agent>` divider. The new agent gets
 a compact summary of the conversation.
 
@@ -758,6 +767,11 @@ The composer floats at the bottom:
   declines and redirects the agent.
 - **Questions:** omp's questions show their choices with `1`–`9`; type your own answer
   instead, or close the question.
+- **Voice input:** the microphone beside the send button (macOS 26 and later) records until
+  you click it again and types the transcript at the caret. `Return` sends the message once
+  the transcript is in, `Esc` discards the recording. Everything stays on the Mac: Apple's
+  speech model transcribes, in whichever of your macOS languages fits best, and downloads
+  once per language. The [Agent Dashboard](#agent-dashboard) composer has it too.
 - **Footer:** the model picker, thinking level, and mode omp offers, a ring showing how
   much of the context window is in use (click it to compact the conversation), and omp's
   plan above the composer while it has one.
@@ -766,54 +780,6 @@ Chats report status, send notifications, and appear in the [Agent Dashboard](#ag
 **Stop** and **Restart** work as they do in a terminal pane. An omp chat uses a regular
 omp session. A restored workspace reopens it in chat, and `omp --resume <id>` opens it in
 a terminal. Use one at a time.
-
-## Automations
-
-Automations give an agent a prompt on a schedule, the way Orca's do: a weekday repo
-audit, a nightly review of yesterday's commits, an hourly check for stuck work. Open
-**Automations** from the top of the sidebar, the **Commands** menu, or `⌘P` →
-*Automations*. The page lists every automation with its schedule, folder, next run, and
-last run; **New Automation** (`⌘N`, or a template when there are none yet) opens the
-editor. `J` / `K` or the arrow keys move through automations and runs, `Return` opens
-one, and `Esc` steps back to the list and then closes the page. The editor asks for:
-
-- **Prompt** and **Agent**: omp, Claude Code, Codex, OpenCode, or Hermes — the CLIs that take a
-  first prompt on their command line and report their turns back to Soprano.
-- **Folder**, and whether each run works there or in a **new worktree**: a fresh
-  `automation/<id>-<yyyyMMdd-HHmm>` branch from `baseBranch` (origin's default branch
-  when left empty), checked out under
-  `~/Library/Application Support/<Soprano's bundle id>/worktrees/<repository>/`. A
-  worktree holds only tracked files; ignored ones such as `.env` are not copied.
-- **Schedule**: hourly, daily, weekdays, weekly, or any five-field cron expression
-  (`minute hour day month weekday`), in the Mac's time zone.
-- **Session**: a fresh agent every run, or **Reuse**, which hands the prompt to the
-  previous run's agent while it is still open and done with its turn.
-- **Grace**: how late a run that came due while the Mac slept or Soprano was closed may
-  still start. Only the latest missed run starts; one past its grace is listed as
-  skipped instead of starting hours late.
-- **Precheck**: a shell command run in the folder before a scheduled run; the run is
-  skipped unless it exits 0 (`gh pr list --json number -q '.[0].number'`). **Run Now**
-  skips the precheck.
-- **Model**, passed to the CLI; left empty, the CLI's default. OpenCode 2 takes it
-  through a private server for the run (`--standalone`); OpenCode 1.x through its config.
-
-A run opens its agent in a window of its own in a session named **Automations**,
-without switching to it, and the agent starts with the prompt and, like every agent,
-with its approval prompts skipped. Claude Code
-asks whether to trust a folder it has not seen even then, so a Claude Code run first
-records its folder as trusted in `~/.claude.json`, as that dialog would. When its
-turn ends the run is **Done**: Soprano keeps the agent's final reply, shows it as
-Markdown in the run's details, and posts a notification naming the automation. A run
-whose window you never opened then closes it; **Resume Conversation** reopens the
-agent's conversation later. When that window closes, a worktree the run left untouched
-goes with its branch; one with changes or commits stays for you to review, and so does
-any worktree whose run you kept open. A run that stops to ask
-something or wait for an approval is **Needs input** and keeps its window open. A
-scheduled run due while the previous one still works is skipped.
-
-Runs happen only while Soprano is open. Each automation keeps its last 100 finished
-runs in `automations.json` beside the worktrees. Automations themselves live under
-`automations` in [`settings.json`](#settings), where you can edit them by hand too.
 
 ## File explorer
 
@@ -1262,26 +1228,7 @@ default.
       "env": { "AIDER_DARK_MODE": "1" },
       "cwd": "~/git"
     }
-  ],
-
-  // Prompts an agent runs on a schedule; see Automations.
-  "automations": {
-    "weekday-audit": {
-      "name": "Weekday repo audit",
-      "agent": "omp",                   // omp | claude-code | codex | opencode | hermes
-      "folder": "~/git/shop",
-      "prompt": "Review the repository health and summarize what needs attention.",
-      "schedule": "0 9 * * 1-5",        // cron: minute hour day month weekday
-      "enabled": true,
-      "worktree": false,                // true: each run in a fresh git worktree
-      "baseBranch": "origin/main",      // a worktree's base; default origin's default branch
-      "session": "fresh",               // "reuse": the last run's agent, while it is open
-      "graceMinutes": 720,              // 0–2880
-      "precheck": "gh pr list --json number -q '.[0].number'",
-      "precheckTimeoutSeconds": 60,     // 5–600
-      "model": "sonnet"
-    }
-  }
+  ]
 }
 ```
 
@@ -1362,14 +1309,14 @@ soprano/
 ├── crates/
 │   ├── soprano/                  # the binary: CLI dispatch, then the GPUI app shell
 │   ├── soprano-model/            # Workspace (sessions, windows, tabs, SplitNode, pane tabs)
-│   ├── soprano-config/           # settings.json, default keybindings, KeyChord, cron
+│   ├── soprano-config/           # settings.json, default keybindings, KeyChord
 │   ├── soprano-keys/             # keybinding resolver (prefix chords, modifier hints)
 │   ├── soprano-term/             # libghostty-vt terminal + PTY + GPUI view
 │   ├── soprano-launch/           # agent/shell command lines, hooks, shell integration
 │   ├── soprano-ipc/              # CLI subcommands and the app's local socket
 │   ├── soprano-ui/               # design system: Herdr tokens over Soprano themes, widgets
-│   ├── soprano-{editor,explorer,chat-ui,dashboard,settings,browser,automations-ui}/
-│   ├── soprano-{agents,chat,accounts,automations,git,files,text,notify}/
+│   ├── soprano-{editor,explorer,chat-ui,dashboard,settings,browser}/
+│   ├── soprano-{agents,chat,accounts,git,files,text,notify}/
 │   ├── soprano-{types,platform}/ # shared types; per-OS paths, state store, file services
 │   └── ghostty-sys/              # builds libghostty-vt from ghostty/ with Zig
 ├── resources/                    # shipped with every package: hooks, plugins, fonts, icons

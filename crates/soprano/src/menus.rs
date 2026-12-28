@@ -24,7 +24,6 @@ actions!(
         OpenInSopranoGit,
         OpenMarkdown,
         AgentDashboard,
-        Automations,
         Statistics,
         OpenSettingsFile,
     ]
@@ -48,8 +47,6 @@ pub fn command_for(action: &dyn gpui::Action) -> Option<Command> {
         Some(Command::OpenMarkdown(MarkdownTarget::NewPane))
     } else if any.is::<AgentDashboard>() {
         Some(Command::ToggleDashboard)
-    } else if any.is::<Automations>() {
-        Some(Command::OpenAutomations)
     } else if any.is::<Statistics>() {
         Some(Command::ToggleStatistics)
     } else if any.is::<OpenSettingsFile>() {
@@ -71,7 +68,6 @@ fn commands() -> Vec<Option<MenuCommand>> {
         Some(("Open in Soprano Git", Some("open-in-soprano-git"), Box::new(OpenInSopranoGit))),
         Some(("Open Markdown…", None, Box::new(OpenMarkdown))),
         Some(("Agent Dashboard", Some("agent-dashboard"), Box::new(AgentDashboard))),
-        Some(("Automations", None, Box::new(Automations))),
         Some(("Statistics", Some("statistics"), Box::new(Statistics))),
         None,
         Some(("Open settings.json", None, Box::new(OpenSettingsFile))),
@@ -177,7 +173,6 @@ pub fn commands_menu_items() -> Vec<(&'static str, Command)> {
         ("Open in Soprano Git", Command::OpenInSopranoGit),
         ("Open Markdown…", Command::OpenMarkdown(MarkdownTarget::NewPane)),
         ("Agent Dashboard", Command::ToggleDashboard),
-        ("Automations", Command::OpenAutomations),
         ("Statistics", Command::ToggleStatistics),
         ("Open settings.json", Command::OpenSettingsFile),
     ]

@@ -154,7 +154,8 @@ pub fn run_stdio(root: &Path, cwd: &Path, name: &str) -> Result<i32> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        if let Some(mut direct) = super::npx::direct(&command) {
+        let cache_dir = root.join(".runtime").join("npx-cache");
+        if let Some(mut direct) = super::npx::direct(&command, Some(&cache_dir)) {
             // Fall back to the configured npx invocation if exec itself fails.
             let _ = direct.exec();
         }

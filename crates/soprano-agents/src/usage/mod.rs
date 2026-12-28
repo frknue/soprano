@@ -4,6 +4,7 @@
 //! no UI; the board turns a [`UsageSummary`] into numbers and bars.
 
 mod agy;
+mod cache;
 mod claude;
 mod codex;
 pub mod folder_name;

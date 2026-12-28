@@ -50,9 +50,52 @@ public protocol SopranoService: Sendable {
     func thread(_ id: String, rev: String?, turns: Int?) async throws -> ThreadResponse
     func send(_ action: ThreadAction, to threadID: String) async throws
     /// Starts an agent; the new thread's id when Soprano names it.
-    func newThread(profileID: String, cwd: String, prompt: String) async throws -> String?
+    func newThread(profileID: String, cwd: String, prompt: String, options: [(String, String)]) async throws -> String?
     /// The WebSocket upgrade request for the live connection.
     func liveRequest() -> URLRequest
+
+    // MARK: Git & Files (default implementations throw unsupported for lightweight test doubles)
+    func gitStatus(cwd: String) async throws -> GitStatus
+    func gitDiff(cwd: String, path: String, staged: Bool) async throws -> GitDiff
+    func gitStage(cwd: String, paths: [String], all: Bool) async throws -> GitActionResult
+    func gitUnstage(cwd: String, paths: [String], all: Bool) async throws -> GitActionResult
+    func gitCheckout(cwd: String, branch: String, create: Bool) async throws -> GitActionResult
+    func gitCommit(cwd: String, message: String, stageAll: Bool) async throws -> GitActionResult
+    func gitPush(cwd: String, setUpstream: Bool) async throws -> GitActionResult
+    func gitCreateWorktree(cwd: String, name: String) async throws -> WorktreeCreated
+    func listFiles(cwd: String, path: String) async throws -> DirListing
+    func searchFiles(cwd: String, query: String) async throws -> FileSearchResult
+    func readFile(cwd: String, path: String) async throws -> FileContent
+    func uploadAttachment(filename: String, data: Data) async throws -> UploadedAttachment
+    func refreshAccounts() async throws
+    func selectAccount(provider: String, accountID: String) async throws
+    func previewPorts() async throws -> [PreviewPort]
+    func previewURL(port: Int) -> URL?
+    func terminalRequest(cwd: String, cols: Int, rows: Int) -> URLRequest?
+}
+
+public extension SopranoService {
+    func newThread(profileID: String, cwd: String, prompt: String) async throws -> String? {
+        try await newThread(profileID: profileID, cwd: cwd, prompt: prompt, options: [])
+    }
+
+    func gitStatus(cwd: String) async throws -> GitStatus { throw APIError("Not supported.", status: 501) }
+    func gitDiff(cwd: String, path: String, staged: Bool) async throws -> GitDiff { throw APIError("Not supported.", status: 501) }
+    func gitStage(cwd: String, paths: [String], all: Bool) async throws -> GitActionResult { throw APIError("Not supported.", status: 501) }
+    func gitUnstage(cwd: String, paths: [String], all: Bool) async throws -> GitActionResult { throw APIError("Not supported.", status: 501) }
+    func gitCheckout(cwd: String, branch: String, create: Bool) async throws -> GitActionResult { throw APIError("Not supported.", status: 501) }
+    func gitCommit(cwd: String, message: String, stageAll: Bool) async throws -> GitActionResult { throw APIError("Not supported.", status: 501) }
+    func gitPush(cwd: String, setUpstream: Bool) async throws -> GitActionResult { throw APIError("Not supported.", status: 501) }
+    func gitCreateWorktree(cwd: String, name: String) async throws -> WorktreeCreated { throw APIError("Not supported.", status: 501) }
+    func listFiles(cwd: String, path: String) async throws -> DirListing { throw APIError("Not supported.", status: 501) }
+    func searchFiles(cwd: String, query: String) async throws -> FileSearchResult { throw APIError("Not supported.", status: 501) }
+    func readFile(cwd: String, path: String) async throws -> FileContent { throw APIError("Not supported.", status: 501) }
+    func uploadAttachment(filename: String, data: Data) async throws -> UploadedAttachment { throw APIError("Not supported.", status: 501) }
+    func refreshAccounts() async throws { throw APIError("Not supported.", status: 501) }
+    func selectAccount(provider: String, accountID: String) async throws { throw APIError("Not supported.", status: 501) }
+    func previewPorts() async throws -> [PreviewPort] { throw APIError("Not supported.", status: 501) }
+    func previewURL(port: Int) -> URL? { nil }
+    func terminalRequest(cwd: String, cols: Int, rows: Int) -> URLRequest? { nil }
 }
 
 /// Things the phone does to a thread.
@@ -66,7 +109,12 @@ public enum ThreadAction: Sendable, Equatable {
     case restart
     /// Interrupts a chat's running turn.
     case cancel
+    /// Closes the thread's tab in Soprano.
+    case close
+    case removeQueued(index: Int)
+    case editQueued(index: Int, text: String)
     case setOption(id: String, value: String)
+    case handoff(profileID: String, modelOptionID: String?, modelValue: String?)
 
     var path: String {
         switch self {
@@ -77,17 +125,30 @@ public enum ThreadAction: Sendable, Equatable {
         case .stop: "stop"
         case .restart: "restart"
         case .cancel: "cancel"
+        case .close: "close"
+        case .removeQueued: "queue/remove"
+        case .editQueued: "queue/edit"
         case .setOption: "option"
+        case .handoff: "handoff"
         }
     }
 
     var body: [String: any Sendable] {
         switch self {
-        case .reply(let text): ["text": text]
-        case .approve(let optionID): ["option_id": optionID]
-        case .answer(let answers): ["answers": answers]
-        case .setOption(let id, let value): ["id": id, "value": value]
-        case .declineInput, .stop, .restart, .cancel: [:]
+        case .reply(let text): return ["text": text]
+        case .approve(let optionID): return ["option_id": optionID]
+        case .answer(let answers): return ["answers": answers]
+        case .removeQueued(let index): return ["index": index]
+        case .editQueued(let index, let text): return ["index": index, "text": text]
+        case .setOption(let id, let value): return ["id": id, "value": value]
+        case .handoff(let profileID, let modelOptionID, let modelValue):
+            var dict: [String: any Sendable] = ["profile_id": profileID]
+            if let modelOptionID, let modelValue {
+                dict["model_option_id"] = modelOptionID
+                dict["model_value"] = modelValue
+            }
+            return dict
+        case .declineInput, .stop, .restart, .cancel, .close: return [:]
         }
     }
 }
@@ -156,9 +217,14 @@ public final class SopranoClient: SopranoService {
         _ = try await perform(request("\(Self.threadPath(threadID))/\(action.path)", body: action.body))
     }
 
-    public func newThread(profileID: String, cwd: String, prompt: String) async throws -> String? {
+    public func newThread(
+        profileID: String, cwd: String, prompt: String, options: [(String, String)] = []
+    ) async throws -> String? {
         let body: [String: any Sendable] = [
-            "profile_id": profileID, "cwd": cwd, "prompt": prompt, "options": [[String]](),
+            "profile_id": profileID,
+            "cwd": cwd,
+            "prompt": prompt,
+            "options": options.map { [$0.0, $0.1] },
         ]
         let data = try await perform(request("/api/threads", body: body))
         let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -172,6 +238,101 @@ public final class SopranoClient: SopranoService {
         var request = URLRequest(url: components.url!)
         authorize(&request)
         return request
+    }
+
+    public func gitStatus(cwd: String) async throws -> GitStatus {
+        try await decode(GitStatus.self, from: request("/api/git/status", query: [URLQueryItem(name: "cwd", value: cwd)]))
+    }
+
+    public func gitDiff(cwd: String, path: String, staged: Bool) async throws -> GitDiff {
+        try await decode(GitDiff.self, from: request("/api/git/diff", query: [
+            URLQueryItem(name: "cwd", value: cwd),
+            URLQueryItem(name: "path", value: path),
+            URLQueryItem(name: "staged", value: staged ? "true" : "false"),
+        ]))
+    }
+
+    public func gitStage(cwd: String, paths: [String], all: Bool) async throws -> GitActionResult {
+        try await decode(GitActionResult.self, from: request("/api/git/stage", body: ["cwd": cwd, "paths": paths, "all": all]))
+    }
+
+    public func gitUnstage(cwd: String, paths: [String], all: Bool) async throws -> GitActionResult {
+        try await decode(GitActionResult.self, from: request("/api/git/unstage", body: ["cwd": cwd, "paths": paths, "all": all]))
+    }
+
+    public func gitCheckout(cwd: String, branch: String, create: Bool) async throws -> GitActionResult {
+        try await decode(GitActionResult.self, from: request("/api/git/checkout", body: ["cwd": cwd, "branch": branch, "create": create]))
+    }
+
+    public func gitCommit(cwd: String, message: String, stageAll: Bool) async throws -> GitActionResult {
+        try await decode(GitActionResult.self, from: request("/api/git/commit", body: ["cwd": cwd, "message": message, "stage_all": stageAll]))
+    }
+
+    public func gitPush(cwd: String, setUpstream: Bool) async throws -> GitActionResult {
+        try await decode(GitActionResult.self, from: request("/api/git/push", body: ["cwd": cwd, "set_upstream": setUpstream]))
+    }
+
+    public func gitCreateWorktree(cwd: String, name: String) async throws -> WorktreeCreated {
+        try await decode(WorktreeCreated.self, from: request("/api/git/worktree", body: ["cwd": cwd, "name": name]))
+    }
+
+    public func listFiles(cwd: String, path: String) async throws -> DirListing {
+        try await decode(DirListing.self, from: request("/api/files/list", query: [
+            URLQueryItem(name: "cwd", value: cwd),
+            URLQueryItem(name: "path", value: path),
+        ]))
+    }
+
+    public func searchFiles(cwd: String, query: String) async throws -> FileSearchResult {
+        try await decode(FileSearchResult.self, from: request("/api/files/search", query: [
+            URLQueryItem(name: "cwd", value: cwd),
+            URLQueryItem(name: "q", value: query),
+        ]))
+    }
+
+    public func readFile(cwd: String, path: String) async throws -> FileContent {
+        try await decode(FileContent.self, from: request("/api/files/read", query: [
+            URLQueryItem(name: "cwd", value: cwd),
+            URLQueryItem(name: "path", value: path),
+        ]))
+    }
+
+    public func uploadAttachment(filename: String, data: Data) async throws -> UploadedAttachment {
+        try await decode(UploadedAttachment.self, from: request("/api/attachments", body: [
+            "filename": filename,
+            "base64": data.base64EncodedString(),
+        ]))
+    }
+
+    public func refreshAccounts() async throws {
+        _ = try await perform(request("/api/accounts/refresh", body: [:]))
+    }
+
+    public func selectAccount(provider: String, accountID: String) async throws {
+        _ = try await perform(request("/api/accounts/select", body: ["provider": provider, "account_id": accountID]))
+    }
+
+    public func previewPorts() async throws -> [PreviewPort] {
+        try await decode(PreviewPortsResponse.self, from: request("/api/preview/ports")).ports
+    }
+
+    public func previewURL(port: Int) -> URL? {
+        Self.endpoint(session.server, "/preview/\(port)/")
+    }
+
+    public func terminalRequest(cwd: String, cols: Int, rows: Int) -> URLRequest? {
+        var components = URLComponents(url: session.server, resolvingAgainstBaseURL: false)!
+        components.scheme = components.scheme == "https" ? "wss" : "ws"
+        components.percentEncodedPath = "/api/terminal/ws"
+        components.queryItems = [
+            URLQueryItem(name: "cwd", value: cwd),
+            URLQueryItem(name: "cols", value: String(cols)),
+            URLQueryItem(name: "rows", value: String(rows)),
+        ]
+        guard let url = components.url else { return nil }
+        var req = URLRequest(url: url)
+        authorize(&req)
+        return req
     }
 
     /// `/api/threads/<id>` with the id escaped as one path segment.

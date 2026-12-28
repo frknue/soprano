@@ -40,7 +40,6 @@ macro_rules! icon_names {
 }
 
 icon_names! {
-    AlarmClock => "alarm-clock",
     AppWindow => "app-window",
     Archive => "archive",
     ArrowDown => "arrow-down",
@@ -123,9 +122,11 @@ icon_names! {
     ListPlus => "list-plus",
     LoaderCircle => "loader-circle",
     Lock => "lock",
+    Mic => "mic",
     Maximize2 => "maximize-2",
     MessageCircleQuestionMark => "message-circle-question-mark",
     MessageSquare => "message-square",
+    MessageSquarePlus => "message-square-plus",
     Minimize2 => "minimize-2",
     Minus => "minus",
     Monitor => "monitor",
@@ -167,6 +168,7 @@ icon_names! {
     SquareX => "square-x",
     Sun => "sun",
     Terminal => "terminal",
+    TextQuote => "text-quote",
     TextWrap => "text-wrap",
     Trash => "trash",
     TriangleAlert => "triangle-alert",
@@ -212,8 +214,6 @@ impl IconName {
     pub const FILE_TAB: IconName = IconName::FileText;
     /// Stop (`stop.fill`).
     pub const STOP: IconName = IconName::Square;
-    /// Alarm (`alarm`).
-    pub const ALARM: IconName = IconName::AlarmClock;
     /// Statistics board (`chart.bar.xaxis`).
     pub const STATISTICS: IconName = IconName::ChartColumn;
     /// Accounts and usage (`person.crop.circle`).

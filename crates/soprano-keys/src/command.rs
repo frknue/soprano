@@ -63,6 +63,7 @@ pub enum BindingCommand {
     ToggleExplorer,
     ToggleSourceControl,
     ToggleSessionHistory,
+    ToggleSubagents,
     OpenSettings,
     OpenAgentDashboard,
     /// `statistics`: show omp's usage statistics, or return from them to the workspace.
@@ -135,6 +136,7 @@ impl BindingCommand {
             "toggle-explorer" => Self::ToggleExplorer,
             "toggle-source-control" => Self::ToggleSourceControl,
             "toggle-session-history" => Self::ToggleSessionHistory,
+            "toggle-subagents" => Self::ToggleSubagents,
             "open-settings" => Self::OpenSettings,
             "agent-dashboard" => Self::OpenAgentDashboard,
             "statistics" => Self::ToggleStatistics,
@@ -178,16 +180,14 @@ pub enum FocusedContent {
     Browser,
     Editor,
     Chat,
-    Automations,
     #[default]
     Other,
 }
 
 impl FocusedContent {
     /// Like Orca's scoped shortcuts: a browser keeps ⌘L (address bar), ⌘[ / ⌘] and ⌘R; an
-    /// editor keeps ⌘F / ⌘G / ⇧⌘G (find) and ⌘S; a chat keeps ⌘F / ⌘G / ⇧⌘G (find in chat);
-    /// the Automations page keeps ⌘N (New Automation). Soprano bindings on those chords apply
-    /// everywhere else.
+    /// editor keeps ⌘F / ⌘G / ⇧⌘G (find) and ⌘S; a chat keeps ⌘F / ⌘G / ⇧⌘G (find in chat).
+    /// Soprano bindings on those chords apply everywhere else.
     ///
     /// `modifiers` are logical (macOS) flags: `cmd` is the binding's ⌘ on every platform.
     pub fn owns_chord(self, key: &str, modifiers: Modifiers) -> bool {
@@ -201,7 +201,6 @@ impl FocusedContent {
             FocusedContent::Chat => {
                 (command_only && matches!(key, "f" | "g")) || (command_shift && key == "g")
             }
-            FocusedContent::Automations => command_only && key == "n",
             FocusedContent::Terminal | FocusedContent::Other => false,
         }
     }
@@ -230,7 +229,6 @@ mod tests {
         assert!(!FocusedContent::Editor.owns_chord("l", command()));
         assert!(!FocusedContent::Other.owns_chord("l", command()));
         assert!(!FocusedContent::Terminal.owns_chord("l", command()));
-        assert!(FocusedContent::Automations.owns_chord("n", command()));
     }
 
     #[test]

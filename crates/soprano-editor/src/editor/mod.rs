@@ -18,6 +18,7 @@ mod vim;
 
 pub use vim::VimMode;
 
+use std::cell::RefCell;
 use std::hash::Hash;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -40,10 +41,11 @@ use soprano_ui::{ActiveSopranoTheme, IconName};
 use soprano_ui::{InputEvent, InputState, TextInput};
 
 use crate::colors::SurfaceColors;
+use crate::comment::{CommentsOnLines, LineComment, LineCommenter, render_commenter};
 use crate::documents::{DocumentsEvent, EditorDocuments, TextEdit};
 use crate::keys;
 use crate::surface::{SurfaceMessage, SurfaceToolbar, breadcrumbs, display_path, toolbar_button};
-use element::{EditorElement, EditorLayout};
+use element::{EditorElement, EditorLayout, EditorRenderCache};
 use layout::{DisplayLine, next_boundary, previous_boundary, word_end, word_range, word_start};
 use vim::VimState;
 
@@ -211,6 +213,8 @@ pub enum EditorEvent {
     Saved,
     /// Open Markdown Preview: show the file in the reader.
     OpenMarkdownPreview(PathBuf),
+    /// The person commented on lines: put it in the chat's composer.
+    CommentAdded(LineComment),
     /// The editor was clicked or took the keyboard: focus its pane.
     FocusRequested,
 }
@@ -221,6 +225,8 @@ struct FindBar {
     replacement: Entity<InputState>,
     matches: Vec<Range<usize>>,
     current: Option<usize>,
+    matches_version: u64,
+    matches_query: String,
 }
 
 pub struct EditorView<T: Clone + Eq + Hash + 'static> {
@@ -243,6 +249,7 @@ pub struct EditorView<T: Clone + Eq + Hash + 'static> {
     drag_scrolling: bool,
     drag_scroll: Option<Task<()>>,
     layout: Option<EditorLayout>,
+    render_cache: RefCell<EditorRenderCache>,
     find: FindBar,
     pending_restore: Option<(Vec<Range<usize>>, Point<Pixels>)>,
     dialog: Option<Entity<Dialog>>,
@@ -250,10 +257,53 @@ pub struct EditorView<T: Clone + Eq + Hash + 'static> {
     was_dirty: bool,
     vim_enabled: bool,
     vim: VimState,
+    commenter: LineCommenter,
+    /// The selection the "Comment" pill is about; another one takes it away.
+    commented_selection: Range<usize>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl<T: Clone + Eq + Hash + 'static> EventEmitter<EditorEvent> for EditorView<T> {}
+
+impl<T: Clone + Eq + Hash + 'static> CommentsOnLines for EditorView<T> {
+    fn commenter(&mut self) -> &mut LineCommenter {
+        &mut self.commenter
+    }
+
+    /// The whole lines the selection touches.
+    fn lines_to_comment(&self, cx: &App) -> Option<LineComment> {
+        let selection = self.effective_selection(cx);
+        if selection.is_empty() {
+            return None;
+        }
+        self.with_document(cx, |document| {
+            let rope = document.rope();
+            let first = rope.byte_to_line(selection.start.min(rope.len_bytes()));
+            // A selection that ends at a line's start does not reach into that line.
+            let last = rope.byte_to_line((selection.end - 1).min(rope.len_bytes())).max(first);
+            let code = (first..=last)
+                .map(|row| rope.line(row).to_string().trim_end_matches(['\r', '\n']).to_owned())
+                .collect::<Vec<_>>()
+                .join("\n");
+            LineComment {
+                path: document.path().to_path_buf(),
+                lines: first + 1..=last + 1,
+                before_change: false,
+                code,
+                is_diff: false,
+                comment: String::new(),
+            }
+        })
+    }
+
+    fn comment_added(&mut self, comment: LineComment, cx: &mut Context<Self>) {
+        cx.emit(EditorEvent::CommentAdded(comment));
+    }
+
+    fn focus_after_comment(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+}
 
 impl<T: Clone + Eq + Hash + 'static> Focusable for EditorView<T> {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -335,13 +385,24 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
             drag_scrolling: false,
             drag_scroll: None,
             layout: None,
-            find: FindBar { visible: false, input, replacement, matches: Vec::new(), current: None },
+            render_cache: RefCell::new(EditorRenderCache::default()),
+            find: FindBar {
+                visible: false,
+                input,
+                replacement,
+                matches: Vec::new(),
+                current: None,
+                matches_version: u64::MAX,
+                matches_query: String::new(),
+            },
             pending_restore: None,
             dialog: None,
             image: None,
             was_dirty,
             vim_enabled: true,
             vim: VimState::default(),
+            commenter: LineCommenter::default(),
+            commented_selection: 0..0,
             _subscriptions: subscriptions,
         }
     }
@@ -350,6 +411,13 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
     pub fn with_vim_mode(mut self, enabled: bool) -> Self {
         self.vim_enabled = enabled;
         self
+    }
+
+    /// The agent whose chat takes comments on this file's lines; `None` offers none.
+    pub fn set_comment_target(&mut self, target: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.commenter.set_target(target) {
+            cx.notify();
+        }
     }
 
     pub fn target(&self) -> &T {
@@ -402,6 +470,10 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
         let (anchor, head) = clamped.unwrap_or_default();
         self.anchor = anchor;
         self.head = head;
+        if self.vim.is_visual() {
+            self.vim.mode = VimMode::Normal;
+            self.vim.clear_pending();
+        }
         self.goal_column = None;
         self.autoscroll = true;
         self.break_coalescing(cx);
@@ -489,7 +561,9 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
             self.anchor = anchor;
             self.head = head;
         }
-        if self.find.visible {
+        if self.find.visible
+            && changes.iter().any(|change| matches!(change, DocumentChange::Edited | DocumentChange::Content))
+        {
             self.update_matches(false, cx);
         }
         cx.notify();
@@ -604,6 +678,8 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
         self.find.visible = false;
         self.find.matches.clear();
         self.find.current = None;
+        self.find.matches_version = u64::MAX;
+        self.find.matches_query.clear();
         self.focus.focus(window, cx);
         cx.notify();
     }
@@ -616,13 +692,20 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
     /// or after the selection, as incremental search does.
     fn update_matches(&mut self, select_first: bool, cx: &mut Context<Self>) {
         let query = self.query(cx);
-        self.find.matches = self.with_document(cx, |document| document.find_all(&query)).unwrap_or_default();
+        let version = self.with_document(cx, EditorDocument::text_version).unwrap_or(0);
+        if self.find.matches_version != version || self.find.matches_query != query {
+            self.find.matches =
+                self.with_document(cx, |document| document.find_all(&query)).unwrap_or_default();
+            self.find.matches_version = version;
+            self.find.matches_query = query;
+        }
         let from = self.selected_range().start;
-        self.find.current = self.find.matches.iter().position(|found| found.start >= from).or((!self
-            .find
-            .matches
-            .is_empty())
-        .then_some(0));
+        let idx = self.find.matches.partition_point(|found| found.start < from);
+        self.find.current = if idx < self.find.matches.len() {
+            Some(idx)
+        } else {
+            (!self.find.matches.is_empty()).then_some(0)
+        };
         if select_first && let Some(found) = self.find.current.map(|index| self.find.matches[index].clone()) {
             self.anchor = found.start;
             self.head = found.end;
@@ -632,16 +715,40 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
     }
 
     fn find_next(&mut self, _: &FindNext, _: &mut Window, cx: &mut Context<Self>) {
-        let query = self.query(cx);
         let from = self.selected_range().end;
+        if self.find.visible {
+            self.update_matches(false, cx);
+            if self.find.matches.is_empty() {
+                return;
+            }
+            let idx = self.find.matches.partition_point(|found| found.start < from);
+            let idx = if idx < self.find.matches.len() { idx } else { 0 };
+            let found = self.find.matches[idx].clone();
+            self.find.current = Some(idx);
+            self.select(found, cx);
+            return;
+        }
+        let query = self.query(cx);
         if let Some(found) = self.with_document(cx, |document| document.find_next(&query, from)).flatten() {
             self.select_match(found, cx);
         }
     }
 
     fn find_previous(&mut self, _: &FindPrevious, _: &mut Window, cx: &mut Context<Self>) {
-        let query = self.query(cx);
         let before = self.selected_range().start;
+        if self.find.visible {
+            self.update_matches(false, cx);
+            if self.find.matches.is_empty() {
+                return;
+            }
+            let idx = self.find.matches.partition_point(|found| found.end <= before);
+            let idx = if idx > 0 { idx - 1 } else { self.find.matches.len() - 1 };
+            let found = self.find.matches[idx].clone();
+            self.find.current = Some(idx);
+            self.select(found, cx);
+            return;
+        }
+        let query = self.query(cx);
         if let Some(found) =
             self.with_document(cx, |document| document.find_previous(&query, before)).flatten()
         {
@@ -650,7 +757,12 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
     }
 
     fn select_match(&mut self, found: Range<usize>, cx: &mut Context<Self>) {
-        self.find.current = self.find.matches.iter().position(|candidate| *candidate == found);
+        self.find.current = self
+            .find
+            .matches
+            .binary_search_by_key(&found.start, |candidate| candidate.start)
+            .ok()
+            .filter(|&idx| self.find.matches[idx] == found);
         self.select(found, cx);
     }
 
@@ -1097,6 +1209,17 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
         true
     }
 
+    /// The button came up, anywhere in the window. Lines selected by a drag or a triple click
+    /// can be commented on; a double-clicked word is no such selection.
+    pub(crate) fn pointer_up(&mut self, event: &gpui::MouseUpEvent, cx: &mut Context<Self>) {
+        if self.selecting && event.click_count != 2 && self.lines_to_comment(cx).is_some() {
+            self.commenter.offer(event.position, cx.soprano_theme());
+            self.commented_selection = self.selected_range();
+            cx.notify();
+        }
+        self.drag_end();
+    }
+
     /// The pointer moved with the button down, anywhere in the window: drags the thumb, or
     /// extends the selection and scrolls while the pointer is past the text's edges.
     pub(crate) fn drag_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1197,18 +1320,15 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
     }
 
     fn image_element(&mut self, cx: &App) -> Option<Arc<Image>> {
-        let (version, bytes, path) = self.with_document(cx, |document| {
-            (
-                document.text_version(),
-                document.image_bytes().map(<[u8]>::to_vec),
-                document.path().to_path_buf(),
-            )
-        })?;
+        let version = self.with_document(cx, EditorDocument::text_version)?;
         if let Some((cached, image)) = &self.image
             && *cached == version
         {
             return Some(image.clone());
         }
+        let (bytes, path) = self.with_document(cx, |document| {
+            (document.image_bytes().map(<[u8]>::to_vec), document.path().to_path_buf())
+        })?;
         let format = image_format(&path)?;
         let image = Arc::new(Image::from_bytes(format, bytes?));
         self.image = Some((version, image.clone()));
@@ -1374,6 +1494,9 @@ fn utf16_prefix_bytes(text: &str, utf16: usize) -> usize {
 
 impl<T: Clone + Eq + Hash + 'static> Render for EditorView<T> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.commented_selection != self.selected_range() {
+            self.commenter.withdraw();
+        }
         let colors = SurfaceColors::of(cx);
         let theme = cx.soprano_theme().clone();
         let z = |value: f32| theme.z(value);
@@ -1532,6 +1655,7 @@ impl<T: Clone + Eq + Hash + 'static> Render for EditorView<T> {
                     }
                 }),
             )
+            .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| this.withdraw_comment(cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -1591,11 +1715,19 @@ impl<T: Clone + Eq + Hash + 'static> Render for EditorView<T> {
                         .child(div().w(viewport.width).h(viewport.height).relative().child(dialog)),
                 ))
             })
+            .children(render_commenter(self, cx))
             .into_any_element()
     }
 }
 
 impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
+    /// Takes the "Comment" pill away: a scroll goes on without it.
+    fn withdraw_comment(&mut self, cx: &mut Context<Self>) {
+        if self.commenter.withdraw() {
+            cx.notify();
+        }
+    }
+
     fn unavailable(&self, message: String, cx: &mut Context<Self>) -> gpui::AnyElement {
         div()
             .flex_1()
@@ -1711,9 +1843,16 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
         if !self.is_editable(cx) || self.query(cx).is_empty() {
             return;
         }
+        self.update_matches(false, cx);
         let selection = self.selected_range();
         let replacement = self.find.replacement.read(cx).value().to_string();
-        if self.find.matches.contains(&selection) {
+        let is_selected_match = self
+            .find
+            .matches
+            .binary_search_by_key(&selection.start, |found| found.start)
+            .ok()
+            .is_some_and(|idx| self.find.matches[idx] == selection);
+        if is_selected_match {
             if let Some(inserted) =
                 self.edit_text(cx, |document| Some(document.replace(selection, &replacement)))
             {
@@ -1722,11 +1861,15 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
             }
             self.update_matches(false, cx);
         }
-        let query = self.query(cx);
-        let from = self.selected_range().end;
-        if let Some(found) = self.with_document(cx, |document| document.find_next(&query, from)).flatten() {
-            self.select_match(found, cx);
+        if self.find.matches.is_empty() {
+            return;
         }
+        let from = self.selected_range().end;
+        let idx = self.find.matches.partition_point(|found| found.start < from);
+        let idx = if idx < self.find.matches.len() { idx } else { 0 };
+        let found = self.find.matches[idx].clone();
+        self.find.current = Some(idx);
+        self.select(found, cx);
     }
 
     /// Replace All: every match at once, as one undo step.
@@ -1735,15 +1878,19 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
         if !self.is_editable(cx) || query.is_empty() {
             return;
         }
+        self.update_matches(false, cx);
+        if self.find.matches.is_empty() {
+            return;
+        }
         let replacement = self.find.replacement.read(cx).value().to_string();
+        let matches = &self.find.matches;
         let Some((span, rebuilt)) = self
             .with_document(cx, |document| {
-                let matches = document.find_all(&query);
                 let (first, last) = (matches.first()?.start, matches.last()?.end);
                 let source = document.rope().byte_slice(first..last).to_string();
                 let mut rebuilt = String::with_capacity(source.len());
                 let mut at = first;
-                for found in &matches {
+                for found in matches {
                     rebuilt.push_str(&source[at - first..found.start - first]);
                     rebuilt.push_str(&replacement);
                     at = found.end;

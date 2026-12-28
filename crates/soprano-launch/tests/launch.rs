@@ -35,6 +35,7 @@ fn context(login_shell: &str) -> LaunchContext {
         login_shell: login_shell.into(),
         resources: Resources::at(Some(resources_root())).without_ghostty(),
         base_env: BTreeMap::new(),
+        shell_env: None,
         home: PathBuf::from("/home/me"),
         platform: Platform::Unix,
         shell_integration: ShellIntegrationConfig::default(),
@@ -160,6 +161,31 @@ fn pane_env_without_token(extra: &[(&str, &str)]) -> BTreeMap<String, String> {
 }
 
 // MARK: Golden launches
+
+#[test]
+fn terminal_agents_receive_orchestrator_mcp_when_enabled() {
+    let dir = tempfile::tempdir().expect("temp");
+    let ctx = context("/bin/zsh");
+
+    let claude = DefaultAgents::claude_code();
+    let mut req = AgentRequest::new(&claude, "pane-1", "tab-2");
+    req.orchestrator_mcp_dir = Some(dir.path());
+    let spec = LaunchSpec::for_agent(&ctx, &req);
+    assert!(command(&spec).contains("'--mcp-config'"));
+
+    let codex = DefaultAgents::codex();
+    let mut req = AgentRequest::new(&codex, "pane-1", "tab-2");
+    req.orchestrator_mcp_dir = Some(dir.path());
+    let spec = LaunchSpec::for_agent(&ctx, &req);
+    assert!(command(&spec).contains("mcp_servers.soprano_orchestrator="));
+
+    let opencode = DefaultAgents::open_code();
+    let mut req = AgentRequest::new(&opencode, "pane-1", "tab-2");
+    req.orchestrator_mcp_dir = Some(dir.path());
+    let spec = LaunchSpec::for_agent(&ctx, &req);
+    let oc: Value = serde_json::from_str(&spec.env["OPENCODE_CONFIG_CONTENT"]).expect("opencode json");
+    assert_eq!(oc["mcp"]["soprano-orchestrator"]["type"], "local");
+}
 
 #[test]
 fn codex_starts_through_the_login_shell_with_its_notify_and_approval_hooks() {

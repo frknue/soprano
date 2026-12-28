@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use soprano_agents::{ChatThread, Turn, TurnItem, TurnItemKind, UserMessage};
-use soprano_chat::{AgentChatSession, ChatPhase, build_handoff_context};
+use soprano_chat::{AgentChatSession, ChatInteraction, ChatPhase, RewindSupport, build_handoff_context};
 
 pub trait TimelineSource: 'static {
     fn thread(&self) -> ChatThread;
@@ -23,6 +23,20 @@ pub trait TimelineSource: 'static {
     fn choose_permission_option(&self, _option_id: &str) {}
     fn send_queued_prompt_now(&self, _id: &str) {}
     fn remove_queued_prompt(&self, _id: &str) {}
+    /// A queued message's text can come back to the composer.
+    fn can_edit_queued(&self) -> bool {
+        false
+    }
+    /// The queued message whose text is in the composer.
+    fn editing_queued(&self) -> Option<String> {
+        None
+    }
+    /// The conversation can go back to before `turn_id`'s message now, and what that can undo.
+    fn rewind_support(&self, _turn_id: &str) -> Option<RewindSupport> {
+        None
+    }
+    /// Goes back to before `turn_id`'s message, whose text the composer then gets.
+    fn rewind_to(&self, _turn_id: &str, _restore_files: bool) {}
 }
 
 /// The chat tab's session as the timeline reads it.
@@ -180,15 +194,30 @@ impl TimelineSource for SessionSource {
     fn remove_queued_prompt(&self, id: &str) {
         self.session.borrow_mut().remove_queued_prompt(id);
     }
+
+    fn can_edit_queued(&self) -> bool {
+        // The composer answers the agent's question first.
+        !matches!(self.session.borrow().interaction(), Some(ChatInteraction::Question(_)))
+    }
+
+    fn editing_queued(&self) -> Option<String> {
+        self.session.borrow().editing_queued().map(str::to_owned)
+    }
+
+    fn rewind_support(&self, turn_id: &str) -> Option<RewindSupport> {
+        let session = self.session.borrow();
+        session.rewind_support().filter(|_| session.can_rewind_to(turn_id))
+    }
+
+    fn rewind_to(&self, turn_id: &str, restore_files: bool) {
+        self.session.borrow_mut().rewind_to(turn_id, restore_files);
+    }
 }
 
-/// "Starting omp…" while the agent starts, else the invitation to write.
-pub fn session_empty_text(starting: bool, agent_name: &str) -> String {
-    if starting {
-        format!("Starting {agent_name}…")
-    } else {
-        "Send a message to start the conversation.".into()
-    }
+/// A new or idle chat tab stays visually clean above the composer rather than showing a
+/// centered placeholder splash while starting or before the first message.
+pub fn session_empty_text(_starting: bool, _agent_name: &str) -> String {
+    String::new()
 }
 
 /// A read-only thread (the dashboard's `DashTranscriptSource`): no approvals and no queue.

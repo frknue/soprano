@@ -17,9 +17,10 @@
 //! belong to, then writes the target account to its matching slot and updates
 //! the unified-session marker file so `agy` reads that exact slot.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -32,10 +33,13 @@ use soprano_launch::command_runner::{
 
 use crate::error::{AccountResult, AgyAccountError};
 use crate::files::{self, json_object};
-use crate::models::{AccountIdentity, AccountList, AccountProvider, AccountRow, Timestamp};
+use crate::models::{
+    AccountIdentity, AccountList, AccountProvider, AccountRow, PROBLEM_SESSION_EXPIRED, PROBLEM_SIGNED_OUT,
+    Timestamp,
+};
 use crate::secrets::SecretStore;
 use crate::state::{AccountPaths, AccountStateStore, ManagedAccountRecord, ManagedAccountsState};
-use crate::usage_api::{self, UsageCredential};
+use crate::usage_api::{self, UsageCredential, UsageCredentialsBatch};
 
 /// `agy`'s own keyring service (`zalando/go-keyring`).
 pub const LIVE_SERVICE: &str = "gemini";
@@ -127,7 +131,17 @@ pub(crate) struct AgyAccountManager {
     managed: Arc<dyn SecretStore>,
     runner: CommandRunner,
     paths: AccountPaths,
+    migrated: AtomicBool,
     queue: Mutex<()>,
+}
+
+/// Credentials already read during [`AgyAccountManager::list_with_credentials`] so usage
+/// resolution reuses them without re-reading the OS keyring.
+#[derive(Default)]
+pub(crate) struct AgyCredentialsSnapshot {
+    live: Option<AgyKeyringLogin>,
+    state: ManagedAccountsState,
+    stored: HashMap<String, AgyKeyringLogin>,
 }
 
 impl AgyAccountManager {
@@ -138,7 +152,15 @@ impl AgyAccountManager {
         runner: CommandRunner,
         paths: AccountPaths,
     ) -> Self {
-        Self { store, live_keyring, managed, runner, paths, queue: Mutex::new(()) }
+        Self {
+            store,
+            live_keyring,
+            managed,
+            runner,
+            paths,
+            migrated: AtomicBool::new(false),
+            queue: Mutex::new(()),
+        }
     }
 
     fn serial(&self) -> MutexGuard<'_, ()> {
@@ -155,24 +177,53 @@ impl AgyAccountManager {
 
     // MARK: - Listing
 
+    #[cfg(test)]
     pub fn list(&self) -> AccountList {
+        self.list_with_credentials().0
+    }
+
+    /// Reads the live keyring and each managed slot at most once, returning both the UI rows
+    /// and a credential snapshot for [`Self::resolve_usage_credentials`].
+    pub(crate) fn list_with_credentials(&self) -> (AccountList, AgyCredentialsSnapshot) {
         let _serial = self.serial();
         let mut list = AccountList::new(AccountProvider::Antigravity);
         let _ = self.migrate_legacy_default_and_dedupe();
-        match self.read_live() {
+        let mut synced = None;
+        let live = match self.read_live() {
             Ok(live) => {
-                let _ = self.sync_live(live.as_ref());
+                synced = self.sync_live(live.as_ref()).ok().flatten();
+                live
             }
             Err(error) => {
                 list.unavailable_reason = Some(error.to_string());
+                None
             }
-        }
+        };
         let state = self.state();
+        let now = Utc::now();
+        let mut stored_map = HashMap::with_capacity(state.accounts.len());
         list.accounts = state
             .accounts
             .iter()
             .map(|record| {
-                let has_stored = self.read_stored(&record.id).ok().flatten().is_some();
+                let stored = if synced.as_ref().is_some_and(|(id, _)| id == &record.id) {
+                    synced.take().map(|(_, login)| login)
+                } else {
+                    self.read_stored(&record.id).ok().flatten()
+                };
+                let problem = match &stored {
+                    None => Some(PROBLEM_SIGNED_OUT.to_owned()),
+                    Some(login)
+                        if login.is_expired(&now)
+                            && login.refresh_token.as_deref().is_none_or(str::is_empty) =>
+                    {
+                        Some(PROBLEM_SESSION_EXPIRED.to_owned())
+                    }
+                    Some(_) => None,
+                };
+                if let Some(login) = stored {
+                    stored_map.insert(record.id.clone(), login);
+                }
                 AccountRow {
                     id: record.id.clone(),
                     identity: record.identity.clone(),
@@ -180,76 +231,101 @@ impl AgyAccountManager {
                     plan: record.plan.clone(),
                     added_at: Some(record.created_at),
                     usage: None,
-                    problem: (!has_stored).then(|| "Signed out; re-authenticate".to_owned()),
+                    usage_notice: None,
+                    problem,
                     removable: true,
                 }
             })
             .collect();
-        list.selected_account_id = state.active_account_id;
-        list
+        list.selected_account_id = state.active_account_id.clone();
+        (list, AgyCredentialsSnapshot { live, state, stored: stored_map })
     }
 
     /// Valid access tokens for usage lookups across EVERY Antigravity account.
     /// If any account's 1-hour Google access token has expired and it has a
     /// refresh token, refreshes it through the official `agy models` command
     /// (restoring the live keyring immediately for inactive accounts).
-    pub fn usage_credentials(&self) -> Vec<UsageCredential> {
+    #[cfg(test)]
+    pub fn usage_credentials(&self) -> UsageCredentialsBatch {
+        let (_, snapshot) = self.list_with_credentials();
+        self.resolve_usage_credentials(snapshot, None)
+    }
+
+    /// Resolves usable access tokens from a snapshot captured by [`Self::list_with_credentials`],
+    /// avoiding duplicate keyring reads and refreshing expired tokens only for `only_row_ids`
+    /// (or all rows when `None`).
+    pub(crate) fn resolve_usage_credentials(
+        &self,
+        snapshot: AgyCredentialsSnapshot,
+        only_row_ids: Option<&HashSet<String>>,
+    ) -> UsageCredentialsBatch {
         let _serial = self.serial();
-        let _ = self.migrate_legacy_default_and_dedupe();
-        let mut credentials = Vec::new();
-        let now = Utc::now();
+        let mut batch = UsageCredentialsBatch::default();
+        let wants = |row_id: &str| only_row_ids.is_none_or(|ids| ids.contains(row_id));
 
-        let mut live = self.read_live().ok().flatten();
-        let _ = self.sync_live(live.as_ref());
-        if let Some(current) = live.as_ref()
-            && current.is_expired(&now)
-            && current.refresh_token.is_some()
-        {
-            self.refresh_live_token();
-            if let Ok(refreshed) = self.read_live() {
-                let _ = self.sync_live(refreshed.as_ref());
-                live = refreshed;
-            }
-        }
-
-        let state = self.state();
+        let AgyCredentialsSnapshot { mut live, state, mut stored } = snapshot;
         let now = Utc::now();
         if let Some(active_id) = state.active_account_id.as_deref()
-            && let Some(live) = live.as_ref()
-            && let Some(token) = live.valid_access_token(&now)
+            && wants(active_id)
         {
-            credentials.push(UsageCredential {
-                row_id: active_id.to_owned(),
-                identity: live.identity.clone(),
-                access_token: token,
-                account_id: None,
-            });
+            if let Some(current) = live.as_ref()
+                && current.is_expired(&now)
+                && current.refresh_token.is_some()
+            {
+                self.refresh_live_token();
+                if let Ok(refreshed) = self.read_live() {
+                    let _ = self.sync_live(refreshed.as_ref());
+                    if let Some(ref login) = refreshed {
+                        stored.insert(active_id.to_owned(), login.clone());
+                    }
+                    live = refreshed;
+                }
+            }
+            let now = Utc::now();
+            if let Some(live) = live.as_ref()
+                && let Some(token) = live.valid_access_token(&now)
+            {
+                batch.ready.push(UsageCredential {
+                    row_id: active_id.to_owned(),
+                    identity: live.identity.clone(),
+                    access_token: token,
+                    account_id: None,
+                });
+            }
         }
 
         for record in &state.accounts {
+            if !wants(&record.id) {
+                continue;
+            }
             if state.active_account_id.as_deref() == Some(record.id.as_str())
-                && credentials.iter().any(|c| c.row_id == record.id)
+                && batch.ready.iter().any(|c| c.row_id == record.id)
             {
                 continue;
             }
-            let Ok(Some(mut stored)) = self.read_stored(&record.id) else { continue };
+            let Some(mut login) = stored.remove(&record.id) else { continue };
             let now = Utc::now();
-            if stored.is_expired(&now)
-                && stored.refresh_token.is_some()
-                && let Some(refreshed) = self.refresh_inactive_slot(&record.id, &stored)
+            if login.is_expired(&now)
+                && login.refresh_token.is_some()
+                && let Some(refreshed) = self.refresh_inactive_slot(&record.id, &login)
             {
-                stored = refreshed;
+                login = refreshed;
             }
             let now = Utc::now();
-            let Some(token) = stored.valid_access_token(&now) else { continue };
-            credentials.push(UsageCredential {
+            let Some(token) = login.valid_access_token(&now) else {
+                if login.is_expired(&now) && login.refresh_token.as_deref().is_none_or(str::is_empty) {
+                    batch.auth_rejected.push(record.id.clone());
+                }
+                continue;
+            };
+            batch.ready.push(UsageCredential {
                 row_id: record.id.clone(),
                 identity: record.identity.clone(),
                 access_token: token,
                 account_id: None,
             });
         }
-        credentials
+        batch
     }
 
     /// Temporarily loads `stored` into the live keyring (matching its unified/legacy slot),
@@ -572,9 +648,19 @@ impl AgyAccountManager {
 
     // MARK: - Keyring, Migration & Reconciliation
 
+    /// The login `agy` would load. Reads the slot the marker file names, and the other one only
+    /// when that holds no login, so a normal refresh costs one keyring read.
     fn read_live(&self) -> AccountResult<Option<AgyKeyringLogin>> {
-        let snapshot = self.snapshot_live()?;
-        Ok(self.parse_snapshot(&snapshot))
+        let unified_first = self.paths.agy_unified_session_flag().exists();
+        for unified in [unified_first, !unified_first] {
+            let account = if unified { LIVE_UNIFIED_ACCOUNT } else { LIVE_ACCOUNT };
+            let secret = self.live_keyring.read(LIVE_SERVICE, account)?;
+            if let Some(mut login) = secret.as_deref().and_then(AgyKeyringLogin::parse) {
+                login.unified |= unified;
+                return Ok(Some(login));
+            }
+        }
+        Ok(None)
     }
 
     fn read_stored(&self, slot: &str) -> AccountResult<Option<AgyKeyringLogin>> {
@@ -583,8 +669,12 @@ impl AgyAccountManager {
     }
 
     /// Migrates any legacy `system-default` Keychain slot into the flat `accounts`
-    /// list and removes duplicate entries for the same email.
+    /// list and removes duplicate entries for the same email. Runs at most once per
+    /// manager instance.
     fn migrate_legacy_default_and_dedupe(&self) -> AccountResult<()> {
+        if self.migrated.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
         if let Ok(Some(legacy)) = self.read_stored(LEGACY_DEFAULT_SLOT) {
             let state = self.state();
             if let Some(existing) = state.accounts.iter().find(|r| r.identity.matches(&legacy.identity)) {
@@ -647,9 +737,11 @@ impl AgyAccountManager {
 
     /// Reconciles the live keyring login into `state.accounts`: updates stored tokens
     /// when the account is already known, or auto-imports it if it is a new login.
-    fn sync_live(&self, live: Option<&AgyKeyringLogin>) -> AccountResult<()> {
+    /// Returns the synced account's id and login so callers can reuse it without
+    /// re-reading that keyring slot.
+    fn sync_live(&self, live: Option<&AgyKeyringLogin>) -> AccountResult<Option<(String, AgyKeyringLogin)>> {
         let Some(live) = live else {
-            return Ok(());
+            return Ok(None);
         };
         let state = self.state();
         if let Some(existing) = state.accounts.iter().find(|r| r.identity.matches(&live.identity)) {
@@ -666,6 +758,7 @@ impl AgyAccountManager {
                     record.plan = live.plan.clone();
                 }
             });
+            Ok(Some((existing_id, live.clone())))
         } else {
             let now = Utc::now();
             let record = ManagedAccountRecord {
@@ -677,12 +770,13 @@ impl AgyAccountManager {
                 last_authenticated_at: now,
             };
             self.managed.write(MANAGED_SERVICE, &record.id, &live.raw_secret)?;
+            let id = record.id.clone();
             self.update(|state| {
                 state.accounts.push(record.clone());
                 state.active_account_id = Some(record.id.clone());
             });
+            Ok(Some((id, live.clone())))
         }
-        Ok(())
     }
 }
 
@@ -698,6 +792,10 @@ mod tests {
     use crate::secrets::MemorySecretStore;
     use serde_json::json;
     use soprano_platform::StateStore;
+
+    /// Refreshing an expired token runs `agy models`: with this shell it fails, so tests never
+    /// run the installed `agy` against the real keyring.
+    const NO_SHELL: &str = "/nonexistent/shell";
 
     fn keyring_blob(email: &str, access: &str, refresh: &str, expiry: &str) -> String {
         keyring_blob_with_unified(email, access, refresh, expiry, false)
@@ -766,7 +864,7 @@ mod tests {
             store,
             Arc::clone(&keyring) as Arc<dyn SecretStore>,
             Arc::clone(&managed) as Arc<dyn SecretStore>,
-            CommandRunner::new("/bin/sh"),
+            CommandRunner::new(NO_SHELL),
             paths,
         );
 
@@ -785,7 +883,7 @@ mod tests {
 
         let creds = manager.usage_credentials();
         let tokens: Vec<(&str, &str)> =
-            creds.iter().map(|c| (c.identity.email.as_str(), c.access_token.as_str())).collect();
+            creds.ready.iter().map(|c| (c.identity.email.as_str(), c.access_token.as_str())).collect();
         assert!(tokens.contains(&("work@gmail.com", "tok-work")));
         assert!(tokens.contains(&("first@gmail.com", "tok-first")));
 
@@ -851,7 +949,7 @@ mod tests {
             store,
             Arc::clone(&keyring) as Arc<dyn SecretStore>,
             Arc::clone(&managed) as Arc<dyn SecretStore>,
-            CommandRunner::new("/bin/sh"),
+            CommandRunner::new(NO_SHELL),
             paths,
         );
 
@@ -883,6 +981,60 @@ mod tests {
         assert_eq!(keyring.read(LIVE_SERVICE, LIVE_ACCOUNT).unwrap(), None);
         assert!(flag.exists());
         assert_eq!(manager.list().selected_account_id.as_deref(), Some(furkan_id.as_str()));
+    }
+
+    #[test]
+    fn reads_only_the_live_slot_the_session_flag_names_while_it_holds_a_login() {
+        struct RecordingStore {
+            inner: MemorySecretStore,
+            reads: Mutex<Vec<String>>,
+        }
+        impl SecretStore for RecordingStore {
+            fn read(&self, service: &str, account: &str) -> Result<Option<String>, crate::SecretStoreError> {
+                self.reads.lock().unwrap().push(account.to_owned());
+                self.inner.read(service, account)
+            }
+            fn write(
+                &self,
+                service: &str,
+                account: &str,
+                secret: &str,
+            ) -> Result<(), crate::SecretStoreError> {
+                self.inner.write(service, account, secret)
+            }
+            fn delete(&self, service: &str, account: &str) -> Result<(), crate::SecretStoreError> {
+                self.inner.delete(service, account)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(&dir);
+        let flag = paths.agy_unified_session_flag();
+        let live = Arc::new(RecordingStore { inner: MemorySecretStore::default(), reads: Mutex::default() });
+        let expiry = "2099-01-01T00:00:00Z";
+        let unified = keyring_blob_with_unified("uni@gmail.com", "tok-u", "ref-u", expiry, true);
+        let legacy = keyring_blob("old@gmail.com", "tok-l", "ref-l", expiry);
+        live.inner.write(LIVE_SERVICE, LIVE_UNIFIED_ACCOUNT, &unified).unwrap();
+        live.inner.write(LIVE_SERVICE, LIVE_ACCOUNT, &legacy).unwrap();
+        fs::create_dir_all(flag.parent().unwrap()).unwrap();
+        fs::write(&flag, b"").unwrap();
+        let manager = AgyAccountManager::new(
+            AccountStateStore::new(StateStore::in_memory()),
+            Arc::clone(&live) as Arc<dyn SecretStore>,
+            Arc::new(MemorySecretStore::default()),
+            CommandRunner::new(NO_SHELL),
+            paths,
+        );
+        let read = || {
+            let email = manager.read_live().unwrap().expect("login").identity.email;
+            (email, std::mem::take(&mut *live.reads.lock().unwrap()))
+        };
+
+        assert_eq!(read(), ("uni@gmail.com".into(), vec![LIVE_UNIFIED_ACCOUNT.into()]));
+        fs::remove_file(&flag).unwrap();
+        assert_eq!(read(), ("old@gmail.com".into(), vec![LIVE_ACCOUNT.into()]));
+        live.inner.delete(LIVE_SERVICE, LIVE_ACCOUNT).unwrap();
+        assert_eq!(read(), ("uni@gmail.com".into(), vec![LIVE_ACCOUNT.into(), LIVE_UNIFIED_ACCOUNT.into()]));
     }
 
     #[test]
@@ -924,7 +1076,7 @@ mod tests {
             store,
             Arc::clone(&keyring) as Arc<dyn SecretStore>,
             Arc::clone(&managed) as Arc<dyn SecretStore>,
-            CommandRunner::new("/bin/sh"),
+            CommandRunner::new(NO_SHELL),
             paths,
         );
 
@@ -973,7 +1125,7 @@ mod tests {
             store,
             Arc::clone(&keyring) as Arc<dyn SecretStore>,
             Arc::clone(&managed) as Arc<dyn SecretStore>,
-            CommandRunner::new("/bin/sh"),
+            CommandRunner::new(NO_SHELL),
             paths,
         );
 
@@ -1023,7 +1175,7 @@ mod tests {
             store,
             Arc::clone(&keyring) as Arc<dyn SecretStore>,
             Arc::clone(&managed) as Arc<dyn SecretStore>,
-            CommandRunner::new("/bin/sh"),
+            CommandRunner::new(NO_SHELL),
             paths,
         );
         let list = manager.list();

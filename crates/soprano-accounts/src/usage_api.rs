@@ -1,6 +1,7 @@
 //! The providers' own rate-limit endpoints — the same ones Claude Code, the
 //! Codex CLI and omp read.
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -24,10 +25,23 @@ pub struct UsageCredential {
     pub account_id: Option<String>,
 }
 
+/// Outcome of collecting usable access tokens for one provider's rows.
+#[derive(Debug, Default)]
+pub(crate) struct UsageCredentialsBatch {
+    /// Rows with a valid access token ready to query the usage API.
+    pub ready: Vec<UsageCredential>,
+    /// Rows whose refresh token is expired, missing, or rejected by the provider.
+    pub auth_rejected: Vec<String>,
+    /// Rows whose token refresh failed transiently (for example, rate-limited or offline).
+    pub refresh_errors: HashMap<String, UsageApiError>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UsageApiError {
     #[error("The usage service answered {0}.")]
     Http(u16),
+    #[error("The provider rejected this account's session.")]
+    AuthRejected,
     #[error("The usage service rate-limited the request.")]
     RateLimited { retry_after_seconds: Option<u64> },
     #[error("The usage service sent something Soprano could not read.")]
@@ -77,7 +91,7 @@ pub fn refresh_claude_token_with_scopes(
 ) -> Result<RefreshedToken, UsageApiError> {
     let body = claude_refresh_body(refresh_token, scopes);
     let headers = claude_refresh_headers();
-    let data = post(CLAUDE_TOKEN_URL, &headers, &body)?;
+    let data = post_oauth_token(CLAUDE_TOKEN_URL, &headers, &body)?;
     parse_refreshed_token(&data)
 }
 
@@ -115,7 +129,7 @@ pub fn refresh_codex_token(refresh_token: &str) -> Result<RefreshedToken, UsageA
         ("Accept", "application/json".to_owned()),
         ("User-Agent", "codex-cli".to_owned()),
     ];
-    let data = post(CODEX_TOKEN_URL, &headers, &body)?;
+    let data = post_oauth_token(CODEX_TOKEN_URL, &headers, &body)?;
     parse_refreshed_token(&data)
 }
 
@@ -740,13 +754,70 @@ fn post_antigravity(path: &str, headers: &[(&str, String)], body: &[u8]) -> Resu
     Err(last_error)
 }
 
-fn post(url: &str, headers: &[(&str, String)], body: &[u8]) -> Result<Vec<u8>, UsageApiError> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+/// Shared HTTP agent reused across all provider usage and OAuth token requests so TLS
+/// sessions and keep-alive connections are pooled instead of rebuilt per request.
+static HTTP_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
         .http_status_as_error(false)
         .build()
-        .into();
-    let mut request = agent.post(url);
+        .into()
+});
+
+fn post_oauth_token(url: &str, headers: &[(&str, String)], body: &[u8]) -> Result<Vec<u8>, UsageApiError> {
+    let mut request = HTTP_AGENT.post(url);
+    for (field, value) in headers {
+        request = request.header(*field, value);
+    }
+    let mut response = request.send(body).map_err(|error| UsageApiError::Transport(error.to_string()))?;
+    let status = response.status().as_u16();
+    if status == 429 {
+        return Err(UsageApiError::RateLimited { retry_after_seconds: parse_retry_after(&response) });
+    }
+    let bytes =
+        response.body_mut().read_to_vec().map_err(|error| UsageApiError::Transport(error.to_string()))?;
+    if !(200..300).contains(&status) {
+        if is_oauth_auth_rejected(status, &bytes) {
+            return Err(UsageApiError::AuthRejected);
+        }
+        return Err(UsageApiError::Http(status));
+    }
+    Ok(bytes)
+}
+
+/// Returns true when an OAuth token-refresh response definitively rejects the refresh token
+/// (expired, revoked, or reused) rather than failing transiently.
+pub(crate) fn is_oauth_auth_rejected(status: u16, body: &[u8]) -> bool {
+    if status == 401 {
+        return true;
+    }
+    if status != 400 {
+        return false;
+    }
+    let Ok(Value::Object(object)) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let code = object
+        .get("error")
+        .and_then(|err| match err {
+            Value::String(s) => Some(s.as_str()),
+            Value::Object(nested) => nested.get("code").and_then(Value::as_str),
+            _ => None,
+        })
+        .unwrap_or("");
+    matches!(
+        code,
+        "invalid_grant"
+            | "invalid_token"
+            | "refresh_token_expired"
+            | "refresh_token_reused"
+            | "token_revoked"
+            | "unauthorized"
+    )
+}
+
+fn post(url: &str, headers: &[(&str, String)], body: &[u8]) -> Result<Vec<u8>, UsageApiError> {
+    let mut request = HTTP_AGENT.post(url);
     for (field, value) in headers {
         request = request.header(*field, value);
     }
@@ -771,12 +842,7 @@ pub(crate) fn claude_headers(access_token: &str) -> Vec<(&'static str, String)> 
 }
 
 fn get(url: &str, headers: &[(&str, String)]) -> Result<Vec<u8>, UsageApiError> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let mut request = agent.get(url);
+    let mut request = HTTP_AGENT.get(url);
     for (field, value) in headers {
         request = request.header(*field, value);
     }
@@ -1069,5 +1135,17 @@ mod tests {
         assert_eq!(usage.windows.len(), 1);
         assert_eq!(usage.windows[0].label, "7d");
         assert!((usage.windows[0].used_fraction - 0.145).abs() < 1e-6);
+    }
+
+    #[test]
+    fn oauth_auth_rejection_detects_expired_and_revoked_refresh_tokens_without_flagging_transient_errors() {
+        assert!(is_oauth_auth_rejected(
+            400,
+            br#"{"error_code":null,"error":"invalid_grant","error_description":"Refresh token expired"}"#,
+        ));
+        assert!(is_oauth_auth_rejected(400, br#"{"error":{"code":"refresh_token_reused"}}"#));
+        assert!(is_oauth_auth_rejected(401, b""));
+        assert!(!is_oauth_auth_rejected(400, br#"{"error":"invalid_request"}"#));
+        assert!(!is_oauth_auth_rejected(500, br#"{"error":"invalid_grant"}"#));
     }
 }

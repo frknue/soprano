@@ -17,6 +17,7 @@ soprano-text = { path = "../soprano-text" }
 soprano-types = { path = "../soprano-types" }
 soprano-ui = { path = "../soprano-ui" }
 gpui.workspace = true
+gpui-base = "=0.9.1"
 gpui-component.workspace = true
 serde_json.workspace = true
 chrono = { version = "0.4.42", default-features = false, features = ["std", "clock"] }

@@ -1,10 +1,10 @@
 //! Reading Antigravity (`agy`) usage history from its JSONL transcripts, and combining
 //! multiple [`UsageStatisticsService`] backends (omp + Antigravity) into one board feed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use chrono::{DateTime, Local, NaiveTime, TimeZone};
 use serde_json::Value;
@@ -15,6 +15,10 @@ use crate::history::{
 use crate::json::{number_int, objects_at, parse_object, str_at};
 use crate::timeline::date_from_value;
 
+use super::cache::{
+    CachedFileGroups, CachedUsageGroup, MergedGroupKey, UsageFileCache, can_use_cached_for_since,
+    contains_bytes, default_usage_cache_path, file_stamp, finish_merged, merge_cached_groups, tz_cache_key,
+};
 use super::folder_name;
 use super::pricing::PricingCatalog;
 use super::statistics::{
@@ -33,11 +37,17 @@ const MTIME_SKIP_MARGIN: Duration = Duration::from_secs(3600);
 pub struct AgyUsageStatistics {
     home: PathBuf,
     temporary_directory: PathBuf,
+    cache_path: Option<PathBuf>,
 }
 
 impl AgyUsageStatistics {
     pub fn new(home: PathBuf, temporary_directory: PathBuf) -> Self {
-        Self { home, temporary_directory }
+        Self { home, temporary_directory, cache_path: default_usage_cache_path() }
+    }
+
+    pub fn with_cache_path(mut self, cache_path: Option<PathBuf>) -> Self {
+        self.cache_path = cache_path;
+        self
     }
 }
 
@@ -52,7 +62,15 @@ impl UsageStatisticsService for AgyUsageStatistics {
         granularity: UsageGranularity,
     ) -> Result<Vec<UsageGroup>, UsageStatisticsError> {
         let catalog = PricingCatalog::from_home(&self.home);
-        Ok(read_agy_groups(&self.home, &self.temporary_directory, since, granularity, &Local, &catalog))
+        Ok(read_agy_groups_cached(
+            &self.home,
+            &self.temporary_directory,
+            since,
+            granularity,
+            &Local,
+            &catalog,
+            self.cache_path.as_deref(),
+        ))
     }
 }
 
@@ -92,11 +110,31 @@ impl UsageStatisticsService for CombinedUsageStatistics {
         since: Option<UsageDate>,
         granularity: UsageGranularity,
     ) -> Result<Vec<UsageGroup>, UsageStatisticsError> {
+        let results: Vec<Result<Vec<UsageGroup>, UsageStatisticsError>> = if self.services.len() <= 1 {
+            self.services.iter().map(|service| service.groups(since, granularity)).collect()
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = self
+                    .services
+                    .iter()
+                    .map(|service| scope.spawn(move || service.groups(since, granularity)))
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(UsageStatisticsError::Database("usage reader thread panicked".into()))
+                        })
+                    })
+                    .collect()
+            })
+        };
+
         let mut merged: HashMap<GroupKey, UsageTotals> = HashMap::new();
         let mut succeeded = 0usize;
         let mut first_error = None;
-        for service in &self.services {
-            match service.groups(since, granularity) {
+        for result in results {
+            match result {
                 Ok(groups) => {
                     succeeded += 1;
                     for group in groups {
@@ -145,6 +183,7 @@ struct GroupKey {
     folder: String,
 }
 
+#[cfg(test)]
 fn read_agy_groups<Tz: TimeZone>(
     home: &Path,
     temporary_directory: &Path,
@@ -153,31 +192,118 @@ fn read_agy_groups<Tz: TimeZone>(
     tz: &Tz,
     catalog: &PricingCatalog,
 ) -> Vec<UsageGroup> {
-    let mut merged: HashMap<GroupKey, UsageTotals> = HashMap::new();
-    for path in discover_agy_transcript_paths(home) {
-        if let Some(cutoff) = since
-            && let Some(modified) = file_modified_at(&path)
-            && modified + chrono::Duration::from_std(MTIME_SKIP_MARGIN).unwrap_or_default() < cutoff
-        {
-            continue;
-        }
-        collect_transcript(&path, home, temporary_directory, since, granularity, tz, catalog, &mut merged);
-    }
-    merged
-        .into_iter()
-        .map(|(key, totals)| UsageGroup {
-            start: key.start,
-            provider: key.provider,
-            model: key.model,
-            agent: key.agent,
-            folder: key.folder,
-            totals,
-        })
-        .collect()
+    read_agy_groups_cached(home, temporary_directory, since, granularity, tz, catalog, None)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_transcript<Tz: TimeZone>(
+fn read_agy_groups_cached<Tz: TimeZone>(
+    home: &Path,
+    temporary_directory: &Path,
+    since: Option<UsageDate>,
+    granularity: UsageGranularity,
+    tz: &Tz,
+    catalog: &PricingCatalog,
+    cache_path: Option<&Path>,
+) -> Vec<UsageGroup> {
+    let paths = discover_agy_transcript_paths(home);
+    let active_paths: HashSet<PathBuf> = paths.iter().cloned().collect();
+    let mut cache =
+        UsageFileCache::load(cache_path, "antigravity", tz_cache_key(tz, home, temporary_directory));
+    let mut merged: HashMap<MergedGroupKey, UsageTotals> = HashMap::new();
+    let skip_margin = chrono::Duration::from_std(MTIME_SKIP_MARGIN).unwrap_or_default();
+
+    for path in paths {
+        let Some((size, modified_ms)) = file_stamp(&path) else { continue };
+        if let Some(cutoff) = since
+            && let Some(modified) = DateTime::from_timestamp_millis(modified_ms)
+            && modified + skip_margin < cutoff
+        {
+            continue;
+        }
+        if let Some(cached) = cache.get(&path, size, modified_ms) {
+            if can_use_cached_for_since(cached, since, tz) {
+                merge_cached_groups(cached, since, granularity, tz, &mut merged);
+                continue;
+            }
+            collect_transcript_filtered(
+                &path,
+                home,
+                temporary_directory,
+                since,
+                granularity,
+                tz,
+                catalog,
+                &mut merged,
+            );
+            continue;
+        }
+        let parsed = parse_agy_file_hourly(&path, home, temporary_directory, tz, catalog);
+        if can_use_cached_for_since(&parsed, since, tz) {
+            merge_cached_groups(&parsed, since, granularity, tz, &mut merged);
+        } else {
+            collect_transcript_filtered(
+                &path,
+                home,
+                temporary_directory,
+                since,
+                granularity,
+                tz,
+                catalog,
+                &mut merged,
+            );
+        }
+        cache.insert(path, size, modified_ms, parsed);
+    }
+    cache.save(&active_paths);
+    finish_merged(merged)
+}
+
+fn parse_agy_file_hourly<Tz: TimeZone>(
+    path: &Path,
+    home: &Path,
+    temporary_directory: &Path,
+    tz: &Tz,
+    catalog: &PricingCatalog,
+) -> CachedFileGroups {
+    let (records, folder) = parse_agy_records(path, home, temporary_directory, None, catalog);
+    if records.is_empty() {
+        return CachedFileGroups::default();
+    }
+    let mut min_ts_ms: Option<i64> = None;
+    let mut max_ts_ms: Option<i64> = None;
+    let mut by_key: HashMap<GroupKey, UsageTotals> = HashMap::new();
+    for (timestamp, model, totals) in records {
+        let ts_ms = timestamp.timestamp_millis();
+        min_ts_ms = Some(min_ts_ms.map_or(ts_ms, |m| m.min(ts_ms)));
+        max_ts_ms = Some(max_ts_ms.map_or(ts_ms, |m| m.max(ts_ms)));
+        let start = bucket_start(timestamp, UsageGranularity::Hour, tz);
+        let key = GroupKey {
+            start,
+            provider: "antigravity".to_owned(),
+            model,
+            agent: "antigravity".to_owned(),
+            folder: folder.clone(),
+        };
+        by_key.entry(key).or_default().add(&totals);
+    }
+    let groups = by_key
+        .into_iter()
+        .map(|(key, totals)| {
+            CachedUsageGroup::from_group(&UsageGroup {
+                start: key.start,
+                provider: key.provider,
+                model: key.model,
+                agent: key.agent,
+                folder: key.folder,
+                totals,
+            })
+        })
+        .collect();
+    CachedFileGroups { min_ts_ms, max_ts_ms, groups }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_transcript_filtered<Tz: TimeZone>(
     path: &Path,
     home: &Path,
     temporary_directory: &Path,
@@ -185,14 +311,37 @@ fn collect_transcript<Tz: TimeZone>(
     granularity: UsageGranularity,
     tz: &Tz,
     catalog: &PricingCatalog,
-    merged: &mut HashMap<GroupKey, UsageTotals>,
+    merged: &mut HashMap<MergedGroupKey, UsageTotals>,
 ) {
+    let (records, folder) = parse_agy_records(path, home, temporary_directory, since, catalog);
+    for (timestamp, model, totals) in records {
+        let start = bucket_start(timestamp, granularity, tz);
+        let key = (start, "antigravity".to_owned(), model, "antigravity".to_owned(), folder.clone());
+        merged.entry(key).or_default().add(&totals);
+    }
+}
+
+fn parse_agy_records(
+    path: &Path,
+    home: &Path,
+    temporary_directory: &Path,
+    since: Option<UsageDate>,
+    catalog: &PricingCatalog,
+) -> (Vec<(UsageDate, String, UsageTotals)>, String) {
     let mut explicit_cwd: Option<String> = None;
     let mut inferred_git: Option<(String, Option<String>)> = None;
     let mut inferred_dir: Option<String> = None;
     let mut records: Vec<(UsageDate, String, UsageTotals)> = Vec::new();
 
     read_jsonl_lines(path, |line| {
+        // Fast byte pre-filter before JSON parsing so huge tool-output lines are skipped.
+        let is_planner = contains_bytes(line, b"PLANNER_RESPONSE");
+        if !is_planner
+            && (explicit_cwd.is_some()
+                || (!contains_bytes(line, b"\"cwd\"") && !contains_bytes(line, b"\"workspacePaths\"")))
+        {
+            return;
+        }
         let Some(record) = parse_object(line) else { return };
         if let Some(cwd) = str_at(&record, "cwd").filter(|c| !c.is_empty()) {
             explicit_cwd = Some(cwd.to_owned());
@@ -249,28 +398,13 @@ fn collect_transcript<Tz: TimeZone>(
         records.push((timestamp, model, totals));
     });
 
-    if records.is_empty() {
-        return;
-    }
-
     let cwd_path = explicit_cwd
         .or_else(|| inferred_git.map(|(root, _)| root))
         .or(inferred_dir)
         .map(PathBuf::from)
         .unwrap_or_else(|| home.to_path_buf());
     let folder = folder_name::encode(&cwd_path, home, temporary_directory);
-
-    for (timestamp, model, totals) in records {
-        let start = bucket_start(timestamp, granularity, tz);
-        let key = GroupKey {
-            start,
-            provider: "antigravity".to_owned(),
-            model,
-            agent: "antigravity".to_owned(),
-            folder: folder.clone(),
-        };
-        merged.entry(key).or_default().add(&totals);
-    }
+    (records, folder)
 }
 
 pub(super) fn bucket_start<Tz: TimeZone>(
@@ -289,12 +423,6 @@ pub(super) fn bucket_start<Tz: TimeZone>(
 
 fn token_count(value: Option<&Value>) -> u64 {
     number_int(value).and_then(|n| u64::try_from(n).ok()).unwrap_or(0)
-}
-
-fn file_modified_at(path: &Path) -> Option<UsageDate> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    let millis = modified.duration_since(UNIX_EPOCH).ok()?.as_millis();
-    DateTime::from_timestamp_millis(i64::try_from(millis).ok()?)
 }
 
 #[cfg(test)]
@@ -420,5 +548,47 @@ mod tests {
         let groups = partial.groups(None, UsageGranularity::Day).unwrap();
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].provider, "antigravity");
+    }
+
+    #[test]
+    fn agy_usage_prefilter_skips_huge_tool_output_lines_and_keeps_cwd_and_planner_usage() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let temp = root.path().join("tmp");
+        let cache_db = root.path().join("usage-cache.db");
+        let project = home.join("git/soprano");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+
+        let log_dir = home.join(".gemini/antigravity-cli/brain/conv-prefilter/.system_generated/logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let huge_blob = "x".repeat(200_000);
+        let transcript = format!(
+            concat!(
+                "{{\"type\":\"SESSION_META\",\"cwd\":\"{cwd}\"}}\n",
+                "{{\"type\":\"TOOL_RESPONSE\",\"output\":\"{blob}\"}}\n",
+                "not-json-at-all-no-planner-marker\n",
+                "{{\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"2026-11-25T10:05:00Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":400,\"output_tokens\":100}}\n"
+            ),
+            cwd = project.display(),
+            blob = huge_blob
+        );
+        std::fs::write(log_dir.join("transcript.jsonl"), transcript).unwrap();
+
+        let catalog = PricingCatalog::builtin();
+        let groups = read_agy_groups_cached(
+            &home,
+            &temp,
+            None,
+            UsageGranularity::Day,
+            &zone(),
+            &catalog,
+            Some(&cache_db),
+        );
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].folder, "-git-soprano");
+        assert_eq!(groups[0].totals.requests, 1);
+        assert_eq!(groups[0].totals.input_tokens, 400);
+        assert_eq!(groups[0].totals.output_tokens, 100);
     }
 }

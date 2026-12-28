@@ -23,10 +23,9 @@ pub const SIDEBAR_VISIBLE_KEY: &str = "soprano-sidebar-visible";
 /// opens Chat UI with this agent pre-selected).
 pub const LAST_CHAT_AGENT_KEY: &str = "soprano-last-chat-agent";
 
-/// A full-workspace page right of the sidebar (`showAutomations`).
+/// A full-workspace page right of the sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
-    Automations,
     Statistics,
 }
 
@@ -92,20 +91,16 @@ pub enum Command {
     ToggleExplorer,
     ToggleSourceControl,
     ToggleSessionHistory,
+    ToggleSubagents,
     OpenSettings,
     OpenAccountsSettings,
     OpenSettingsFile,
     /// Open the Agents window, bring it forward, or close it while it is in front.
     ToggleDashboard,
-    ToggleAutomations,
-    /// Show the Automations page (on its list).
-    OpenAutomations,
-    /// A sidebar row was chosen: the Automations or Statistics page gives way to the workspace.
+    /// A sidebar row was chosen: the Statistics page gives way to the workspace.
     LeavePage,
     /// Show the statistics board, or return from it to the workspace.
     ToggleStatistics,
-    /// Show the Automations page on a run's report.
-    OpenAutomationRun(String),
     /// Choose a Markdown file and open it in a live reader there.
     OpenMarkdown(MarkdownTarget),
     /// A file URL clicked in a chat answer or dashboard transcript.
@@ -147,8 +142,6 @@ pub struct Shell {
     pub sidebar_visible: bool,
     /// The width the sidebar has (and reopens at).
     pub sidebar_width: f32,
-    /// The resize handle is hovered or dragged: the sidebar edge shows it.
-    pub sidebar_resize_highlighted: bool,
     pub keybinding_mode: KeybindingState,
     /// Control is held: agent jump numbers show in the sidebar's Agents section.
     pub control_held: bool,
@@ -224,7 +217,6 @@ impl Shell {
             keybindings,
             sidebar_visible,
             sidebar_width,
-            sidebar_resize_highlighted: false,
             keybinding_mode: KeybindingState::Normal,
             control_held: false,
             page: None,

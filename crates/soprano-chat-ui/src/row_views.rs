@@ -25,7 +25,7 @@ use crate::rows::{
     AssistantRowModel, ChangedFilesModel, ExpansionSet, FileDiffRowModel, FoldRowModel, LiveWorkRowModel,
     TimelineRowContent, UserRowModel, WorkEntryRowModel, WorkGroupRowModel,
 };
-use crate::timeline_view::TimelineView;
+use crate::timeline_view::{TimelineEvent, TimelineView};
 use crate::widgets::{
     BODY_INSET, CODE_FONT_FAMILY, Chevron, TimelineButton, TimelineButtonStyle, WorkLogLine, icon_slot,
     label, text_size,
@@ -143,8 +143,8 @@ impl TimelineView {
 
     /// A right-aligned bubble (`max-w-[80%] rounded-2xl p-3 bg-message`): long text folded at
     /// 176 px with "Show full message", the "↪ Steer" marker, attached images/files rendered as
-    /// thumbnails and chips above the bubble, and a hover footer with the timestamp and
-    /// "Copy message".
+    /// thumbnails and chips above the bubble, and a hover footer with the timestamp, "Edit from
+    /// here" (when the conversation can go back to the message) and "Copy message".
     fn render_user(
         &mut self,
         row_id: &str,
@@ -157,7 +157,8 @@ impl TimelineView {
         let group = Self::row_group(row_id);
         let max_bubble = (lane * 0.8).floor();
         let content_width = max_bubble - 24.0;
-        let (body, attachments) = split_message_attachments(&model.message.text);
+        let body = model.body();
+        let attachments = model.attachments();
         let has_body = !body.is_empty();
         // The Markdown's height as last laid out (its blank lines are 10 px gaps, its code
         // smaller), kept with the row; the source text's height stands in until then.
@@ -169,7 +170,7 @@ impl TimelineView {
         let full_height = match *measured.read(cx) {
             _ if !has_body => 0.0,
             Some(height) => height,
-            None => text_height(&body, content_width, window, cx),
+            None => text_height(body, content_width, window, cx),
         };
         let collapsible = has_body && full_height > COLLAPSED_HEIGHT + 24.0;
         let folded = collapsible && !model.expanded;
@@ -177,12 +178,16 @@ impl TimelineView {
         let copy_text = model.message.text.clone();
         let copied = self.copied.as_deref() == Some(row_id);
         let row = row_id.to_owned();
-        let attachment_strip = render_message_attachments(row_id, &attachments, max_bubble, &t);
+        let attachment_strip = self.render_message_attachments(row_id, attachments, max_bubble, &t);
+        let rewinds = model.turn_id.clone().filter(|turn| self.rewind_support(turn).is_some());
         let text_bubble = has_body.then(|| {
-            let markdown =
-                Markdown::new(SharedString::from(format!("{row_id}-text")), body, MarkdownStyle::USER)
-                    .scale(t.chat_zoom())
-                    .shrink_to_fit(true);
+            let markdown = Markdown::new(
+                SharedString::from(format!("{row_id}-text")),
+                body.to_owned(),
+                MarkdownStyle::USER,
+            )
+            .scale(t.chat_zoom())
+            .shrink_to_fit(true);
             div()
                 .max_w(t.cz(max_bubble))
                 .rounded(t.cz(16.0))
@@ -264,7 +269,29 @@ impl TimelineView {
                     .opacity(0.0)
                     .group_hover(group, |s| s.opacity(1.0))
                     .child(time_label(model.message.created_at, &t, cx))
-                    .child(self.copy_button(&row, copy_text, copied, cx)),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(t.cz(2.0))
+                            .when_some(rewinds, |buttons, turn_id| {
+                                buttons.child(
+                                    IconButton::new(
+                                        SharedString::from(format!("{row_id}-edit")),
+                                        IconName::SquarePen,
+                                    )
+                                    .size(IconButtonSize::Pane)
+                                    .scale(t.chat_zoom_factor())
+                                    .tooltip("Edit from here")
+                                    .on_click(cx.listener(
+                                        move |this, event: &gpui::ClickEvent, window, cx| {
+                                            this.show_rewind_menu(event.position(), &turn_id, window, cx)
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(self.copy_button(&row, copy_text, copied, cx)),
+                    ),
             )
             .into_any_element()
     }
@@ -342,7 +369,8 @@ impl TimelineView {
     }
 
     /// A message waiting for the running turn: dashed bubble at the end with "Send now" (steers
-    /// it in, when the agent can be steered) and "Remove".
+    /// it in, when the agent can be steered), "Edit" (its text goes to the composer; the bubble
+    /// says so and offers nothing meanwhile) and "Remove".
     fn render_queued(
         &mut self,
         row_id: &str,
@@ -355,9 +383,11 @@ impl TimelineView {
         let max_bubble = (lane * 0.8).floor();
         let send_id = message.id.clone();
         let remove_id = message.id.clone();
+        let edit_id = message.id.clone();
+        let editing = self.editing_queued().as_ref() == Some(&message.id);
         let (body, attachments) = split_message_attachments(&message.text);
         let has_body = !body.is_empty();
-        let attachment_strip = render_message_attachments(row_id, &attachments, max_bubble - 24.0, &t);
+        let attachment_strip = self.render_message_attachments(row_id, &attachments, max_bubble - 24.0, &t);
         div()
             .w_full()
             .flex()
@@ -369,7 +399,8 @@ impl TimelineView {
                     .rounded(t.cz(16.0))
                     .border_1()
                     .border_dashed()
-                    .border_color(t.input)
+                    .border_color(if editing { t.accent } else { t.input })
+                    .when(editing, |bubble| bubble.opacity(0.6))
                     .p(t.cz(12.0))
                     .flex()
                     .flex_col()
@@ -396,8 +427,13 @@ impl TimelineView {
                     .flex()
                     .items_center()
                     .gap(t.cz(4.0))
-                    .child(div().mr(t.cz(4.0)).child(label("Queued", text_size::SMALL, t.muted, cx)))
-                    .when(self.can_send_queued_now(), |footer| {
+                    .child(div().mr(t.cz(4.0)).child(label(
+                        if editing { "Editing in the composer" } else { "Queued" },
+                        text_size::SMALL,
+                        t.muted,
+                        cx,
+                    )))
+                    .when(!editing && self.can_send_queued_now(), |footer| {
                         footer.child(
                             TimelineButton::new(
                                 format!("{row_id}-send"),
@@ -408,15 +444,30 @@ impl TimelineView {
                             .on_click(cx.listener(move |this, _, _, cx| this.send_queued_now(&send_id, cx))),
                         )
                     })
-                    .child(
-                        TimelineButton::new(
-                            format!("{row_id}-remove"),
-                            "Remove",
-                            TimelineButtonStyle::GhostMuted,
+                    .when(!editing && self.can_edit_queued(), |footer| {
+                        footer.child(
+                            TimelineButton::new(
+                                format!("{row_id}-edit"),
+                                "Edit",
+                                TimelineButtonStyle::GhostMuted,
+                            )
+                            .icon(IconName::SquarePen)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(TimelineEvent::EditQueuedRequested(edit_id.clone()))
+                            })),
                         )
-                        .icon(timeline_icon::CLOSE)
-                        .on_click(cx.listener(move |this, _, _, cx| this.remove_queued(&remove_id, cx))),
-                    ),
+                    })
+                    .when(!editing, |footer| {
+                        footer.child(
+                            TimelineButton::new(
+                                format!("{row_id}-remove"),
+                                "Remove",
+                                TimelineButtonStyle::GhostMuted,
+                            )
+                            .icon(timeline_icon::CLOSE)
+                            .on_click(cx.listener(move |this, _, _, cx| this.remove_queued(&remove_id, cx))),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -893,14 +944,13 @@ impl TimelineView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = cx.soprano_theme().clone();
-        let nodes = changed_file_tree::build(&model.files);
-        let tree_rows = changed_file_tree::rows(&nodes, &model.closed_folders);
+        let tree = &model.tree;
         let count = model.files.len();
-        let has_directories = model.files.iter().any(|f| f.path.contains('/'));
+        let has_directories = tree.has_directories;
         let all_open = model.closed_folders.is_empty();
         let narrow = width < CARD_NARROW_WIDTH;
         let turn_id = model.turn_id.clone();
-        let all_paths: HashSet<String> = changed_file_tree::directory_paths(&nodes).into_iter().collect();
+        let all_paths = tree.directory_paths.clone();
         let fill = if t.is_dark() { t.input.opacity(0.2) } else { t.raised };
         div()
             .w_full()
@@ -953,13 +1003,13 @@ impl TimelineView {
                     }),
             )
             .child(div().px(t.cz(if narrow { 4.0 } else { 8.0 })).pb(t.cz(8.0)).flex().flex_col().children(
-                tree_rows.into_iter().enumerate().map(|(index, tree_row)| {
+                tree.rows.iter().enumerate().map(|(index, tree_row)| {
                     let closed = model.closed_folders.contains(tree_row.node.path());
                     self.render_tree_row(
                         row_id,
                         index,
                         &model.turn_id,
-                        &tree_row,
+                        tree_row,
                         closed,
                         has_directories,
                         narrow,
@@ -1238,32 +1288,33 @@ fn render_notice(text: &str, t: &SopranoTheme) -> AnyElement {
 
 /// Attached images and files extracted from a user message: existing images render as rounded
 /// clickable thumbnails, non-image files (and missing images) as file-type chips with a path
-/// tooltip.
-fn render_message_attachments(
-    row_id: &str,
-    attachments: &[Attachment],
-    max_width: f32,
-    t: &SopranoTheme,
-) -> Option<AnyElement> {
-    if attachments.is_empty() {
-        return None;
-    }
-    let zoom = t.chat_zoom_factor();
-    let mut images: Vec<(usize, &Attachment)> = Vec::new();
-    let mut files: Vec<(usize, &Attachment, bool)> = Vec::new();
-    for (index, attachment) in attachments.iter().enumerate() {
-        let exists = attachment.path.is_file();
-        if attachment.is_image() && exists {
-            images.push((index, attachment));
-        } else {
-            files.push((index, attachment, exists));
+/// tooltip. Uses `TimelineView::attachment_exists` to avoid repeated `stat()` syscalls per frame.
+impl TimelineView {
+    fn render_message_attachments(
+        &mut self,
+        row_id: &str,
+        attachments: &[Attachment],
+        max_width: f32,
+        t: &SopranoTheme,
+    ) -> Option<AnyElement> {
+        if attachments.is_empty() {
+            return None;
         }
-    }
+        let zoom = t.chat_zoom_factor();
+        let mut images: Vec<(usize, &Attachment)> = Vec::new();
+        let mut files: Vec<(usize, &Attachment, bool)> = Vec::new();
+        for (index, attachment) in attachments.iter().enumerate() {
+            let exists = self.attachment_exists(&attachment.path);
+            if attachment.is_image() && exists {
+                images.push((index, attachment));
+            } else {
+                files.push((index, attachment, exists));
+            }
+        }
 
-    let single_image = images.len() == 1;
-    let image_row = (!images.is_empty()).then(|| {
-        let tiles =
-            images.into_iter().map(|(index, attachment)| {
+        let single_image = images.len() == 1;
+        let image_row = (!images.is_empty()).then(|| {
+            let tiles = images.into_iter().map(|(index, attachment)| {
                 let name = attachment.name();
                 let open_path = attachment.path.to_string_lossy().into_owned();
                 let hover_border = t.muted;
@@ -1286,61 +1337,62 @@ fn render_message_attachments(
                     })
                     .child(img(attachment.path.clone()).size_full().object_fit(ObjectFit::Cover))
             });
-        div().flex().flex_row().flex_wrap().justify_end().gap(t.cz(6.0)).children(tiles)
-    });
-
-    let file_row = (!files.is_empty()).then(|| {
-        let chips = files.into_iter().map(|(index, attachment, exists)| {
-            let name = attachment.name();
-            let display_path = abbreviate_home(&attachment.path);
-            let tip = if exists { display_path } else { format!("{display_path} (file not found)") };
-            let open_path = attachment.path.to_string_lossy().into_owned();
-            let hover_bg = t.hover;
-            let hover_border = t.muted;
-            div()
-                .id(SharedString::from(format!("{row_id}-attachment-{index}")))
-                .flex()
-                .flex_row()
-                .flex_none()
-                .items_center()
-                .gap(t.cz(6.0))
-                .h(t.cz(30.0))
-                .max_w(t.cz(260.0))
-                .px(t.cz(10.0))
-                .rounded(t.cz(10.0))
-                .bg(t.raised)
-                .border_1()
-                .border_color(t.border)
-                .font_family(UI_FONT_FAMILY)
-                .text_size(t.cz(text_size::SMALL))
-                .text_color(t.foreground)
-                .when(!exists, |chip| chip.opacity(0.75))
-                .when(exists, |chip| {
-                    chip.cursor_pointer().hover(move |s| s.bg(hover_bg).border_color(hover_border)).on_click(
-                        move |_, _, _| {
-                            let _ = soprano_platform::system::open_default(&open_path);
-                        },
-                    )
-                })
-                .tooltip(soprano_ui::tooltip(tip))
-                .child(icon(file_type_icon(&name)).size(14.0 * zoom).color(t.muted))
-                .child(div().min_w_0().truncate().child(name))
+            div().flex().flex_row().flex_wrap().justify_end().gap(t.cz(6.0)).children(tiles)
         });
-        div().flex().flex_row().flex_wrap().justify_end().gap(t.cz(6.0)).children(chips)
-    });
 
-    Some(
-        div()
-            .debug_selector(|| "user-message-attachments".into())
-            .max_w(t.cz(max_width.max(0.0)))
-            .flex()
-            .flex_col()
-            .items_end()
-            .gap(t.cz(6.0))
-            .when_some(image_row, |col, row| col.child(row))
-            .when_some(file_row, |col, row| col.child(row))
-            .into_any_element(),
-    )
+        let file_row = (!files.is_empty()).then(|| {
+            let chips = files.into_iter().map(|(index, attachment, exists)| {
+                let name = attachment.name();
+                let display_path = abbreviate_home(&attachment.path);
+                let tip = if exists { display_path } else { format!("{display_path} (file not found)") };
+                let open_path = attachment.path.to_string_lossy().into_owned();
+                let hover_bg = t.hover;
+                let hover_border = t.muted;
+                div()
+                    .id(SharedString::from(format!("{row_id}-attachment-{index}")))
+                    .flex()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .gap(t.cz(6.0))
+                    .h(t.cz(30.0))
+                    .max_w(t.cz(260.0))
+                    .px(t.cz(10.0))
+                    .rounded(t.cz(10.0))
+                    .bg(t.raised)
+                    .border_1()
+                    .border_color(t.border)
+                    .font_family(UI_FONT_FAMILY)
+                    .text_size(t.cz(text_size::SMALL))
+                    .text_color(t.foreground)
+                    .when(!exists, |chip| chip.opacity(0.75))
+                    .when(exists, |chip| {
+                        chip.cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+                            .on_click(move |_, _, _| {
+                                let _ = soprano_platform::system::open_default(&open_path);
+                            })
+                    })
+                    .tooltip(soprano_ui::tooltip(tip))
+                    .child(icon(file_type_icon(&name)).size(14.0 * zoom).color(t.muted))
+                    .child(div().min_w_0().truncate().child(name))
+            });
+            div().flex().flex_row().flex_wrap().justify_end().gap(t.cz(6.0)).children(chips)
+        });
+
+        Some(
+            div()
+                .debug_selector(|| "user-message-attachments".into())
+                .max_w(t.cz(max_width.max(0.0)))
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(t.cz(6.0))
+                .when_some(image_row, |col, row| col.child(row))
+                .when_some(file_row, |col, row| col.child(row))
+                .into_any_element(),
+        )
+    }
 }
 
 /// The muted timestamp of a row, with the full date as its tooltip.

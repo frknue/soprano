@@ -223,74 +223,6 @@ impl Workspace {
         self.notify_model(false);
     }
 
-    // MARK: - Automation runs
-
-    /// Opens an automation run's agent in a window of its own in the Automations session,
-    /// creating the session when missing, without switching to it: the run works in the
-    /// background and its window is there when someone opens it. `conversation` resumes a
-    /// closed run instead of starting a new one; a resumed run is the person's agent again, so
-    /// it has no `run_id` and its banners are ordinary ones.
-    pub fn open_automation_window(
-        &mut self,
-        title: &str,
-        profile_id: &str,
-        cwd: &str,
-        run_id: Option<String>,
-        launch: soprano_types::AgentLaunch,
-        conversation: Option<soprano_types::AgentConversation>,
-    ) -> Option<super::TerminalTarget> {
-        let profile = soprano_types::AgentCatalog::shared()
-            .profile(profile_id)
-            .filter(|profile| profile.id != "terminal")?;
-        let session_id = match self
-            .ordered_sessions()
-            .into_iter()
-            .find(|session| session.name == Self::AUTOMATION_SESSION_NAME)
-            .map(|session| session.id.clone())
-        {
-            Some(id) => id,
-            None => {
-                let id = self.next_session_id();
-                self.terminal_sessions
-                    .insert(id.clone(), TerminalSessionState::new(&id, Self::AUTOMATION_SESSION_NAME, ""));
-                id
-            }
-        };
-        let pane_id = self.next_pane_id();
-        let tab_id = self.next_tab_id();
-        let mut agent = crate::AgentInstance::with_launch(&tab_id, &profile.id, Some(launch), run_id);
-        agent.conversation = conversation;
-        let mut tab = crate::PaneTab::new(&tab_id, crate::PaneType::Agent, title);
-        tab.agent = Some(agent);
-        tab.cwd = Some(cwd.to_owned());
-        self.panes.insert(pane_id.clone(), crate::PaneState::new(&pane_id, vec![tab]));
-        let window_id = self.next_window_id();
-        let window_title = self.unique_automatic_window_title(title, None, Some(&session_id));
-        let layout_tab_id = self.next_layout_tab_id();
-        let mut window = WorkspaceWindowState::new(
-            &window_id,
-            &session_id,
-            window_title,
-            vec![LayoutTab {
-                id: layout_tab_id,
-                layout: Some(SplitNode::leaf(&pane_id)),
-                active_pane_id: pane_id.clone(),
-            }],
-            0,
-        );
-        window.is_title_custom = true;
-        self.windows.insert(window_id.clone(), window);
-        let session_has_no_window = self
-            .terminal_sessions
-            .get(&session_id)
-            .is_some_and(|session| !self.windows.contains_key(&session.active_window_id));
-        if session_has_no_window && let Some(session) = self.terminal_sessions.get_mut(&session_id) {
-            session.active_window_id = window_id;
-        }
-        self.notify_model(true);
-        Some(super::TerminalTarget::new(pane_id, tab_id))
-    }
-
     // MARK: - Threads
 
     /// Opens an agent in `cwd` as a thread of its project (the Agents window's New Thread): a
@@ -337,7 +269,7 @@ impl Workspace {
             },
         );
         if launch.is_some() {
-            tab.agent = Some(AgentInstance::with_launch(&tab_id, &profile.id, launch, None));
+            tab.agent = Some(AgentInstance::with_launch(&tab_id, &profile.id, launch));
         }
         let suggested = Self::suggested_window_title(Some(&tab));
         self.panes.insert(pane_id.clone(), PaneState::new(&pane_id, vec![tab]));
@@ -370,14 +302,9 @@ impl Workspace {
 
     /// The window a new thread of the project at `root` joins: one with a terminal or agent
     /// on this computer in that project — the active window first, then the active session's
-    /// windows, then the others'. Automation runs keep their session to themselves.
+    /// windows, then the others'.
     fn window_working_on(&self, root: &Path) -> Option<String> {
         let active_session = self.active_session_id();
-        let automations = self
-            .terminal_sessions
-            .values()
-            .find(|session| session.name == Self::AUTOMATION_SESSION_NAME)
-            .map(|session| session.id.as_str());
         let works_there = |window: &WorkspaceWindowState| {
             self.ordered_panes(&window.id).into_iter().flat_map(|pane| pane.tabs.iter()).any(|tab| {
                 tab.pane_type != PaneType::Browser
@@ -386,7 +313,6 @@ impl Workspace {
             })
         };
         let mut windows = self.sorted_windows();
-        windows.retain(|window| Some(window.session_id.as_str()) != automations);
         windows
             .sort_by_key(|window| (window.id != self.active_window_id, window.session_id != active_session));
         windows.into_iter().find(|window| works_there(window)).map(|window| window.id.clone())

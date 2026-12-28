@@ -17,7 +17,7 @@ use soprano_explorer::ExplorerDrag;
 use soprano_model::{PaneEdge, SplitBranchSide, SplitNode};
 use soprano_types::{SplitDirection, TerminalTarget};
 use soprano_ui::ActiveSopranoTheme;
-use soprano_ui::chrome::Card;
+use soprano_ui::chrome::{Card, fill_style};
 
 use crate::content::{ContentHost, PaneContent};
 use crate::shell::Shell;
@@ -169,7 +169,7 @@ impl SplitTree {
         {
             Some(PaneContent::Failed(message)) => placeholder(message, cx),
             Some(content) => match content.view() {
-                Some(view) => view.into_any_element(),
+                Some(view) => view.cached(fill_style()).into_any_element(),
                 None => div().size_full().bg(theme.background).into_any_element(),
             },
             None if active_tab.is_none() => placeholder("Empty".into(), cx),

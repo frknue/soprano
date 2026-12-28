@@ -148,6 +148,21 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
     },
+    /// Cross-provider orchestration tool call from `soprano orchestrator-mcp` or
+    /// `soprano orchestrate`; answered with a JSON [`Response`].
+    #[serde(rename_all = "camelCase")]
+    Orchestrator {
+        action: String,
+        arguments_json: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_pane_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tab_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_profile_id: Option<String>,
+    },
     /// Dev builds (`visual-snapshot`): render the main window, or with `agents` the Agents
     /// window, into a PNG at `path` (absolute); answered with the written path.
     #[cfg(feature = "visual-snapshot")]
@@ -179,6 +194,7 @@ impl Request {
                 | Self::Browser { .. }
                 | Self::OpenOnMachine { .. }
                 | Self::OpenChat { .. }
+                | Self::Orchestrator { .. }
         )
     }
 }

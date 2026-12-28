@@ -17,9 +17,8 @@ pub const TAB_TAKING_CONTEXTS: [&str; 2] = [soprano_term::view::KEY_CONTEXT, "Ag
 /// gpui-component's `Root` binds Tab / Shift-Tab (context `Root`, an ancestor of every view)
 /// to focus traversal. A matched binding wins over key-down listeners, so without these the
 /// terminal never sees Tab and no shell completion or TUI gets it. A `NoAction` binding in the
-/// deeper content context cancels the Root binding there only; dialogs, Settings and the
-/// Automations editor keep moving focus with Tab, and bindings of contexts nested deeper
-/// (text inputs) still apply.
+/// deeper content context cancels the Root binding there only; dialogs and Settings keep
+/// moving focus with Tab, and bindings of contexts nested deeper (text inputs) still apply.
 pub fn tab_passthrough_bindings() -> Vec<KeyBinding> {
     TAB_TAKING_CONTEXTS
         .iter()
@@ -170,12 +169,13 @@ mod tests {
     }
 
     /// Regression: Root's Tab focus traversal swallowed Tab and Shift-Tab before the terminal's
-    /// key handler, so `cat -v` saw nothing and shells never completed.
+    /// key handler, and on Linux/Windows Root's `ctrl-c` -> `Copy` binding combined with
+    /// MainView's Edit-menu `Copy` handler swallowed `Ctrl+C` before it ever reached the PTY.
     #[gpui::test]
-    fn tab_and_shift_tab_reach_the_program_in_a_terminal_pane(cx: &mut TestAppContext) {
+    fn tab_shift_tab_and_control_c_reach_the_program_in_a_terminal_pane(cx: &mut TestAppContext) {
         let folder = tempfile::tempdir().expect("folder");
         let (ready, output) = (folder.path().join("ready"), folder.path().join("bytes"));
-        let script = format!("stty raw -echo; : > '{}'; head -c 4 > '{}'", ready.display(), output.display());
+        let script = format!("stty raw -echo; : > '{}'; head -c 5 > '{}'", ready.display(), output.display());
         // A real PTY: its reader and wait threads wake tasks from outside the test scheduler.
         cx.executor().allow_parking();
         cx.update(|cx| {
@@ -210,7 +210,20 @@ mod tests {
             });
             *stash.borrow_mut() = Some(content.clone());
             let tree = cx.new(|cx| SplitTree::new(workspace, content, shell, cx));
-            Root::new(tree, window, cx)
+            // Wrap SplitTree with an Edit-menu Copy listener like MainView so a Root `ctrl-c`
+            // binding would swallow Ctrl+C here unless cancelled in the Terminal context.
+            struct CopyCapturingHost(Entity<SplitTree>);
+            impl gpui::Render for CopyCapturingHost {
+                fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+                    use gpui::{InteractiveElement as _, ParentElement as _, Styled as _};
+                    gpui::div()
+                        .size_full()
+                        .on_action(|_: &gpui_component::input::Copy, _, _| {})
+                        .child(self.0.clone())
+                }
+            }
+            let wrapped = cx.new(|_| CopyCapturingHost(tree));
+            Root::new(wrapped, window, cx)
         });
         cx.run_until_parked();
         let content = host.borrow().clone().expect("content host");
@@ -220,9 +233,9 @@ mod tests {
             window.focus(&terminal.focus_handle(cx), cx);
         });
         cx.run_until_parked();
-        cx.simulate_keystrokes("tab shift-tab");
+        cx.simulate_keystrokes("tab shift-tab ctrl-c");
         cx.run_until_parked();
-        assert_eq!(wait_for(&output, 4).as_deref(), Some(&b"\t\x1b[Z"[..]));
+        assert_eq!(wait_for(&output, 5).as_deref(), Some(&b"\t\x1b[Z\x03"[..]));
         // The program has ended (`head` got its bytes); let its exit report arrive while the
         // scheduler still runs, then tear the terminal down before the test returns.
         let terminal = cx.update(|_, cx| content.read(cx).active_terminal(cx)).expect("terminal");

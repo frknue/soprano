@@ -4,6 +4,7 @@
 //! queued messages.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use soprano_agents::{
     ApprovalRequest, ChangedFileStat, ChatThread, Date, FileChange, FileChangeKind, Turn, TurnItem,
@@ -11,6 +12,8 @@ use soprano_agents::{
 };
 use soprano_ui::IconName;
 
+use crate::attachments::{Attachment, split_message_attachments};
+use crate::changed_file_tree::{self, ChangedFileTreeRow};
 use crate::work_log::{self, WorkLogEntry, WorkLogKind};
 
 /// What the person opened or closed in the timeline. Ids are turn, group and item ids.
@@ -120,6 +123,27 @@ pub struct UserRowModel {
     /// The turn this message started; `None` for steers.
     pub turn_id: Option<String>,
     pub expanded: bool,
+    /// Pre-parsed body when trailing attachment paths were split off (`None` = use `message.text`).
+    pub(crate) parsed_body: Option<Arc<str>>,
+    /// Pre-parsed attachments extracted from trailing path lines once when the row is built.
+    pub(crate) parsed_attachments: Arc<[Attachment]>,
+}
+
+impl UserRowModel {
+    pub(crate) fn new(message: UserMessage, turn_id: Option<String>, expanded: bool) -> Self {
+        let (body, attachments) = split_message_attachments(&message.text);
+        let parsed_body = (!attachments.is_empty()).then(|| Arc::<str>::from(body));
+        let parsed_attachments = Arc::<[Attachment]>::from(attachments);
+        Self { message, turn_id, expanded, parsed_body, parsed_attachments }
+    }
+
+    pub(crate) fn body(&self) -> &str {
+        self.parsed_body.as_deref().unwrap_or(&self.message.text)
+    }
+
+    pub(crate) fn attachments(&self) -> &[Attachment] {
+        &self.parsed_attachments
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,20 +154,55 @@ pub struct FoldRowModel {
     pub expanded: bool,
 }
 
+/// Precomputed changed-file tree built once per [`ChangedFilesModel`] instead of rebuilding
+/// and sorting on every frame in `render_card`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachedChangedFileTree {
+    pub rows: Vec<ChangedFileTreeRow>,
+    pub directory_paths: HashSet<String>,
+    pub has_directories: bool,
+    pub additions: usize,
+    pub deletions: usize,
+}
+
+#[derive(Clone, Debug)]
 pub struct ChangedFilesModel {
     pub turn_id: String,
     pub files: Vec<ChangedFileStat>,
     pub closed_folders: HashSet<String>,
+    pub(crate) tree: Arc<CachedChangedFileTree>,
 }
 
+impl PartialEq for ChangedFilesModel {
+    fn eq(&self, other: &Self) -> bool {
+        self.turn_id == other.turn_id
+            && self.files == other.files
+            && self.closed_folders == other.closed_folders
+    }
+}
+
+impl Eq for ChangedFilesModel {}
+
 impl ChangedFilesModel {
+    pub fn new(turn_id: String, files: Vec<ChangedFileStat>, closed_folders: HashSet<String>) -> Self {
+        let nodes = changed_file_tree::build(&files);
+        let rows = changed_file_tree::rows(&nodes, &closed_folders);
+        let directory_paths: HashSet<String> =
+            changed_file_tree::directory_paths(&nodes).into_iter().collect();
+        let has_directories = files.iter().any(|f| f.path.contains('/'));
+        let additions = files.iter().map(|f| f.additions).sum();
+        let deletions = files.iter().map(|f| f.deletions).sum();
+        let tree =
+            Arc::new(CachedChangedFileTree { rows, directory_paths, has_directories, additions, deletions });
+        Self { turn_id, files, closed_folders, tree }
+    }
+
     pub fn additions(&self) -> usize {
-        self.files.iter().map(|f| f.additions).sum()
+        self.tree.additions
     }
 
     pub fn deletions(&self) -> usize {
-        self.files.iter().map(|f| f.deletions).sum()
+        self.tree.deletions
     }
 }
 
@@ -553,6 +612,9 @@ pub fn timeline_rows_with_dividers(
 ) -> Vec<TimelineRow> {
     let mut rows = preamble_rows(thread);
     if thread.turns.is_empty() && thread.queue.is_empty() && rows.is_empty() {
+        if empty_text.is_empty() {
+            return Vec::new();
+        }
         return vec![TimelineRow::new("empty".into(), TimelineRowContent::Empty(empty_text.to_owned()))];
     }
     for (index, turn) in thread.turns.iter().enumerate() {
@@ -688,11 +750,11 @@ impl<'a> TurnRows<'a> {
         if !turn.user_message.text.is_empty() {
             self.push(
                 format!("user:{}", turn.user_message.id),
-                TimelineRowContent::User(UserRowModel {
-                    message: turn.user_message.clone(),
-                    turn_id: Some(turn.id.clone()),
-                    expanded: expansion.messages.contains(&turn.user_message.id),
-                }),
+                TimelineRowContent::User(UserRowModel::new(
+                    turn.user_message.clone(),
+                    Some(turn.id.clone()),
+                    expansion.messages.contains(&turn.user_message.id),
+                )),
             );
         }
 
@@ -738,10 +800,12 @@ impl<'a> TurnRows<'a> {
         }
 
         let files = if is_running { Vec::new() } else { turn.changed_files() };
-        let changed_files = (!files.is_empty()).then(|| ChangedFilesModel {
-            turn_id: turn.id.clone(),
-            files,
-            closed_folders: expansion.closed_folders.get(&turn.id).cloned().unwrap_or_default(),
+        let changed_files = (!files.is_empty()).then(|| {
+            ChangedFilesModel::new(
+                turn.id.clone(),
+                files,
+                expansion.closed_folders.get(&turn.id).cloned().unwrap_or_default(),
+            )
         });
         let mut placed_changed_files = false;
 
@@ -757,11 +821,11 @@ impl<'a> TurnRows<'a> {
                     answered = false;
                     self.push(
                         format!("user:{}", message.id),
-                        TimelineRowContent::User(UserRowModel {
-                            message: message.clone(),
-                            turn_id: None,
-                            expanded: expansion.messages.contains(&message.id),
-                        }),
+                        TimelineRowContent::User(UserRowModel::new(
+                            message.clone(),
+                            None,
+                            expansion.messages.contains(&message.id),
+                        )),
                     );
                 }
                 Piece::Item(item) => {
@@ -1105,6 +1169,8 @@ mod tests {
             rows,
             [TimelineRow::new("empty".into(), TimelineRowContent::Empty("Starting omp…".into()))]
         );
+        let blank = timeline_rows(&ChatThread::default(), "", &TimelineExpansion::default());
+        assert!(blank.is_empty());
     }
 
     #[test]

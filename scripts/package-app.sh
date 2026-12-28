@@ -91,6 +91,11 @@ mkdir -p "$staged_app/Contents/MacOS"
 
 cp "$binary_path" "$staged_app/Contents/MacOS/Soprano"
 ln -s "../../MacOS/Soprano" "$resources/bin/soprano"
+# Voice input: without the helper the app simply has no microphone button.
+read -r -a architectures <<< "$(lipo -archs "$binary_path")"
+if ! "$script_dir/build-dictation.sh" "$staged_app/Contents/MacOS/SopranoDictation" "${architectures[@]}"; then
+    echo "Warning: packaging without voice input; its helper did not build." >&2
+fi
 cp "$app_icon" "$resources/AppIcon.icns"
 
 plist="$staged_app/Contents/Info.plist"
