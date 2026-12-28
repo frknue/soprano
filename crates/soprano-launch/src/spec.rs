@@ -185,7 +185,7 @@ pub struct AgentRequest<'a> {
     pub tab_id: &'a str,
     /// The agent's own conversation to resume.
     pub conversation: Option<&'a AgentConversation>,
-    /// An automation run's prompt, model and autonomy.
+    /// A launch's initial prompt, model and options.
     pub launch: Option<&'a AgentLaunch>,
     /// Account-derived environment and arguments (e.g. `CODEX_HOME`).
     pub accounts: &'a AccountAdjustments,
@@ -371,8 +371,8 @@ impl LaunchSpec {
     }
 }
 
-/// What a launch with a first message adds to its CLI's command line (an automation run, a
-/// thread of the Agent Dashboard): the model, then the prompt, after `--` so a prompt that starts
+/// What a launch with a first message adds to its CLI's command line (such as a thread of
+/// the Agent Dashboard): the model, then the prompt, after `--` so a prompt that starts
 /// with a dash (a Markdown list) is not read as an option. OpenCode takes its prompt by flag.
 pub fn launch_arguments(profile_id: &str, launch: &AgentLaunch, including_prompt: bool) -> Vec<String> {
     let prompt = if including_prompt { launch.prompt.trim() } else { "" };

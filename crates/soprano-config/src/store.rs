@@ -1114,37 +1114,4 @@ mod tests {
                 .any(|i| i.severity == Severity::Warning && i.message.contains("no-such-theme"))
         );
     }
-
-    // MARK: - AutomationConfigTests (store side)
-
-    #[test]
-    fn an_automation_saved_from_the_app_reads_back_unchanged_and_leaves_the_rest_of_the_file_alone() {
-        use crate::automation::{Automation, AutomationSession, AutomationWorkspace};
-        use crate::cron::CronSchedule;
-
-        let (store, directory) = make_store();
-        write_file(&store, "{\n  // keep me\n  \"theme\": \"nord\"\n}");
-        start(&store);
-
-        let automation = Automation {
-            id: "nightly".into(),
-            name: "Nightly review".into(),
-            agent_id: "codex".into(),
-            folder: crate::config::expand_path(&directory.path().display().to_string()),
-            prompt: "- Review yesterday's commits\n- List anything risky".into(),
-            schedule: CronSchedule::parse("30 2 * * *").expect("cron"),
-            enabled: false,
-            workspace: AutomationWorkspace::Worktree { base_branch: Some("origin/main".into()) },
-            session: AutomationSession::Fresh,
-            grace_minutes: 180,
-            precheck: Some("git log --since=yesterday --oneline | grep -q .".into()),
-            precheck_timeout_seconds: 30,
-            model: Some("gpt-5.2".into()),
-        };
-        assert!(store.write(automation.config_object(), &["automations", &automation.id]));
-
-        assert!(store.text().contains("// keep me"));
-        assert_eq!(store.settings().theme_id, "nord");
-        assert_eq!(store.resolved().automations, vec![automation]);
-    }
 }

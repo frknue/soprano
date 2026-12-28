@@ -44,7 +44,6 @@ use soprano_ui::{
 };
 
 use crate::agents_window::{self, AgentsWindowHandle};
-use crate::automations::{self, AutomationContext};
 use crate::content::{ContentEvent, ContentHost, PaneContent, terminal_theme};
 use crate::palette::{self, PaletteAction, PaletteEntry};
 use crate::services::Services;
@@ -56,8 +55,6 @@ use crate::views::status_bar::StatusBar;
 use crate::views::tab_rows::{LayoutTabRow, TAB_ROW_HEIGHT, WindowTabRow};
 use crate::workspace::{WorkspaceHandle, WorkspaceUpdate};
 use crate::{menus, sizing, window_chrome};
-use soprano_automations::AutomationController;
-use soprano_automations_ui::{AutomationsPage, AutomationsPageEvent};
 use soprano_statistics::{StatisticsBoard, StatisticsEvent};
 use soprano_text::DocumentId;
 use soprano_text::editor_store::{
@@ -156,8 +153,6 @@ pub struct MainView {
     agents: Option<(AgentsWindowHandle, Subscription)>,
     /// This window: keys typed in the Agents window are not the workspace's.
     window_id: gpui::WindowId,
-    automations: AutomationContext,
-    automations_page: Option<Entity<AutomationsPage>>,
     statistics: Option<Entity<StatisticsBoard>>,
     /// The focused tab's folder the right sidebar last followed.
     explorer_directory: Option<Option<String>>,
@@ -231,24 +226,6 @@ impl MainView {
 
         let (quit_sender, quit_requests) = async_channel::unbounded::<()>();
         crate::terminate::install(content.read(cx).unsaved(), quit_sender);
-        let (wake_sender, wake_receiver) = async_channel::unbounded::<()>();
-        let controller = automations::create_controller(
-            &soprano_platform::AppIdentity::current(),
-            services.config.clone(),
-            &workspace,
-            &content,
-            &notifications,
-            move || {
-                let _ = wake_sender.try_send(());
-            },
-            cx,
-        );
-        let automations = AutomationContext {
-            controller,
-            workspace: workspace.clone(),
-            content: content.clone(),
-            notifications: notifications.clone(),
-        };
 
         let this_for_keys = cx.entity().downgrade();
         let mut subscriptions = vec![
@@ -406,58 +383,7 @@ impl MainView {
                 }
             }
         }));
-        // Automations: due runs every half minute and right after the machine wakes
-        // (`didWakeNotification`), background results whenever the worker wakes us, and runs
-        // waiting for a display.
-        tasks.push(cx.spawn_in(window, async move |this, cx| {
-            let mut detector = crate::power::WakeDetector::new();
-            loop {
-                cx.background_executor().timer(crate::power::WAKE_SAMPLE_INTERVAL).await;
-                if !detector.observe(std::time::SystemTime::now()) {
-                    continue;
-                }
-                if this.update_in(cx, |this, window, cx| this.tick_automations(window, cx)).is_err() {
-                    break;
-                }
-            }
-        }));
-        tasks.push(cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(AutomationController::CHECK_INTERVAL).await;
-                if this.update_in(cx, |this, window, cx| this.tick_automations(window, cx)).is_err() {
-                    break;
-                }
-            }
-        }));
-        tasks.push(cx.spawn_in(window, async move |this, cx| {
-            while wake_receiver.recv().await.is_ok() {
-                let drained = this.update_in(cx, |this, window, cx| {
-                    automations::drive(&this.automations, window, cx, |controller, host| {
-                        controller.drain(host)
-                    });
-                });
-                if drained.is_err() {
-                    break;
-                }
-            }
-        }));
-        tasks.push(cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(AutomationController::DISPLAY_RETRY_INTERVAL).await;
-                let retried = this.update_in(cx, |this, window, cx| {
-                    if this.automations.controller.read(cx).is_waiting_for_display() {
-                        automations::drive(&this.automations, window, cx, |controller, host| {
-                            controller.retry_waiting_terminals(host)
-                        });
-                    }
-                });
-                if retried.is_err() {
-                    break;
-                }
-            }
-        }));
-        cx.defer_in(window, |this, window, cx| {
-            this.tick_automations(window, cx);
+        cx.defer_in(window, |this, _window, cx| {
             this.publish_mobile_snapshot(cx);
         });
 
@@ -481,8 +407,6 @@ impl MainView {
             settings: None,
             agents: None,
             window_id: window.window_handle().window_id(),
-            automations,
-            automations_page: None,
             statistics: None,
             explorer_directory: None,
             notifications,
@@ -600,16 +524,8 @@ impl MainView {
                 }
             }
             Command::ToggleDashboard => self.toggle_agents_window(window, cx),
-            Command::ToggleAutomations => {
-                if self.shell.read(cx).page == Some(Page::Automations) {
-                    self.close_page(true, window, cx);
-                } else {
-                    self.show_page(Page::Automations, window, cx);
-                }
-            }
-            Command::OpenAutomations => self.show_page(Page::Automations, window, cx),
             Command::LeavePage => {
-                if matches!(self.shell.read(cx).page, Some(Page::Automations | Page::Statistics)) {
+                if self.shell.read(cx).page == Some(Page::Statistics) {
                     self.close_page(true, window, cx);
                 }
             }
@@ -620,7 +536,6 @@ impl MainView {
                     self.show_page(Page::Statistics, window, cx);
                 }
             }
-            Command::OpenAutomationRun(run_id) => self.open_automation_run(&run_id, window, cx),
             Command::OpenMarkdown(target) => self.choose_markdown_file(target, window, cx),
             Command::OpenChatFile(url) => self.open_chat_file(&url, window, cx),
             Command::OpenInSopranoGit => {
@@ -1556,27 +1471,8 @@ impl MainView {
         if self.settings.is_some() {
             self.close_settings(window, cx);
         }
-        if page != Page::Automations {
-            self.automations_page = None;
-        }
         if page != Page::Statistics {
             self.statistics = None;
-        }
-        if page == Page::Automations && self.automations_page.is_none() {
-            let controller = self.automations.controller.clone();
-            let model = self.workspace.model.clone();
-            let automations = cx.new(|cx| AutomationsPage::new(controller, model, window, cx));
-            let subscription = cx.subscribe_in(
-                &automations,
-                window,
-                |this, page, event: &AutomationsPageEvent, window, cx| {
-                    this.automations_event(page.clone(), event, window, cx)
-                },
-            );
-            self._subscriptions.push(subscription);
-            let handle = automations.focus_handle(cx);
-            window.focus(&handle, cx);
-            self.automations_page = Some(automations);
         }
         if page == Page::Statistics && self.statistics.is_none() {
             let host = crate::statistics::host(self.workspace.model.clone());
@@ -1597,7 +1493,6 @@ impl MainView {
     }
 
     fn close_page(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.automations_page = None;
         self.statistics = None;
         self.shell.update(cx, |shell, cx| {
             shell.page = None;
@@ -1882,48 +1777,6 @@ impl MainView {
         }
     }
 
-    /// The Automations page's requests (`AutomationsViewController`'s callbacks).
-    fn automations_event(
-        &mut self,
-        page: Entity<AutomationsPage>,
-        event: &AutomationsPageEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            AutomationsPageEvent::Dismiss => self.close_page(true, window, cx),
-            AutomationsPageEvent::RunNow { automation_id } => {
-                automations::drive(&self.automations, window, cx, |controller, host| {
-                    controller.run_now(host, automation_id)
-                });
-            }
-            AutomationsPageEvent::OpenRun { run_id } => {
-                let opened = automations::drive(&self.automations, window, cx, |controller, host| {
-                    controller.open_run(host, run_id)
-                });
-                if opened {
-                    self.close_page(true, window, cx);
-                }
-            }
-            AutomationsPageEvent::Delete { automation_id } => {
-                let deleted = automations::drive(&self.automations, window, cx, |controller, host| {
-                    controller.delete(host, automation_id)
-                });
-                if !deleted {
-                    page.update(cx, |page, cx| page.show_write_failure(window, cx));
-                }
-            }
-        }
-    }
-
-    /// A banner of an automation run: the Automations page on that run.
-    fn open_automation_run(&mut self, run_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_page(Page::Automations, window, cx);
-        if let Some(page) = self.automations_page.clone() {
-            page.update(cx, |page, cx| page.show_run(run_id, window, cx));
-        }
-    }
-
     // MARK: - Right sidebar
 
     fn sidebar_event(&mut self, event: &SidebarEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -2047,9 +1900,6 @@ impl MainView {
         if self.services.sessions.update(cx, |sessions, _| sessions.take_changed()) {
             cx.notify();
         }
-        automations::drive(&self.automations, window, cx, |controller, host| {
-            controller.workspace_changed(host)
-        });
         self.sync_right_sidebar(window, cx);
         self.sync_main_subagent_drawer(cx);
         if self.picker.is_none() && self.dialog.is_none() && self.settings.is_none() {
@@ -2158,11 +2008,6 @@ impl MainView {
         cx.activate(true);
         match click {
             BannerClick::Tab(target) => self.show_tab(&target, false, window, cx),
-            BannerClick::AutomationRun(run_id) => {
-                // The run opens in this window, which may be behind the Agents window.
-                window.activate_window();
-                self.run(Command::OpenAutomationRun(run_id), window, cx)
-            }
         }
     }
 
@@ -2216,8 +2061,6 @@ impl MainView {
             view.update(cx, |view, cx| view.reload(window, cx));
         }
         self.apply_resolver_changes(window, cx);
-        // settings.json may have added, changed or removed automations.
-        self.tick_automations(window, cx);
         self.publish_mobile_snapshot(cx);
     }
 
@@ -2252,12 +2095,6 @@ impl MainView {
                 cx,
             );
         });
-    }
-
-    /// `AutomationController.tick` now.
-    fn tick_automations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let now = chrono::Utc::now();
-        automations::drive(&self.automations, window, cx, |controller, host| controller.tick(host, now));
     }
 
     fn theme_changed(&mut self, cx: &mut Context<Self>) {
@@ -2312,14 +2149,6 @@ impl MainView {
 
     /// What has the keyboard, for chords a content view keeps (`keybindingFocusedContent`).
     fn focused_content(&self, window: &Window, cx: &App) -> FocusedContent {
-        // The Automations page keeps its own chords (⌘N), as `AutomationsRootView` did.
-        if self
-            .automations_page
-            .as_ref()
-            .is_some_and(|page| page.focus_handle(cx).contains_focused(window, cx))
-        {
-            return FocusedContent::Automations;
-        }
         self.content.read(cx).focused_content(window, cx)
     }
 
@@ -3131,7 +2960,6 @@ impl MainView {
 
     fn render_page(&mut self, page: Page, cx: &mut Context<Self>) -> AnyElement {
         let view: Option<gpui::AnyView> = match page {
-            Page::Automations => self.automations_page.clone().map(Into::into),
             Page::Statistics => self.statistics.clone().map(Into::into),
         };
         let theme = cx.soprano_theme();
@@ -3182,9 +3010,6 @@ impl Render for MainView {
                 this.menu_action(action, window, cx)
             }))
             .on_action(cx.listener(|this, action: &menus::AgentDashboard, window, cx| {
-                this.menu_action(action, window, cx)
-            }))
-            .on_action(cx.listener(|this, action: &menus::Automations, window, cx| {
                 this.menu_action(action, window, cx)
             }))
             .on_action(cx.listener(|this, action: &menus::Statistics, window, cx| {

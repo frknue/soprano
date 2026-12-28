@@ -59,22 +59,4 @@ impl WorkspaceHandle {
         }
         result
     }
-
-    /// [`Self::update`] for work that also needs the app (other entities) while it holds the
-    /// model: it must not read or update the workspace entity through `cx`.
-    pub fn update_with<R>(&self, cx: &mut App, f: impl FnOnce(&mut Workspace, &mut App) -> R) -> R {
-        let (result, update) = self.model.update(cx, |workspace, cx| {
-            let result = f(workspace, cx);
-            let update =
-                WorkspaceUpdate { changes: workspace.take_changes(), events: workspace.take_events() };
-            if !update.is_empty() {
-                cx.notify();
-            }
-            (result, update)
-        });
-        if !update.is_empty() {
-            self.bus.update(cx, |_, cx| cx.emit(update));
-        }
-        result
-    }
 }

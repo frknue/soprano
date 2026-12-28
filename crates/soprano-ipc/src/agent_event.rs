@@ -14,8 +14,7 @@ use crate::protocol::{AgentEvent, AgentEventState, Request};
 /// left to the window server.
 pub const MESSAGE_LIMIT: usize = 180;
 
-/// Longest agent message an event carries for an automation run's record; the transcript, when
-/// the CLI writes one, has the rest.
+/// Longest agent message an event carries; the transcript, when the CLI writes one, has the rest.
 pub const FULL_MESSAGE_LIMIT: usize = 8_192;
 
 /// Keys the supported agents use for the text a human should read. Tried in order, so the most
@@ -120,7 +119,7 @@ pub fn agent_event_request(
         return None;
     }
 
-    // Kept for the agent's record (an automation run's reply), not for the banner: that names
+    // Kept for the agent's record, not for the banner: that names
     // the alert and the conversation, nothing more.
     let message = payloads
         .iter()

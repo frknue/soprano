@@ -17,9 +17,8 @@ pub const TAB_TAKING_CONTEXTS: [&str; 2] = [soprano_term::view::KEY_CONTEXT, "Ag
 /// gpui-component's `Root` binds Tab / Shift-Tab (context `Root`, an ancestor of every view)
 /// to focus traversal. A matched binding wins over key-down listeners, so without these the
 /// terminal never sees Tab and no shell completion or TUI gets it. A `NoAction` binding in the
-/// deeper content context cancels the Root binding there only; dialogs, Settings and the
-/// Automations editor keep moving focus with Tab, and bindings of contexts nested deeper
-/// (text inputs) still apply.
+/// deeper content context cancels the Root binding there only; dialogs and Settings keep
+/// moving focus with Tab, and bindings of contexts nested deeper (text inputs) still apply.
 pub fn tab_passthrough_bindings() -> Vec<KeyBinding> {
     TAB_TAKING_CONTEXTS
         .iter()

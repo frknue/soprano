@@ -740,19 +740,6 @@ pub fn command_items(
         entry(
             searchable(
                 spec(
-                    "automations",
-                    IconName::AlarmClock,
-                    "Automations",
-                    "Scheduled prompts, their runs and reports",
-                    Vec::new(),
-                ),
-                "automation schedule scheduled cron prompt runs recurring",
-            ),
-            command(shell, Command::OpenAutomations),
-        ),
-        entry(
-            searchable(
-                spec(
                     "statistics",
                     IconName::STATISTICS,
                     "Statistics",

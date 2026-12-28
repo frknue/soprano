@@ -15,7 +15,6 @@ use soprano_types::{
 use crate::app_settings::{
     AppSettings, AppearancePreference, ChatLaunchMode, ChatWidth, KNOWN_THEME_IDS, is_known_theme_id,
 };
-use crate::automation::{Automation, AutomationEntry, resolve_automations};
 use crate::default_keybindings::DefaultKeybindings;
 use crate::key_chord::KeyChord;
 
@@ -50,9 +49,6 @@ pub struct SopranoConfig {
     pub keybindings: Option<KeybindingsConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agents: Option<Vec<AgentConfig>>,
-    /// Scheduled prompts, keyed by a stable id. See [`AutomationEntry`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub automations: Option<BTreeMap<String, AutomationEntry>>,
     /// Remote machines reached over SSH whose sessions share the sidebar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machines: Option<Vec<Machine>>,
@@ -257,7 +253,6 @@ pub struct ResolvedConfig {
     pub keybindings: KeyBindingConfig,
     /// Built-in agents (patched where the file reuses their id) followed by new ones.
     pub agents: Vec<AgentProfile>,
-    pub automations: Vec<Automation>,
     /// The valid `machines` entries, in file order.
     pub machines: Vec<Machine>,
     pub issues: Vec<ConfigIssue>,
@@ -275,7 +270,6 @@ impl ResolvedConfig {
             settings: AppSettings::default(),
             keybindings: DefaultKeybindings::config(),
             agents: DefaultAgents::all(),
-            automations: Vec::new(),
             machines: Vec::new(),
             issues: Vec::new(),
             customized_binding_ids: BTreeSet::new(),
@@ -440,9 +434,6 @@ impl SopranoConfig {
         let agents = resolve_agents(self.agents.as_deref().unwrap_or_default(), base_agents, &mut issues);
         let agent_ids: BTreeSet<String> = agents.profiles.iter().map(|p| p.id.clone()).collect();
 
-        let automations =
-            resolve_automations(&self.automations.clone().unwrap_or_default(), &agent_ids, &mut issues);
-
         let keybindings = resolve_keybindings(
             self.keybindings.as_ref(),
             base_keybindings,
@@ -455,7 +446,6 @@ impl SopranoConfig {
             settings,
             keybindings: keybindings.config,
             agents: agents.profiles,
-            automations,
             machines,
             issues,
             customized_binding_ids: keybindings.customized,
@@ -831,8 +821,6 @@ fn conflict_issues(bindings: &[KeyBinding]) -> Vec<ConfigIssue> {
 mod tests {
     use super::*;
     use crate::app_settings::FOLIO_THEME_ID;
-    use crate::automation::{AutomationSession, AutomationWorkspace};
-    use crate::cron::AutomationCadence;
     use crate::jsonc;
     use crate::key_chord::KeyPlatform;
 
@@ -1199,14 +1187,8 @@ mod tests {
 
     #[test]
     fn whole_number_floats_are_accepted_for_integer_keys() {
-        let resolved = resolve(
-            r#"{ "keybindings": { "prefixTimeoutMs": 1500.0 },
-                 "automations": { "a": { "agent": "omp", "folder": "/tmp", "prompt": "x",
-                   "schedule": "0 9 * * *", "graceMinutes": 60.0, "precheckTimeoutSeconds": 30.0 } } }"#,
-        );
+        let resolved = resolve(r#"{ "keybindings": { "prefixTimeoutMs": 1500.0 } }"#);
         assert_eq!(resolved.keybindings.prefix_timeout_ms, 1500);
-        assert_eq!(resolved.automations[0].grace_minutes, 60);
-        assert_eq!(resolved.automations[0].precheck_timeout_seconds, 30);
         assert!(resolved.issues.is_empty());
 
         assert!(
@@ -1323,82 +1305,13 @@ mod tests {
         );
     }
 
-    // MARK: - AutomationConfigTests
-
     #[test]
-    fn a_complete_entry_resolves_with_the_defaults_it_left_out() {
+    fn legacy_automations_key_in_settings_is_ignored_cleanly() {
         let resolved = resolve(
-            r#"{ "automations": { "weekday-audit": {
-                "name": "Weekday repo audit", "agent": "omp", "folder": "~/",
-                "prompt": "  Review the repository.  ", "schedule": "0 9 * * 1-5" } } }"#,
+            r#"{ "theme": "nord", "automations": { "weekday-audit": { "agent": "omp", "folder": "~/" } } }"#,
         );
-        assert!(resolved.issues.is_empty(), "{:?}", resolved.issues);
-        let automation = resolved.automations.first().expect("automation");
-        assert_eq!(automation.id, "weekday-audit");
-        assert_eq!(automation.folder, home());
-        assert_eq!(automation.prompt, "Review the repository.");
-        assert_eq!(automation.cadence(), AutomationCadence::Weekdays { hour: 9, minute: 0 });
-        assert!(automation.enabled);
-        assert_eq!(automation.workspace, AutomationWorkspace::Folder);
-        assert_eq!(automation.session, AutomationSession::Fresh);
-        assert_eq!(automation.grace_minutes, Automation::DEFAULT_GRACE_MINUTES);
-        assert_eq!(automation.precheck_timeout_seconds, Automation::DEFAULT_PRECHECK_TIMEOUT_SECONDS);
-        assert_eq!(automation.model, None);
-    }
-
-    #[test]
-    fn entries_missing_what_a_run_needs_are_left_out_and_named_in_the_issues() {
-        let resolved = resolve(
-            r#"{ "automations": {
-                "no-prompt": { "agent": "omp", "folder": "/tmp", "schedule": "0 9 * * *" },
-                "no-folder": { "agent": "omp", "prompt": "x", "schedule": "0 9 * * *" },
-                "no-agent": { "folder": "/tmp", "prompt": "x", "schedule": "0 9 * * *" },
-                "bad-cron": { "agent": "omp", "folder": "/tmp", "prompt": "x", "schedule": "0 25 * * *" },
-                "shell": { "agent": "terminal", "folder": "/tmp", "prompt": "x", "schedule": "0 9 * * *" } } }"#,
-        );
-        assert!(resolved.automations.is_empty());
-        assert_eq!(resolved.issues.len(), 5);
-        for id in ["no-prompt", "no-folder", "no-agent", "bad-cron", "shell"] {
-            assert!(has_issue(&resolved, |m| m.starts_with(&format!("automations.{id}:"))), "{id}");
-        }
-        assert!(has_issue(&resolved, |m| m.contains("25 is outside the hour range")));
-    }
-
-    #[test]
-    fn reusing_the_last_agent_cannot_be_combined_with_a_worktree_and_falls_back_to_fresh() {
-        let resolved = resolve(
-            r#"{ "automations": { "nightly": {
-                "agent": "claude-code", "folder": "/tmp", "prompt": "x", "schedule": "0 2 * * *",
-                "worktree": true, "session": "reuse" } } }"#,
-        );
-        let automation = resolved.automations.first().expect("automation");
-        assert_eq!(automation.session, AutomationSession::Fresh);
-        assert_eq!(automation.workspace, AutomationWorkspace::Worktree { base_branch: None });
-        assert_eq!(resolved.issues.len(), 1);
-    }
-
-    #[test]
-    fn an_out_of_range_grace_period_falls_back_to_the_default_with_a_warning() {
-        let resolved = resolve(
-            r#"{ "automations": { "audit": { "agent": "omp", "folder": "/tmp", "prompt": "x",
-                "schedule": "0 9 * * *", "graceMinutes": -5 } } }"#,
-        );
-        assert_eq!(
-            resolved.automations.first().map(|a| a.grace_minutes),
-            Some(Automation::DEFAULT_GRACE_MINUTES)
-        );
-        assert_eq!(resolved.issues.len(), 1);
-    }
-
-    #[test]
-    fn automations_are_listed_by_name() {
-        let resolved = resolve(
-            r#"{ "automations": {
-                "a": { "name": "Zebra", "agent": "omp", "folder": "/tmp", "prompt": "x", "schedule": "0 9 * * *" },
-                "b": { "name": "apple", "agent": "omp", "folder": "/tmp", "prompt": "x", "schedule": "0 9 * * *" } } }"#,
-        );
-        let names: Vec<&str> = resolved.automations.iter().map(|a| a.name.as_str()).collect();
-        assert_eq!(names, ["apple", "Zebra"]);
+        assert_eq!(resolved.settings.theme_id, "nord");
+        assert!(resolved.issues.is_empty());
     }
 
     #[test]
