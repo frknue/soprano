@@ -28,6 +28,69 @@ pub(crate) fn seconds_between(earlier: &Timestamp, later: &Timestamp) -> f64 {
     seconds_since_epoch(later) - seconds_since_epoch(earlier)
 }
 
+/// Serializes `Timestamp` as Unix epoch seconds (f64) so `chrono` needs no `serde` feature.
+pub(crate) mod timestamp_serde {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    use super::{Timestamp, seconds_since_epoch, timestamp_from_seconds};
+
+    pub fn serialize<S: Serializer>(date: &Timestamp, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_f64(seconds_since_epoch(date))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Timestamp, D::Error> {
+        let seconds = f64::deserialize(deserializer)?;
+        timestamp_from_seconds(seconds).ok_or_else(|| D::Error::custom("timestamp out of range"))
+    }
+
+    pub mod option {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(date: &Option<Timestamp>, serializer: S) -> Result<S::Ok, S::Error> {
+            match date {
+                Some(ts) => serializer.serialize_some(&seconds_since_epoch(ts)),
+                None => serializer.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<Timestamp>, D::Error> {
+            let seconds = Option::<f64>::deserialize(deserializer)?;
+            seconds
+                .map(|s| timestamp_from_seconds(s).ok_or_else(|| D::Error::custom("timestamp out of range")))
+                .transpose()
+        }
+    }
+
+    pub mod map {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            map: &BTreeMap<String, Timestamp>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            let raw: BTreeMap<&String, f64> = map.iter().map(|(k, v)| (k, seconds_since_epoch(v))).collect();
+            serde::Serialize::serialize(&raw, serializer)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<BTreeMap<String, Timestamp>, D::Error> {
+            let raw = BTreeMap::<String, f64>::deserialize(deserializer)?;
+            raw.into_iter()
+                .map(|(k, s)| {
+                    timestamp_from_seconds(s)
+                        .map(|ts| (k, ts))
+                        .ok_or_else(|| D::Error::custom("timestamp out of range"))
+                })
+                .collect()
+        }
+    }
+}
+
 /// An LLM provider whose accounts Soprano manages and switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,27 +154,33 @@ impl AccountIdentity {
 }
 
 /// One rate-limit window, such as the 5-hour or the weekly limit.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UsageWindow {
     /// Short label: "5h", "7d", "7d opus".
     pub label: String,
     /// Share of the window used: 0…1, above 1 when a plan allows overage.
     pub used_fraction: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "timestamp_serde::option")]
     pub resets_at: Option<Timestamp>,
 }
 
 /// One provider-granted reset, distinct from a scheduled usage window.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BankedReset {
     pub id: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "timestamp_serde::option")]
     pub expires_at: Option<Timestamp>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BankedResets {
     /// The provider may return fewer details than the number available.
     pub available: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credits: Vec<BankedReset>,
 }
 
@@ -124,10 +193,13 @@ pub struct CodexRedemption {
 }
 
 /// The provider's rate-limit report for one account.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AccountUsage {
     pub windows: Vec<UsageWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets: Option<BankedResets>,
+    #[serde(with = "timestamp_serde")]
     pub fetched_at: Timestamp,
 }
 

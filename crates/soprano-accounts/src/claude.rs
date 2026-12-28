@@ -306,6 +306,7 @@ impl ClaudeCodeAccountManager {
                         identity,
                         access_token: token,
                         account_id: None,
+                        account_track: None,
                     }),
                     Err(UsageApiError::AuthRejected) => batch.auth_rejected.push(active_id.to_owned()),
                     Err(error) => {
@@ -333,6 +334,7 @@ impl ClaudeCodeAccountManager {
                     identity: record.identity.clone(),
                     access_token: token,
                     account_id: None,
+                    account_track: None,
                 }),
                 Err(UsageApiError::AuthRejected) => batch.auth_rejected.push(record.id.clone()),
                 Err(error) => {
@@ -370,6 +372,7 @@ impl ClaudeCodeAccountManager {
                 identity,
                 access_token: token,
                 account_id: None,
+                account_track: None,
             });
         }
         let record =
@@ -385,6 +388,7 @@ impl ClaudeCodeAccountManager {
             identity: record.identity.clone(),
             access_token: token,
             account_id: None,
+            account_track: None,
         })
     }
 

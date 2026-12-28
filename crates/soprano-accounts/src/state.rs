@@ -1,12 +1,13 @@
 //! Where account data lives, and the bookkeeping Soprano persists about it.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use soprano_platform::{AppIdentity, StateStore, paths};
 
-use crate::models::{AccountIdentity, Timestamp};
+use crate::models::{AccountIdentity, AccountProvider, AccountUsage, Timestamp};
 
 /// Where account data lives on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +130,33 @@ pub struct AccountState {
     pub codex_cli: ManagedAccountsState,
     #[serde(rename = "agyCLI", default)]
     pub agy_cli: ManagedAccountsState,
+    /// Last successful usage snapshot per `(provider, identity_key)` so restarts
+    /// keep showing recent usage while refreshing or during provider rate-limits.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cached_usage: BTreeMap<String, AccountUsage>,
+    /// Active provider rate-limit deadlines per `(provider, identity_key)` so
+    /// restarts don't immediately re-hit a rate-limited endpoint.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        with = "crate::models::timestamp_serde::map"
+    )]
+    pub rate_limited_until: BTreeMap<String, Timestamp>,
+}
+
+pub(crate) fn persisted_usage_key(provider: AccountProvider, identity_key: &str) -> String {
+    format!("{}|{identity_key}", provider.raw_value())
+}
+
+pub(crate) fn parse_persisted_usage_key(key: &str) -> Option<(AccountProvider, String)> {
+    let (provider_raw, identity_key) = key.split_once('|')?;
+    let provider = match provider_raw {
+        "claude" => AccountProvider::Claude,
+        "codex" => AccountProvider::Codex,
+        "antigravity" => AccountProvider::Antigravity,
+        _ => return None,
+    };
+    Some((provider, identity_key.to_owned()))
 }
 
 /// Persists `AccountState` in the app's `StateStore` under `soprano-accounts`,

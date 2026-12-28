@@ -290,6 +290,7 @@ impl AgyAccountManager {
                     identity: live.identity.clone(),
                     access_token: token,
                     account_id: None,
+                    account_track: live.plan.clone(),
                 });
             }
         }
@@ -323,6 +324,7 @@ impl AgyAccountManager {
                 identity: record.identity.clone(),
                 access_token: token,
                 account_id: None,
+                account_track: login.plan.clone().or_else(|| record.plan.clone()),
             });
         }
         batch

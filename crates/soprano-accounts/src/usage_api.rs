@@ -23,6 +23,9 @@ pub struct UsageCredential {
     pub access_token: String,
     /// Codex: the ChatGPT account id the request is made for.
     pub account_id: Option<String>,
+    /// Antigravity: `X-Aicode-Account-Track` (`"consumer"` or `"business"`),
+    /// derived from `auth_method` in the CLI keyring entry.
+    pub account_track: Option<String>,
 }
 
 /// Outcome of collecting usable access tokens for one provider's rows.
@@ -42,6 +45,8 @@ pub enum UsageApiError {
     Http(u16),
     #[error("The provider rejected this account's session.")]
     AuthRejected,
+    #[error("{0}")]
+    PermissionDenied(String),
     #[error("The usage service rate-limited the request.")]
     RateLimited { retry_after_seconds: Option<u64> },
     #[error("The usage service sent something Soprano could not read.")]
@@ -51,13 +56,14 @@ pub enum UsageApiError {
 }
 
 pub const CLAUDE_USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const CLAUDE_USAGE_REQUEST_URL: &str = "https://api.anthropic.com/api/oauth/usage?skip_spend=1";
 pub const CLAUDE_PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 pub const CLAUDE_TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
 const CLAUDE_OAUTH_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 /// User-Agent sent to Claude OAuth endpoints. Cloudflare on `platform.claude.com/v1/oauth/token`
 /// immediately rate-limits `claude-code/*` with HTTP 429, whereas Claude Code's actual
 /// `claude-cli/<version>` prefix is accepted across token, usage, and profile endpoints.
-pub(crate) const CLAUDE_USER_AGENT: &str = "claude-cli/2.1.337";
+pub(crate) const CLAUDE_USER_AGENT: &str = "claude-cli/2.1.358 (external, cli)";
 pub const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 const CODEX_RESETS_URL: &str = "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits";
 pub const CODEX_TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
@@ -183,7 +189,23 @@ fn form_encode(value: &str) -> String {
 }
 
 pub fn claude_usage(access_token: &str) -> Result<AccountUsage, UsageApiError> {
-    let data = get(CLAUDE_USAGE_URL, &claude_headers(access_token))?;
+    let headers = claude_headers(access_token);
+    let data = match get_with_error_body(CLAUDE_USAGE_REQUEST_URL, &headers) {
+        Ok(data) => data,
+        Err((403, body)) => {
+            if let Some((code, reason)) = parse_claude_permission_error(&body) {
+                if code.as_deref() == Some("oauth_not_allowed_for_organization")
+                    && let Ok(profile_data) = get(CLAUDE_PROFILE_URL, &headers)
+                    && parse_claude_subscription_status(&profile_data).as_deref() == Some("past_due")
+                {
+                    return Err(UsageApiError::PermissionDenied("subscription past due".to_owned()));
+                }
+                return Err(UsageApiError::PermissionDenied(reason));
+            }
+            return Err(UsageApiError::Http(403));
+        }
+        Err((status, _)) => return Err(UsageApiError::Http(status)),
+    }?;
     parse_claude_usage(&data, chrono::Utc::now())
 }
 
@@ -283,7 +305,17 @@ fn parse_reset_result(data: &[u8]) -> Result<ResetResult, UsageApiError> {
 /// `cloudaicompanionProject` through `loadCodeAssist`, then reads `retrieveUserQuotaSummary`
 /// (falling back to `fetchAvailableModels`).
 pub fn antigravity_usage(access_token: &str) -> Result<AccountUsage, UsageApiError> {
-    let headers = antigravity_headers(access_token);
+    antigravity_usage_with_track(access_token, None)
+}
+
+/// Fetches Antigravity quota windows, sending `X-Aicode-Account-Track` (defaulting to
+/// `"consumer"`) so unified OAuth accounts resolve `cloudaicompanionProject` and return
+/// real per-pool quota buckets instead of un-routed placeholder models.
+pub fn antigravity_usage_with_track(
+    access_token: &str,
+    account_track: Option<&str>,
+) -> Result<AccountUsage, UsageApiError> {
+    let headers = antigravity_headers(access_token, account_track);
     let load_body = br#"{"metadata":{"ideType":"ANTIGRAVITY"}}"#;
     let project_id = post_antigravity(ANTIGRAVITY_LOAD_CODE_ASSIST_PATH, &headers, load_body)
         .ok()
@@ -462,7 +494,8 @@ pub fn parse_antigravity_quota_summary(data: &[u8], now: Timestamp) -> Result<Ac
         let remaining = remaining.clamp(0.0, 1.0);
         let used_fraction = (1.0 - remaining).clamp(0.0, 1.0);
         let resets_at = bucket.get("resetTime").and_then(date);
-        let window_raw = bucket.get("window").and_then(Value::as_str);
+        let window_raw =
+            bucket.get("window").or_else(|| bucket.get("refreshWindowLabel")).and_then(Value::as_str);
         let display_raw = bucket.get("displayName").and_then(Value::as_str);
         let bucket_id = bucket.get("bucketId").and_then(Value::as_str).unwrap_or("");
         let window_short = classify_antigravity_window(window_raw, display_raw, resets_at.as_ref(), &now);
@@ -691,6 +724,8 @@ fn antigravity_bucket_family(group_name: Option<&str>, bucket_id: &str) -> Optio
         return Some("gemini");
     }
     if id.starts_with("3p-")
+        || id.contains("claude")
+        || id.contains("gpt")
         || group.contains("claude")
         || group.contains("gpt")
         || group.contains("third party")
@@ -715,7 +750,10 @@ fn antigravity_model_family(info: &serde_json::Map<String, Value>) -> &'static s
 
 // MARK: - Helpers
 
-fn antigravity_headers(access_token: &str) -> Vec<(&'static str, String)> {
+pub(crate) fn antigravity_headers(
+    access_token: &str,
+    account_track: Option<&str>,
+) -> Vec<(&'static str, String)> {
     let (os, arch) = if cfg!(target_os = "macos") {
         ("darwin", "arm64")
     } else if cfg!(target_os = "windows") {
@@ -723,12 +761,14 @@ fn antigravity_headers(access_token: &str) -> Vec<(&'static str, String)> {
     } else {
         ("linux", "amd64")
     };
+    let track = account_track.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("consumer");
     vec![
         ("Authorization", format!("Bearer {access_token}")),
         ("Content-Type", "application/json".to_owned()),
+        ("X-Aicode-Account-Track", track.to_owned()),
         (
             "User-Agent",
-            format!("antigravity/hub/2.26.0 (aidev_client; os_type={os}; arch={arch}; cl=1005016104)"),
+            format!("antigravity/cli/1.6.4 (aidev_client; os_type={os}; arch={arch}; auth_method={track})"),
         ),
     ]
 }
@@ -842,19 +882,76 @@ pub(crate) fn claude_headers(access_token: &str) -> Vec<(&'static str, String)> 
 }
 
 fn get(url: &str, headers: &[(&str, String)]) -> Result<Vec<u8>, UsageApiError> {
+    match get_with_error_body(url, headers) {
+        Ok(result) => result,
+        Err((status, _)) => Err(UsageApiError::Http(status)),
+    }
+}
+
+/// Like [`get`], but returns `Err((status, body))` for non-2xx/non-429 HTTP responses so
+/// callers can inspect provider error codes (such as Claude's 403 organization/billing block).
+fn get_with_error_body(
+    url: &str,
+    headers: &[(&str, String)],
+) -> Result<Result<Vec<u8>, UsageApiError>, (u16, Vec<u8>)> {
     let mut request = HTTP_AGENT.get(url);
     for (field, value) in headers {
         request = request.header(*field, value);
     }
-    let mut response = request.call().map_err(|error| UsageApiError::Transport(error.to_string()))?;
+    let mut response = match request.call() {
+        Ok(response) => response,
+        Err(error) => return Ok(Err(UsageApiError::Transport(error.to_string()))),
+    };
     let status = response.status().as_u16();
     if status == 429 {
-        return Err(UsageApiError::RateLimited { retry_after_seconds: parse_retry_after(&response) });
+        return Ok(Err(UsageApiError::RateLimited { retry_after_seconds: parse_retry_after(&response) }));
     }
+    let bytes = match response.body_mut().read_to_vec() {
+        Ok(bytes) => bytes,
+        Err(error) => return Ok(Err(UsageApiError::Transport(error.to_string()))),
+    };
     if !(200..300).contains(&status) {
-        return Err(UsageApiError::Http(status));
+        return Err((status, bytes));
     }
-    response.body_mut().read_to_vec().map_err(|error| UsageApiError::Transport(error.to_string()))
+    Ok(Ok(bytes))
+}
+
+/// Parses a Claude HTTP 403 error body into `(error_code, user_facing_notice)`.
+pub(crate) fn parse_claude_permission_error(body: &[u8]) -> Option<(Option<String>, String)> {
+    let Value::Object(object) = serde_json::from_slice::<Value>(body).ok()? else { return None };
+    let error = object.get("error").and_then(Value::as_object)?;
+    let code = error
+        .get("details")
+        .and_then(Value::as_object)
+        .and_then(|details| details.get("error_code"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if code.as_deref() == Some("oauth_not_allowed_for_organization") {
+        return Some((code, "OAuth not allowed for organization".to_owned()));
+    }
+    if error.get("type").and_then(Value::as_str) == Some("permission_error") {
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("usage access denied");
+        return Some((code, message.to_owned()));
+    }
+    None
+}
+
+/// Extracts `organization.subscription_status` (for example `"past_due"`) from `/api/oauth/profile`.
+pub(crate) fn parse_claude_subscription_status(body: &[u8]) -> Option<String> {
+    let Value::Object(object) = serde_json::from_slice::<Value>(body).ok()? else { return None };
+    object
+        .get("organization")
+        .and_then(Value::as_object)
+        .and_then(|org| org.get("subscription_status"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 fn parse_retry_after<B>(response: &ureq::http::Response<B>) -> Option<u64> {
@@ -1147,5 +1244,71 @@ mod tests {
         assert!(is_oauth_auth_rejected(401, b""));
         assert!(!is_oauth_auth_rejected(400, br#"{"error":"invalid_request"}"#));
         assert!(!is_oauth_auth_rejected(500, br#"{"error":"invalid_grant"}"#));
+    }
+
+    #[test]
+    fn antigravity_headers_include_account_track_and_cli_user_agent() {
+        let default_headers = antigravity_headers("tok", None);
+        assert!(default_headers.iter().any(|(k, v)| *k == "X-Aicode-Account-Track" && v == "consumer"));
+        let ua = default_headers.iter().find(|(k, _)| *k == "User-Agent").map(|(_, v)| v.as_str()).unwrap();
+        assert!(ua.starts_with("antigravity/cli/"));
+        assert!(ua.contains("auth_method=consumer"));
+
+        let biz_headers = antigravity_headers("tok", Some("business"));
+        assert!(biz_headers.iter().any(|(k, v)| *k == "X-Aicode-Account-Track" && v == "business"));
+        let biz_ua = biz_headers.iter().find(|(k, _)| *k == "User-Agent").map(|(_, v)| v.as_str()).unwrap();
+        assert!(biz_ua.contains("auth_method=business"));
+    }
+
+    #[test]
+    fn antigravity_quota_summary_reads_refresh_window_label_and_claude_bucket_ids() {
+        let json = r#"{
+          "groups": [
+            {
+              "displayName": "All Models",
+              "buckets": [
+                {
+                  "bucketId": "gemini-weekly",
+                  "refreshWindowLabel": "weekly",
+                  "remainingFraction": 0.72,
+                  "resetTime": "2026-12-30T15:59:45Z"
+                },
+                {
+                  "bucketId": "claude-opus-5-5-high",
+                  "refreshWindowLabel": "5h",
+                  "remainingFraction": 0.9
+                }
+              ]
+            }
+          ]
+        }"#;
+        let now = at(1_798_488_000.0);
+        let usage = parse_antigravity_quota_summary(json.as_bytes(), now).unwrap();
+        assert_eq!(
+            usage.windows.iter().map(|w| w.label.as_str()).collect::<Vec<_>>(),
+            ["7d gemini", "5h claude/gpt"]
+        );
+        assert!((usage.windows[0].used_fraction - 0.28).abs() < 1e-6);
+        assert!((usage.windows[1].used_fraction - 0.10).abs() < 1e-6);
+    }
+
+    #[test]
+    fn claude_permission_and_subscription_status_parsers_detect_org_block_and_past_due() {
+        let org_block = br#"{"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization.","details":{"error_code":"oauth_not_allowed_for_organization"}}}"#;
+        assert_eq!(
+            parse_claude_permission_error(org_block),
+            Some((
+                Some("oauth_not_allowed_for_organization".into()),
+                "OAuth not allowed for organization".into()
+            ))
+        );
+        let generic_perm = br#"{"error":{"type":"permission_error","message":"Workspace suspended"}}"#;
+        assert_eq!(parse_claude_permission_error(generic_perm), Some((None, "Workspace suspended".into())));
+        assert_eq!(parse_claude_permission_error(br#"{"error":{"type":"rate_limit_error"}}"#), None);
+
+        let profile =
+            br#"{"account":{"email":"backend@datora.de"},"organization":{"subscription_status":"past_due"}}"#;
+        assert_eq!(parse_claude_subscription_status(profile).as_deref(), Some("past_due"));
+        assert_eq!(parse_claude_subscription_status(br#"{"organization":{}}"#), None);
     }
 }

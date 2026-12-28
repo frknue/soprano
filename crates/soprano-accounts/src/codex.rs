@@ -223,6 +223,7 @@ impl CodexAccountManager {
                     account_id: auth.identity.organization_id.clone(),
                     identity: auth.identity,
                     access_token: token,
+                    account_track: None,
                 }),
                 Err(UsageApiError::AuthRejected) => batch.auth_rejected.push(row_id),
                 Err(error) => {
