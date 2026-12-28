@@ -66,6 +66,9 @@ pub struct AcpTurnBuilder {
     /// The streamed item the next chunk of the same kind and message continues.
     open_chunk: Option<OpenChunk>,
     next_local_id: u64,
+    /// The agent's own id of the prompt that started a turn, by turn id: where the agent can
+    /// take the conversation back to.
+    prompt_ids: HashMap<String, String>,
 }
 
 impl PartialEq for AcpTurnBuilder {
@@ -85,6 +88,7 @@ impl AcpTurnBuilder {
             tools: HashMap::new(),
             open_chunk: None,
             next_local_id: 1,
+            prompt_ids: HashMap::new(),
         }
     }
 
@@ -122,6 +126,35 @@ impl AcpTurnBuilder {
         let mut turn = Turn::new(id, UserMessage::new(message_id, text, Some(date)));
         turn.started_at = Some(date);
         self.thread.turns.push(turn);
+    }
+
+    /// The agent named the prompt of the newest turn.
+    pub fn set_prompt_id(&mut self, prompt_id: &str) {
+        if let Some(turn) = self.thread.turns.last() {
+            self.prompt_ids.insert(turn.id.clone(), prompt_id.to_owned());
+        }
+    }
+
+    /// The agent's id of the prompt that started `turn_id`.
+    pub fn prompt_id(&self, turn_id: &str) -> Option<&str> {
+        self.prompt_ids.get(turn_id).map(String::as_str)
+    }
+
+    /// Drops `turn_id` and every turn after it, returning them oldest first.
+    pub fn rewind_to(&mut self, turn_id: &str) -> Vec<Turn> {
+        let Some(index) = self.thread.turns.iter().position(|turn| turn.id == turn_id) else {
+            return Vec::new();
+        };
+        self.history_revision = new_history_revision();
+        self.open_chunk = None;
+        let removed = self.thread.turns.split_off(index);
+        for turn in &removed {
+            self.prompt_ids.remove(&turn.id);
+            for item in &turn.items {
+                self.tools.remove(&item.id);
+            }
+        }
+        removed
     }
 
     /// A message steered into the running turn; a new turn when none runs. Returns the steer's
@@ -307,7 +340,8 @@ impl AcpTurnBuilder {
         let key = update.get("messageId").and_then(Value::as_str).map(str::to_owned);
 
         if kind == ChunkKind::Prompt {
-            return self.append_user_chunk(&text, key, date);
+            let prompt_id = update.pointer("/_meta/promptId").and_then(Value::as_str);
+            return self.append_user_chunk(&text, key, prompt_id, date);
         }
         if let Some(open) = self.open_chunk.clone()
             && open.kind == kind
@@ -337,7 +371,13 @@ impl AcpTurnBuilder {
 
     /// A user message the agent sent: replayed history, or a message the agent itself added
     /// while working.
-    fn append_user_chunk(&mut self, text: &str, key: Option<String>, date: Option<Date>) -> bool {
+    fn append_user_chunk(
+        &mut self,
+        text: &str,
+        key: Option<String>,
+        prompt_id: Option<&str>,
+        date: Option<Date>,
+    ) -> bool {
         if let Some(open) = &self.open_chunk
             && open.kind == ChunkKind::Prompt
             && open.key == key
@@ -362,6 +402,9 @@ impl AcpTurnBuilder {
                 let mut turn = Turn::new(turn_id, UserMessage::new(id.clone(), text, date));
                 turn.started_at = date;
                 self.thread.turns.push(turn);
+                if let Some(prompt_id) = prompt_id {
+                    self.set_prompt_id(prompt_id);
+                }
             }
         }
         self.open_chunk = Some(OpenChunk { kind: ChunkKind::Prompt, key, item_id: id });

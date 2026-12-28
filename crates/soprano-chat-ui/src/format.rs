@@ -34,6 +34,25 @@ where
     format!("{day} {clock}")
 }
 
+/// A time to come, after "at" or a verb: "3:42 PM", "tomorrow at 3:42 PM", "3/14 at 3:42 PM".
+pub fn upcoming(date: Date) -> String {
+    upcoming_in(date, chrono::Utc::now(), &Local)
+}
+
+pub fn upcoming_in<Tz: TimeZone>(date: Date, now: Date, zone: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let date = date.with_timezone(zone);
+    let days = (date.date_naive() - now.with_timezone(zone).date_naive()).num_days();
+    let clock = date.format("%-I:%M %p");
+    match days {
+        ..=0 => format!("at {clock}"),
+        1 => format!("tomorrow at {clock}"),
+        _ => format!("{} at {clock}", date.format("%-m/%-d")),
+    }
+}
+
 /// Tooltip: the full date and time.
 pub fn tooltip(date: Option<Date>) -> Option<String> {
     tooltip_in(date, &Local)
@@ -86,6 +105,15 @@ mod tests {
             tooltip_in(Some(utc(2026, 3, 14, 15, 42)), &zone).as_deref(),
             Some("Saturday, March 14, 2026 at 3:42:00 PM")
         );
+    }
+
+    #[test]
+    fn a_time_to_come_names_the_day_only_when_it_is_not_today() {
+        let zone = FixedOffset::east_opt(0).expect("zone");
+        let now = utc(2026, 3, 14, 18, 0);
+        assert_eq!(upcoming_in(utc(2026, 3, 14, 21, 5), now, &zone), "at 9:05 PM");
+        assert_eq!(upcoming_in(utc(2026, 3, 15, 1, 0), now, &zone), "tomorrow at 1:00 AM");
+        assert_eq!(upcoming_in(utc(2026, 3, 18, 9, 0), now, &zone), "3/18 at 9:00 AM");
     }
 
     #[test]

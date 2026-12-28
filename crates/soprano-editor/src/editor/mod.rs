@@ -40,6 +40,7 @@ use soprano_ui::{ActiveSopranoTheme, IconName};
 use soprano_ui::{InputEvent, InputState, TextInput};
 
 use crate::colors::SurfaceColors;
+use crate::comment::{CommentsOnLines, LineComment, LineCommenter, render_commenter};
 use crate::documents::{DocumentsEvent, EditorDocuments, TextEdit};
 use crate::keys;
 use crate::surface::{SurfaceMessage, SurfaceToolbar, breadcrumbs, display_path, toolbar_button};
@@ -211,6 +212,8 @@ pub enum EditorEvent {
     Saved,
     /// Open Markdown Preview: show the file in the reader.
     OpenMarkdownPreview(PathBuf),
+    /// The person commented on lines: put it in the chat's composer.
+    CommentAdded(LineComment),
     /// The editor was clicked or took the keyboard: focus its pane.
     FocusRequested,
 }
@@ -250,10 +253,53 @@ pub struct EditorView<T: Clone + Eq + Hash + 'static> {
     was_dirty: bool,
     vim_enabled: bool,
     vim: VimState,
+    commenter: LineCommenter,
+    /// The selection the "Comment" pill is about; another one takes it away.
+    commented_selection: Range<usize>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl<T: Clone + Eq + Hash + 'static> EventEmitter<EditorEvent> for EditorView<T> {}
+
+impl<T: Clone + Eq + Hash + 'static> CommentsOnLines for EditorView<T> {
+    fn commenter(&mut self) -> &mut LineCommenter {
+        &mut self.commenter
+    }
+
+    /// The whole lines the selection touches.
+    fn lines_to_comment(&self, cx: &App) -> Option<LineComment> {
+        let selection = self.effective_selection(cx);
+        if selection.is_empty() {
+            return None;
+        }
+        self.with_document(cx, |document| {
+            let rope = document.rope();
+            let first = rope.byte_to_line(selection.start.min(rope.len_bytes()));
+            // A selection that ends at a line's start does not reach into that line.
+            let last = rope.byte_to_line((selection.end - 1).min(rope.len_bytes())).max(first);
+            let code = (first..=last)
+                .map(|row| rope.line(row).to_string().trim_end_matches(['\r', '\n']).to_owned())
+                .collect::<Vec<_>>()
+                .join("\n");
+            LineComment {
+                path: document.path().to_path_buf(),
+                lines: first + 1..=last + 1,
+                before_change: false,
+                code,
+                is_diff: false,
+                comment: String::new(),
+            }
+        })
+    }
+
+    fn comment_added(&mut self, comment: LineComment, cx: &mut Context<Self>) {
+        cx.emit(EditorEvent::CommentAdded(comment));
+    }
+
+    fn focus_after_comment(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+}
 
 impl<T: Clone + Eq + Hash + 'static> Focusable for EditorView<T> {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -342,6 +388,8 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
             was_dirty,
             vim_enabled: true,
             vim: VimState::default(),
+            commenter: LineCommenter::default(),
+            commented_selection: 0..0,
             _subscriptions: subscriptions,
         }
     }
@@ -350,6 +398,13 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
     pub fn with_vim_mode(mut self, enabled: bool) -> Self {
         self.vim_enabled = enabled;
         self
+    }
+
+    /// The agent whose chat takes comments on this file's lines; `None` offers none.
+    pub fn set_comment_target(&mut self, target: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.commenter.set_target(target) {
+            cx.notify();
+        }
     }
 
     pub fn target(&self) -> &T {
@@ -1097,6 +1152,17 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
         true
     }
 
+    /// The button came up, anywhere in the window. Lines selected by a drag or a triple click
+    /// can be commented on; a double-clicked word is no such selection.
+    pub(crate) fn pointer_up(&mut self, event: &gpui::MouseUpEvent, cx: &mut Context<Self>) {
+        if self.selecting && event.click_count != 2 && self.lines_to_comment(cx).is_some() {
+            self.commenter.offer(event.position, cx.soprano_theme());
+            self.commented_selection = self.selected_range();
+            cx.notify();
+        }
+        self.drag_end();
+    }
+
     /// The pointer moved with the button down, anywhere in the window: drags the thumb, or
     /// extends the selection and scrolls while the pointer is past the text's edges.
     pub(crate) fn drag_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1374,6 +1440,9 @@ fn utf16_prefix_bytes(text: &str, utf16: usize) -> usize {
 
 impl<T: Clone + Eq + Hash + 'static> Render for EditorView<T> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.commented_selection != self.selected_range() {
+            self.commenter.withdraw();
+        }
         let colors = SurfaceColors::of(cx);
         let theme = cx.soprano_theme().clone();
         let z = |value: f32| theme.z(value);
@@ -1532,6 +1601,7 @@ impl<T: Clone + Eq + Hash + 'static> Render for EditorView<T> {
                     }
                 }),
             )
+            .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| this.withdraw_comment(cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -1591,11 +1661,19 @@ impl<T: Clone + Eq + Hash + 'static> Render for EditorView<T> {
                         .child(div().w(viewport.width).h(viewport.height).relative().child(dialog)),
                 ))
             })
+            .children(render_commenter(self, cx))
             .into_any_element()
     }
 }
 
 impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
+    /// Takes the "Comment" pill away: a scroll goes on without it.
+    fn withdraw_comment(&mut self, cx: &mut Context<Self>) {
+        if self.commenter.withdraw() {
+            cx.notify();
+        }
+    }
+
     fn unavailable(&self, message: String, cx: &mut Context<Self>) -> gpui::AnyElement {
         div()
             .flex_1()

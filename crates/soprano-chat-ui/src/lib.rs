@@ -23,6 +23,7 @@ pub mod format;
 pub mod keys;
 pub mod mentions;
 pub mod model_picker;
+pub mod notes;
 mod popovers;
 mod row_views;
 pub mod rows;
@@ -34,6 +35,8 @@ pub mod timeline_view;
 mod view_tests;
 #[cfg(test)]
 mod view_tests_composer;
+#[cfg(test)]
+mod view_tests_editing;
 #[cfg(test)]
 mod view_tests_panels;
 #[cfg(test)]
@@ -51,6 +54,7 @@ pub use composer::{ComposerEvent, ComposerView};
 pub use composer_logic::{AvailableChatAgent, ModelChoice};
 pub use composer_parts::agent_glyph;
 pub use model_picker::{ModelPicker, ModelPickerContext, ModelPickerEvent};
+pub use notes::{ComposerNote, NoteSubject};
 pub use popovers::PopoverKind;
 pub use rows::{
     TimelineExpansion, TimelineRow, TimelineRowContent, find_matching_rows, fold_label, timeline_rows,

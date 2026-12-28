@@ -7,6 +7,7 @@
 //! - [`colors`]: the theme colors and syntax color maps those draw with.
 
 pub mod colors;
+pub mod comment;
 pub mod diff_view;
 pub mod documents;
 pub mod editor;
@@ -17,6 +18,7 @@ pub mod rich;
 pub mod surface;
 
 pub use colors::SurfaceColors;
+pub use comment::{LineComment, LineCommenter, lines_label};
 pub use diff_view::{DiffEvent, DiffView};
 pub use documents::{DocumentsEvent, EditorDocuments, TextEdit};
 pub use editor::{EditorEvent, EditorView, VimMode};

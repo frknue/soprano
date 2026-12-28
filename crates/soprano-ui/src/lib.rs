@@ -12,6 +12,7 @@ pub mod chrome;
 pub mod color;
 pub mod controls;
 pub mod dialog;
+pub mod floating;
 pub mod fonts;
 pub mod icons;
 pub mod identity;
@@ -36,6 +37,7 @@ pub use chrome::{
 };
 pub use controls::{InputSize, SegmentedControl, Switch, TextInput, text_input};
 pub use dialog::{Dialog, DialogButton, DialogContent, DialogResult};
+pub use floating::{beside_pointer, floating, floating_pill};
 pub use gpui_component::input::{InputEvent, InputState};
 pub use icons::{Icon, IconName, agent_icon_stem, file_type_icon, folder_icon, icon, program_icon_path};
 pub use identity::{Avatar, Monogram, monogram, project_color, project_color_index};
