@@ -31,6 +31,7 @@ the single source of truth for the version shown in **Settings ▸ About**.
 - **Automations**: removed the scheduled Automations feature, including the sidebar entry, **Commands ▸ Automations**, the `⌘P` palette entry, the Automations page and editor, the `automations` setting in `settings.json` (existing entries are silently ignored), and the background scheduler.
 
 ### Fixed
+- **New chats start with the model and effort you picked last**: the Chat UI remembers the last choice per agent, so Claude Code no longer goes back to **Default (recommended)** and **Medium** in every new chat.
 - Switching the Antigravity (`agy`) account now also works with `agy`'s new unified login, and open Antigravity and Claude Code chats restart on the new account once idle. Chats waiting for a usage limit restart too and send their held messages.
 - Claude Code chats with full access no longer stop to ask about commands Claude Code cannot check for certain, such as an `rm` on a path with variables.
 - Chats keep their model and effort level when Soprano or the agent restarts, instead of reopening on the agent's defaults.

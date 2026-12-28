@@ -63,6 +63,8 @@ pub const CODEX_READINESS_DELAY: Duration = Duration::from_millis(2500);
 /// How long an agent gets to say what a new thread would offer: its login shell starts first.
 const THREAD_OPTIONS_TIMEOUT: Duration = Duration::from_secs(20);
 const CHAT_CONFIG_CACHE_KEY: &str = "soprano-chat-config-options";
+/// The model and thinking level last picked in a chat, per chat agent profile id.
+const LAST_CHAT_OPTIONS_KEY: &str = "soprano-chat-last-options";
 /// How long a fresh shell opened from Chat UI via double `Ctrl+C` drops follow-up `Ctrl+C`
 /// presses (unless another key is typed first) so extra taps from habit cannot abort startup.
 const RETURN_TO_TERMINAL_CTRL_C_GRACE: Duration = Duration::from_millis(1500);
@@ -1209,7 +1211,12 @@ impl ContentHost {
         let chat_launch = self.chat_launch_for_parent(&profile, cwd.as_deref(), Some(target))?;
         let mut session = soprano_chat::session::AgentChatSession::new(chat_launch);
         session.seed_config_options(self.cached_config_options(&profile.id, cx));
-        session.set_kept_options(agent.chat_options.clone());
+        if agent.chat_options.is_empty() && agent.conversation.is_none() {
+            // A new chat starts with the model and effort picked last.
+            session.set_opening_options(self.last_chat_options(&profile.id));
+        } else {
+            session.set_kept_options(agent.chat_options.clone());
+        }
         let agent_name = profile.name.clone();
         let attachments = soprano_platform::paths::data_dir(&soprano_platform::AppIdentity::current())
             .join(crate::agents_window::ATTACHMENTS_FOLDER);
@@ -1370,6 +1377,22 @@ impl ContentHost {
         self.chat_config_cache.get(profile_id).cloned().unwrap_or_default()
     }
 
+    /// The model and thinking level last picked in a chat with `profile_id`, as (option id,
+    /// value); empty before the first pick.
+    fn last_chat_options(&self, profile_id: &str) -> Vec<(String, String)> {
+        self.state
+            .get::<HashMap<String, Vec<(String, String)>>>(LAST_CHAT_OPTIONS_KEY)
+            .and_then(|mut all| all.remove(profile_id))
+            .unwrap_or_default()
+    }
+
+    fn record_last_chat_options(&self, profile_id: &str, options: &[(String, String)]) {
+        let mut all: HashMap<String, Vec<(String, String)>> =
+            self.state.get(LAST_CHAT_OPTIONS_KEY).unwrap_or_default();
+        all.insert(profile_id.to_owned(), options.to_vec());
+        self.state.set(LAST_CHAT_OPTIONS_KEY, &all);
+    }
+
     fn sync_chat_available_agents(&self, cx: &mut Context<Self>) {
         let targets: Vec<(String, Entity<ChatView>)> = self
             .contents
@@ -1528,6 +1551,7 @@ impl ContentHost {
         self.shell.read(cx).record_last_chat_agent(profile_id);
         let mut next_session = soprano_chat::session::AgentChatSession::new(chat_launch);
         next_session.seed_config_options(self.cached_config_options(profile_id, cx));
+        next_session.set_opening_options(self.last_chat_options(profile_id));
         view.update(cx, |view, cx| view.swap_session(next_session, profile.name.clone(), model, window, cx));
         self.sync_chat_available_agents(cx);
         self.ensure_chat_agents_discovered(cx);
@@ -1605,18 +1629,18 @@ impl ContentHost {
         self.available_chat_agents(None, cx)
     }
 
-    /// Cached or live config options (model, effort, mode) for `profile_id`.
+    /// Cached or live config options (model, effort, mode) for `profile_id`, on the model and
+    /// effort a new chat starts with.
     pub fn cached_chat_options(&self, profile_id: &str, cx: &App) -> Vec<AgentChatConfigOption> {
-        for content in self.contents.values() {
-            if let PaneContent::Chat(view) = content {
-                let session_rc = view.read(cx).session();
-                let session = session_rc.borrow();
-                if session.launch.profile_id == profile_id && !session.config_options().is_empty() {
-                    return session.config_options().to_vec();
-                }
+        let mut options = self.cached_config_options(profile_id, cx);
+        for (id, value) in self.last_chat_options(profile_id) {
+            if let Some(option) = options.iter_mut().find(|option| option.id == id)
+                && option.values.iter().any(|offered| offered.value == value)
+            {
+                option.current_value = value;
             }
         }
-        self.chat_config_cache.get(profile_id).cloned().unwrap_or_default()
+        options
     }
 
     /// Hands off a live chat tab to `profile_id` in place (with optional model selection).
@@ -1809,6 +1833,13 @@ impl ContentHost {
             }
             ChatViewEvent::Agent(AgentChatEvent::Settings(options)) => {
                 self.workspace.update(cx, |ws| ws.record_chat_options(options.clone(), pane, tab))
+            }
+            ChatViewEvent::Agent(AgentChatEvent::Picked(options)) => {
+                let profile_id =
+                    self.workspace.read(cx).agent(pane, tab).map(|agent| agent.profile_id.clone());
+                if let Some(profile_id) = profile_id {
+                    self.record_last_chat_options(&profile_id, options);
+                }
             }
             ChatViewEvent::Agent(AgentChatEvent::Title(title)) => {
                 self.workspace.update(cx, |ws| ws.rename_tab(pane, tab, title))
@@ -3166,6 +3197,67 @@ pub(crate) mod tests {
             let tab = saved.panes.iter().flat_map(|p| &p.tabs).find(|t| t.id == target.tab_id).unwrap();
             assert_eq!(tab.chat_options, options);
         });
+    }
+
+    #[gpui::test]
+    fn a_new_chat_starts_with_the_model_and_effort_picked_last(cx: &mut TestAppContext) {
+        cx.update(soprano_ui::init_for_tests);
+        // Every chat is stopped, so no real agent process runs in this test.
+        let stopped_chat = |model: &mut Workspace, profile: &str| {
+            let pane = model.spawn_agent(profile, Some("/work/repo"), true).expect("chat");
+            let target = TerminalTarget::new(&pane, &model.pane(&pane).unwrap().tabs[0].id);
+            model.stop_agent(&target);
+            target
+        };
+        let mut model = Workspace::new();
+        let first = stopped_chat(&mut model, "claude-code");
+        let (workspace, host, _, cx) = host(model, cx);
+        let options = |model: &str, effort: &str| {
+            vec![("model".to_owned(), model.to_owned()), ("effort".to_owned(), effort.to_owned())]
+        };
+        let report = |event: AgentChatEvent, cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| {
+                host.update(cx, |host, cx| {
+                    host.handle_chat_event(&first, "Claude Code", &ChatViewEvent::Agent(event), cx)
+                })
+            });
+        };
+        report(AgentChatEvent::Picked(options("opus", "high")), cx);
+        // What a chat merely opened on is no pick.
+        report(AgentChatEvent::Settings(options("default", "medium")), cx);
+
+        // What the agent offers, on its own defaults.
+        let offered = soprano_chat::session::AgentChatConfigOption::parse(Some(&serde_json::json!([
+            {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "default",
+             "options": [{"value": "default", "name": "Default"}, {"value": "opus", "name": "Opus"}]},
+            {"id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+             "currentValue": "medium",
+             "options": [{"value": "medium", "name": "Medium"}, {"value": "high", "name": "High"}]},
+        ])));
+        cx.update(|_, cx| {
+            host.update(cx, |host, cx| {
+                host.record_chat_config_options("claude-code".into(), offered.clone(), cx);
+                host.record_chat_config_options("codex".into(), offered, cx);
+            })
+        });
+        let mut shown = |open: &dyn Fn(&mut Workspace) -> TerminalTarget| {
+            let target = cx.update(|_, cx| workspace.update(cx, |ws| open(ws)));
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let options = host.read(cx).chat_options(&target, cx);
+                options.into_iter().map(|o| (o.id, o.current_value)).collect::<Vec<_>>()
+            })
+        };
+        let resumed = shown(&|ws| {
+            let conversation = AgentConversation::new("6f1f0f0e-0000-4000-8000-000000000001");
+            let pane = ws.resume_agent_session("claude-code", conversation, true, false).expect("chat");
+            let target = TerminalTarget::new(&pane, &ws.pane(&pane).unwrap().tabs[0].id);
+            ws.stop_agent(&target);
+            target
+        });
+        assert_eq!(resumed, options("default", "medium"), "a conversation stays on its own model");
+        assert_eq!(shown(&|ws| stopped_chat(ws, "claude-code")), options("opus", "high"));
+        assert_eq!(shown(&|ws| stopped_chat(ws, "codex")), options("default", "medium"), "its own memory");
     }
 
     #[gpui::test]

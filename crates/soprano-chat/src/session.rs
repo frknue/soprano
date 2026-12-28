@@ -553,6 +553,9 @@ pub enum AgentChatEvent {
     /// The model, thinking level and permissions the conversation is on now, as (option id, value), for
     /// going back to them after a restart ([`AgentChatSession::set_kept_options`]).
     Settings(Vec<(String, String)>),
+    /// The model and thinking level the person changed the conversation to, as (option id,
+    /// value), for new chats to start with. Never the agent's defaults or opening options.
+    Picked(Vec<(String, String)>),
 }
 
 impl AgentChatEvent {
@@ -682,6 +685,9 @@ pub struct AgentChatSession {
     /// The model, thinking level and permissions the conversation is on, as (option id, value), model first.
     /// Agents reopen a conversation on their defaults, so every start applies these again.
     kept_options: Vec<(String, String)>,
+    /// Once the person picked a model or thinking level: what was last reported for new chats
+    /// (empty until the agent answered the pick).
+    picked_options: Option<Vec<(String, String)>>,
     /// Opening handoff context prepended to the first wire prompt when this session continues a
     /// conversation from another agent. Consumed once sent; never shown in the visible user bubble.
     handoff_context: Option<String>,
@@ -765,6 +771,7 @@ impl AgentChatSession {
             opening_options: VecDeque::new(),
             opening_in_flight: None,
             kept_options: Vec::new(),
+            picked_options: None,
             handoff_context: None,
             commands: Vec::new(),
             context_usage: None,
@@ -1790,6 +1797,34 @@ impl AgentChatSession {
         if !self.is_running() {
             return;
         }
+        let option = self.config_options.iter().find(|o| o.id == id);
+        let is_current = option.is_some_and(|o| o.current_value == value);
+        if option.is_some_and(|o| matches!(o.category.as_deref(), Some("model" | "thought_level"))) {
+            self.expect_picked_options();
+        }
+        self.change_config_option(id, value);
+        if is_current {
+            // Nothing to ask the agent, but new chats start with this pick too.
+            self.keep_options();
+        }
+    }
+
+    /// The person picked a model or thinking level: reports both once the agent settled on them
+    /// ([`AgentChatEvent::Picked`]).
+    fn expect_picked_options(&mut self) {
+        self.picked_options = Some(Vec::new());
+    }
+
+    /// The model the person picked for this conversation before its start: goes before the other
+    /// opening options, since it decides which thinking levels there are.
+    pub fn pick_opening_model(&mut self, id: &str, value: &str) {
+        self.opening_options.retain(|(option, _)| option != id);
+        self.opening_options.push_front((id.to_owned(), value.to_owned()));
+        self.expect_picked_options();
+        self.show_opening_options_in_seed();
+    }
+
+    fn change_config_option(&mut self, id: &str, value: &str) {
         if self.phase == ChatPhase::Starting || self.peer.is_none() {
             self.opening_options.retain(|(option, _)| option != id);
             self.opening_options.push_back((id.to_owned(), value.to_owned()));
@@ -1838,7 +1873,7 @@ impl AgentChatSession {
             });
             if changes && self.peer.is_some() {
                 self.opening_in_flight = Some((id.clone(), value.clone()));
-                self.set_config_option(&id, &value);
+                self.change_config_option(&id, &value);
                 // Keep the user's pre-selected choice visible while SetConfig is in flight.
                 if let Some(option) = self.config_options.iter_mut().find(|o| o.id == id) {
                     option.current_value = value;
@@ -1878,16 +1913,24 @@ impl AgentChatSession {
         {
             return;
         }
-        let kept: Vec<_> = ["model", "thought_level", "mode"]
-            .into_iter()
-            .filter_map(|category| {
-                self.config_options.iter().find(|o| o.category.as_deref() == Some(category))
-            })
-            .map(|option| (option.id.clone(), option.current_value.clone()))
-            .collect();
+        let current = |categories: &[&str]| -> Vec<(String, String)> {
+            categories
+                .iter()
+                .filter_map(|category| {
+                    self.config_options.iter().find(|o| o.category.as_deref() == Some(*category))
+                })
+                .map(|option| (option.id.clone(), option.current_value.clone()))
+                .collect()
+        };
+        let kept = current(&["model", "thought_level", "mode"]);
+        let picked = current(&["model", "thought_level"]);
         if !kept.is_empty() && kept != self.kept_options {
             self.kept_options = kept.clone();
             self.report(AgentChatEvent::Settings(kept));
+        }
+        if !picked.is_empty() && self.picked_options.as_ref().is_some_and(|last| *last != picked) {
+            self.picked_options = Some(picked.clone());
+            self.report(AgentChatEvent::Picked(picked));
         }
     }
 

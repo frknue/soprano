@@ -1572,6 +1572,60 @@ fn a_model_chosen_while_the_conversation_reopens_wins_over_the_kept_one() {
     assert_eq!(kept(&events), Some(model_is("a/one")));
 }
 
+/// What the session reported for new chats to start with, in order.
+fn picked(events: &Events) -> Vec<Vec<(String, String)>> {
+    let events = events.borrow();
+    let picked = events.iter().filter_map(|event| match event {
+        AgentChatEvent::Picked(options) => Some(options.clone()),
+        _ => None,
+    });
+    picked.collect()
+}
+
+#[test]
+fn only_a_model_the_person_picks_is_reported_for_new_chats() {
+    let (mut session, agent, events) = make_session();
+    session.set_opening_options(model_is("a/two"));
+    session.start(None);
+    settle(&mut session);
+    assert_eq!(kept(&events), Some(model_is("a/two")), "the tab saves the model it opened with");
+    report_model(&agent, "a/one");
+    settle(&mut session);
+    assert!(picked(&events).is_empty(), "neither opening settings nor the agent's changes are picks");
+
+    // The model it is on already, picked again.
+    session.set_config_option("model", "a/one");
+    assert_eq!(picked(&events), [model_is("a/one")]);
+    session.set_config_option("model", "a/two");
+    report_model(&agent, "a/two");
+    settle(&mut session);
+    assert_eq!(picked(&events).last(), Some(&model_is("a/two")));
+}
+
+#[test]
+fn a_model_picked_while_a_new_chat_starts_is_reported_for_new_chats() {
+    let (mut session, _agent, events) = make_session();
+    session.seed_config_options(AgentChatConfigOption::parse(Some(&settings())));
+    session.start(None);
+    session.set_config_option("model", "a/two");
+    assert!(picked(&events).is_empty(), "not before the agent answered");
+    settle(&mut session);
+    assert_eq!(picked(&events), [model_is("a/two")]);
+}
+
+#[test]
+fn a_model_picked_with_another_agent_goes_before_the_effort_picked_last() {
+    let (mut session, agent, events) = make_session();
+    let effort = ("effort".to_owned(), "high".to_owned());
+    session.set_opening_options(vec![("model".to_owned(), "a/one".to_owned()), effort]);
+    session.pick_opening_model("model", "a/two");
+    session.start(None);
+    settle(&mut session);
+    assert_eq!(agent.methods(), ["initialize", "session/new", "session/set_config_option"]);
+    assert_eq!(agent.requests()[2].1["value"], json!("a/two"));
+    assert_eq!(picked(&events), [model_is("a/two")]);
+}
+
 /// A chat whose agent can go back, after one finished turn per text. Each prompt's id is its
 /// text.
 fn after_turns(texts: &[&str], rewind: Value) -> (AgentChatSession, FakeAgent) {

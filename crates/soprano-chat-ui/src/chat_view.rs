@@ -359,7 +359,7 @@ impl ChatView {
         self.source.archive_current(&self.agent_name, &next_agent_name);
         next_session.set_handoff_context(self.source.handoff_context());
         if let Some((option_id, value)) = opening_model {
-            next_session.set_opening_options(vec![(option_id, value)]);
+            next_session.pick_opening_model(&option_id, &value);
         }
         let on_change = self.wake.clone();
         next_session.set_on_change(move || {
@@ -635,7 +635,8 @@ impl ChatView {
     }
 
     /// Starts the conversation of a new thread: `options` (option id, value) are set once it
-    /// is open, then `text` goes out as its first message.
+    /// is open, then `text` goes out as its first message. Without any, the thread keeps the
+    /// settings its session was given.
     pub fn submit_opening(
         &mut self,
         options: Vec<(String, String)>,
@@ -643,7 +644,9 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.session.borrow_mut().set_opening_options(options);
+        if !options.is_empty() {
+            self.session.borrow_mut().set_opening_options(options);
+        }
         self.submit_prompt(text, window, cx)
     }
 
