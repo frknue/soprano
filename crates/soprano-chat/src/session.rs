@@ -550,7 +550,7 @@ pub enum AgentChatEvent {
         cwd: String,
     },
     Title(String),
-    /// The model and thinking level the conversation is on now, as (option id, value), for
+    /// The model, thinking level and permissions the conversation is on now, as (option id, value), for
     /// going back to them after a restart ([`AgentChatSession::set_kept_options`]).
     Settings(Vec<(String, String)>),
 }
@@ -679,7 +679,7 @@ pub struct AgentChatSession {
     /// The opening option that is with the agent; prompts wait for its answer. An agent that
     /// goes away first leaves it for the next conversation ([`Self::retire_opening_option`]).
     opening_in_flight: Option<(String, String)>,
-    /// The model and thinking level the conversation is on, as (option id, value), model first.
+    /// The model, thinking level and permissions the conversation is on, as (option id, value), model first.
     /// Agents reopen a conversation on their defaults, so every start applies these again.
     kept_options: Vec<(String, String)>,
     /// Opening handoff context prepended to the first wire prompt when this session continues a
@@ -1847,7 +1847,7 @@ impl AgentChatSession {
         self.show_opening_options_in_seed();
     }
 
-    /// Remembers and reports the model and thinking level once the agent's own report of them
+    /// Remembers and reports the model, thinking level and permissions once the agent's own report of them
     /// is settled: not while options still wait, when it still shows its defaults.
     fn keep_options(&mut self) {
         if !matches!(self.phase, ChatPhase::Ready | ChatPhase::Working)
@@ -1856,7 +1856,7 @@ impl AgentChatSession {
         {
             return;
         }
-        let kept: Vec<_> = ["model", "thought_level"]
+        let kept: Vec<_> = ["model", "thought_level", "mode"]
             .into_iter()
             .filter_map(|category| {
                 self.config_options.iter().find(|o| o.category.as_deref() == Some(category))
