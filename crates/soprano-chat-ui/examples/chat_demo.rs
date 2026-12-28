@@ -424,10 +424,12 @@ impl JsonRpcPeer for ReplayAgent {
                     {"value": "medium", "name": "medium"},
                     {"value": "high", "name": "high", "description": "Think it through"},
                  ]},
-                {"id": "mode", "name": "Mode", "category": "mode", "type": "select", "currentValue": "default",
+                {"id": "permissions", "name": "Permissions", "category": "mode", "type": "select", "currentValue": "bypassPermissions",
                  "options": [
-                    {"value": "default", "name": "Default", "description": "Ask before commands"},
-                    {"value": "plan", "name": "Plan"},
+                    {"value": "bypassPermissions", "name": "Full access", "description": "Runs everything without asking"},
+                    {"value": "acceptEdits", "name": "Accept edits", "description": "Changes files freely and asks before other commands"},
+                    {"value": "default", "name": "Ask first", "description": "Asks before changing files or running commands"},
+                    {"value": "plan", "name": "Plan", "description": "Reads and plans without changing anything"},
                  ]},
             ]}),
             "session/prompt" => {

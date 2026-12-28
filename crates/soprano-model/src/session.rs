@@ -163,7 +163,7 @@ pub struct SavedTab {
     /// Missing in older workspaces, which continue to start fresh agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<AgentConversation>,
-    /// The chat's model and thinking level, as (option id, value).
+    /// The chat's model, thinking level and permissions, as (option id, value).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chat_options: Vec<(String, String)>,
     /// The machine the tab's program runs on; restoring reattaches to it there.

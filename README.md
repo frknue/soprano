@@ -456,6 +456,12 @@ options in the profile’s `args`.
 | omp | `--auto-approve` in the terminal, `--approval-mode=yolo` in chat |
 | Hermes | `--yolo` |
 
+A Claude Code chat shows this as **Full access** behind the shield button in its composer.
+There, Soprano also answers the safety checks Claude Code still makes with prompts skipped,
+such as an `rm` on a path with variables. Pick **Accept edits**, **Ask first**, or **Plan** to
+be asked again; the chat keeps your choice when it reopens. Your own `ask` rules and hooks
+always reach you.
+
 Commands you run directly in a shell, profiles with a custom ID, and agents started
 through a `launchScript` keep their own approval settings.
 

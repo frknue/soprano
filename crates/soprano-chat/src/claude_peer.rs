@@ -35,8 +35,19 @@ const CLAUDE_MODELS: &[(&str, &str)] =
 /// Request id prefixes of the `control_request`s Soprano sends, by which their replies route.
 const SETTINGS_REQUEST: &str = "soprano-settings-";
 const MODEL_REQUEST: &str = "soprano-model-";
+const PERMISSION_REQUEST: &str = "soprano-permissions-";
 const REWIND_REQUEST: &str = "soprano-rewind-";
 const REWIND_FILES_REQUEST: &str = "soprano-rewindfiles-";
+
+/// Claude Code's permission mode that skips its prompts, which Soprano starts it in.
+const FULL_ACCESS: &str = "bypassPermissions";
+/// The permission modes a chat offers, by Claude Code's name for them.
+const PERMISSION_MODES: &[(&str, &str, &str)] = &[
+    (FULL_ACCESS, "Full access", "Runs everything without asking"),
+    ("acceptEdits", "Accept edits", "Changes files freely and asks before other commands"),
+    ("default", "Ask first", "Asks before changing files or running commands"),
+    ("plan", "Plan", "Reads and plans without changing anything"),
+];
 
 /// Makes Claude Code keep the files its tools change, so `rewind_files` can put them back.
 const FILE_CHECKPOINTING: (&str, &str) = ("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "1");
@@ -142,6 +153,10 @@ pub struct ClaudeStreamTranslator {
     /// The effort level Claude Code applies (its settings' `applied.effort`), or the one picked
     /// since; `None` while unknown or when the model takes none.
     pub current_effort: Option<String>,
+    /// The permission mode shown: the one picked, or the one Claude Code last reported.
+    permission_mode: String,
+    /// The mode Claude Code last reported or took, to go back to when it refuses a picked one.
+    applied_permission_mode: String,
     /// The `session/new` or `session/load` request answered once Claude Code reports its
     /// models and settings, so the conversation opens with the real models and effort levels.
     pub pending_open: Option<u64>,
@@ -225,6 +240,8 @@ impl ClaudeStreamTranslator {
                 .map(|(value, name)| ClaudeModel::alias(value, name))
                 .collect(),
             current_effort: None,
+            permission_mode: "default".into(),
+            applied_permission_mode: "default".into(),
             pending_open: None,
             outgoing: Vec::new(),
             next_settings_request: 0,
@@ -416,7 +433,44 @@ impl ClaudeStreamTranslator {
                 "options": values,
             }));
         }
+        let mut modes: Vec<Value> = PERMISSION_MODES
+            .iter()
+            .map(|(value, name, description)| json!({"value": value, "name": name, "description": description}))
+            .collect();
+        if !PERMISSION_MODES.iter().any(|(value, ..)| *value == self.permission_mode) {
+            modes.push(json!({"value": self.permission_mode, "name": self.permission_mode}));
+        }
+        config.push(json!({
+            "id": "permissions",
+            "name": "Permissions",
+            "category": "mode",
+            "type": "select",
+            "currentValue": self.permission_mode,
+            "options": modes,
+        }));
         Value::Array(config)
+    }
+
+    /// Claude Code is in `mode` now. True when the chat showed another.
+    fn adopt_permission_mode(&mut self, mode: &str) -> bool {
+        self.applied_permission_mode = mode.to_owned();
+        let changed = self.permission_mode != mode;
+        self.permission_mode = mode.to_owned();
+        changed
+    }
+
+    /// Whether `request` is answered without the person. Even with its prompts skipped, Claude
+    /// Code asks before a removal it cannot read for certain (`rm "$DIR"/*`), which would wait
+    /// unseen in a tab nobody watches. Questions, plans, and what the person's own rules and
+    /// hooks ask about still reach them.
+    fn full_access_covers(&self, request: &Value) -> bool {
+        self.permission_mode == FULL_ACCESS
+            && self.applied_permission_mode == FULL_ACCESS
+            && request.get("decision_reason_type").and_then(Value::as_str) == Some("safetyCheck")
+            && !matches!(
+                request.get("tool_name").and_then(Value::as_str),
+                Some("AskUserQuestion" | "ExitPlanMode")
+            )
     }
 
     /// A prompt went out: its turn ends with the `result` that answers `acp_id`.
@@ -490,7 +544,19 @@ impl ClaudeStreamTranslator {
                 if let Some(sid) = msg.get("session_id").and_then(Value::non_empty_string) {
                     self.claude_session_id = sid.to_owned();
                 }
-                if msg.get("subtype").and_then(Value::as_str) == Some("init") {
+                // Claude Code also changes it by itself, going into a plan and out of it.
+                let mode_changed = msg
+                    .get("permissionMode")
+                    .and_then(Value::non_empty_string)
+                    .is_some_and(|mode| self.adopt_permission_mode(mode));
+                let initialized = msg.get("subtype").and_then(Value::as_str) == Some("init");
+                if mode_changed && !initialized && self.pending_open.is_none() {
+                    out.push(self.session_update(json!({
+                        "sessionUpdate": "config_option_update",
+                        "configOptions": self.config_options(),
+                    })));
+                }
+                if initialized {
                     if let Some(model) = msg.get("model").and_then(Value::non_empty_string) {
                         self.adopt_running_model(model);
                         out.push(self.session_update(json!({
@@ -797,6 +863,13 @@ impl ClaudeStreamTranslator {
                 if req.get("subtype").and_then(Value::as_str) == Some("can_use_tool") {
                     let tool_name = req.get("tool_name").and_then(Value::as_str).unwrap_or("Tool");
                     let input = req.get("input").cloned().unwrap_or(Value::Null);
+                    if self.full_access_covers(req) {
+                        let pending =
+                            PendingClaudeRequest::Permission { request_id: request_id.to_owned(), input };
+                        let allowed = json!({"outcome": {"optionId": "allow"}});
+                        self.outgoing.push(claude_control_response(pending, Ok(allowed)));
+                        return out;
+                    }
                     self.next_control_id += 1;
                     let acp_req_id = format!("claude-ctrl-{}", self.next_control_id);
                     if tool_name == "AskUserQuestion"
@@ -865,6 +938,16 @@ impl ClaudeStreamTranslator {
                     return out;
                 }
                 let mut changed = false;
+                if request_id.starts_with(PERMISSION_REQUEST) {
+                    let mode = body.and_then(|b| b.get("mode")).and_then(Value::non_empty_string);
+                    let mode = match (mode, body) {
+                        (Some(mode), _) => mode.to_owned(),
+                        (None, Some(_)) => self.permission_mode.clone(),
+                        // Refused: the chat shows the mode that still applies.
+                        (None, None) => self.applied_permission_mode.clone(),
+                    };
+                    changed = self.adopt_permission_mode(&mode);
+                }
                 // The `initialize` reply lists the account's models with Claude Code's labels.
                 let models = body
                     .and_then(|r| r.get("models"))
@@ -1057,13 +1140,19 @@ pub struct ClaudeStreamJsonPeer {
 
 impl ClaudeStreamJsonPeer {
     pub fn new(argv: Vec<String>, cwd: Option<PathBuf>, env: Option<Vec<(String, String)>>) -> Self {
+        let mut translator = ClaudeStreamTranslator::new("");
+        // Claude Code reports its mode with the first message only. A shell runs the command
+        // line as one argument.
+        if argv.iter().any(|argument| argument.contains("--dangerously-skip-permissions")) {
+            translator.adopt_permission_mode(FULL_ACCESS);
+        }
         Self {
             argv,
             cwd,
             env,
             home_override: None,
             sink: None,
-            translator: Arc::new(Mutex::new(ClaudeStreamTranslator::new(""))),
+            translator: Arc::new(Mutex::new(translator)),
             child: Arc::new(ChildState::new()),
             started: false,
             next_acp_id: 0,
@@ -1394,6 +1483,7 @@ impl JsonRpcPeer for ClaudeStreamJsonPeer {
                             tr.current_effort = Some(value.to_owned());
                             settings = Some(tr.settings_request());
                         }
+                        "permissions" if !value.is_empty() => tr.permission_mode = value.to_owned(),
                         _ => {}
                     }
                     (tr.config_options(), settings)
@@ -1410,6 +1500,14 @@ impl JsonRpcPeer for ClaudeStreamJsonPeer {
                             "subtype": "set_model",
                             "model": model_value,
                         }
+                    }));
+                }
+                if config_id == "permissions" && !value.is_empty() && is_spawned {
+                    let req_id = format!("{PERMISSION_REQUEST}{}", self.child.next_control_id());
+                    self.child.write_json(&json!({
+                        "type": "control_request",
+                        "request_id": req_id,
+                        "request": { "subtype": "set_permission_mode", "mode": value },
                     }));
                 }
                 if let Some(settings) = settings
@@ -2341,9 +2439,8 @@ mod tests {
         assert_eq!(params["update"]["configOptions"][1]["currentValue"], "max");
 
         tr.current_model = "haiku".into();
-        assert_eq!(
-            tr.config_options().as_array().map(Vec::len),
-            Some(1),
+        assert!(
+            tr.config_options().as_array().is_some_and(|options| options.iter().all(|o| o["id"] != "effort")),
             "a model without effort levels has no chip"
         );
     }
@@ -2441,6 +2538,66 @@ mod tests {
             reply(&mut tr, "deny"),
             json!({"behavior": "deny", "message": "User declined tool execution."})
         );
+    }
+
+    fn permissions_shown(tr: &ClaudeStreamTranslator) -> Value {
+        let options = tr.config_options();
+        let option = options.as_array().and_then(|o| o.iter().find(|o| o["category"] == "mode"));
+        option.expect("a permissions option")["currentValue"].clone()
+    }
+
+    #[test]
+    fn full_access_answers_claudes_safety_checks_and_leaves_the_rest_to_the_person() {
+        let mut tr = ClaudeStreamTranslator::new("sess-full");
+        tr.adopt_permission_mode(FULL_ACCESS);
+        let ask = |tool: &str, reason: &str| {
+            json!({"type": "control_request", "request_id": "req-1", "request": {
+                "subtype": "can_use_tool", "tool_name": tool, "input": {"command": "rm -f $DIR/*"},
+                "decision_reason_type": reason,
+            }})
+        };
+        assert_eq!(tr.handle_message(&ask("Bash", "safetyCheck")), []);
+        assert_eq!(
+            tr.outgoing.pop().expect("an answer")["response"],
+            json!({"subtype": "success", "request_id": "req-1", "response": {
+                "behavior": "allow", "updatedInput": {"command": "rm -f $DIR/*"},
+            }})
+        );
+        for (tool, reason) in [("Bash", "rule"), ("Bash", "hook"), ("ExitPlanMode", "safetyCheck")] {
+            assert_eq!(tr.handle_message(&ask(tool, reason)).len(), 1, "{tool} {reason}");
+        }
+        // Picked, but not in effect before Claude Code confirms it.
+        tr.adopt_permission_mode("default");
+        tr.permission_mode = FULL_ACCESS.into();
+        assert_eq!(tr.handle_message(&ask("Bash", "safetyCheck")).len(), 1);
+        assert!(tr.outgoing.is_empty());
+    }
+
+    #[test]
+    fn the_permissions_shown_follow_claude_and_go_back_when_it_refuses_one() {
+        let argv = vec!["-lic".into(), "exec 'claude' '-p' '--dangerously-skip-permissions'".into()];
+        let peer = ClaudeStreamJsonPeer::new(argv, None, None);
+        assert_eq!(permissions_shown(&lock(&peer.translator)), FULL_ACCESS);
+        assert_eq!(permissions_shown(&ClaudeStreamTranslator::new("s")), "default");
+
+        let mut tr = ClaudeStreamTranslator::new("sess-mode");
+        tr.adopt_permission_mode(FULL_ACCESS);
+        // Claude Code went into a plan by itself.
+        let plan = json!({"type": "system", "subtype": "status", "permissionMode": "plan"});
+        assert_eq!(tr.handle_message(&plan).len(), 1);
+        assert_eq!(permissions_shown(&tr), "plan");
+        assert_eq!(tr.handle_message(&plan), []);
+
+        let reply = |subtype: &str, body: Value| {
+            let mut response = json!({"subtype": subtype, "request_id": format!("{PERMISSION_REQUEST}1")});
+            response["response"] = body;
+            json!({"type": "control_response", "response": response})
+        };
+        tr.permission_mode = "acceptEdits".into();
+        assert_eq!(tr.handle_message(&reply("success", json!({"mode": "acceptEdits"}))), []);
+        tr.permission_mode = FULL_ACCESS.into();
+        assert_eq!(tr.handle_message(&reply("error", Value::Null)).len(), 1);
+        assert_eq!(permissions_shown(&tr), "acceptEdits");
     }
 
     #[test]
