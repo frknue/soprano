@@ -9,10 +9,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use soprano_mobile::pairing::PairingStore;
 use soprano_mobile::{
     MobileAccount, MobileAccountGroup, MobileAction, MobileActionResponse, MobileAgentProfile,
-    MobileApproval, MobileApprovalOption, MobileAutomation, MobileClients, MobileConfigOption,
-    MobileConfigOptionValue, MobileFileChange, MobileProject, MobileSnapshot, MobileTheme,
-    MobileThreadDetail, MobileThreadSummary, MobileTurn, MobileTurnItem, MobileUsageWindow, MobileUserInput,
-    MobileUserQuestion, MobileUserQuestionOption, ServerEvent, start_server,
+    MobileApproval, MobileApprovalOption, MobileClients, MobileConfigOption, MobileConfigOptionValue,
+    MobileFileChange, MobileProject, MobileSnapshot, MobileTheme, MobileThreadDetail, MobileThreadSummary,
+    MobileTurn, MobileTurnItem, MobileUsageWindow, MobileUserInput, MobileUserQuestion,
+    MobileUserQuestionOption, ServerEvent, start_server,
 };
 use soprano_platform::StateStore;
 use tokio::sync::broadcast;
@@ -296,18 +296,6 @@ impl Demo {
                         },
                     ],
                 }],
-            }],
-            automations: vec![MobileAutomation {
-                id: "nightly-audit".into(),
-                name: "Nightly security audit".into(),
-                enabled: true,
-                schedule: "Daily at 02:00".into(),
-                agent_id: "claude".into(),
-                project: "soprano".into(),
-                last_status: Some("Finished".into()),
-                last_run_ms: Some(now_ms() - 21_600_000),
-                last_output: Some("All 19 mobile server checks passed with zero issues.".into()),
-                run_count: 14,
             }],
         }
     }
@@ -715,9 +703,9 @@ fn main() {
             MobileAction::NewThread { .. } => {
                 (MobileActionResponse::Error("The demo cannot start agents.".into()), None)
             }
-            MobileAction::RefreshAccounts
-            | MobileAction::SelectAccount { .. }
-            | MobileAction::ToggleAutomation { .. } => (MobileActionResponse::Ok, None),
+            MobileAction::RefreshAccounts | MobileAction::SelectAccount { .. } => {
+                (MobileActionResponse::Ok, None)
+            }
         };
         drop(state);
         let _ = command.reply.try_send(response);

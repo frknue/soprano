@@ -1056,7 +1056,7 @@ impl ContentHost {
             }
         };
         if let PaneContent::Chat(view) = &content {
-            // A dashboard or automation can start a thread directly in a background tab.
+            // A dashboard can start a thread directly in a background tab.
             let ws = self.workspace.read(cx);
             let visible = ws.maximized_pane_id().is_none_or(|id| id == pane_id)
                 && ws.layout().is_some_and(|layout| layout.leaf_ids().iter().any(|id| id == pane_id))
@@ -2134,10 +2134,10 @@ impl ContentHost {
         cx.emit(ContentEvent::CopyModeChanged(KeybindingState::Normal));
     }
 
-    // MARK: - Host queries (dashboard, automations)
+    // MARK: - Host queries (dashboard)
 
-    /// Starts the agent of a tab in a window or tab nobody is looking at (an automation's run,
-    /// a thread opened from the Agent Dashboard), where laying out the pane would not.
+    /// Starts the agent of a tab in a window or tab nobody is looking at (a thread opened
+    /// from the Agent Dashboard), where laying out the pane would not.
     pub fn start_background_terminal(
         &mut self,
         target: &TerminalTarget,

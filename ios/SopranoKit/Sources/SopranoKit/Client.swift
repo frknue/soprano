@@ -69,7 +69,6 @@ public protocol SopranoService: Sendable {
     func uploadAttachment(filename: String, data: Data) async throws -> UploadedAttachment
     func refreshAccounts() async throws
     func selectAccount(provider: String, accountID: String) async throws
-    func toggleAutomation(id: String, enabled: Bool) async throws
     func previewPorts() async throws -> [PreviewPort]
     func previewURL(port: Int) -> URL?
     func terminalRequest(cwd: String, cols: Int, rows: Int) -> URLRequest?
@@ -94,7 +93,6 @@ public extension SopranoService {
     func uploadAttachment(filename: String, data: Data) async throws -> UploadedAttachment { throw APIError("Not supported.", status: 501) }
     func refreshAccounts() async throws { throw APIError("Not supported.", status: 501) }
     func selectAccount(provider: String, accountID: String) async throws { throw APIError("Not supported.", status: 501) }
-    func toggleAutomation(id: String, enabled: Bool) async throws { throw APIError("Not supported.", status: 501) }
     func previewPorts() async throws -> [PreviewPort] { throw APIError("Not supported.", status: 501) }
     func previewURL(port: Int) -> URL? { nil }
     func terminalRequest(cwd: String, cols: Int, rows: Int) -> URLRequest? { nil }
@@ -312,11 +310,6 @@ public final class SopranoClient: SopranoService {
 
     public func selectAccount(provider: String, accountID: String) async throws {
         _ = try await perform(request("/api/accounts/select", body: ["provider": provider, "account_id": accountID]))
-    }
-
-    public func toggleAutomation(id: String, enabled: Bool) async throws {
-        let escaped = id.addingPercentEncoding(withAllowedCharacters: unreserved) ?? id
-        _ = try await perform(request("/api/automations/\(escaped)/toggle", body: ["enabled": enabled]))
     }
 
     public func previewPorts() async throws -> [PreviewPort] {

@@ -167,7 +167,7 @@ impl RunOptions {
     }
 }
 
-/// Runs commands for the accounts and automations layers.
+/// Runs commands for the accounts layer.
 #[derive(Clone, Debug)]
 pub struct CommandRunner {
     /// The login shell agent panes use.

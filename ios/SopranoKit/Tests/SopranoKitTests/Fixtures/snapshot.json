@@ -166,18 +166,5 @@
                 }
             ]
         }
-    ],
-    "automations": [
-        {
-            "id": "nightly-audit",
-            "name": "Nightly audit",
-            "enabled": true,
-            "schedule": "Daily at 02:00",
-            "agent_id": "claude",
-            "project": "soprano",
-            "last_status": "Finished",
-            "last_run_ms": 1796580000000,
-            "run_count": 7
-        }
     ]
 }

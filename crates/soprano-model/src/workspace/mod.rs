@@ -128,8 +128,6 @@ impl Workspace {
     /// Bounds one tab's split layout. Other tabs and windows keep their own capacity, so a
     /// crowded layout cannot silently disable pane creation everywhere else.
     pub const MAX_PANES_PER_TAB: usize = 20;
-    /// The session automation runs open in.
-    pub const AUTOMATION_SESSION_NAME: &'static str = "Automations";
     /// Status label of a terminal running a command, beside the agents' own.
     pub const RUNNING_COMMAND_LABEL: &'static str = "RUNNING";
 

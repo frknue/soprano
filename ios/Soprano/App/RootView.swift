@@ -11,7 +11,7 @@ struct RootView: View {
     @State private var selectedTab = AppTab.agents
 
     enum AppTab: Hashable {
-        case agents, usage, automations, preview
+        case agents, usage, preview
     }
 
     private var isRegular: Bool { sizeClass == .regular }
@@ -36,10 +36,6 @@ struct RootView: View {
                     UsageView()
                         .tabItem { Label("Usage", systemImage: "chart.bar") }
                         .tag(AppTab.usage)
-
-                    AutomationsView()
-                        .tabItem { Label("Automations", systemImage: "clock.badge.checkmark") }
-                        .tag(AppTab.automations)
 
                     PreviewView()
                         .tabItem { Label("Preview", systemImage: "safari") }

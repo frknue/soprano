@@ -64,7 +64,7 @@ an app) and GPUI UI crates built on `soprano-ui`. Key non-obvious boundaries:
 
 - `soprano-platform` (OS abstractions, app identity, paths, `StateStore` for persisted app
   state) vs `soprano-config` (`settings.json` via `ConfigStore`, comment-preserving `jsonc`,
-  default keybindings, automations, cron).
+  default keybindings).
 - `soprano-model`: `Workspace` (sessions → logical windows → layout tabs → split panes → pane
   tabs; `SplitNode` owns all geometry), drained change log, two-phase closes, persistence.
 - `soprano-keys` (prefix chords, pane hints, passthrough) and `soprano-ipc` (CLI subcommands

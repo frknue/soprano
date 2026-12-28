@@ -226,7 +226,6 @@ fn build_router(state: Arc<ServerState>) -> Router {
         .route("/api/terminal/ws", get(api_terminal_ws))
         .route("/api/accounts/refresh", post(api_accounts_refresh))
         .route("/api/accounts/select", post(api_accounts_select))
-        .route("/api/automations/{id}/toggle", post(api_automation_toggle))
         .route("/api/preview/ports", get(api_preview_ports))
         .route("/preview/{port}", any(api_preview_root))
         .route("/preview/{port}/{*rest}", any(api_preview_path))
@@ -851,20 +850,6 @@ async fn api_accounts_select(
         MobileAction::SelectAccount { provider: body.provider, account_id: body.account_id },
     )
     .await
-}
-
-#[derive(Deserialize)]
-struct ToggleAutomationBody {
-    enabled: bool,
-}
-
-async fn api_automation_toggle(
-    State(state): State<Arc<ServerState>>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(body): Json<ToggleAutomationBody>,
-) -> Response {
-    dispatch_action(&state, &headers, MobileAction::ToggleAutomation { id, enabled: body.enabled }).await
 }
 
 async fn api_preview_ports(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {

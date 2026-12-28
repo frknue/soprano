@@ -1,11 +1,9 @@
 //! `TerminalSessionTests` (model parts), `SidebarCollapseAllTests` and the window-tab model
-//! parts of `WindowTabBarTests` / `LayoutTabBarTests`, plus automation-run windows from
-//! `AutomationControllerTests`.
+//! parts of `WindowTabBarTests` / `LayoutTabBarTests`.
 
 use super::*;
 use crate::session::WorkspaceSession;
 use crate::{PaneType, TerminalLifecycleAction, WorkspaceEvent};
-use soprano_types::{AgentLaunch, AgentStatus, AgentWaitingReason};
 
 #[test]
 fn window_navigation_and_number_shortcuts_stay_inside_the_current_session() {
@@ -400,86 +398,6 @@ fn automatic_window_titles_stay_unique_within_a_session_and_reset_restores_one()
     assert_eq!(workspace.window(&other).map(|w| w.title.clone()), Some(first_title));
 }
 
-// MARK: - Automation runs (AutomationControllerTests, model parts)
-
-fn launch() -> AgentLaunch {
-    AgentLaunch { prompt: "Audit the repo.".into(), ..AgentLaunch::default() }
-}
-
-#[test]
-fn an_automation_run_opens_in_the_automations_session_without_switching_to_it() {
-    let mut workspace = Workspace::new();
-    let session_before = workspace.active_session_id().to_owned();
-
-    let target = workspace
-        .open_automation_window("Audit #1", "omp", "/tmp/repo", Some("run-1".into()), launch(), None)
-        .expect("run target");
-
-    let agent = workspace.agent(&target.pane_id, &target.tab_id).expect("agent");
-    assert_eq!(agent.launch, Some(launch()));
-    assert_eq!(agent.automation_run_id.as_deref(), Some("run-1"));
-    let window = workspace.window_containing_pane(&target.pane_id).expect("window");
-    assert_eq!(window.title, "Audit #1");
-    assert!(window.is_title_custom);
-    assert_eq!(
-        workspace.terminal_sessions().get(&window.session_id).map(|s| s.name.as_str()),
-        Some(Workspace::AUTOMATION_SESSION_NAME)
-    );
-    assert_eq!(workspace.active_session_id(), session_before);
-    assert_eq!(workspace.open_automation_window("Shell", "terminal", "/tmp", None, launch(), None), None);
-}
-
-#[test]
-fn a_finished_unseen_run_closes_its_window_and_the_background_automations_session() {
-    let mut workspace = Workspace::new();
-    let target = workspace
-        .open_automation_window("Audit #1", "omp", "/tmp/repo", Some("run-1".into()), launch(), None)
-        .expect("run");
-    workspace.update_agent_status(
-        &target.pane_id,
-        &target.tab_id,
-        AgentStatus::Waiting,
-        None,
-        Some(AgentWaitingReason::TurnEnded),
-    );
-
-    assert_eq!(workspace.close_automation_run(&target), CloseOutcome::Closed);
-
-    assert!(workspace.pane(&target.pane_id).is_none());
-    assert!(!workspace.terminal_sessions().values().any(|s| s.name == Workspace::AUTOMATION_SESSION_NAME));
-}
-
-#[test]
-fn a_run_window_someone_added_to_keeps_the_added_panes() {
-    let mut workspace = Workspace::new();
-    let target = workspace
-        .open_automation_window("Audit #1", "omp", "/tmp/repo", Some("run-1".into()), launch(), None)
-        .expect("run");
-    let added =
-        workspace.add_tab_to_pane(&target.pane_id, crate::PaneType::Terminal, None, None).expect("tab");
-
-    workspace.close_automation_run(&target);
-
-    assert!(workspace.tab(&target.pane_id, &target.tab_id).is_none());
-    assert!(workspace.tab(&target.pane_id, &added).is_some());
-}
-
-#[test]
-fn a_second_run_joins_the_existing_automations_session() {
-    let mut workspace = Workspace::new();
-    let first =
-        workspace.open_automation_window("Audit", "omp", "/tmp/repo", None, launch(), None).expect("run");
-    let second =
-        workspace.open_automation_window("Audit", "omp", "/tmp/repo", None, launch(), None).expect("run");
-    let first_window = workspace.window_containing_pane(&first.pane_id).expect("window");
-    let second_window = workspace.window_containing_pane(&second.pane_id).expect("window");
-
-    assert_eq!(first_window.session_id, second_window.session_id);
-    assert_eq!(second_window.title, "Audit (2)");
-    let session = workspace.terminal_sessions().get(&first_window.session_id).expect("session");
-    assert_eq!(session.active_window_id, first_window.id);
-}
-
 #[test]
 fn workspace_sessions_without_a_window_list_restore_their_single_layout() {
     let session = WorkspaceSession::legacy(
@@ -600,19 +518,13 @@ fn a_first_message_is_refused_for_an_agent_that_cannot_be_handed_one() {
 }
 
 #[test]
-fn threads_stay_out_of_the_automations_session_and_need_an_agent() {
+fn threads_need_an_agent() {
     let mut workspace = Workspace::new();
-    let run =
-        workspace.open_automation_window("Audit", "omp", "/tmp/repo", None, launch(), None).expect("run");
     let panes = workspace.pane_count();
 
     assert_eq!(workspace.open_thread("terminal", "/tmp/repo", None), None);
     assert_eq!(workspace.open_thread("no-such-agent", "/tmp/repo", None), None);
     assert_eq!(workspace.pane_count(), panes);
 
-    let thread = workspace.open_thread("omp", "/tmp/repo", None).expect("thread");
-    let run_window = workspace.window_containing_pane(&run.pane_id).expect("window");
-    let thread_window = workspace.window_containing_pane(&thread.pane_id).expect("window");
-    assert_ne!(thread_window.id, run_window.id);
-    assert_ne!(thread_window.session_id, run_window.session_id);
+    assert!(workspace.open_thread("omp", "/tmp/repo", None).is_some());
 }

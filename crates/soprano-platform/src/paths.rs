@@ -14,7 +14,7 @@ pub fn home_dir() -> PathBuf {
 /// Per-app data folder, the equivalent of macOS's `Application Support/<bundle id>`:
 ///
 /// - macOS: `~/Library/Application Support/<app id>` (the same folder the Swift app used, so
-///   automations, worktrees and Codex account homes carry over)
+///   worktrees and Codex account homes carry over)
 /// - Linux: `$XDG_DATA_HOME/<app id>` (default `~/.local/share/<app id>`)
 /// - Windows: `%APPDATA%\<app id>`
 ///

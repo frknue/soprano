@@ -95,11 +95,7 @@ impl NotificationBackend for MacBackend {
             content.setSound(Some(&UNNotificationSound::defaultSound()));
         }
         content.setThreadIdentifier(&NSString::from_str(&banner.thread_identifier));
-        let mut entries =
-            vec![("paneId", banner.target.pane_id.as_str()), ("tabId", banner.target.tab_id.as_str())];
-        if let Some(run_id) = &banner.automation_run_id {
-            entries.push(("automationRunId", run_id));
-        }
+        let entries = [("paneId", banner.target.pane_id.as_str()), ("tabId", banner.target.tab_id.as_str())];
         let keys: Vec<Retained<NSString>> = entries.iter().map(|(key, _)| NSString::from_str(key)).collect();
         let values: Vec<Retained<NSString>> =
             entries.iter().map(|(_, value)| NSString::from_str(value)).collect();
@@ -191,11 +187,9 @@ define_class!(
                 let object = info.objectForKey(&NSString::from_str(key))?;
                 object.downcast::<NSString>().ok().map(|string| string.to_string())
             };
-            if let Some(click) = BannerClick::from_user_info(
-                value("paneId").as_deref(),
-                value("tabId").as_deref(),
-                value("automationRunId").as_deref(),
-            ) {
+            if let Some(click) =
+                BannerClick::from_user_info(value("paneId").as_deref(), value("tabId").as_deref())
+            {
                 (self.ivars().on_click)(click);
             }
             completion_handler.call(());

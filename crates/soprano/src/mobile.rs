@@ -11,14 +11,13 @@ use soprano_agents::{
     AgentDashboardSection, AgentTimeline, AgentTranscriptSource, AgentTranscriptStore, ApprovalKind,
     ChatThread, DashboardEntryStatus,
 };
-use soprano_automations::AutomationStore;
 use soprano_chat::ChatInteraction;
 use soprano_mobile::{
     DEFAULT_TURN_LIMIT, MobileAccount, MobileAccountGroup, MobileAction, MobileActionResponse,
-    MobileAgentProfile, MobileApproval, MobileApprovalOption, MobileAutomation, MobileCommand,
-    MobileConfigOption, MobileConfigOptionValue, MobileProject, MobileSnapshot, MobileSubagent, MobileTheme,
-    MobileThreadDetail, MobileThreadSummary, MobileTurn, MobileTurnItem, MobileUsageWindow,
-    items_from_turn_items, turns_from_chat_thread, user_input_from_request,
+    MobileAgentProfile, MobileApproval, MobileApprovalOption, MobileCommand, MobileConfigOption,
+    MobileConfigOptionValue, MobileProject, MobileSnapshot, MobileSubagent, MobileTheme, MobileThreadDetail,
+    MobileThreadSummary, MobileTurn, MobileTurnItem, MobileUsageWindow, items_from_turn_items,
+    turns_from_chat_thread, user_input_from_request,
 };
 use soprano_model::{AgentDashboardEntry, CloseRequest, Workspace};
 use soprano_platform::AppIdentity;
@@ -205,35 +204,6 @@ pub fn build_snapshot(
         .collect();
 
     let identity = AppIdentity::current();
-    let automation_store = AutomationStore::new(Some(AutomationStore::default_file(&identity)));
-    let automations = services
-        .config
-        .resolved()
-        .automations
-        .into_iter()
-        .map(|auto| {
-            let runs = automation_store.runs(&auto.id);
-            let last = automation_store.last_run(&auto.id);
-            let project = std::path::Path::new(&auto.folder)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| auto.folder.clone());
-            MobileAutomation {
-                id: auto.id.clone(),
-                name: auto.name.clone(),
-                enabled: auto.enabled,
-                schedule: auto.cadence().summary(),
-                agent_id: auto.agent_id.clone(),
-                project,
-                last_status: last.map(|r| r.status.label().to_owned()),
-                last_run_ms: last.map(|r| r.started_at.timestamp_millis()),
-                last_output: last.and_then(|r| {
-                    r.output.as_deref().or(r.message.as_deref()).map(|text| text.chars().take(600).collect())
-                }),
-                run_count: runs.len(),
-            }
-        })
-        .collect();
 
     MobileSnapshot {
         host_name: identity.name,
@@ -242,7 +212,6 @@ pub fn build_snapshot(
         projects,
         agents,
         accounts,
-        automations,
     }
 }
 
@@ -743,18 +712,6 @@ pub fn handle_command(
                     MobileActionResponse::Ok
                 }
                 None => MobileActionResponse::Error(format!("Unknown provider: {provider}")),
-            }
-        }
-        MobileAction::ToggleAutomation { id, enabled } => {
-            let ok = if enabled {
-                services.config.remove(&["automations", &id, "enabled"])
-            } else {
-                services.config.write(false, &["automations", &id, "enabled"])
-            };
-            if ok {
-                MobileActionResponse::Ok
-            } else {
-                MobileActionResponse::Error("Could not update automation setting.".into())
             }
         }
     };

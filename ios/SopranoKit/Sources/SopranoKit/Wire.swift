@@ -139,11 +139,10 @@ public struct Snapshot: Decodable, Sendable, Hashable {
     public var projects: [Project]
     public var agents: [AgentProfile]
     public var accounts: [AccountGroup]
-    public var automations: [AutomationItem]
 
     enum CodingKeys: String, CodingKey {
         case hostName = "host_name"
-        case theme, threads, projects, agents, accounts, automations
+        case theme, threads, projects, agents, accounts
     }
 
     public init(from decoder: Decoder) throws {
@@ -154,13 +153,11 @@ public struct Snapshot: Decodable, Sendable, Hashable {
         projects = c.lenient(.projects, [])
         agents = c.lenient(.agents, [])
         accounts = c.lenient(.accounts, [])
-        automations = c.lenient(.automations, [])
     }
 
     public init(
         hostName: String, theme: DesktopTheme? = nil, threads: [ThreadSummary] = [],
-        projects: [Project] = [], agents: [AgentProfile] = [], accounts: [AccountGroup] = [],
-        automations: [AutomationItem] = []
+        projects: [Project] = [], agents: [AgentProfile] = [], accounts: [AccountGroup] = []
     ) {
         self.hostName = hostName
         self.theme = theme
@@ -168,7 +165,6 @@ public struct Snapshot: Decodable, Sendable, Hashable {
         self.projects = projects
         self.agents = agents
         self.accounts = accounts
-        self.automations = automations
     }
 }
 
@@ -238,42 +234,6 @@ public struct UsageWindow: Decodable, Sendable, Hashable, Identifiable {
         label = c.lenient(.label, "")
         usedPercent = c.lenient(.usedPercent, 0)
         resetsAtMs = c.optional(.resetsAtMs)
-    }
-}
-
-public struct AutomationItem: Decodable, Sendable, Hashable, Identifiable {
-    public var id: String
-    public var name: String
-    public var enabled: Bool
-    public var schedule: String
-    public var agentID: String
-    public var project: String
-    public var lastStatus: String?
-    public var lastRunMs: Int64?
-    public var lastOutput: String?
-    public var runCount: Int
-
-    enum CodingKeys: String, CodingKey {
-        case id, name, enabled, schedule, project
-        case agentID = "agent_id"
-        case lastStatus = "last_status"
-        case lastRunMs = "last_run_ms"
-        case lastOutput = "last_output"
-        case runCount = "run_count"
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = c.lenient(.id, "")
-        name = c.lenient(.name, "")
-        enabled = c.lenient(.enabled, true)
-        schedule = c.lenient(.schedule, "")
-        agentID = c.lenient(.agentID, "")
-        project = c.lenient(.project, "")
-        lastStatus = c.optional(.lastStatus)
-        lastRunMs = c.optional(.lastRunMs)
-        lastOutput = c.optional(.lastOutput)
-        runCount = c.lenient(.runCount, 0)
     }
 }
 

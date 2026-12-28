@@ -250,7 +250,7 @@ fn trailing_drop_area(id: &'static str, add: IconButton, cx: &App) -> gpui::Stat
         .debug_selector(move || id.to_owned())
 }
 
-/// The top row a page (Automations, Statistics) shows instead of the tab rows: it keeps
+/// The top row a page (Statistics) shows instead of the tab rows: it keeps
 /// what those rows carried for the window — the drag region, room for the traffic lights or
 /// the sidebar toggle while the sidebar is hidden, and the window buttons off macOS.
 pub fn page_top_row(shell: &Entity<Shell>, window: &Window, cx: &App) -> gpui::AnyElement {

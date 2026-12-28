@@ -20,8 +20,6 @@ pub enum CloseRequest {
     LayoutTab(String),
     /// One tab of a pane ([`Workspace::remove_tab_from_pane`]).
     PaneTab(TerminalTarget),
-    /// A finished automation run's tab ([`Workspace::close_automation_run`]).
-    AutomationRun(TerminalTarget),
     /// The terminal surface's process ended ([`Workspace::handle_terminal_close`]).
     TerminalClosed(TerminalTarget),
     /// Restoring replaces every open tab ([`Workspace::restore_workspace`]).
@@ -55,7 +53,6 @@ impl Workspace {
             CloseRequest::PaneTab(target) => {
                 self.remove_tab_from_pane_with(&target.pane_id, &target.tab_id, force)
             }
-            CloseRequest::AutomationRun(target) => self.close_automation_run_with(&target, force),
             CloseRequest::TerminalClosed(target) => self.handle_terminal_close_with(&target, force),
             CloseRequest::RestoreWorkspace(session) => self.restore_workspace_with(*session, force),
         }
@@ -337,39 +334,5 @@ impl Workspace {
         }
         self.notify_model(false);
         CloseOutcome::Unchanged
-    }
-
-    // MARK: - Automation runs
-
-    /// Closes a finished run's agent tab. Panes or tabs someone added beside it stay; a window
-    /// holding only the run closes with it, and the last run window takes the Automations
-    /// session along while that session is in the background, rather than leaving an empty
-    /// shell window behind.
-    pub fn close_automation_run(&mut self, target: &TerminalTarget) -> CloseOutcome {
-        self.close_automation_run_with(target, false)
-    }
-
-    fn close_automation_run_with(&mut self, target: &TerminalTarget, force: bool) -> CloseOutcome {
-        let Some(window) = self.window_containing_pane(&target.pane_id) else {
-            return CloseOutcome::Unchanged;
-        };
-        let only_the_run = window.pane_ids().len() == 1
-            && self.panes.get(&target.pane_id).is_some_and(|pane| pane.tabs.len() == 1);
-        if !only_the_run {
-            return self.remove_tab_from_pane_with(&target.pane_id, &target.tab_id, force);
-        }
-        let window_id = window.id.clone();
-        let session_id = window.session_id.clone();
-        let is_background_automation_session = session_id != self.active_session_id()
-            && self
-                .terminal_sessions
-                .get(&session_id)
-                .is_some_and(|s| s.name == Self::AUTOMATION_SESSION_NAME)
-            && self.ordered_windows_in(&session_id).len() == 1;
-        if is_background_automation_session {
-            self.close_session_with(&session_id, force)
-        } else {
-            self.close_window_with(&window_id, force)
-        }
     }
 }

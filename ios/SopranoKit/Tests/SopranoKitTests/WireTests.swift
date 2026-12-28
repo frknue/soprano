@@ -119,7 +119,6 @@ func decodeThread(_ name: String) throws -> (rev: String, detail: ThreadDetail) 
         #expect(inbox.threads.count == 5)
         #expect(inbox.accounts.first?.providerID == "claude")
         #expect(inbox.accounts.first?.accounts.first?.windows.first?.usedPercent == 42)
-        #expect(inbox.automations.first?.id == "nightly-audit")
     }
 
     @Test func gitFilesPreviewAndTerminalPayloadsDecode() throws {

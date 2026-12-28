@@ -22,7 +22,7 @@ pub use controller::{MobileController, MobileObserver, MobileSource, MobileState
 pub use pairing::{DEVICES_STATE_KEY, PAIRING_TTL_SECONDS, PairError, PairedDevice, PairingOffer, QrMatrix};
 pub use protocol::{
     ClientEvent, DEFAULT_TURN_LIMIT, MobileAccount, MobileAccountGroup, MobileAction, MobileActionResponse,
-    MobileAgentProfile, MobileAnswer, MobileApproval, MobileApprovalOption, MobileAutomation, MobileCommand,
+    MobileAgentProfile, MobileAnswer, MobileApproval, MobileApprovalOption, MobileCommand,
     MobileConfigOption, MobileConfigOptionValue, MobileFileChange, MobileProject, MobileSnapshot,
     MobileSubagent, MobileTheme, MobileThreadDetail, MobileThreadSummary, MobileTurn, MobileTurnItem,
     MobileUsageWindow, MobileUserInput, MobileUserQuestion, MobileUserQuestionOption, ServerEvent,

@@ -80,8 +80,6 @@ pub struct MobileSnapshot {
     pub agents: Vec<MobileAgentProfile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<MobileAccountGroup>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub automations: Vec<MobileAutomation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,23 +111,6 @@ pub struct MobileUsageWindow {
     pub used_percent: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at_ms: Option<i64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MobileAutomation {
-    pub id: String,
-    pub name: String,
-    pub enabled: bool,
-    pub schedule: String,
-    pub agent_id: String,
-    pub project: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_status: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_run_ms: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_output: Option<String>,
-    pub run_count: usize,
 }
 
 /// One agent thread row in the mobile inbox.
@@ -492,10 +473,6 @@ pub enum MobileAction {
     SelectAccount {
         provider: String,
         account_id: String,
-    },
-    ToggleAutomation {
-        id: String,
-        enabled: bool,
     },
 }
 
