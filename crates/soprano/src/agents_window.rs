@@ -132,6 +132,16 @@ fn save_frame(window: &Window, state: &StateStore) {
 /// work in on this computer, in window order, then the subfolders of the `projectDirectories`
 /// that are not open yet.
 pub fn project_choices(workspace: &Workspace, roots: &[String]) -> Vec<ProjectChoice> {
+    let listed = palette::projects(roots);
+    project_choices_with_projects(workspace, &listed)
+}
+
+/// [`project_choices`] using a pre-fetched list of configured projects so callers can avoid
+/// blocking the UI thread on directory scans.
+pub fn project_choices_with_projects(
+    workspace: &Workspace,
+    listed: &[palette::ProjectEntry],
+) -> Vec<ProjectChoice> {
     let mut seen = HashSet::new();
     let mut choices = Vec::new();
     let working = workspace
@@ -142,7 +152,7 @@ pub fn project_choices(workspace: &Workspace, roots: &[String]) -> Vec<ProjectCh
         .filter(|tab| tab.pane_type != PaneType::Browser && tab.remote.is_none())
         .filter_map(|tab| tab.cwd.as_deref())
         .map(|cwd| Workspace::project_root(cwd).to_string_lossy().into_owned());
-    let listed = palette::projects(roots).into_iter().map(|project| project.path);
+    let listed = listed.iter().map(|project| project.path.clone());
     for path in working.chain(listed) {
         if seen.insert(path.clone()) {
             choices.push(ProjectChoice::at(path));

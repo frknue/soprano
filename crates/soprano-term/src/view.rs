@@ -26,9 +26,10 @@ use gpui::*;
 use soprano_types::KeybindingState;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash as _, Hasher as _};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 actions!(
@@ -104,14 +105,129 @@ fn color_hsla(c: soprano_types::Color) -> Hsla {
 /// One piece of a row's drawing, in cells from the row's start.
 enum RowOp {
     Bg { from: usize, to: usize, color: Hsla },
-    Sprite { x: usize, text: String, color: Hsla },
+    Sprite { x: usize, glyph: char, color: Hsla },
     Text { x: usize, line: Box<ShapedLine> },
 }
+
+/// Precomputed `(bold, italic)` fonts and their resolved `FontId`s for one font family.
+struct FontSet {
+    family: SharedString,
+    /// Indexed by `(bold as usize) * 2 + (italic as usize)`.
+    fonts: [Font; 4],
+    ids: [FontId; 4],
+}
+
+impl FontSet {
+    fn new(family: &str, ts: &WindowTextSystem) -> Self {
+        let base = make_cell_font(family, false, false);
+        let mut italic = base.clone();
+        italic.style = FontStyle::Italic;
+        let mut bold = base.clone();
+        bold.weight = FontWeight::BOLD;
+        let mut bold_italic = bold.clone();
+        bold_italic.style = FontStyle::Italic;
+        let fonts = [base, italic, bold, bold_italic];
+        let ids = std::array::from_fn(|i| ts.resolve_font(&fonts[i]));
+        Self { family: SharedString::from(family.to_owned()), fonts, ids }
+    }
+
+    fn get(&self, bold: bool, italic: bool) -> (&Font, FontId) {
+        let idx = (usize::from(bold) << 1) | usize::from(italic);
+        (&self.fonts[idx], self.ids[idx])
+    }
+}
+
+type RowCells = Rc<Vec<vt::Cell>>;
+type PaintedRow = (RowCells, Rc<Vec<RowOp>>);
+type RowCacheBucket<V> = smallvec::SmallVec<[(RowCells, Rc<V>, u64); 1]>;
+
+/// Bounded content-keyed cache of shaped rows, preserved across viewport scrolling when
+/// libghostty marks the full viewport dirty (`DIRTY_FULL`).
+struct ShapedRowCache<V> {
+    entries: HashMap<u64, RowCacheBucket<V>>,
+    len: usize,
+    cap: usize,
+    tick: u64,
+}
+
+impl<V> ShapedRowCache<V> {
+    fn new(cap: usize) -> Self {
+        Self { entries: HashMap::new(), len: 0, cap: cap.max(2), tick: 0 }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.len = 0;
+        self.tick = 0;
+    }
+
+    fn get(&mut self, hash: u64, row: &[vt::Cell]) -> Option<Rc<V>> {
+        let bucket = self.entries.get_mut(&hash)?;
+        for (cached_row, value, used_at) in bucket.iter_mut() {
+            if cached_row.as_slice() == row {
+                self.tick = self.tick.wrapping_add(1);
+                *used_at = self.tick;
+                return Some(value.clone());
+            }
+        }
+        None
+    }
+
+    fn insert(&mut self, hash: u64, row: Rc<Vec<vt::Cell>>, value: Rc<V>) {
+        if self.len >= self.cap {
+            self.evict_oldest_half();
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let bucket = self.entries.entry(hash).or_default();
+        for (cached_row, cached_value, used_at) in bucket.iter_mut() {
+            if cached_row.as_slice() == row.as_slice() {
+                *cached_row = row;
+                *cached_value = value;
+                *used_at = tick;
+                return;
+            }
+        }
+        bucket.push((row, value, tick));
+        self.len += 1;
+    }
+
+    fn evict_oldest_half(&mut self) {
+        let mut ticks: Vec<u64> =
+            self.entries.values().flat_map(|bucket| bucket.iter().map(|(_, _, t)| *t)).collect();
+        if ticks.is_empty() {
+            self.len = 0;
+            return;
+        }
+        let mid = ticks.len() / 2;
+        let (_, &mut cutoff, _) = ticks.select_nth_unstable(mid);
+        let mut kept = 0usize;
+        self.entries.retain(|_, bucket| {
+            bucket.retain(|(_, _, t)| *t > cutoff);
+            kept += bucket.len();
+            !bucket.is_empty()
+        });
+        self.len = kept;
+    }
+}
+
+fn hash_row(row: &[vt::Cell]) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    row.hash(&mut h);
+    h.finish()
+}
+
+const SHAPED_ROW_CACHE_CAP: usize = 512;
+const FALLBACK_CACHE_CAP: usize = 1024;
 
 /// What the canvas closures need, shared outside the entity so prepaint can resize.
 struct Grid {
     terminal: Terminal,
     cell: Size<Pixels>,
+    /// Cached cell metrics keyed by `(font_family, font_size_bits, scale_bits)`.
+    cell_size_cache: Option<(SharedString, u32, u32, Size<Pixels>)>,
+    /// Cached `(bold, italic)` fonts and resolved `FontId`s for the current font family.
+    fonts: Option<FontSet>,
     /// The window's scale factor, from the last prepaint. Programs see cells, images and
     /// pixel mouse reports in device pixels, as in Ghostty.
     scale: f32,
@@ -131,10 +247,18 @@ struct Grid {
     cursor_at: Option<Bounds<Pixels>>,
     /// Whether the last frame's cursor blinks.
     cursor_blinks: bool,
+    /// A repaint notification was emitted and `paint_grid` hasn't consumed it yet (also
+    /// stays `true` while this tab is hidden/unmounted so background tabs skip render-state
+    /// snapshots until shown).
+    paint_pending: bool,
     /// Each row's drawing by position, kept while the row is the same (`Rc`).
-    painted: Vec<(Rc<Vec<vt::Cell>>, Vec<RowOp>)>,
-    /// Font and cell size used to draw.
-    painted_with: (String, u32, Size<Pixels>),
+    painted: Vec<PaintedRow>,
+    /// Content-keyed cache of shaped rows preserved across viewport scrolling.
+    row_cache: ShapedRowCache<Vec<RowOp>>,
+    /// Cached fallback font sizes for non-ASCII graphemes by `(text, font_id, font_size_bits)`.
+    fallback_cache: HashMap<(vt::CellText, FontId, u32), Option<Pixels>>,
+    /// Font, cell size, and scale used to draw.
+    painted_with: (SharedString, u32, Size<Pixels>, u32),
 }
 
 /// Copy mode's cursor plus where its selection started, `(column, screen row)`.
@@ -159,6 +283,7 @@ enum PendingClipboard {
 pub struct TerminalView {
     grid: Rc<RefCell<Grid>>,
     settings: TerminalSettings,
+    font_family: SharedString,
     focus: FocusHandle,
     focus_tracker: SurfaceFocusTracker,
     interceptor: Option<KeyInterceptor>,
@@ -179,8 +304,14 @@ pub struct TerminalView {
     /// The shell's folder (OSC 7), for links to relative paths.
     cwd: Option<PathBuf>,
     link: Option<links::Target>,
+    /// Last hovered cell for which `link` was resolved.
+    hover_cell: Option<(u16, u16)>,
+    /// Whether the link modifier was held when `link` was last resolved.
+    hover_link_mods: bool,
     title: String,
     blink_visible: bool,
+    window_visible: bool,
+    dirty_while_hidden: bool,
     typed_at: Option<Instant>,
     search_query: String,
     search_task: Option<Task<()>>,
@@ -210,6 +341,10 @@ impl Focusable for TerminalView {
 const BLINK_INTERVAL: Duration = Duration::from_millis(600);
 /// How long reading output may hold the UI thread before painting gets a turn.
 const OUTPUT_TIME_PER_TURN: Duration = Duration::from_millis(6);
+/// Time budget per UI tick for incremental scrollback search indexing.
+const SEARCH_BUDGET_PER_TICK: Duration = Duration::from_millis(4);
+/// Delay between search ticks while indexing is still in progress.
+const SEARCH_TICK_INTERVAL: Duration = Duration::from_millis(16);
 
 impl TerminalView {
     /// Starts `launch` in a new terminal drawn with `settings`.
@@ -259,12 +394,17 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let cell = cell_size(&settings, window);
+        let font_family = SharedString::from(settings.font_family.clone());
+        let fonts = FontSet::new(&settings.font_family, window.text_system());
         let scale = window.scale_factor();
+        let cell = measure_cell_size(fonts.ids[0], settings.font_size, scale, window.text_system());
         let rx = terminal.receiver();
+        let window_visible = window.is_visible();
         let grid = Rc::new(RefCell::new(Grid {
             terminal,
             cell,
+            cell_size_cache: Some((font_family.clone(), settings.font_size.to_bits(), scale.to_bits(), cell)),
+            fonts: Some(fonts),
             scale,
             origin: Point::default(),
             buttons_down: Vec::new(),
@@ -274,14 +414,20 @@ impl TerminalView {
             marked: None,
             cursor_at: None,
             cursor_blinks: false,
+            paint_pending: false,
             painted: Vec::new(),
-            painted_with: (String::new(), 0, Size::default()),
+            row_cache: ShapedRowCache::new(SHAPED_ROW_CACHE_CAP),
+            fallback_cache: HashMap::new(),
+            painted_with: (SharedString::default(), 0, Size::default(), 0),
         }));
         let focus = cx.focus_handle();
         let subscriptions = vec![
             cx.observe_window_visibility(window, |this, visibility, _, cx| {
-                this.sync_blink(visibility.is_visible(), cx);
-                if visibility.is_visible() && this.focus_tracker.last() == Some(true) {
+                this.window_visible = visibility.is_visible();
+                this.sync_blink(this.window_visible, cx);
+                if this.window_visible && (this.focus_tracker.last() == Some(true) || this.dirty_while_hidden)
+                {
+                    this.dirty_while_hidden = false;
                     cx.notify();
                 }
             }),
@@ -301,6 +447,7 @@ impl TerminalView {
         Self {
             grid,
             settings,
+            font_family,
             focus,
             focus_tracker: SurfaceFocusTracker::default(),
             interceptor: None,
@@ -318,8 +465,12 @@ impl TerminalView {
             next_clipboard_request: 0,
             cwd: None,
             link: None,
+            hover_cell: None,
+            hover_link_mods: false,
             title: String::new(),
             blink_visible: true,
+            window_visible,
+            dirty_while_hidden: false,
             typed_at: None,
             search_query: String::new(),
             search_task: None,
@@ -402,22 +553,55 @@ impl TerminalView {
             turn.for_each(drop);
             return;
         }
-        let (events, changed, deadline) = {
+        let window_visible = self.window_visible;
+        let (events, should_notify, deferred_hidden, search_needs_work, deadline) = {
             let mut g = self.grid.borrow_mut();
             for message in turn {
                 g.terminal.handle(message);
             }
             let events = g.terminal.take_events();
-            // Output that changed nothing on screen (an agent spinning its title) needs no
-            // frame.
-            let changed = g.terminal.vt_mut().shows_change();
-            (events, changed, g.terminal.vt().render_hold_deadline())
+            let mut search_changed = false;
+            if g.terminal.vt().search_needs_feed() {
+                let prev_progress = g.terminal.vt().search_progress();
+                let prev_spans = g.terminal.vt().search_spans().to_vec();
+                g.terminal.vt_mut().feed_search();
+                search_changed = g.terminal.vt().search_progress() != prev_progress
+                    || g.terminal.vt().search_spans() != prev_spans.as_slice();
+            }
+            let search_needs_work =
+                !self.search_query.is_empty() && !g.terminal.vt().search_progress().complete;
+            let deadline = g.terminal.vt().render_hold_deadline();
+            // Skip eager `ghostty_render_state_update` while the window is hidden or while a
+            // previous repaint notification has not been painted yet (e.g. a background tab or
+            // a burst of output turns coalescing into one frame).
+            let (should_notify, deferred_hidden) = if !window_visible {
+                (false, true)
+            } else if g.paint_pending {
+                (false, false)
+            } else {
+                let changed = search_changed || g.terminal.vt_mut().shows_change();
+                if changed {
+                    g.paint_pending = true;
+                }
+                (changed, false)
+            };
+            (events, should_notify, deferred_hidden, search_needs_work, deadline)
         };
+        if deferred_hidden {
+            self.dirty_while_hidden = true;
+        }
+        if should_notify || deferred_hidden {
+            // Screen content may have shifted under a stationary pointer while Cmd/Ctrl is held.
+            self.hover_cell = None;
+        }
         for event in events {
             self.dispatch(event, cx);
         }
+        if search_needs_work {
+            self.ensure_search_task(cx);
+        }
         self.schedule_render_hold_release(deadline, cx);
-        if changed {
+        if should_notify {
             cx.notify();
         }
     }
@@ -537,6 +721,13 @@ impl TerminalView {
             let mut g = self.grid.borrow_mut();
             g.terminal.vt_mut().apply_settings(&VtSettings::from(&settings));
             g.terminal.vt_mut().set_option_as_alt(settings.option_as_alt);
+            if g.fonts.as_ref().is_some_and(|f| f.family.as_ref() != settings.font_family) {
+                g.fonts = None;
+                g.cell_size_cache = None;
+            }
+        }
+        if self.font_family.as_ref() != settings.font_family {
+            self.font_family = SharedString::from(settings.font_family.clone());
         }
         self.settings = settings;
         cx.notify();
@@ -763,11 +954,16 @@ impl TerminalView {
                 return;
             }
             g.terminal.vt_mut().clear_screen_and_scrollback();
+            if g.terminal.vt().search_needs_feed() {
+                g.terminal.vt_mut().feed_search();
+            }
             !g.terminal.is_running_command()
         };
         if at_prompt {
             self.write(b"\x0c");
         }
+        self.hover_cell = None;
+        self.ensure_search_task(cx);
         cx.notify();
     }
 
@@ -776,16 +972,22 @@ impl TerminalView {
     /// Scrolls the viewport by `lines` (negative: up into the scrollback).
     pub fn scroll(&mut self, lines: isize, cx: &mut Context<Self>) {
         self.grid.borrow_mut().terminal.vt_mut().scroll_viewport(lines);
+        self.hover_cell = None;
+        self.ensure_search_task(cx);
         cx.notify();
     }
 
     pub fn scroll_to_top(&mut self, cx: &mut Context<Self>) {
         self.grid.borrow_mut().terminal.vt_mut().scroll_to_top();
+        self.hover_cell = None;
+        self.ensure_search_task(cx);
         cx.notify();
     }
 
     pub fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
         self.grid.borrow_mut().terminal.vt_mut().scroll_to_bottom();
+        self.hover_cell = None;
+        self.ensure_search_task(cx);
         cx.notify();
     }
 
@@ -832,7 +1034,13 @@ impl TerminalView {
     }
 
     fn ensure_search_task(&mut self, cx: &mut Context<Self>) {
-        if self.search_query.is_empty() {
+        if self.search_query.is_empty() || self.destroyed {
+            self.search_task = None;
+            return;
+        }
+        if self.grid.borrow().terminal.vt().search_progress().complete
+            && !self.grid.borrow().terminal.vt().search_needs_feed()
+        {
             self.search_task = None;
             return;
         }
@@ -841,25 +1049,31 @@ impl TerminalView {
         }
         self.search_task = Some(cx.spawn(async move |this, cx| {
             loop {
-                let busy = this
+                let keep_going = this
                     .update(cx, |this, cx| {
-                        if this.search_query.is_empty() {
-                            return None;
+                        if this.search_query.is_empty() || this.destroyed {
+                            this.search_task = None;
+                            return false;
                         }
                         let mut g = this.grid.borrow_mut();
-                        let changed = g.terminal.vt_mut().progress_search();
-                        let busy = !g.terminal.vt().search_progress().complete;
+                        let changed = g.terminal.vt_mut().progress_search_for(SEARCH_BUDGET_PER_TICK);
+                        let complete = g.terminal.vt().search_progress().complete;
                         drop(g);
                         if changed {
                             cx.notify();
                         }
-                        Some(busy)
+                        if complete {
+                            this.search_task = None;
+                            false
+                        } else {
+                            true
+                        }
                     })
-                    .ok()
-                    .flatten();
-                let Some(busy) = busy else { break };
-                let delay = if busy { 33 } else { 200 };
-                cx.background_executor().timer(Duration::from_millis(delay)).await;
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+                cx.background_executor().timer(SEARCH_TICK_INTERVAL).await;
             }
         }));
     }
@@ -899,6 +1113,7 @@ impl TerminalView {
         self.clear_ignore_ctrl_c();
         self.focus_tracker.reset();
         self.blink_task = None;
+        self.search_task = None;
         self.render_hold = None;
         if self.destroyed {
             return;
@@ -932,9 +1147,16 @@ impl TerminalView {
             let mut g = self.grid.borrow_mut();
             g.terminal = terminal;
             g.painted.clear();
+            g.row_cache.clear();
+            g.fallback_cache.clear();
             g.images.clear();
+            g.paint_pending = false;
         }
         self.destroyed = false;
+        self.dirty_while_hidden = false;
+        self.hover_cell = None;
+        self.search_query.clear();
+        self.search_task = None;
         self.title.clear();
         self.cwd = None;
         self._reader = Self::read_output(rx, cx);
@@ -1328,7 +1550,7 @@ impl TerminalView {
         let bytes =
             keys::modifier_key_bytes(self.grid.borrow_mut().terminal.vt_mut(), before, event.modifiers);
         self.grid.borrow().terminal.write(&bytes);
-        if self.grid.borrow().hover.is_some() {
+        if self.grid.borrow().hover.is_some() && self.refresh_hover_link(&event.modifiers) {
             // The link modifier underlines (or stops underlining) the link under the pointer.
             cx.notify();
         }
@@ -1378,21 +1600,67 @@ impl TerminalView {
         }
     }
 
-    /// The link at a window position, and where it shows.
-    fn link_at(&self, pos: Point<Pixels>) -> Option<(links::Target, vt::Spans)> {
+    /// The link at a viewport cell, and where it shows. Resolves plain-text targets once.
+    fn link_at_cell(&self, col: u16, row: u16) -> Option<(links::Target, vt::Spans)> {
         let g = self.grid.borrow();
-        let (x, y) = local(&g, pos);
-        let (col, row) = (x / f32::from(g.cell.width), y / f32::from(g.cell.height));
-        let hit = g.terminal.vt().link_at(col as u16, row as u16, |text, at| {
+        let mut resolved = None;
+        let hit = g.terminal.vt().link_at(col, row, |text, at| {
             let range = links::find(text, at)?;
-            links::resolve(&text[range.clone()], self.cwd.as_deref()).map(|_| range)
+            resolved = links::resolve(&text[range.clone()], self.cwd.as_deref());
+            resolved.as_ref().map(|_| range)
         })?;
         let target = if hit.hyperlink {
-            links::resolve(&hit.target, self.cwd.as_deref()).unwrap_or(links::Target::Url(hit.target.clone()))
+            links::resolve(&hit.target, self.cwd.as_deref()).unwrap_or(links::Target::Url(hit.target))
         } else {
-            links::resolve(&hit.target, self.cwd.as_deref())?
+            resolved?
         };
         Some((target, hit.spans))
+    }
+
+    /// The link at a window position, and where it shows.
+    fn link_at(&self, pos: Point<Pixels>) -> Option<(links::Target, vt::Spans)> {
+        let (col, row) = {
+            let g = self.grid.borrow();
+            cell_at(&g, pos)
+        };
+        self.link_at_cell(col, row)
+    }
+
+    /// Updates `self.link` and `grid.link_spans` for the current hover cell and modifiers.
+    /// Returns whether the hovered link or its underlined spans changed.
+    fn refresh_hover_link(&mut self, mods: &Modifiers) -> bool {
+        let active = link_mods(mods);
+        let cell = {
+            let g = self.grid.borrow();
+            g.hover.map(|pos| cell_at(&g, pos))
+        };
+        let found = if active { cell.and_then(|(col, row)| self.link_at_cell(col, row)) } else { None };
+        let (new_link, new_spans) = found.unzip();
+        let new_spans = new_spans.unwrap_or_default();
+        self.hover_cell = cell;
+        self.hover_link_mods = active;
+        let changed = self.link != new_link || self.grid.borrow().link_spans != new_spans;
+        self.link = new_link;
+        self.grid.borrow_mut().link_spans = new_spans;
+        changed
+    }
+
+    fn cached_cell_size(&self, window: &Window) -> Size<Pixels> {
+        let font_size_bits = self.settings.font_size.to_bits();
+        let scale = window.scale_factor();
+        let scale_bits = scale.to_bits();
+        let mut g = self.grid.borrow_mut();
+        if let Some((ref family, size_bits, sc_bits, cached)) = g.cell_size_cache
+            && family == &self.font_family
+            && size_bits == font_size_bits
+            && sc_bits == scale_bits
+        {
+            return cached;
+        }
+        let font_id = ensure_fonts(&mut g.fonts, &self.font_family, window.text_system()).ids[0];
+        let measured = measure_cell_size(font_id, self.settings.font_size, scale, window.text_system());
+        g.cell_size_cache = Some((self.font_family.clone(), font_size_bits, scale_bits, measured));
+        measured
     }
 
     fn start_selection(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
@@ -1520,6 +1788,8 @@ impl TerminalView {
             g.terminal.vt_mut().scroll_viewport(if up { -(n as isize) } else { n as isize });
         }
         drop(g);
+        self.hover_cell = None;
+        self.ensure_search_task(cx);
         cx.notify();
     }
 
@@ -1540,7 +1810,9 @@ impl TerminalView {
             changed
         };
         if changed {
+            self.hover_cell = None;
             self.end_copy_mode_if_grid_changed(cx);
+            self.ensure_search_task(cx);
         }
     }
 }
@@ -1668,6 +1940,11 @@ fn local(g: &Grid, p: Point<Pixels>) -> (f32, f32) {
     (f32::from(p.x - g.origin.x).max(0.0), f32::from(p.y - g.origin.y).max(0.0))
 }
 
+fn cell_at(g: &Grid, p: Point<Pixels>) -> (u16, u16) {
+    let (x, y) = local(g, p);
+    ((x / f32::from(g.cell.width)) as u16, (y / f32::from(g.cell.height)) as u16)
+}
+
 /// A pointer position and the grid for mouse reports, in device pixels.
 fn mouse_at(g: &Grid, p: Point<Pixels>) -> ((f32, f32), (u32, u32, f32, f32)) {
     let ((x, y), s) = (local(g, p), g.scale);
@@ -1793,60 +2070,106 @@ fn macos_wheel_steps(ticks: f32) -> i32 {
 /// symbols do: prompts draw their Powerline/devicon glyphs under any configured font.
 const SYMBOLS_FALLBACK: &str = "Symbols Nerd Font";
 
-fn cell_font(settings: &TerminalSettings, bold: bool, italic: bool) -> Font {
-    let mut f = font(settings.font_family.clone());
+fn shared_font_features() -> FontFeatures {
+    static FEATURES: OnceLock<FontFeatures> = OnceLock::new();
+    FEATURES
+        .get_or_init(|| {
+            FontFeatures(Arc::new(vec![("calt".into(), 0), ("liga".into(), 0), ("dlig".into(), 0)]))
+        })
+        .clone()
+}
+
+fn shared_font_fallbacks() -> FontFallbacks {
+    static FALLBACKS: OnceLock<FontFallbacks> = OnceLock::new();
+    FALLBACKS.get_or_init(|| FontFallbacks::from_fonts(vec![SYMBOLS_FALLBACK.to_owned()])).clone()
+}
+
+fn make_cell_font(family: &str, bold: bool, italic: bool) -> Font {
+    let mut f = font(family.to_owned());
     // Ligatures off: every character keeps its own cell.
-    f.features = FontFeatures(Arc::new(vec![("calt".into(), 0), ("liga".into(), 0), ("dlig".into(), 0)]));
-    f.fallbacks = Some(FontFallbacks::from_fonts(vec![SYMBOLS_FALLBACK.to_owned()]));
+    f.features = shared_font_features();
+    f.fallbacks = Some(shared_font_fallbacks());
     f.weight = if bold { FontWeight::BOLD } else { FontWeight::NORMAL };
     f.style = if italic { FontStyle::Italic } else { FontStyle::Normal };
     f
+}
+
+fn ensure_fonts<'a>(
+    slot: &'a mut Option<FontSet>,
+    family: &SharedString,
+    ts: &WindowTextSystem,
+) -> &'a FontSet {
+    let valid = slot.as_ref().is_some_and(|set| set.family == *family);
+    if !valid {
+        *slot = Some(FontSet::new(family.as_ref(), ts));
+    }
+    slot.as_ref().expect("font set initialized")
+}
+
+fn measure_cell_size(id: FontId, font_size: f32, scale: f32, ts: &WindowTextSystem) -> Size<Pixels> {
+    let fs = px(font_size);
+    let w = ts.advance(id, fs, 'M').map(|s| s.width).unwrap_or(fs * 0.6);
+    let h = ts.ascent(id, fs) + ts.descent(id, fs).abs();
+    // The width stays the font's own advance: GPUI only moves a glyph onto the grid once
+    // it drifts over 1px, so a rounded width made text wobble. Boxes snap their edges.
+    size(w, px((f32::from(h) * scale).ceil() / scale))
 }
 
 /// The cell for the configured font: the advance of `M`, and the font's ascent plus
 /// descent rounded up to a device pixel.
 pub fn cell_size(settings: &TerminalSettings, window: &Window) -> Size<Pixels> {
     let ts = window.text_system();
-    let id = ts.resolve_font(&cell_font(settings, false, false));
-    let fs = px(settings.font_size);
-    let w = ts.advance(id, fs, 'M').map(|s| s.width).unwrap_or(fs * 0.6);
-    let h = ts.ascent(id, fs) + ts.descent(id, fs).abs();
-    let scale = window.scale_factor();
-    // The width stays the font's own advance: GPUI only moves a glyph onto the grid once
-    // it drifts over 1px, so a rounded width made text wobble. Boxes snap their edges.
-    size(w, px((f32::from(h) * scale).ceil() / scale))
+    let id = ts.resolve_font(&make_cell_font(&settings.font_family, false, false));
+    measure_cell_size(id, settings.font_size, window.scale_factor(), ts)
 }
 
 // Force-width shaping moves glyph origins, but does not resize fallback glyphs.
-fn fallback_size(
+#[allow(clippy::too_many_arguments)]
+fn fallback_size_cached(
     c: &vt::Cell,
     font: &Font,
+    font_id: FontId,
     font_size: Pixels,
+    font_size_bits: u32,
     width: Pixels,
     ts: &WindowTextSystem,
+    cache: &mut HashMap<(vt::CellText, FontId, u32), Option<Pixels>>,
 ) -> Option<Pixels> {
     if c.wide || c.text.is_ascii() {
         return None;
     }
-    let first = c.text.chars().next()?;
-    let primary = ts.resolve_font(font);
-    if ts.advance(primary, font_size, first).is_ok() {
-        return None;
+    let key = (c.text.clone(), font_id, font_size_bits);
+    if let Some(&cached) = cache.get(&key) {
+        return cached;
     }
-    let run = TextRun { len: c.text.len(), font: font.clone(), ..Default::default() };
-    let line = ts.shape_line(c.text.clone().into(), font_size, &[run], None);
-    (line.width() > width).then(|| font_size * f32::from(width) / f32::from(line.width()))
+    let first = c.text.chars().next()?;
+    let result = if ts.advance(font_id, font_size, first).is_ok() {
+        None
+    } else {
+        let run = TextRun { len: c.text.len(), font: font.clone(), ..Default::default() };
+        let line = ts.shape_line(c.text.as_str().to_owned().into(), font_size, &[run], None);
+        (line.width() > width).then(|| font_size * f32::from(width) / f32::from(line.width()))
+    };
+    if cache.len() >= FALLBACK_CACHE_CAP {
+        cache.clear();
+    }
+    cache.insert(key, result);
+    result
 }
 
 /// A row's drawing: its backgrounds, merged into runs of one color, then its text in runs
 /// of one style (wide characters and sprites on their own).
 fn row_ops(
-    settings: &TerminalSettings,
+    fonts: &FontSet,
+    font_size_pt: f32,
     row: &[vt::Cell],
     cell: Size<Pixels>,
+    fallback_cache: &mut HashMap<(vt::CellText, FontId, u32), Option<Pixels>>,
     window: &mut Window,
 ) -> Vec<RowOp> {
-    let font_size = px(settings.font_size);
+    let font_size = px(font_size_pt);
+    let font_size_bits = font_size_pt.to_bits();
+    let ts = window.text_system();
     let mut ops = Vec::new();
     let mut x = 0;
     while x < row.len() {
@@ -1861,6 +2184,7 @@ fn row_ops(
         ops.push(RowOp::Bg { from: start, to: x, color: hsla(bg) });
     }
     let mut x = 0;
+    let mut peeked_fallback: Option<(usize, Option<Pixels>)> = None;
     while x < row.len() {
         let start = x;
         let c = &row[start];
@@ -1872,13 +2196,25 @@ fn row_ops(
         if c.faint {
             color.a = TerminalTheme::FAINT_OPACITY;
         }
-        if crate::sprites::is_sprite(&c.text) {
-            ops.push(RowOp::Sprite { x: start, text: c.text.clone(), color });
+        if let Some(glyph) = c.text.single_char().filter(|&ch| crate::sprites::is_sprite_char(ch)) {
+            ops.push(RowOp::Sprite { x: start, glyph, color });
             continue;
         }
-        let text_font = cell_font(settings, c.bold, c.italic);
-        let fitted = fallback_size(c, &text_font, font_size, cell.width, window.text_system());
-        let mut text = if c.text.is_empty() { " ".to_owned() } else { c.text.clone() };
+        let (text_font, font_id) = fonts.get(c.bold, c.italic);
+        let fitted = match peeked_fallback.take() {
+            Some((idx, cached)) if idx == start => cached,
+            _ => fallback_size_cached(
+                c,
+                text_font,
+                font_id,
+                font_size,
+                font_size_bits,
+                cell.width,
+                ts,
+                fallback_cache,
+            ),
+        };
+        let mut text = if c.text.is_empty() { " ".to_owned() } else { c.text.as_str().to_owned() };
         if !c.wide && fitted.is_none() {
             while x < row.len() {
                 let d = &row[x];
@@ -1891,12 +2227,25 @@ fn row_ops(
                     && d.strike == c.strike;
                 if !same
                     || (d.text.is_empty() && !d.underline && !d.strike)
-                    || crate::sprites::is_sprite(&d.text)
-                    || fallback_size(d, &text_font, font_size, cell.width, window.text_system()).is_some()
+                    || d.text.single_char().is_some_and(crate::sprites::is_sprite_char)
                 {
                     break;
                 }
-                text.push_str(if d.text.is_empty() { " " } else { &d.text });
+                let next_fitted = fallback_size_cached(
+                    d,
+                    text_font,
+                    font_id,
+                    font_size,
+                    font_size_bits,
+                    cell.width,
+                    ts,
+                    fallback_cache,
+                );
+                if next_fitted.is_some() {
+                    peeked_fallback = Some((x, next_fitted));
+                    break;
+                }
+                text.push_str(if d.text.is_empty() { " " } else { d.text.as_str() });
                 x += 1;
             }
         }
@@ -1905,7 +2254,7 @@ fn row_ops(
         }
         let run = TextRun {
             len: text.len(),
-            font: text_font,
+            font: text_font.clone(),
             color,
             background_color: None,
             underline: c.underline.then_some(UnderlineStyle {
@@ -1916,15 +2265,42 @@ fn row_ops(
             strikethrough: c.strike.then_some(StrikethroughStyle { thickness: px(1.0), color: Some(color) }),
         };
         let force = (!c.wide).then_some(cell.width);
-        let line = window.text_system().shape_line(text.into(), fitted.unwrap_or(font_size), &[run], force);
+        let line = ts.shape_line(text.into(), fitted.unwrap_or(font_size), &[run], force);
         ops.push(RowOp::Text { x: start, line: Box::new(line) });
     }
     ops
 }
 
+/// Compact subset of [`TerminalSettings`] needed to paint one frame, avoiding per-frame
+/// cloning of `TerminalKeybinds` and other non-rendering settings.
+#[derive(Clone)]
+struct PaintSettings {
+    font_family: SharedString,
+    font_size: f32,
+    padding: crate::settings::Padding,
+    cursor_color: soprano_types::Color,
+    cursor_text_color: soprano_types::Color,
+    unfocused_cursor_color: soprano_types::Color,
+    selection_background: soprano_types::Color,
+}
+
+impl PaintSettings {
+    fn new(settings: &TerminalSettings, font_family: SharedString) -> Self {
+        Self {
+            font_family,
+            font_size: settings.font_size,
+            padding: settings.padding,
+            cursor_color: settings.theme.cursor,
+            cursor_text_color: settings.theme.cursor_text,
+            unfocused_cursor_color: settings.theme.unfocused_cursor(),
+            selection_background: settings.theme.selection_background,
+        }
+    }
+}
+
 /// What paint needs from the view besides the grid.
 struct PaintState {
-    settings: TerminalSettings,
+    settings: PaintSettings,
     focused: bool,
     blink_visible: bool,
     copy_cursor: Option<(usize, usize)>,
@@ -1938,7 +2314,6 @@ fn paint_grid(
     cx: &mut App,
 ) {
     let settings = &state.settings;
-    let theme = &settings.theme;
     let scale = window.scale_factor();
     let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
     let snap_box = |b: Bounds<Pixels>| {
@@ -1947,6 +2322,7 @@ fn paint_grid(
         Bounds::new(point(x0, y0), size(x1 - x0, y1 - y0))
     };
     let mut g = grid.borrow_mut();
+    g.paint_pending = false;
     let cell = g.cell;
     let rows = g.terminal.size().rows;
     // Rows rarely fill the height exactly: split what's left above and below.
@@ -1963,39 +2339,52 @@ fn paint_grid(
     g.cursor_blinks = frame.cursor.is_some_and(|c| c.blinking);
     let placements = g.terminal.vt().placements();
     let mut images: Vec<(bool, Bounds<Pixels>, Arc<RenderImage>)> = Vec::new();
-    let mut keep = HashSet::new();
-    for p in &placements {
-        let key = (p.image, p.generation, p.source);
-        keep.insert(key);
-        if !g.images.contains_key(&key)
-            && let Some((w, h, bgra)) = g.terminal.vt().image_bgra(p.image, p.source)
-            && let Some(buf) = image::RgbaImage::from_raw(w, h, bgra)
-        {
-            g.images.insert(key, Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buf)])));
-        }
-        if let Some(img) = g.images.get(&key) {
-            let [x, y, mut width, mut height] =
-                p.pixel_geometry(f32::from(cell.width), f32::from(cell.height));
-            if p.cell_pixels.is_none() {
-                // Direct placements are in device pixels.
-                width /= scale;
-                height /= scale;
+    if !placements.is_empty() {
+        let mut keep = HashSet::with_capacity(placements.len());
+        for p in &placements {
+            let key = (p.image, p.generation, p.source);
+            keep.insert(key);
+            if !g.images.contains_key(&key)
+                && let Some((w, h, bgra)) = g.terminal.vt().image_bgra(p.image, p.source)
+                && let Some(buf) = image::RgbaImage::from_raw(w, h, bgra)
+            {
+                g.images.insert(key, Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buf)])));
             }
-            let pos = origin + point(px(x), px(y));
-            // Placeholder runs contain no text and must cover explicit cell backgrounds.
-            let below = p.z < 0 && p.cell_pixels.is_none();
-            images.push((below, Bounds::new(pos, size(px(width), px(height))), img.clone()));
+            if let Some(img) = g.images.get(&key) {
+                let [x, y, mut width, mut height] =
+                    p.pixel_geometry(f32::from(cell.width), f32::from(cell.height));
+                if p.cell_pixels.is_none() {
+                    // Direct placements are in device pixels.
+                    width /= scale;
+                    height /= scale;
+                }
+                let pos = origin + point(px(x), px(y));
+                // Placeholder runs contain no text and must cover explicit cell backgrounds.
+                let below = p.z < 0 && p.cell_pixels.is_none();
+                images.push((below, Bounds::new(pos, size(px(width), px(height))), img.clone()));
+            }
         }
+        g.images.retain(|k, _| keep.contains(k));
+    } else if !g.images.is_empty() {
+        g.images.clear();
     }
-    g.images.retain(|k, _| keep.contains(k));
     let link_spans = g.link_spans.clone();
     let marked = g.marked.clone();
-    let with = (settings.font_family.clone(), settings.font_size.to_bits(), cell);
+    let with = (settings.font_family.clone(), settings.font_size.to_bits(), cell, scale.to_bits());
     let mut painted = std::mem::take(&mut g.painted);
-    if g.painted_with != with || frame.all {
+    let mut row_cache = std::mem::replace(&mut g.row_cache, ShapedRowCache::new(SHAPED_ROW_CACHE_CAP));
+    let mut fallback_cache = std::mem::take(&mut g.fallback_cache);
+    let mut fonts = g.fonts.take();
+    // Preserve shaped rows across viewport scrolls (`frame.all`); invalidate only when font,
+    // size, cell metrics, or scale factor changed.
+    if g.painted_with != with {
         painted.clear();
+        row_cache.clear();
+        fallback_cache.clear();
     }
     drop(g);
+
+    let font_set = ensure_fonts(&mut fonts, &settings.font_family, window.text_system());
 
     window.paint_quad(fill(bounds, hsla(frame.bg)));
     let at = |x: usize, y: usize| origin + point(cell.width * x as f32, cell.height * y as f32);
@@ -2008,11 +2397,27 @@ fn paint_grid(
     };
     paint_images(true, window);
 
-    // Each row's drawing is built once and painted again while the row is the same.
+    // Each row's drawing is built once and reused across both unchanged frames (`Rc::ptr_eq`)
+    // and viewport scrolls (via content lookup in `row_cache`).
     painted.truncate(frame.rows.len());
     for (y, row) in frame.rows.iter().enumerate() {
-        if frame.all || painted.get(y).is_none_or(|(r, _)| !Rc::ptr_eq(r, row)) {
-            let ops = row_ops(settings, row, cell, window);
+        if painted.get(y).is_none_or(|(r, _)| !Rc::ptr_eq(r, row)) {
+            let hash = hash_row(row);
+            let ops = match row_cache.get(hash, row) {
+                Some(ops) => ops,
+                None => {
+                    let ops = Rc::new(row_ops(
+                        font_set,
+                        settings.font_size,
+                        row,
+                        cell,
+                        &mut fallback_cache,
+                        window,
+                    ));
+                    row_cache.insert(hash, row.clone(), ops.clone());
+                    ops
+                }
+            };
             if y < painted.len() {
                 painted[y] = (row.clone(), ops);
             } else {
@@ -2022,7 +2427,7 @@ fn paint_grid(
     }
     // Backgrounds first, then search highlights, then text.
     for (y, (_, ops)) in painted.iter().enumerate() {
-        for op in ops {
+        for op in ops.iter() {
             if let RowOp::Bg { from, to, color } = op {
                 let b = Bounds::new(at(*from, y), size(cell.width * (to - from) as f32, cell.height));
                 window.paint_quad(fill(snap_box(b), *color));
@@ -2037,27 +2442,23 @@ fn paint_grid(
             if start >= end {
                 continue;
             }
-            let highlight = color_hsla(theme.cursor).opacity(if selected { 0.55 } else { 0.28 });
+            let highlight = color_hsla(settings.cursor_color).opacity(if selected { 0.55 } else { 0.28 });
             let b = Bounds::new(at(start, y), size(cell.width * (end - start) as f32, cell.height));
             window.paint_quad(fill(snap_box(b), highlight));
         }
     }
     for (y, (_, ops)) in painted.iter().enumerate() {
-        for op in ops {
+        for op in ops.iter() {
             match op {
                 RowOp::Bg { .. } => {}
-                RowOp::Sprite { x, text, color } => {
-                    crate::sprites::paint(text, Bounds::new(at(*x, y), cell), *color, window)
+                RowOp::Sprite { x, glyph, color } => {
+                    crate::sprites::paint(*glyph, Bounds::new(at(*x, y), cell), *color, window)
                 }
                 RowOp::Text { x, line } => {
                     let _ = line.paint(at(*x, y), cell.height, TextAlign::Left, None, window, cx);
                 }
             }
         }
-    }
-    {
-        let mut g = grid.borrow_mut();
-        (g.painted, g.painted_with) = (painted, with);
     }
 
     for &(y, x0, x1) in &link_spans {
@@ -2083,7 +2484,7 @@ fn paint_grid(
             // Unfocused: a hollow block in fg @ 55 %, never the accent.
             window.paint_quad(outline(
                 snap_box(Bounds::new(p, size(w, cell.height))),
-                color_hsla(theme.unfocused_cursor()),
+                color_hsla(settings.unfocused_cursor_color),
                 BorderStyle::Solid,
             ));
         } else if !blink_hidden {
@@ -2092,16 +2493,17 @@ fn paint_grid(
                 CursorShape::Block => {
                     window.paint_quad(fill(snap_box(Bounds::new(p, size(w, cell.height))), color));
                     if let Some(c) = frame.rows.get(y).and_then(|r| r.get(x)).filter(|c| !c.text.is_empty()) {
+                        let (cursor_font, _) = font_set.get(c.bold, c.italic);
                         let run = TextRun {
                             len: c.text.len(),
-                            font: cell_font(settings, c.bold, c.italic),
-                            color: color_hsla(theme.cursor_text),
+                            font: cursor_font.clone(),
+                            color: color_hsla(settings.cursor_text_color),
                             background_color: None,
                             underline: None,
                             strikethrough: None,
                         };
                         let line = window.text_system().shape_line(
-                            c.text.clone().into(),
+                            c.text.as_str().to_owned().into(),
                             px(settings.font_size),
                             &[run],
                             None,
@@ -2127,16 +2529,17 @@ fn paint_grid(
     // Copy mode's cursor: the caret edge over a selection fill.
     if let Some((x, y)) = state.copy_cursor {
         let b = snap_box(Bounds::new(at(x, y), cell));
-        window.paint_quad(fill(b, color_hsla(theme.selection_background)));
-        window.paint_quad(outline(b, color_hsla(theme.cursor), BorderStyle::Solid));
+        window.paint_quad(fill(b, color_hsla(settings.selection_background)));
+        window.paint_quad(outline(b, color_hsla(settings.cursor_color), BorderStyle::Solid));
     }
     // What an input method is composing, at the cursor, underlined on the background.
     if let (Some((cx_, cy_)), Some(text)) = (frame.cursor_cell, marked.filter(|t| !t.is_empty())) {
         let p = at(cx_ as usize, cy_ as usize);
         let fg = hsla(frame.fg);
+        let (base_font, _) = font_set.get(false, false);
         let run = TextRun {
             len: text.len(),
-            font: cell_font(settings, false, false),
+            font: base_font.clone(),
             color: fg,
             background_color: None,
             underline: Some(UnderlineStyle { thickness: px(1.0), color: Some(fg), wavy: false }),
@@ -2146,8 +2549,13 @@ fn paint_grid(
         window.paint_quad(fill(snap_box(Bounds::new(p, size(line.width, cell.height))), hsla(frame.bg)));
         let _ = line.paint(p, cell.height, TextAlign::Left, None, window, cx);
     }
-    grid.borrow_mut().cursor_at =
-        frame.cursor_cell.map(|(x, y)| Bounds::new(at(x as usize, y as usize), cell));
+    let mut g = grid.borrow_mut();
+    g.painted = painted;
+    g.row_cache = row_cache;
+    g.fallback_cache = fallback_cache;
+    g.fonts = fonts;
+    g.painted_with = with;
+    g.cursor_at = frame.cursor_cell.map(|(x, y)| Bounds::new(at(x as usize, y as usize), cell));
 }
 
 /// OS text input (dead keys, Pinyin, Japanese, Korean) types here. The program gets the
@@ -2240,21 +2648,26 @@ impl EntityInputHandler for TerminalView {
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_visible = window.is_visible();
+        self.dirty_while_hidden = false;
         self.sync_focus(window, cx);
         let focused = self.focus_tracker.last() == Some(true);
-        let cell = cell_size(&self.settings, window);
-        let hover = self.grid.borrow().hover;
-        let found = hover.filter(|_| link_mods(&window.modifiers())).and_then(|pos| self.link_at(pos));
-        let (link, spans) = found.unzip();
-        self.link = link;
-        self.grid.borrow_mut().link_spans = spans.unwrap_or_default();
+        let cell = self.cached_cell_size(window);
+        let active_link_mods = link_mods(&window.modifiers());
+        let hovered_cell = {
+            let g = self.grid.borrow();
+            g.hover.map(|pos| cell_at(&g, pos))
+        };
+        if active_link_mods != self.hover_link_mods || (active_link_mods && hovered_cell != self.hover_cell) {
+            self.refresh_hover_link(&window.modifiers());
+        }
         let copy_cursor = self
             .copy_mode
             .as_ref()
             .filter(|m| m.session.phase() == CopyModePhase::Navigating)
             .map(|m| (m.session.column(), m.session.row()));
         let state = PaintState {
-            settings: self.settings.clone(),
+            settings: PaintSettings::new(&self.settings, self.font_family.clone()),
             focused,
             blink_visible: self.blink_visible,
             copy_cursor,
@@ -2293,7 +2706,9 @@ impl Render for TerminalView {
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if !hovered {
                     this.grid.borrow_mut().hover = None;
-                    if this.link.is_some() {
+                    this.hover_cell = None;
+                    if this.link.take().is_some() || !this.grid.borrow().link_spans.is_empty() {
+                        this.grid.borrow_mut().link_spans.clear();
                         cx.notify();
                     }
                 }
@@ -2314,8 +2729,15 @@ impl Render for TerminalView {
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                this.grid.borrow_mut().hover = Some(ev.position);
-                if link_mods(&ev.modifiers) || this.link.is_some() {
+                let cell = {
+                    let mut g = this.grid.borrow_mut();
+                    g.hover = Some(ev.position);
+                    cell_at(&g, ev.position)
+                };
+                let active = link_mods(&ev.modifiers);
+                if (active != this.hover_link_mods || (active && this.hover_cell != Some(cell)))
+                    && this.refresh_hover_link(&ev.modifiers)
+                {
                     cx.notify();
                 }
                 if !this.selecting && ev.pressed_button.is_none() {
@@ -2543,5 +2965,49 @@ mod tests {
         assert!(!super::is_plain_ctrl_c(&gpui::Keystroke::parse("ctrl-shift-c").expect("ctrl-shift-c")));
         assert!(!super::is_plain_ctrl_c(&gpui::Keystroke::parse("cmd-c").expect("cmd-c")));
         assert!(!super::is_plain_ctrl_c(&gpui::Keystroke::parse("c").expect("c")));
+    }
+
+    #[test]
+    fn shaped_row_cache_reuses_identical_rows_across_scroll_and_evicts_oldest() {
+        use super::{ShapedRowCache, hash_row};
+        use crate::vt::{Cell, CellText};
+        use std::rc::Rc;
+
+        let make_row = |label: &str| {
+            Rc::new(
+                label
+                    .chars()
+                    .map(|ch| Cell { text: CellText::from_char(ch), ..Cell::default() })
+                    .collect::<Vec<_>>(),
+            )
+        };
+
+        let mut cache: ShapedRowCache<usize> = ShapedRowCache::new(4);
+        let row_a1 = make_row("alpha");
+        let val_a = Rc::new(1usize);
+        cache.insert(hash_row(&row_a1), row_a1.clone(), val_a.clone());
+
+        // Different Rc with identical cells (e.g. shifted row after DIRTY_FULL scroll) hits cache.
+        let row_a2 = make_row("alpha");
+        assert!(!Rc::ptr_eq(&row_a1, &row_a2));
+        let hit = cache.get(hash_row(&row_a2), &row_a2).expect("cache hit");
+        assert!(Rc::ptr_eq(&hit, &val_a));
+
+        // Different content misses.
+        let row_b = make_row("beta");
+        assert!(cache.get(hash_row(&row_b), &row_b).is_none());
+
+        // Fill past capacity (4) and verify eviction keeps recently used entries bounded.
+        for i in 0..6 {
+            let r = make_row(&format!("row-{i}"));
+            cache.insert(hash_row(&r), r, Rc::new(i + 10));
+        }
+        assert!(cache.len <= 4);
+        let latest = make_row("row-5");
+        assert_eq!(cache.get(hash_row(&latest), &latest).as_deref(), Some(&15));
+
+        cache.clear();
+        assert_eq!(cache.len, 0);
+        assert!(cache.get(hash_row(&latest), &latest).is_none());
     }
 }

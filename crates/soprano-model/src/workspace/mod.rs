@@ -20,6 +20,8 @@ mod sessions;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use soprano_types::{AgentCatalog, TerminalTarget};
 
@@ -542,20 +544,52 @@ impl Workspace {
     }
 
     /// The project a folder belongs to: the nearest enclosing git checkout, else the folder
-    /// itself. Walks the disk.
+    /// itself. Walks the disk on cache miss; cached briefly in a bounded thread-safe table so
+    /// repeated workspace updates and agent summaries avoid redundant `.git` parent walks.
     pub fn project_root(path: &str) -> PathBuf {
+        const TTL: Duration = Duration::from_secs(15);
+        const MAX_ENTRIES: usize = 512;
+        static CACHE: OnceLock<Mutex<HashMap<PathBuf, (Instant, PathBuf)>>> = OnceLock::new();
+
         let original = file_url::standardized_path(&soprano_platform::paths::expand_tilde(path));
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let now = Instant::now();
+        {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_at, root)) = guard.get(&original)
+                && now.duration_since(*cached_at) < TTL
+            {
+                return root.clone();
+            }
+        }
+
+        let mut resolved = original.clone();
         let mut directory: &Path = &original;
         loop {
             if directory.join(".git").exists() && directory.file_name().is_some() {
-                return directory.to_path_buf();
+                resolved = directory.to_path_buf();
+                break;
             }
             match directory.parent() {
                 Some(parent) if parent != directory => directory = parent,
                 _ => break,
             }
         }
-        original
+
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= MAX_ENTRIES && !guard.contains_key(&original) {
+                guard.retain(|_, (cached_at, _)| now.duration_since(*cached_at) < TTL);
+                if guard.len() >= MAX_ENTRIES
+                    && let Some(oldest) =
+                        guard.iter().min_by_key(|(_, (cached_at, _))| *cached_at).map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest);
+                }
+            }
+            guard.insert(original, (now, resolved.clone()));
+        }
+        resolved
     }
 
     /// `Window 3`: the placeholder titles of early builds.

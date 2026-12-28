@@ -255,3 +255,119 @@ fn every_chat_agent_can_return_from_history_by_its_own_session_id() {
         assert_eq!(summary.last_message_text.as_deref(), Some("Fixed it"));
     }
 }
+
+#[test]
+fn batched_opencode_and_hermes_indexing_reuses_unchanged_sessions_on_db_updates() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("repo-batch");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let repo_str = repo.to_string_lossy().into_owned();
+
+    // OpenCode v2 database with 3 sessions.
+    let oc_dir = home.path().join(".local/share/opencode");
+    std::fs::create_dir_all(&oc_dir).unwrap();
+    let oc_db_path = oc_dir.join("opencode.db");
+    let oc_db = rusqlite::Connection::open(&oc_db_path).unwrap();
+    oc_db
+        .execute_batch(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, title TEXT, parent_id TEXT, time_created INTEGER, time_updated INTEGER);
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+             CREATE TABLE session_part (id TEXT PRIMARY KEY, session_id TEXT, message_id TEXT, ordinal INTEGER, type TEXT, data TEXT);",
+        )
+        .unwrap();
+    for i in 1..=3 {
+        let sid = format!("oc-batch-{i}");
+        oc_db
+            .execute(
+                "INSERT INTO session_v2 VALUES (?1, ?2, ?3, NULL, ?4, ?5)",
+                rusqlite::params![
+                    &sid,
+                    &repo_str,
+                    format!("OpenCode {i}"),
+                    1_770_000_000_000_i64 + i,
+                    1_770_000_000_100_i64 + i
+                ],
+            )
+            .unwrap();
+        oc_db
+            .execute(
+                "INSERT INTO session_message VALUES (?1, ?2, 1, 'user', 1770000000000, 1770000000000, ?3)",
+                rusqlite::params![format!("m-{i}"), &sid, format!(r#"{{"text":"Prompt {i}"}}"#)],
+            )
+            .unwrap();
+    }
+
+    // Hermes database with 2 sessions.
+    let hermes_dir = home.path().join(".hermes");
+    std::fs::create_dir_all(&hermes_dir).unwrap();
+    let hermes_db_path = hermes_dir.join("state.db");
+    let hermes_db = rusqlite::Connection::open(&hermes_db_path).unwrap();
+    hermes_db
+        .execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT, parent_session_id TEXT, end_reason TEXT, ended_at REAL, started_at REAL, last_activity_at REAL, model_config TEXT, session_key TEXT, cwd TEXT, git_branch TEXT, model TEXT, title TEXT, hidden INTEGER DEFAULT 0, transcript_revision INTEGER DEFAULT 0);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT, tool_calls TEXT, tool_call_id TEXT, timestamp REAL, reasoning TEXT, active INTEGER DEFAULT 1, compacted INTEGER DEFAULT 0, _compressed_summary INTEGER DEFAULT 0, display_kind TEXT);",
+        )
+        .unwrap();
+    for i in 1..=2 {
+        let sid = format!("hermes-batch-{i}");
+        hermes_db
+            .execute(
+                "INSERT INTO sessions (id, started_at, last_activity_at, cwd, title) VALUES (?1, 1770000000.0, 1770000010.0, ?2, ?3)",
+                rusqlite::params![&sid, &repo_str, format!("Hermes {i}")],
+            )
+            .unwrap();
+        hermes_db
+            .execute(
+                "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?1, 'user', ?2, 1770000001.0)",
+                rusqlite::params![&sid, format!("Hermes question {i}")],
+            )
+            .unwrap();
+    }
+
+    let mut index = AgentSessionIndex::new(home.path().to_path_buf(), HashMap::new(), None);
+    let first = index.refresh();
+    assert_eq!(first.sessions.len(), 5);
+
+    // Mutate only 1 OpenCode session and 1 Hermes session; leave the rest untouched.
+    oc_db
+        .execute(
+            "INSERT INTO session_message VALUES ('m-2-reply', 'oc-batch-2', 2, 'assistant', 1770000000200, 1770000000200, '{\"content\":[{\"type\":\"text\",\"text\":\"Updated reply\"}]}')",
+            [],
+        )
+        .unwrap();
+    oc_db.execute("UPDATE session_v2 SET time_updated = 1770000000999 WHERE id = 'oc-batch-2'", []).unwrap();
+    hermes_db
+        .execute(
+            "INSERT INTO messages (session_id, role, content, timestamp) VALUES ('hermes-batch-2', 'assistant', 'Fresh hermes reply', 1770000020.0)",
+            [],
+        )
+        .unwrap();
+    // Ensure file sizes/mtimes differ for the refresh.
+    drop(oc_db);
+    drop(hermes_db);
+
+    let second = index.refresh();
+    assert_eq!(second.sessions.len(), 5);
+    let oc2 = second.sessions.iter().find(|s| s.id == "oc-batch-2").unwrap();
+    assert_eq!(oc2.message_count, 2);
+    assert_eq!(oc2.last_message_text.as_deref(), Some("Updated reply"));
+    let oc1 = second.sessions.iter().find(|s| s.id == "oc-batch-1").unwrap();
+    assert_eq!(oc1.message_count, 1);
+
+    let h2 = second.sessions.iter().find(|s| s.id == "hermes-batch-2").unwrap();
+    assert_eq!(h2.message_count, 2);
+    assert_eq!(h2.last_message_text.as_deref(), Some("Fresh hermes reply"));
+
+    // Remove the git directory on disk after refresh: `query_sessions` uses precomputed
+    // CwdInfo and pre-lowercased search indices without touching the filesystem.
+    std::fs::remove_dir_all(&repo).unwrap();
+    let res = query_sessions(
+        &second.sessions,
+        &HistoryQuery { scope: HistoryScope::All, search: "FRESH HERMES".into(), ..HistoryQuery::default() },
+    );
+    assert_eq!(res.matched_count, 1);
+    assert_eq!(res.groups[0].name, "repo-batch");
+    assert_eq!(res.groups[0].sessions[0].branch.as_deref(), Some("main"));
+    assert_eq!(res.groups[0].sessions[0].session.id, "hermes-batch-2");
+}

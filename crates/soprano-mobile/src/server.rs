@@ -9,12 +9,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use axum::body::Bytes;
+use axum::extract::DefaultBodyLimit;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use futures::{SinkExt as _, StreamExt as _};
 use serde::{Deserialize, Serialize};
@@ -23,11 +25,14 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, oneshot};
 
 use crate::pairing::PairingStore;
+use crate::preview;
 use crate::protocol::{
     ClientEvent, DEFAULT_TURN_LIMIT, MobileAction, MobileActionResponse, MobileCommand, MobileSnapshot,
     MobileThreadDetail, ServerEvent,
 };
 use crate::pwa;
+use crate::terminal_ws;
+use crate::workspace_ops;
 
 const SESSION_COOKIE: &str = "soprano_mobile_session";
 const ACTION_TIMEOUT: Duration = Duration::from_secs(15);
@@ -87,6 +92,7 @@ struct ServerState {
     clients: Arc<MobileClients>,
     on_paired: OnDevicePaired,
     on_clients_changed: OnDevicePaired,
+    local_port: std::sync::atomic::AtomicU16,
 }
 
 impl ServerState {
@@ -126,16 +132,23 @@ pub fn start_server(
     on_paired: OnDevicePaired,
     on_clients_changed: OnDevicePaired,
 ) -> Result<RunningServer, String> {
-    let state =
-        Arc::new(ServerState { pairing, snapshot, events, commands, clients, on_paired, on_clients_changed });
+    let state = Arc::new(ServerState {
+        pairing,
+        snapshot,
+        events,
+        commands,
+        clients,
+        on_paired,
+        on_clients_changed,
+        local_port: std::sync::atomic::AtomicU16::new(0),
+    });
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u16, String>>();
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
     let thread = std::thread::Builder::new()
         .name("soprano-mobile-http".into())
         .spawn(move || {
-            let rt = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
-            {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => rt,
                 Err(err) => {
                     let _ = ready_tx.send(Err(format!("Failed to start mobile runtime: {err}")));
@@ -159,6 +172,7 @@ pub fn start_server(
                     }
                 };
                 let _ = ready_tx.send(Ok(port));
+                state.local_port.store(port, Ordering::Relaxed);
                 let app = build_router(state);
                 let server = axum::serve(listener, app).with_graceful_shutdown(async move {
                     let _ = shutdown_rx.await;
@@ -192,7 +206,29 @@ fn build_router(state: Arc<ServerState>) -> Router {
         .route("/api/threads/{id}/stop", post(api_stop))
         .route("/api/threads/{id}/restart", post(api_restart))
         .route("/api/threads/{id}/cancel", post(api_cancel))
+        .route("/api/threads/{id}/close", post(api_close))
+        .route("/api/threads/{id}/queue/remove", post(api_remove_queued_prompt))
+        .route("/api/threads/{id}/queue/edit", post(api_edit_queued_prompt))
         .route("/api/threads/{id}/option", post(api_set_option))
+        .route("/api/threads/{id}/handoff", post(api_handoff))
+        .route("/api/attachments", post(api_upload_attachment).layer(DefaultBodyLimit::max(16 * 1024 * 1024)))
+        .route("/api/git/status", get(api_git_status))
+        .route("/api/git/diff", get(api_git_diff))
+        .route("/api/git/stage", post(api_git_stage))
+        .route("/api/git/unstage", post(api_git_unstage))
+        .route("/api/git/checkout", post(api_git_checkout))
+        .route("/api/git/commit", post(api_git_commit))
+        .route("/api/git/push", post(api_git_push))
+        .route("/api/git/worktree", post(api_git_worktree))
+        .route("/api/files/list", get(api_files_list))
+        .route("/api/files/search", get(api_files_search))
+        .route("/api/files/read", get(api_files_read))
+        .route("/api/terminal/ws", get(api_terminal_ws))
+        .route("/api/accounts/refresh", post(api_accounts_refresh))
+        .route("/api/accounts/select", post(api_accounts_select))
+        .route("/api/preview/ports", get(api_preview_ports))
+        .route("/preview/{port}", any(api_preview_root))
+        .route("/preview/{port}/{*rest}", any(api_preview_path))
         .fallback(serve_asset)
         .with_state(state)
 }
@@ -423,6 +459,49 @@ async fn api_cancel(
     dispatch_action(&state, &headers, MobileAction::Cancel { thread_id: id }).await
 }
 
+async fn api_close(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    dispatch_action(&state, &headers, MobileAction::Close { thread_id: id }).await
+}
+
+#[derive(Deserialize)]
+struct QueueRemoveBody {
+    index: usize,
+}
+
+async fn api_remove_queued_prompt(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<QueueRemoveBody>,
+) -> Response {
+    dispatch_action(&state, &headers, MobileAction::RemoveQueuedPrompt { thread_id: id, index: body.index })
+        .await
+}
+
+#[derive(Deserialize)]
+struct QueueEditBody {
+    index: usize,
+    text: String,
+}
+
+async fn api_edit_queued_prompt(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<QueueEditBody>,
+) -> Response {
+    dispatch_action(
+        &state,
+        &headers,
+        MobileAction::EditQueuedPrompt { thread_id: id, index: body.index, text: body.text },
+    )
+    .await
+}
+
 #[derive(Deserialize)]
 struct OptionBody {
     id: String,
@@ -437,6 +516,52 @@ async fn api_set_option(
 ) -> Response {
     dispatch_action(&state, &headers, MobileAction::SetOption { thread_id, id: body.id, value: body.value })
         .await
+}
+
+#[derive(Deserialize)]
+struct HandoffBody {
+    profile_id: String,
+    #[serde(default)]
+    model_option_id: Option<String>,
+    #[serde(default)]
+    model_value: Option<String>,
+}
+
+async fn api_handoff(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(thread_id): Path<String>,
+    Json(body): Json<HandoffBody>,
+) -> Response {
+    let model = match (body.model_option_id, body.model_value) {
+        (Some(opt), Some(val)) if !opt.is_empty() && !val.is_empty() => Some((opt, val)),
+        _ => None,
+    };
+    dispatch_action(&state, &headers, MobileAction::Handoff { thread_id, profile_id: body.profile_id, model })
+        .await
+}
+
+#[derive(Deserialize)]
+struct AttachmentUploadBody {
+    filename: String,
+    base64: String,
+}
+
+async fn api_upload_attachment(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(body): Json<AttachmentUploadBody>,
+) -> Response {
+    if !is_authenticated(&headers, &state) {
+        return unauthorized_response();
+    }
+    let filename = body.filename;
+    let data = body.base64;
+    match tokio::task::spawn_blocking(move || workspace_ops::save_attachment(&filename, &data)).await {
+        Ok(Ok(saved)) => Json(saved).into_response(),
+        Ok(Err(msg)) => error_response(StatusCode::BAD_REQUEST, &msg),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save attachment."),
+    }
 }
 
 #[derive(Deserialize)]
@@ -464,6 +589,314 @@ async fn api_new_thread(
         },
     )
     .await
+}
+
+#[derive(Deserialize)]
+struct CwdQuery {
+    cwd: String,
+}
+
+#[derive(Deserialize)]
+struct GitDiffQuery {
+    cwd: String,
+    path: String,
+    #[serde(default)]
+    staged: bool,
+}
+
+#[derive(Deserialize)]
+struct GitStageBody {
+    cwd: String,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    all: bool,
+}
+
+#[derive(Deserialize)]
+struct GitCheckoutBody {
+    cwd: String,
+    branch: String,
+    #[serde(default)]
+    create: bool,
+}
+
+#[derive(Deserialize)]
+struct GitCommitBody {
+    cwd: String,
+    message: String,
+    #[serde(default)]
+    stage_all: bool,
+}
+
+#[derive(Deserialize)]
+struct GitPushBody {
+    cwd: String,
+    #[serde(default)]
+    set_upstream: bool,
+}
+
+#[derive(Deserialize)]
+struct GitWorktreeBody {
+    cwd: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct FilePathQuery {
+    cwd: String,
+    #[serde(default)]
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct FileSearchQuery {
+    cwd: String,
+    #[serde(default)]
+    q: String,
+}
+
+async fn run_blocking_json<T, F>(state: &ServerState, headers: &HeaderMap, cwd: &str, f: F) -> Response
+where
+    T: Serialize + Send + 'static,
+    F: FnOnce(std::path::PathBuf) -> Result<T, String> + Send + 'static,
+{
+    if !is_authenticated(headers, state) {
+        return unauthorized_response();
+    }
+    let snapshot = state.snapshot();
+    let root = match workspace_ops::resolve_allowed_cwd(cwd, &snapshot) {
+        Ok(path) => path,
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, &msg),
+    };
+    match tokio::task::spawn_blocking(move || f(root)).await {
+        Ok(Ok(value)) => Json(value).into_response(),
+        Ok(Err(msg)) => error_response(StatusCode::BAD_REQUEST, &msg),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "Background operation failed."),
+    }
+}
+
+async fn api_git_status(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<CwdQuery>,
+) -> Response {
+    run_blocking_json(&state, &headers, &query.cwd, |root| workspace_ops::git_status(&root)).await
+}
+
+async fn api_git_diff(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<GitDiffQuery>,
+) -> Response {
+    let path = query.path;
+    let staged = query.staged;
+    run_blocking_json(&state, &headers, &query.cwd, move |root| workspace_ops::git_diff(&root, &path, staged))
+        .await
+}
+
+async fn api_git_stage(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(body): Json<GitStageBody>,
+) -> Response {
+    let paths = body.paths;
+    let all = body.all;
+    run_blocking_json(&state, &headers, &body.cwd, move |root| workspace_ops::git_stage(&root, &paths, all))
+        .await
+}
+
+async fn api_git_unstage(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(body): Json<GitStageBody>,
+) -> Response {
+    let paths = body.paths;
+    let all = body.all;
+    run_blocking_json(&state, &headers, &body.cwd, move |root| workspace_ops::git_unstage(&root, &paths, all))
+        .await
+}
+
+async fn api_git_checkout(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(body): Json<GitCheckoutBody>,
+) -> Response {
+    let branch = body.branch;
+    let create = body.create;
+    run_blocking_json(&state, &headers, &body.cwd, move |root| {
+        workspace_ops::git_checkout(&root, &branch, create)
+    })
+    .await
+}
+
+async fn api_git_commit(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(body): Json<GitCommitBody>,
+) -> Response {
+    let message = body.message;
+    let stage_all = body.stage_all;
+    run_blocking_json(&state, &headers, &body.cwd, move |root| {
+        workspace_ops::git_commit(&root, &message, stage_all)
+    })
+    .await
+}
+
+async fn api_git_push(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(body): Json<GitPushBody>,
+) -> Response {
+    let set_upstream = body.set_upstream;
+    run_blocking_json(&state, &headers, &body.cwd, move |root| workspace_ops::git_push(&root, set_upstream))
+        .await
+}
+
+async fn api_git_worktree(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(body): Json<GitWorktreeBody>,
+) -> Response {
+    let name = body.name;
+    run_blocking_json(&state, &headers, &body.cwd, move |root| {
+        workspace_ops::git_create_worktree(&root, &name)
+    })
+    .await
+}
+
+async fn api_files_list(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<FilePathQuery>,
+) -> Response {
+    let path = query.path;
+    run_blocking_json(&state, &headers, &query.cwd, move |root| workspace_ops::list_dir(&root, &path)).await
+}
+
+async fn api_files_search(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<FileSearchQuery>,
+) -> Response {
+    let q = query.q;
+    run_blocking_json(&state, &headers, &query.cwd, move |root| workspace_ops::search_files(&root, &q)).await
+}
+
+async fn api_files_read(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<FilePathQuery>,
+) -> Response {
+    let path = query.path;
+    run_blocking_json(&state, &headers, &query.cwd, move |root| workspace_ops::read_file(&root, &path)).await
+}
+
+#[derive(Deserialize)]
+struct TerminalWsQuery {
+    cwd: String,
+    #[serde(default = "default_cols")]
+    cols: u16,
+    #[serde(default = "default_rows")]
+    rows: u16,
+}
+
+fn default_cols() -> u16 {
+    80
+}
+
+fn default_rows() -> u16 {
+    24
+}
+
+async fn api_terminal_ws(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(query): Query<TerminalWsQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if !is_authenticated(&headers, &state) {
+        return unauthorized_response();
+    }
+    let snapshot = state.snapshot();
+    let cwd = match workspace_ops::resolve_allowed_cwd(&query.cwd, &snapshot) {
+        Ok(path) => path,
+        Err(msg) => return error_response(StatusCode::BAD_REQUEST, &msg),
+    };
+    let cols = query.cols;
+    let rows = query.rows;
+    ws.on_upgrade(move |socket| terminal_ws::handle_terminal_ws(socket, cwd, cols, rows))
+}
+
+async fn api_accounts_refresh(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    dispatch_action(&state, &headers, MobileAction::RefreshAccounts).await
+}
+
+#[derive(Deserialize)]
+struct SelectAccountBody {
+    provider: String,
+    account_id: String,
+}
+
+async fn api_accounts_select(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(body): Json<SelectAccountBody>,
+) -> Response {
+    dispatch_action(
+        &state,
+        &headers,
+        MobileAction::SelectAccount { provider: body.provider, account_id: body.account_id },
+    )
+    .await
+}
+
+async fn api_preview_ports(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    if !is_authenticated(&headers, &state) {
+        return unauthorized_response();
+    }
+    let own = state.local_port.load(Ordering::Relaxed);
+    match tokio::task::spawn_blocking(move || preview::list_listening_ports(own)).await {
+        Ok(ports) => Json(json!({ "ports": ports })).into_response(),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "Could not list local ports."),
+    }
+}
+
+async fn api_preview_root(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(port): Path<u16>,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    if !is_authenticated(&headers, &state) {
+        return unauthorized_response();
+    }
+    let path_and_query = match uri.query() {
+        Some(q) => format!("/?{q}"),
+        None => "/".to_owned(),
+    };
+    preview::proxy_localhost(port, &path_and_query, method, headers, body).await
+}
+
+async fn api_preview_path(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path((port, rest)): Path<(u16, String)>,
+    method: Method,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    if !is_authenticated(&headers, &state) {
+        return unauthorized_response();
+    }
+    let path_and_query = match uri.query() {
+        Some(q) => format!("/{rest}?{q}"),
+        None => format!("/{rest}"),
+    };
+    preview::proxy_localhost(port, &path_and_query, method, headers, body).await
 }
 
 async fn api_ws(State(state): State<Arc<ServerState>>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
@@ -653,6 +1086,7 @@ mod tests {
                 can_stop: true,
                 can_restart: true,
                 branch: None,
+                cwd: None,
                 since_ms: 0,
             },
             loading: false,
@@ -663,6 +1097,7 @@ mod tests {
             pending_approval: None,
             pending_input: None,
             queued_prompts: Vec::new(),
+            subagents: Vec::new(),
         };
         let revision = detail.revision();
         let commands = fixture.commands.clone();

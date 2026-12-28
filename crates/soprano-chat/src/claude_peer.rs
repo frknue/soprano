@@ -990,12 +990,37 @@ impl ClaudeStreamTranslator {
 
 struct ChildState {
     stdin: Mutex<Option<ChildStdin>>,
+    shutdown: Mutex<Option<Shutdown>>,
+    /// True once `session/new` or `session/load` has launched the background open/spawn thread.
+    opening: AtomicBool,
+    /// True once the `claude` child process is spawned and its stdin is ready.
+    spawned: AtomicBool,
+    /// True once `terminate()` has been requested.
+    terminated: AtomicBool,
+    /// True once the child process (or cancelled open task) has exited.
     exited: AtomicBool,
+    next_control_out_id: AtomicU64,
 }
 
 impl ChildState {
+    fn new() -> Self {
+        Self {
+            stdin: Mutex::new(None),
+            shutdown: Mutex::new(None),
+            opening: AtomicBool::new(false),
+            spawned: AtomicBool::new(false),
+            terminated: AtomicBool::new(false),
+            exited: AtomicBool::new(false),
+            next_control_out_id: AtomicU64::new(0),
+        }
+    }
+
+    fn next_control_id(&self) -> u64 {
+        self.next_control_out_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
     fn write_json(&self, value: &Value) -> bool {
-        if self.exited.load(Ordering::SeqCst) {
+        if self.exited.load(Ordering::SeqCst) || self.terminated.load(Ordering::SeqCst) {
             return false;
         }
         let Ok(mut line) = serde_json::to_vec(value) else { return false };
@@ -1007,20 +1032,26 @@ impl ChildState {
     }
 }
 
+/// Parameters needed to spawn `claude` on a background thread without holding `&mut ClaudeStreamJsonPeer`.
+struct ClaudeSpawnConfig {
+    argv: Vec<String>,
+    cwd: Option<PathBuf>,
+    env: Option<Vec<(String, String)>>,
+    home_override: Option<PathBuf>,
+}
+
 /// A [`JsonRpcPeer`] that speaks ACP to [`AgentChatSession`](crate::AgentChatSession) while
 /// driving `claude -p --input-format stream-json --output-format stream-json ...` underneath.
 pub struct ClaudeStreamJsonPeer {
     argv: Vec<String>,
     cwd: Option<PathBuf>,
     env: Option<Vec<(String, String)>>,
+    home_override: Option<PathBuf>,
     sink: Option<PeerSink>,
     translator: Arc<Mutex<ClaudeStreamTranslator>>,
     child: Arc<ChildState>,
     started: bool,
-    spawned: bool,
-    shutdown: Option<Shutdown>,
     next_acp_id: u64,
-    next_control_out_id: u64,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -1030,14 +1061,12 @@ impl ClaudeStreamJsonPeer {
             argv,
             cwd,
             env,
+            home_override: None,
             sink: None,
             translator: Arc::new(Mutex::new(ClaudeStreamTranslator::new(""))),
-            child: Arc::new(ChildState { stdin: Mutex::new(None), exited: AtomicBool::new(false) }),
+            child: Arc::new(ChildState::new()),
             started: false,
-            spawned: false,
-            shutdown: None,
             next_acp_id: 0,
-            next_control_out_id: 0,
             threads: Vec::new(),
         }
     }
@@ -1046,133 +1075,161 @@ impl ClaudeStreamJsonPeer {
         self.next_acp_id += 1;
         self.next_acp_id
     }
+}
 
-    fn spawn_claude(&mut self, resume_id: Option<&str>, new_session_id: Option<&str>) -> std::io::Result<()> {
-        let Some((program, arguments)) = self.argv.split_first() else {
-            return Err(std::io::Error::new(ErrorKind::InvalidInput, "empty command line"));
-        };
-        let mut command = Command::new(program);
-        command.args(arguments).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let shell_wrapped = arguments.first().is_some_and(|a| a == "-lic")
-            || (arguments.first().is_some_and(|a| a == "-NoLogo")
-                && arguments.get(1).is_some_and(|a| a == "-Command"));
-        configure_child(&mut command);
-        if let Some(cwd) = &self.cwd {
-            command.current_dir(cwd);
-        }
-        let mut env_pairs = self.env.clone().unwrap_or_default();
-        env_pairs.retain(|(k, _)| {
-            !matches!(
-                k.as_str(),
-                "SOPRANO_CLAUDE_RESUME_ID" | "SOPRANO_CLAUDE_SESSION_ID" | "SOPRANO_CLAUDE_MODEL"
-            )
-        });
-        if let Some(id) = resume_id {
-            if shell_wrapped {
-                env_pairs.push(("SOPRANO_CLAUDE_RESUME_ID".into(), id.to_owned()));
-            } else {
-                command.args(["--resume", id]);
-            }
-        } else if let Some(id) = new_session_id {
-            if shell_wrapped {
-                env_pairs.push(("SOPRANO_CLAUDE_SESSION_ID".into(), id.to_owned()));
-            } else {
-                command.args(["--session-id", id]);
-            }
-        }
-        let current_model = lock(&self.translator).current_model.clone();
-        if current_model != "default" && !current_model.is_empty() {
-            if shell_wrapped {
-                env_pairs.push(("SOPRANO_CLAUDE_MODEL".into(), current_model));
-            } else {
-                command.args(["--model", &current_model]);
-            }
-        }
-        env_pairs.push((FILE_CHECKPOINTING.0.into(), FILE_CHECKPOINTING.1.into()));
-        if self.env.is_some() {
-            command.env_clear();
-        }
-        command.envs(env_pairs.iter().map(|(k, v)| (k, v)));
-
-        let child = shared_child::SharedChild::new(command.spawn()?)?;
-        self.spawned = true;
-        *lock(&self.child.stdin) = child.take_stdin();
-        let stdout = child.take_stdout();
-        let stderr = child.take_stderr();
-        let tail = Arc::new(StderrTail::new(JsonRpcConnection::STDERR_LIMIT));
-        let sink = self.sink.clone().expect("started");
-
-        let (finished, finished_readers) = mpsc::channel::<()>();
-        let mut readers = 0;
-        if let Some(stdout) = stdout {
-            let child_state = Arc::clone(&self.child);
-            let translator = Arc::clone(&self.translator);
-            let sink = sink.clone();
-            let finished = finished.clone();
-            readers += 1;
-            std::thread::spawn(move || {
-                read_claude_stdout(stdout, &child_state, &translator, &sink);
-                let _ = finished.send(());
-            });
-        }
-        if let Some(mut stderr) = stderr {
-            let tail = Arc::clone(&tail);
-            let finished = finished.clone();
-            readers += 1;
-            std::thread::spawn(move || {
-                let mut buffer = [0u8; 4096];
-                loop {
-                    match stderr.read(&mut buffer) {
-                        Ok(0) => break,
-                        Ok(count) => tail.append(&buffer[..count]),
-                        Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                        Err(_) => break,
-                    }
-                }
-                let _ = finished.send(());
-            });
-        }
-        drop(finished);
-
-        let child_state = Arc::clone(&self.child);
-        let translator = Arc::clone(&self.translator);
-        let (shutdown, wait) = supervise(child, JsonRpcConnection::DEFAULT_EXIT_GRACE_PERIOD);
-        self.shutdown = Some(shutdown);
-        let waiter = std::thread::spawn(move || {
-            let status = wait();
-            let deadline = Instant::now() + JsonRpcConnection::OUTPUT_DRAIN_TIMEOUT;
-            for _ in 0..readers {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if finished_readers.recv_timeout(left).is_err() {
-                    break;
-                }
-            }
-            child_state.exited.store(true, Ordering::SeqCst);
-            *lock(&child_state.stdin) = None;
-            {
-                let mut translator = lock(&translator);
-                if let Some(prompt_id) = translator.pending_prompt_acp_id.take() {
-                    sink.send(PeerEvent::Response { id: prompt_id, result: Err(JsonRpcError::closed()) });
-                }
-                if let Some(open_id) = translator.pending_open.take() {
-                    sink.send(PeerEvent::Response { id: open_id, result: Err(JsonRpcError::closed()) });
-                }
-            }
-            sink.send(PeerEvent::Exit { status, stderr: tail.text() });
-        });
-        self.threads.push(waiter);
-        // Asks for the account's models and the effort Claude Code applies; the replies
-        // replace the alias placeholders and answer the pending open.
-        self.next_control_out_id += 1;
-        self.child.write_json(&json!({
-            "type": "control_request",
-            "request_id": format!("soprano-initialize-{}", self.next_control_out_id),
-            "request": { "subtype": "initialize" },
-        }));
-        let settings = lock(&self.translator).settings_request();
-        self.child.write_json(&settings);
-        Ok(())
+fn spawn_claude_process(
+    config: &ClaudeSpawnConfig,
+    child_state: &Arc<ChildState>,
+    translator: &Arc<Mutex<ClaudeStreamTranslator>>,
+    sink: &PeerSink,
+    resume_id: Option<&str>,
+    new_session_id: Option<&str>,
+) -> std::io::Result<()> {
+    let Some((program, arguments)) = config.argv.split_first() else {
+        return Err(std::io::Error::new(ErrorKind::InvalidInput, "empty command line"));
+    };
+    let mut command = Command::new(program);
+    command.args(arguments).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let shell_wrapped = arguments.first().is_some_and(|a| a == "-lic")
+        || (arguments.first().is_some_and(|a| a == "-NoLogo")
+            && arguments.get(1).is_some_and(|a| a == "-Command"));
+    configure_child(&mut command);
+    if let Some(cwd) = &config.cwd {
+        command.current_dir(cwd);
     }
+    let mut env_pairs = config.env.clone().unwrap_or_default();
+    env_pairs.retain(|(k, _)| {
+        !matches!(
+            k.as_str(),
+            "SOPRANO_CLAUDE_RESUME_ID" | "SOPRANO_CLAUDE_SESSION_ID" | "SOPRANO_CLAUDE_MODEL"
+        )
+    });
+    if let Some(id) = resume_id {
+        if shell_wrapped {
+            env_pairs.push(("SOPRANO_CLAUDE_RESUME_ID".into(), id.to_owned()));
+        } else {
+            command.args(["--resume", id]);
+        }
+    } else if let Some(id) = new_session_id {
+        if shell_wrapped {
+            env_pairs.push(("SOPRANO_CLAUDE_SESSION_ID".into(), id.to_owned()));
+        } else {
+            command.args(["--session-id", id]);
+        }
+    }
+    let current_model = lock(translator).current_model.clone();
+    if current_model != "default" && !current_model.is_empty() {
+        if shell_wrapped {
+            env_pairs.push(("SOPRANO_CLAUDE_MODEL".into(), current_model));
+        } else {
+            command.args(["--model", &current_model]);
+        }
+    }
+    env_pairs.push((FILE_CHECKPOINTING.0.into(), FILE_CHECKPOINTING.1.into()));
+    if config.env.is_some() {
+        command.env_clear();
+    }
+    command.envs(env_pairs.iter().map(|(k, v)| (k, v)));
+
+    let child = shared_child::SharedChild::new(command.spawn()?)?;
+    let stdin = child.take_stdin();
+    let stdout = child.take_stdout();
+    let stderr = child.take_stderr();
+    let tail = Arc::new(StderrTail::new(JsonRpcConnection::STDERR_LIMIT));
+
+    let (finished, finished_readers) = mpsc::channel::<()>();
+    let mut readers = 0;
+    if let Some(stdout) = stdout {
+        let child_state = Arc::clone(child_state);
+        let translator = Arc::clone(translator);
+        let sink = sink.clone();
+        let finished = finished.clone();
+        readers += 1;
+        std::thread::spawn(move || {
+            read_claude_stdout(stdout, &child_state, &translator, &sink);
+            let _ = finished.send(());
+        });
+    }
+    if let Some(mut stderr) = stderr {
+        let tail = Arc::clone(&tail);
+        let finished = finished.clone();
+        readers += 1;
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 4096];
+            loop {
+                match stderr.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(count) => tail.append(&buffer[..count]),
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = finished.send(());
+        });
+    }
+    drop(finished);
+
+    let (shutdown, wait) = supervise(child, JsonRpcConnection::DEFAULT_EXIT_GRACE_PERIOD);
+    let early_shutdown = {
+        let mut shutdown_slot = lock(&child_state.shutdown);
+        if child_state.terminated.load(Ordering::SeqCst) {
+            Some(shutdown)
+        } else {
+            *lock(&child_state.stdin) = stdin;
+            *shutdown_slot = Some(shutdown);
+            child_state.spawned.store(true, Ordering::SeqCst);
+            None
+        }
+    };
+
+    let waiter_child_state = Arc::clone(child_state);
+    let waiter_translator = Arc::clone(translator);
+    let waiter_sink = sink.clone();
+    std::thread::spawn(move || {
+        let status = wait();
+        let deadline = Instant::now() + JsonRpcConnection::OUTPUT_DRAIN_TIMEOUT;
+        for _ in 0..readers {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if finished_readers.recv_timeout(left).is_err() {
+                break;
+            }
+        }
+        waiter_child_state.exited.store(true, Ordering::SeqCst);
+        *lock(&waiter_child_state.stdin) = None;
+        {
+            let mut translator = lock(&waiter_translator);
+            if let Some(prompt_id) = translator.pending_prompt_acp_id.take() {
+                waiter_sink.send(PeerEvent::Response { id: prompt_id, result: Err(JsonRpcError::closed()) });
+            }
+            if let Some(rewind) = translator.pending_rewind.take() {
+                waiter_sink
+                    .send(PeerEvent::Response { id: rewind.acp_id, result: Err(JsonRpcError::closed()) });
+            }
+            if let Some(open_id) = translator.pending_open.take() {
+                waiter_sink.send(PeerEvent::Response { id: open_id, result: Err(JsonRpcError::closed()) });
+            }
+        }
+        waiter_sink.send(PeerEvent::Exit { status, stderr: tail.text() });
+    });
+
+    if let Some(shutdown) = early_shutdown {
+        // `terminate()` arrived while `command.spawn()` was running; stop the child immediately
+        // so the waiter thread reaps it and delivers `PeerEvent::Exit`.
+        shutdown.terminate();
+        return Ok(());
+    }
+
+    // Asks for the account's models and the effort Claude Code applies; the replies
+    // replace the alias placeholders and answer the pending open.
+    let init_id = child_state.next_control_id();
+    child_state.write_json(&json!({
+        "type": "control_request",
+        "request_id": format!("soprano-initialize-{init_id}"),
+        "request": { "subtype": "initialize" },
+    }));
+    let settings = lock(translator).settings_request();
+    child_state.write_json(&settings);
+    Ok(())
 }
 
 impl JsonRpcPeer for ClaudeStreamJsonPeer {
@@ -1183,7 +1240,10 @@ impl JsonRpcPeer for ClaudeStreamJsonPeer {
     }
 
     fn request(&mut self, method: &str, params: Value) -> Result<u64, JsonRpcError> {
-        if !self.started || self.child.exited.load(Ordering::SeqCst) {
+        if !self.started
+            || self.child.terminated.load(Ordering::SeqCst)
+            || self.child.exited.load(Ordering::SeqCst)
+        {
             return Err(JsonRpcError::closed());
         }
         let acp_id = self.alloc_id();
@@ -1213,21 +1273,73 @@ impl JsonRpcPeer for ClaudeStreamJsonPeer {
                     tr.session_id = session_id.clone();
                     tr.pending_open = Some(acp_id);
                 }
-                if resume && let Some(home) = soprano_platform::paths::home_dir().to_str().map(Path::new) {
-                    replay_claude_transcript(&sink, &session_id, home);
-                }
-                let spawned = if resume {
-                    self.spawn_claude(Some(&session_id), None)
-                } else {
-                    self.spawn_claude(None, Some(&session_id))
+                self.child.opening.store(true, Ordering::SeqCst);
+                let config = ClaudeSpawnConfig {
+                    argv: self.argv.clone(),
+                    cwd: self.cwd.clone(),
+                    env: self.env.clone(),
+                    home_override: self.home_override.clone(),
                 };
-                if let Err(error) = spawned {
-                    lock(&self.translator).pending_open = None;
-                    sink.send(PeerEvent::Response {
-                        id: acp_id,
-                        result: Err(JsonRpcError::new(JsonRpcError::INTERNAL_ERROR, error.to_string())),
-                    });
-                }
+                let child_state = Arc::clone(&self.child);
+                let translator = Arc::clone(&self.translator);
+                let opener = std::thread::spawn(move || {
+                    if resume {
+                        let home =
+                            config.home_override.clone().unwrap_or_else(soprano_platform::paths::home_dir);
+                        replay_claude_transcript(&sink, &session_id, &home, &child_state.terminated);
+                    }
+                    if child_state.terminated.load(Ordering::SeqCst) {
+                        if let Some(open_id) = lock(&translator).pending_open.take() {
+                            sink.send(PeerEvent::Response {
+                                id: open_id,
+                                result: Err(JsonRpcError::closed()),
+                            });
+                        }
+                        child_state.exited.store(true, Ordering::SeqCst);
+                        sink.send(PeerEvent::Exit { status: -1, stderr: String::new() });
+                        return;
+                    }
+                    let spawned = if resume {
+                        spawn_claude_process(
+                            &config,
+                            &child_state,
+                            &translator,
+                            &sink,
+                            Some(&session_id),
+                            None,
+                        )
+                    } else {
+                        spawn_claude_process(
+                            &config,
+                            &child_state,
+                            &translator,
+                            &sink,
+                            None,
+                            Some(&session_id),
+                        )
+                    };
+                    if let Err(error) = spawned {
+                        lock(&translator).pending_open = None;
+                        if child_state.terminated.load(Ordering::SeqCst) {
+                            child_state.exited.store(true, Ordering::SeqCst);
+                            sink.send(PeerEvent::Response {
+                                id: acp_id,
+                                result: Err(JsonRpcError::closed()),
+                            });
+                            sink.send(PeerEvent::Exit { status: -1, stderr: error.to_string() });
+                        } else {
+                            child_state.opening.store(false, Ordering::SeqCst);
+                            sink.send(PeerEvent::Response {
+                                id: acp_id,
+                                result: Err(JsonRpcError::new(
+                                    JsonRpcError::INTERNAL_ERROR,
+                                    error.to_string(),
+                                )),
+                            });
+                        }
+                    }
+                });
+                self.threads.push(opener);
             }
             "session/prompt" => {
                 let text = extract_prompt_text(&params);
@@ -1286,9 +1398,9 @@ impl JsonRpcPeer for ClaudeStreamJsonPeer {
                     }
                     (tr.config_options(), settings)
                 };
-                if config_id == "model" && !value.is_empty() && self.spawned {
-                    self.next_control_out_id += 1;
-                    let req_id = format!("{MODEL_REQUEST}{}", self.next_control_out_id);
+                let is_spawned = self.child.spawned.load(Ordering::SeqCst);
+                if config_id == "model" && !value.is_empty() && is_spawned {
+                    let req_id = format!("{MODEL_REQUEST}{}", self.child.next_control_id());
                     let model_value =
                         if value == "default" { Value::Null } else { Value::String(value.to_owned()) };
                     self.child.write_json(&json!({
@@ -1301,14 +1413,14 @@ impl JsonRpcPeer for ClaudeStreamJsonPeer {
                     }));
                 }
                 if let Some(settings) = settings
-                    && self.spawned
+                    && is_spawned
                 {
                     // Applies to the next turn; the settings read back show what Claude Code
                     // made of it (a level above the configured maximum is clamped).
-                    self.next_control_out_id += 1;
+                    let req_id = format!("soprano-effort-{}", self.child.next_control_id());
                     self.child.write_json(&json!({
                         "type": "control_request",
-                        "request_id": format!("soprano-effort-{}", self.next_control_out_id),
+                        "request_id": req_id,
                         "request": {
                             "subtype": "apply_flag_settings",
                             "settings": { "effortLevel": value },
@@ -1332,10 +1444,9 @@ impl JsonRpcPeer for ClaudeStreamJsonPeer {
     }
 
     fn notify(&mut self, method: &str, _params: Value) {
-        if method == "session/cancel" && self.spawned {
+        if method == "session/cancel" && self.child.spawned.load(Ordering::SeqCst) {
             lock(&self.translator).request_interrupt();
-            self.next_control_out_id += 1;
-            let req_id = format!("soprano-cancel-{}", self.next_control_out_id);
+            let req_id = format!("soprano-cancel-{}", self.child.next_control_id());
             self.child.write_json(&json!({
                 "type": "control_request",
                 "request_id": req_id,
@@ -1354,18 +1465,19 @@ impl JsonRpcPeer for ClaudeStreamJsonPeer {
     }
 
     fn terminate(&mut self) {
-        if !self.spawned || self.child.exited.load(Ordering::SeqCst) {
+        self.child.terminated.store(true, Ordering::SeqCst);
+        if !self.child.opening.load(Ordering::SeqCst) || self.child.exited.load(Ordering::SeqCst) {
             self.child.exited.store(true, Ordering::SeqCst);
             return;
         }
         *lock(&self.child.stdin) = None;
-        if let Some(shutdown) = self.shutdown.take() {
+        if let Some(shutdown) = lock(&self.child.shutdown).take() {
             shutdown.terminate();
         }
     }
 
     fn has_exited(&self) -> bool {
-        !self.spawned || self.child.exited.load(Ordering::SeqCst)
+        !self.child.opening.load(Ordering::SeqCst) || self.child.exited.load(Ordering::SeqCst)
     }
 }
 
@@ -1399,7 +1511,7 @@ fn read_claude_stdout(
 
 /// Replays an existing Claude Code transcript from disk into ACP `session/update` notifications so
 /// resuming a conversation in Chat UI displays its full history immediately.
-fn replay_claude_transcript(sink: &PeerSink, session_id: &str, home: &Path) {
+fn replay_claude_transcript(sink: &PeerSink, session_id: &str, home: &Path, cancelled: &AtomicBool) {
     let source = AgentTranscriptSource {
         format: AgentTranscriptFormat::ClaudeCode,
         conversation_id: session_id.to_owned(),
@@ -1408,6 +1520,9 @@ fn replay_claude_transcript(sink: &PeerSink, session_id: &str, home: &Path) {
     let mut reader = source.make_reader(home);
     let Some(timeline) = reader.read_appended() else { return };
     for item in &timeline.items {
+        if cancelled.load(Ordering::Relaxed) {
+            return;
+        }
         match &item.kind {
             TimelineItemKind::Prompt(text) => {
                 emit_update(
@@ -2638,5 +2753,58 @@ mod tests {
         // A turn that finished all the same was not stopped by it.
         let done = json!({"type": "result", "subtype": "success", "is_error": false, "result": "Done"});
         assert_eq!(limit_of(&claude_turn(&[info("rejected", json!({})), done])), None);
+    }
+
+    #[test]
+    fn claude_session_load_replays_transcript_and_reports_spawn_error_asynchronously_in_order() {
+        let root = std::env::temp_dir().join(format!(
+            "soprano-claude-async-{}-{}",
+            std::process::id(),
+            generate_uuid_v4()
+        ));
+        let proj = root.join(".claude/projects/-work");
+        std::fs::create_dir_all(&proj).expect("mkdir");
+        let session_id = "async-replay-session";
+        let transcript = proj.join(format!("{session_id}.jsonl"));
+        std::fs::write(
+            &transcript,
+            concat!(
+                r#"{"type":"user","uuid":"u1","sessionId":"async-replay-session","message":{"role":"user","content":"Hello async"}}"#,
+                "\n",
+                r#"{"type":"assistant","uuid":"a1","sessionId":"async-replay-session","message":{"role":"assistant","content":[{"type":"text","text":"Hi back"}]}}"#,
+                "\n",
+            ),
+        )
+        .expect("write transcript");
+
+        let mut peer =
+            ClaudeStreamJsonPeer::new(vec!["/nonexistent-soprano-claude-binary-for-test".into()], None, None);
+        peer.home_override = Some(root.clone());
+        let (tx, rx) = mpsc::channel();
+        peer.start(PeerSink::new(1, tx)).expect("start");
+        let req_id = peer.request("session/load", json!({"sessionId": session_id})).expect("request");
+
+        let mut updates = Vec::new();
+        let mut response = None;
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while Instant::now() < deadline && response.is_none() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok((_, PeerEvent::Notification { method, params })) if method == "session/update" => {
+                    assert!(response.is_none(), "replayed updates must arrive before the load response");
+                    updates.push(params["update"]["sessionUpdate"].as_str().unwrap_or("").to_owned());
+                }
+                Ok((_, PeerEvent::Response { id, result })) if id == req_id => {
+                    response = Some(result);
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(updates, ["user_message_chunk", "agent_message_chunk"]);
+        assert!(matches!(response, Some(Err(_))), "expected spawn error response, got {response:?}");
+        assert!(peer.has_exited());
     }
 }

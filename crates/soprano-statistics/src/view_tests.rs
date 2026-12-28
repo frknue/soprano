@@ -298,3 +298,32 @@ fn the_board_draws_its_chart_at_every_period_and_without_any_usage(cx: &mut Test
         assert!(board.project_rows().is_empty());
     });
 }
+
+#[gpui::test]
+fn hovering_a_bar_reuses_cached_breakdown_while_metric_and_filter_updates_refresh_it(
+    cx: &mut TestAppContext,
+) {
+    let (harness, cx) = open(cx, two_models(), Vec::new());
+    let (initial_tiles, initial_models) = harness.board.read_with(cx, |board, _| {
+        let derived = board.derived.as_ref().expect("derived cached");
+        (derived.tiles.clone(), derived.model_rows.clone())
+    });
+
+    // Hovering a bar updates hovered_bucket without invalidating or changing cached breakdowns.
+    harness.board.update(cx, |board, cx| board.set_hovered(0, true, cx));
+    cx.run_until_parked();
+    harness.board.read_with(cx, |board, _| {
+        let derived = board.derived.as_ref().expect("derived still cached");
+        assert_eq!(derived.tiles, initial_tiles);
+        assert_eq!(derived.model_rows, initial_models);
+    });
+
+    // Switching metric refreshes cached tiles & breakdown rows.
+    harness.board.update(cx, |board, cx| board.select_metric(UsageMetric::Tokens, cx));
+    cx.run_until_parked();
+    harness.board.read_with(cx, |board, _| {
+        let derived = board.derived.as_ref().expect("derived refreshed");
+        assert_ne!(derived.tiles, initial_tiles);
+        assert_eq!(derived.tiles[0].title, "Total tokens");
+    });
+}

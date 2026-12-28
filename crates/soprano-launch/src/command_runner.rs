@@ -424,29 +424,34 @@ fn run_process(
     let mut timed_out = false;
     let mut cancelled = false;
     let mut kill_at: Option<Instant> = None;
+    let mut poll_delay = Duration::from_millis(1);
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) => {}
             Err(_) => break None,
         }
+        let now = Instant::now();
         if !(cancelled || timed_out) {
             if options.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
                 cancelled = true;
-            } else if Instant::now() >= deadline {
+            } else if now >= deadline {
                 timed_out = true;
             }
             if cancelled || timed_out {
                 terminate(&mut child);
-                kill_at = Some(Instant::now() + Duration::from_secs(3));
+                kill_at = Some(now + Duration::from_secs(3));
+                poll_delay = Duration::from_millis(1);
             }
         }
         // SIGTERM, then SIGKILL for a command that ignores it.
-        if kill_at.is_some_and(|at| Instant::now() >= at) {
+        if kill_at.is_some_and(|at| now >= at) {
             kill(&mut child);
             kill_at = None;
+            poll_delay = Duration::from_millis(1);
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(poll_delay);
+        poll_delay = (poll_delay * 2).min(Duration::from_millis(10));
     };
     drop(stdin);
     if let Some(channel) = &options.stdin_channel {

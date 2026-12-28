@@ -122,8 +122,16 @@ impl GitStatusSnapshot {
     /// Parses `git status --porcelain=v2 -z` output into one entry per
     /// staged and unstaged change. Unmerged paths count as modified.
     pub fn parse_status(data: &[u8]) -> Vec<(String, GitFileStatus)> {
+        Self::parse_status_and_ignored(data).0
+    }
+
+    /// Parses `git status --porcelain=v2 -z --untracked-files=all --ignored=traditional`
+    /// into both status entries and ignored paths (files and ignored directories with
+    /// trailing slashes stripped) from a single git invocation.
+    pub fn parse_status_and_ignored(data: &[u8]) -> (Vec<(String, GitFileStatus)>, HashSet<String>) {
         let mut records = nul_records(data).into_iter();
         let mut entries = Vec::new();
+        let mut ignored = HashSet::new();
         let append = |entries: &mut Vec<(String, GitFileStatus)>, xy: &str, path: &str| {
             for character in xy.chars().filter(|c| *c != '.') {
                 entries.push((path.to_owned(), GitFileStatus::from_status_character(character)));
@@ -154,10 +162,18 @@ impl GitStatusSnapshot {
                 Some('?') => {
                     entries.push((record.get(2..).unwrap_or("").to_owned(), GitFileStatus::Untracked))
                 }
+                Some('!') => {
+                    if let Some(rest) = record.get(2..) {
+                        let path = rest.strip_suffix('/').unwrap_or(rest);
+                        if !path.is_empty() {
+                            ignored.insert(path.to_owned());
+                        }
+                    }
+                }
                 _ => {}
             }
         }
-        entries
+        (entries, ignored)
     }
 
     /// Parses `git ls-files -z --others --ignored --exclude-standard --directory`:
@@ -258,5 +274,28 @@ mod tests {
         assert!(snapshot.is_ignored("debug.log"));
         assert!(!snapshot.is_ignored(".buildozer"));
         assert!(!snapshot.is_ignored("Sources/debug.log"));
+    }
+
+    #[test]
+    fn porcelain_v2_ignored_traditional_parses_status_and_ignored_together() {
+        let records = [
+            "1 .M N... 100644 100644 100644 abc abc src/lib.rs",
+            "? new.txt",
+            "! target/",
+            "! debug.log",
+            "! nested/cache/",
+        ];
+        let data = records.join("\0") + "\0";
+
+        let (entries, ignored) = GitStatusSnapshot::parse_status_and_ignored(data.as_bytes());
+        let snapshot = GitStatusSnapshot::new(&entries, ignored);
+
+        assert_eq!(snapshot.file_statuses.get("src/lib.rs"), Some(&GitFileStatus::Modified));
+        assert_eq!(snapshot.file_statuses.get("new.txt"), Some(&GitFileStatus::Untracked));
+        assert!(snapshot.is_ignored("target"));
+        assert!(snapshot.is_ignored("target/debug/soprano"));
+        assert!(snapshot.is_ignored("debug.log"));
+        assert!(snapshot.is_ignored("nested/cache/item.bin"));
+        assert!(!snapshot.is_ignored("src/lib.rs"));
     }
 }

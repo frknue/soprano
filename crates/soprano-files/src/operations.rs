@@ -61,9 +61,9 @@ struct Group {
     action_name: String,
 }
 
-pub type DirectoriesChanged = Box<dyn FnMut(&HashSet<PathBuf>)>;
-pub type UndoFailure = Box<dyn FnMut(&OperationError)>;
-pub type ItemMoved = Box<dyn FnMut(&Path, &Path)>;
+pub type DirectoriesChanged = Box<dyn FnMut(&HashSet<PathBuf>) + Send>;
+pub type UndoFailure = Box<dyn FnMut(&OperationError) + Send>;
+pub type ItemMoved = Box<dyn FnMut(&Path, &Path) + Send>;
 
 pub struct FileExplorerOperations {
     trash_bin: Box<dyn TrashBin>,
@@ -644,8 +644,7 @@ fn remove_item(path: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::trash::DirectoryTrash;
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
 
     fn read(path: &Path) -> String {
         std::fs::read_to_string(path).expect("read")
@@ -779,9 +778,10 @@ mod tests {
     fn undoing_a_case_only_rename_never_replaces_a_file_created_in_the_meantime() {
         let ran = with_case_sensitive_directory(|root| {
             let mut operations = FileExplorerOperations::new();
-            let failures = Rc::new(RefCell::new(Vec::new()));
+            let failures = Arc::new(Mutex::new(Vec::new()));
             let sink = failures.clone();
-            operations.on_undo_failure = Some(Box::new(move |error| sink.borrow_mut().push(error.clone())));
+            operations.on_undo_failure =
+                Some(Box::new(move |error| sink.lock().unwrap().push(error.clone())));
             let original = root.join("foo");
             std::fs::write(&original, "original").expect("write");
 
@@ -790,7 +790,7 @@ mod tests {
             std::fs::write(&original, "newcomer").expect("write");
             operations.undo();
 
-            assert_eq!(*failures.borrow(), [OperationError::AlreadyExists("foo".into())]);
+            assert_eq!(*failures.lock().unwrap(), [OperationError::AlreadyExists("foo".into())]);
             assert_eq!(read(&original), "newcomer");
             assert_eq!(read(&renamed), "original");
 
@@ -882,9 +882,10 @@ mod tests {
         let mut operations = FileExplorerOperations::with_trash(Box::new(DirectoryTrash {
             directory: bin.path().to_path_buf(),
         }));
-        let changed = Rc::new(RefCell::new(Vec::new()));
+        let changed = Arc::new(Mutex::new(Vec::new()));
         let sink = changed.clone();
-        operations.on_directories_changed = Some(Box::new(move |dirs| sink.borrow_mut().push(dirs.clone())));
+        operations.on_directories_changed =
+            Some(Box::new(move |dirs| sink.lock().unwrap().push(dirs.clone())));
 
         let created = operations.create_file("new.txt", root.path()).expect("create");
         assert!(created.exists());
@@ -895,8 +896,9 @@ mod tests {
         assert!(operations.redo());
         assert!(created.exists());
         assert!(!operations.can_redo());
-        assert_eq!(changed.borrow().len(), 3);
-        assert!(changed.borrow().iter().all(|dirs| dirs.contains(root.path())));
+        let changed = changed.lock().unwrap();
+        assert_eq!(changed.len(), 3);
+        assert!(changed.iter().all(|dirs| dirs.contains(root.path())));
     }
 
     #[test]
@@ -934,17 +936,17 @@ mod tests {
     fn moves_report_each_item_so_editors_can_follow() {
         let root = tempfile::tempdir().expect("tempdir");
         let mut operations = FileExplorerOperations::new();
-        let moves = Rc::new(RefCell::new(Vec::new()));
+        let moves = Arc::new(Mutex::new(Vec::new()));
         let sink = moves.clone();
         operations.on_item_moved =
-            Some(Box::new(move |from, to| sink.borrow_mut().push((from.to_path_buf(), to.to_path_buf()))));
+            Some(Box::new(move |from, to| sink.lock().unwrap().push((from.to_path_buf(), to.to_path_buf()))));
         let file = root.path().join("a.txt");
         std::fs::write(&file, "").expect("write");
 
         let renamed = operations.rename(&file, "b.txt").expect("rename");
         operations.undo();
 
-        assert_eq!(*moves.borrow(), [(file.clone(), renamed.clone()), (renamed, file)]);
+        assert_eq!(*moves.lock().unwrap(), [(file.clone(), renamed.clone()), (renamed, file)]);
     }
 
     #[test]

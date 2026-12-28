@@ -4,6 +4,7 @@
 //! with it too.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -81,7 +82,7 @@ pub struct TimelineView {
     source: Rc<dyn TimelineSource>,
     agent_name: String,
     pub(crate) expansion: TimelineExpansion,
-    pub(crate) rows: Vec<TimelineRow>,
+    pub(crate) rows: Vec<Arc<TimelineRow>>,
     live_prefix: Option<crate::rows::LivePrefix>,
     pub(crate) list: ListState,
     focus_handle: FocusHandle,
@@ -104,6 +105,9 @@ pub struct TimelineView {
     /// The selected text and where its "Quote" pill shows.
     quote_offer: Option<(String, Point<Pixels>)>,
     diffs: HashMap<String, CachedDiff>,
+    /// Cached `path.is_file()` checks for message attachments so `render_message_attachments`
+    /// never repeats synchronous `stat()` syscalls on every frame.
+    attachment_exists: HashMap<PathBuf, bool>,
     /// Scroll positions of open diff bodies, by row id (a running write keeps its end in view).
     pub(crate) diff_scrolls: HashMap<String, ScrollHandle>,
     /// The list's size in window pixels, recorded in the frame's layout just before the list
@@ -171,6 +175,7 @@ impl TimelineView {
             selecting: false,
             quote_offer: None,
             diffs: HashMap::new(),
+            attachment_exists: HashMap::new(),
             diff_scrolls: HashMap::new(),
             viewport: gpui::Size::default(),
             find_query: String::new(),
@@ -200,8 +205,22 @@ impl TimelineView {
     }
 
     /// The rows on screen, in order.
-    pub fn rows(&self) -> &[TimelineRow] {
+    pub fn rows(&self) -> &[Arc<TimelineRow>] {
         &self.rows
+    }
+
+    /// Cached `path.is_file()` check for message attachments so rendering avoids repeated
+    /// synchronous `stat()` syscalls per frame.
+    pub(crate) fn attachment_exists(&mut self, path: &Path) -> bool {
+        if let Some(&exists) = self.attachment_exists.get(path) {
+            return exists;
+        }
+        if self.attachment_exists.len() >= 1024 {
+            self.attachment_exists.clear();
+        }
+        let exists = path.is_file();
+        self.attachment_exists.insert(path.to_path_buf(), exists);
+        exists
     }
 
     pub fn expansion(&self) -> &TimelineExpansion {
@@ -234,17 +253,44 @@ impl TimelineView {
 
     /// The chat pump can reuse earlier turns. Explicit changes to expansion,
     /// handoffs and searches go through a full reload and invalidate this prefix.
-    pub(crate) fn refresh_session(&mut self, source: &crate::source::SessionSource, cx: &mut Context<Self>) {
+    /// Returns `true` when rows or running state actually changed.
+    pub(crate) fn refresh_session(
+        &mut self,
+        source: &crate::source::SessionSource,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.find_query.is_empty()
             && let Some((start, rows, running)) = source.updated_rows(&mut self.live_prefix, &self.expansion)
         {
-            self.set_rows(start, rows);
+            let rows_changed = self.set_rows(start, rows);
+            let running_changed = running != self.running;
             self.running = running;
+            if rows_changed || running_changed {
+                self.scrolled(cx);
+                cx.notify();
+                return true;
+            }
+            return false;
+        }
+        let current_match_id = self.current_find_row_id();
+        let thread = self.source.thread();
+        let empty = self.source.empty_timeline_text(&self.agent_name);
+        let dividers = self.source.dividers();
+        let rows = timeline_rows_with_dividers(&thread, &empty, &self.expansion, &dividers);
+        self.live_prefix = None;
+        let rows_changed = self.set_rows(0, rows);
+        let running = thread.is_running();
+        let running_changed = running != self.running;
+        self.running = running;
+        if !self.find_query.is_empty() {
+            self.recompute_find_matches(&thread, current_match_id.as_deref());
+        }
+        if rows_changed || running_changed {
             self.scrolled(cx);
             cx.notify();
-        } else {
-            self.reload(false, cx);
+            return true;
         }
+        false
     }
 
     /// Re-reads the source. `scroll_to_end` follows the newest row again.
@@ -329,7 +375,8 @@ impl TimelineView {
     }
 
     fn recompute_find_matches(&mut self, thread: &ChatThread, preserve_row_id: Option<&str>) {
-        self.find_hits = find_hits(thread, &self.expansion, &self.rows, &self.find_query);
+        let plain: Vec<TimelineRow> = self.rows.iter().map(|r| (**r).clone()).collect();
+        self.find_hits = find_hits(thread, &self.expansion, &plain, &self.find_query);
         self.find_current = if self.find_hits.is_empty() {
             None
         } else {
@@ -387,21 +434,31 @@ impl TimelineView {
     /// is re-measured in place, which keeps the list's scroll anchor: splicing it would reset an
     /// anchor inside it to the row's top, so reading a streaming answer scrolled up would snap to
     /// its first line on every chunk. Only rows that came or went are spliced.
-    fn set_rows(&mut self, start: usize, rows: Vec<TimelineRow>) {
+    fn set_rows(&mut self, start: usize, rows: Vec<TimelineRow>) -> bool {
+        let mut spacing_changed = false;
         if start > 0 {
             let previous = &mut self.rows[start - 1];
             let spacing = crate::rows::spacing_after(previous, rows.first());
             if spacing != previous.bottom_spacing {
-                previous.bottom_spacing = spacing;
+                Arc::make_mut(previous).bottom_spacing = spacing;
                 self.list.remeasure_items(start - 1..start);
+                spacing_changed = true;
             }
         }
         let old = &self.rows[start..];
-        let prefix = old.iter().zip(&rows).take_while(|(a, b)| a == b).count();
+        let prefix = old.iter().zip(&rows).take_while(|(a, b)| a.as_ref() == *b).count();
         let max_suffix = old.len().min(rows.len()) - prefix;
-        let suffix =
-            old.iter().rev().zip(rows.iter().rev()).take(max_suffix).take_while(|(a, b)| a == b).count();
+        let suffix = old
+            .iter()
+            .rev()
+            .zip(rows.iter().rev())
+            .take(max_suffix)
+            .take_while(|(a, b)| a.as_ref() == *b)
+            .count();
         let (old_end, new_end) = (old.len() - suffix, rows.len() - suffix);
+        if old_end == prefix && new_end == prefix {
+            return spacing_changed;
+        }
         let (old_changed, new_changed) = (&old[prefix..old_end], &rows[prefix..new_end]);
         let same_head = old_changed.iter().zip(new_changed).take_while(|(a, b)| a.id == b.id).count();
         let max_tail = old_changed.len().min(new_changed.len()) - same_head;
@@ -430,8 +487,12 @@ impl TimelineView {
             self.list.remeasure_items(start..start + same_tail);
         }
         let removed = old_end - same_tail > prefix + same_head;
+        // Preserve unchanged suffix `Arc<TimelineRow>` handles instead of reallocating them.
+        let preserved_suffix: Vec<Arc<TimelineRow>> =
+            if suffix > 0 { self.rows[self.rows.len() - suffix..].to_vec() } else { Vec::new() };
         self.rows.truncate(start + prefix);
-        self.rows.extend(rows.into_iter().skip(prefix));
+        self.rows.extend(rows.into_iter().skip(prefix).take(new_end - prefix).map(Arc::new));
+        self.rows.extend(preserved_suffix);
         if let Some((id, offset_in_item)) = saved_top
             && let Some(item_ix) = self.rows.iter().position(|row| row.id == id)
         {
@@ -441,6 +502,7 @@ impl TimelineView {
             let live: std::collections::HashSet<&str> = self.rows.iter().map(|r| r.id.as_str()).collect();
             self.diff_scrolls.retain(|key, _| key.split('|').next().is_some_and(|id| live.contains(id)));
         }
+        true
     }
 
     /// Whether the timeline sticks to its newest row as rows arrive.

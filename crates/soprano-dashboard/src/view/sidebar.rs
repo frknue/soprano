@@ -3,17 +3,19 @@
 //! and what the agent does right now under it — with stopped threads on one line each.
 
 use gpui::{
-    AnyElement, ClickEvent, Context, ElementId, Focusable as _, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, StatefulInteractiveElement, Styled, Window, div, prelude::*, px, relative,
+    AnyElement, App, AvailableSpace, ClickEvent, Context, ElementId, Focusable as _, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, Pixels, StatefulInteractiveElement, Styled, WeakEntity,
+    Window, canvas, div, prelude::*, px, relative,
 };
 use gpui_component::input::Input;
-use soprano_agents::ActivityTone;
+use soprano_agents::{ActivityTone, AgentTimelineActivity};
 use soprano_chat_ui::ActivityLine;
 use soprano_chat_ui::widgets::text_size;
 use soprano_model::AgentDashboardEntry;
 use soprano_ui::button::IconButton;
 use soprano_ui::chrome::{ScrollList, SectionHeader};
 use soprano_ui::status::StatusPill;
+use soprano_ui::theme::ActiveSopranoTheme;
 use soprano_ui::tooltip::tooltip;
 use soprano_ui::{Icon, IconName, Monogram, SopranoTheme, agent_icon_stem, icon};
 
@@ -25,6 +27,12 @@ use crate::state::{DashboardEntry, ListRow};
 /// Between the sidebar's edge and a row's surface, and between the surface and its content.
 const CONTENT_INSET: f32 = 8.0;
 const ROW_INSET: f32 = 10.0;
+/// Exact designed row heights matching `SectionHeader` (31), two-line `Card` (61 + 2 px border),
+/// three-line `Card` with meta/activity (81 + 2 px border), and `Slim` row (36 + 1 px gap).
+const SECTION_HEADER_HEIGHT: f32 = 31.0;
+const CARD_COMPACT_HEIGHT: f32 = 61.0;
+const CARD_META_HEIGHT: f32 = 81.0;
+const SLIM_ROW_HEIGHT: f32 = 36.0;
 
 impl AgentDashboard {
     pub(super) fn render_sidebar(
@@ -47,30 +55,68 @@ impl AgentDashboard {
                 .child(text)
                 .into_any_element()
         } else {
-            let selected = self.list.selected_id();
+            let selected = self.list.selected_id().map(str::to_owned);
             let drafting = self.draft.is_some();
+            let entity = cx.entity().downgrade();
+            let header_height = theme.z(SECTION_HEADER_HEIGHT);
+            let card_compact_height = theme.z(CARD_COMPACT_HEIGHT) + px(2.);
+            let card_meta_height = theme.z(CARD_META_HEIGHT) + px(2.);
+            let slim_height = theme.z(SLIM_ROW_HEIGHT) + px(1.);
             let children: Vec<AnyElement> = rows
-                .iter()
+                .into_iter()
                 .map(|row| match row {
                     ListRow::Header { section, count, folded } => {
-                        let section = *section;
-                        SectionHeader::new(("agent-dashboard-section", section as usize), section.title())
-                            .count(*count)
-                            .collapsed(*folded)
-                            .medium()
-                            .pl(theme.z(CONTENT_INSET + ROW_INSET))
-                            .pr(theme.z(CONTENT_INSET + ROW_INSET))
-                            .text_size(theme.z(text_size::SMALL))
-                            .on_toggle(cx.listener(move |this, _, _, cx| this.toggle_fold(section, cx)))
-                            .into_any_element()
+                        let toggle_entity = entity.clone();
+                        Self::sidebar_row_slot(entity.clone(), header_height, move |_, cx| {
+                            let theme = cx.soprano_theme();
+                            SectionHeader::new(("agent-dashboard-section", section as usize), section.title())
+                                .count(count)
+                                .collapsed(folded)
+                                .medium()
+                                .w_full()
+                                .pl(theme.z(CONTENT_INSET + ROW_INSET))
+                                .pr(theme.z(CONTENT_INSET + ROW_INSET))
+                                .text_size(theme.z(text_size::SMALL))
+                                .on_toggle(move |_, _, cx| {
+                                    let _ =
+                                        toggle_entity.update(cx, |this, cx| this.toggle_fold(section, cx));
+                                })
+                                .into_any_element()
+                        })
                     }
                     ListRow::Card(entry) => {
-                        let open = !drafting && selected == Some(entry.id().as_str());
-                        self.render_card(entry, open, theme, cx).into_any_element()
+                        let id = entry.id();
+                        let open = !drafting && selected.as_deref() == Some(id.as_str());
+                        let entry_has_meta = entry.has_meta();
+                        let (has_meta, precomputed_activity) = if entry_has_meta {
+                            (true, None)
+                        } else {
+                            let activity = self.current_activity(entry);
+                            (activity.is_some(), activity)
+                        };
+                        let height = if has_meta { card_meta_height } else { card_compact_height };
+                        let click_entity = entity.clone();
+                        Self::sidebar_row_slot(entity.clone(), height, move |this, cx| {
+                            let Some(entry) = this.list.entry(&id) else {
+                                return div().into_any_element();
+                            };
+                            let theme = cx.soprano_theme();
+                            let activity = precomputed_activity
+                                .or_else(|| if entry_has_meta { this.current_activity(entry) } else { None });
+                            this.render_card(entry, open, activity, theme, click_entity).into_any_element()
+                        })
                     }
                     ListRow::Slim(entry) => {
-                        let open = !drafting && selected == Some(entry.id().as_str());
-                        self.render_slim_row(entry, open, theme, cx).into_any_element()
+                        let id = entry.id();
+                        let open = !drafting && selected.as_deref() == Some(id.as_str());
+                        let click_entity = entity.clone();
+                        Self::sidebar_row_slot(entity.clone(), slim_height, move |this, cx| {
+                            let Some(entry) = this.list.entry(&id) else {
+                                return div().into_any_element();
+                            };
+                            let theme = cx.soprano_theme();
+                            this.render_slim_row(entry, open, theme, click_entity).into_any_element()
+                        })
                     }
                 })
                 .collect();
@@ -164,6 +210,35 @@ impl AgentDashboard {
             )
     }
 
+    /// Reserves a fixed-height slot so `ScrollHandle::scroll_to_item` keeps exact indices while
+    /// building and prepainting only rows intersecting the visible scroll viewport.
+    fn sidebar_row_slot(
+        entity: WeakEntity<Self>,
+        height: Pixels,
+        render: impl FnOnce(&Self, &App) -> AnyElement + 'static,
+    ) -> AnyElement {
+        canvas(
+            move |bounds, window, cx| {
+                let viewport = window.content_mask().bounds;
+                if bounds.bottom() <= viewport.top() || bounds.top() >= viewport.bottom() {
+                    return None;
+                }
+                let mut row = entity.read_with(cx, render).ok()?;
+                row.prepaint_as_root(bounds.origin, bounds.size.map(AvailableSpace::Definite), window, cx);
+                Some(row)
+            },
+            |_, row, window, cx| {
+                if let Some(mut row) = row {
+                    row.paint(window, cx);
+                }
+            },
+        )
+        .flex_none()
+        .w_full()
+        .h(height)
+        .into_any_element()
+    }
+
     /// The surface every thread row shares: radius 6, the open thread filled, the others
     /// under the pointer; a click opens the thread here, a double-click in its window.
     fn row_surface(
@@ -171,7 +246,7 @@ impl AgentDashboard {
         entry: &DashboardEntry,
         open: bool,
         theme: &SopranoTheme,
-        cx: &mut Context<Self>,
+        entity: WeakEntity<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let id = entry.id();
         let hover = theme.hover;
@@ -192,15 +267,17 @@ impl AgentDashboard {
                 (false, false) => row.hover(move |row| row.bg(hover)),
             })
             .tooltip(tooltip(entry.row_tooltip(&self.host.home)))
-            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                if event.click_count() >= 2 {
-                    if let Some(entry) = this.list.entry(&id) {
-                        cx.emit(DashboardEvent::Open(entry.target()));
+            .on_click(move |event: &ClickEvent, window, cx| {
+                let _ = entity.update(cx, |this, cx| {
+                    if event.click_count() >= 2 {
+                        if let Some(entry) = this.list.entry(&id) {
+                            cx.emit(DashboardEvent::Open(entry.target()));
+                        }
+                    } else {
+                        this.select(&id, window, cx);
                     }
-                } else {
-                    this.select(&id, window, cx);
-                }
-            }))
+                });
+            })
     }
 
     /// A thread as a card: its project and status, what it works on, and under that the
@@ -209,11 +286,11 @@ impl AgentDashboard {
         &self,
         entry: &DashboardEntry,
         open: bool,
+        activity: Option<AgentTimelineActivity>,
         theme: &SopranoTheme,
-        cx: &mut Context<Self>,
+        entity: WeakEntity<Self>,
     ) -> impl IntoElement {
         let receded = entry.is_receded(open);
-        let activity = self.current_activity(entry);
         let has_meta = entry.has_meta() || activity.is_some();
         let mark = || agent_glyph(&entry.entry).size(14.).color(theme.muted.opacity(0.6));
         let project = div()
@@ -307,8 +384,8 @@ impl AgentDashboard {
                 .child(mark())
         });
         let selector = format!("agent-dashboard-row-{}", entry.id());
-        div().debug_selector(move || selector).pt(theme.z(2.)).pb(theme.z(3.)).child(
-            self.row_surface(entry, open, theme, cx)
+        div().debug_selector(move || selector).w_full().pt(theme.z(2.)).pb(theme.z(3.)).child(
+            self.row_surface(entry, open, theme, entity)
                 .flex()
                 .flex_col()
                 // With the ring: 8 above, and 8 below the third line or 6 below the title.
@@ -326,11 +403,11 @@ impl AgentDashboard {
         entry: &DashboardEntry,
         open: bool,
         theme: &SopranoTheme,
-        cx: &mut Context<Self>,
+        entity: WeakEntity<Self>,
     ) -> impl IntoElement {
         let selector = format!("agent-dashboard-row-{}", entry.id());
-        div().debug_selector(move || selector).pb(px(1.)).child(
-            self.row_surface(entry, open, theme, cx)
+        div().debug_selector(move || selector).w_full().pb(px(1.)).child(
+            self.row_surface(entry, open, theme, entity)
                 .flex()
                 .flex_row()
                 .items_center()

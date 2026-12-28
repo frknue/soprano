@@ -164,6 +164,7 @@ pub fn run() {
         launch_context.agent_setup = settings
             .shared_agent_setup
             .then(|| soprano_launch::setup::AgentSetup::beside(config.file_path()));
+        let quit_state = state.clone();
         let opened = cx.open_window(window_chrome::main_window_options(frame), move |window, cx| {
             let theme = terminal_theme(soprano_ui::SopranoTheme::global(cx).theme());
             let mut terminal_settings = TerminalSettings { theme, ..TerminalSettings::default() };
@@ -228,6 +229,7 @@ pub fn run() {
                     }
                 })
                 .ok();
+            quit_state.flush();
             async {}
         })
         .detach();

@@ -6,7 +6,7 @@
 //! UI-independent: work runs on background threads and every change is
 //! published to observers as a whole `AccountsSnapshot`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,9 +15,11 @@ use chrono::Utc;
 use soprano_launch::command_runner::{CancelToken, CommandRunner, LineHandler, StdinChannel};
 use soprano_platform::StateStore;
 
-use crate::agy::AgyAccountManager;
-use crate::claude::{ClaudeCodeAccountManager, ClaudeTokenRefresher, ProfileLookup};
-use crate::codex::{CodexAccountManager, CodexTokenRefresher};
+use crate::agy::{AgyAccountManager, AgyCredentialsSnapshot};
+use crate::claude::{
+    ClaudeCodeAccountManager, ClaudeCredentialsSnapshot, ClaudeTokenRefresher, ProfileLookup,
+};
+use crate::codex::{CodexAccountManager, CodexCredentialsSnapshot, CodexTokenRefresher};
 use crate::error::AccountResult;
 use crate::launch::AccountLaunchState;
 use crate::models::{
@@ -567,24 +569,40 @@ impl Inner {
         }
     }
 
-    fn perform_refresh(self: &Arc<Self>, force: bool) {
-        let (claude_list, codex_list, agy_list) = thread::scope(|scope| {
-            let claude = scope.spawn(|| self.claude.list());
-            let codex = scope.spawn(|| self.codex.list());
-            let agy = scope.spawn(|| self.agy.list());
-            (
-                claude.join().unwrap_or_else(|_| AccountList::new(AccountProvider::Claude)),
-                codex.join().unwrap_or_else(|_| AccountList::new(AccountProvider::Codex)),
-                agy.join().unwrap_or_else(|_| AccountList::new(AccountProvider::Antigravity)),
-            )
-        });
-
-        let mut lists = BTreeMap::from([
+    fn list_all_with_credentials(
+        &self,
+    ) -> (
+        BTreeMap<AccountProvider, AccountList>,
+        (ClaudeCredentialsSnapshot, CodexCredentialsSnapshot, AgyCredentialsSnapshot),
+    ) {
+        let ((claude_list, claude_snap), (codex_list, codex_snap), (agy_list, agy_snap)) =
+            thread::scope(|scope| {
+                let claude = scope.spawn(|| self.claude.list_with_credentials());
+                let codex = scope.spawn(|| self.codex.list_with_credentials());
+                let agy = scope.spawn(|| self.agy.list_with_credentials());
+                (
+                    claude
+                        .join()
+                        .unwrap_or_else(|_| (AccountList::new(AccountProvider::Claude), Default::default())),
+                    codex
+                        .join()
+                        .unwrap_or_else(|_| (AccountList::new(AccountProvider::Codex), Default::default())),
+                    agy.join().unwrap_or_else(|_| {
+                        (AccountList::new(AccountProvider::Antigravity), Default::default())
+                    }),
+                )
+            });
+        let lists = BTreeMap::from([
             (AccountProvider::Claude, claude_list),
             (AccountProvider::Codex, codex_list),
             (AccountProvider::Antigravity, agy_list),
         ]);
-        self.attach_usage(&mut lists, force);
+        (lists, (claude_snap, codex_snap, agy_snap))
+    }
+
+    fn perform_refresh(self: &Arc<Self>, force: bool) {
+        let (mut lists, snapshots) = self.list_all_with_credentials();
+        self.attach_usage(&mut lists, snapshots, force);
 
         let again = self.mutate_shared(|shared| {
             shared.snapshot.lists = lists;
@@ -603,22 +621,8 @@ impl Inner {
     /// Refreshes lists after an action (select/remove), reusing cached usage so
     /// switching stays fast without waiting for provider HTTP calls.
     fn refresh_lists_keeping_cached_usage(self: &Arc<Self>) {
-        let (claude_list, codex_list, agy_list) = thread::scope(|scope| {
-            let claude = scope.spawn(|| self.claude.list());
-            let codex = scope.spawn(|| self.codex.list());
-            let agy = scope.spawn(|| self.agy.list());
-            (
-                claude.join().unwrap_or_else(|_| AccountList::new(AccountProvider::Claude)),
-                codex.join().unwrap_or_else(|_| AccountList::new(AccountProvider::Codex)),
-                agy.join().unwrap_or_else(|_| AccountList::new(AccountProvider::Antigravity)),
-            )
-        });
-        let mut lists = BTreeMap::from([
-            (AccountProvider::Claude, claude_list),
-            (AccountProvider::Codex, codex_list),
-            (AccountProvider::Antigravity, agy_list),
-        ]);
-        self.attach_usage(&mut lists, false);
+        let (mut lists, snapshots) = self.list_all_with_credentials();
+        self.attach_usage(&mut lists, snapshots, false);
         self.mutate(|snapshot| {
             snapshot.lists = lists;
         });
@@ -630,13 +634,18 @@ impl Inner {
     /// retrying Claude 401s after refreshing, surfacing expired/rejected sessions
     /// as row problems, backing off on 429s, and falling back to the last known
     /// usage when a refresh fails transiently.
-    fn attach_usage(&self, lists: &mut BTreeMap<AccountProvider, AccountList>, force: bool) {
+    fn attach_usage(
+        &self,
+        lists: &mut BTreeMap<AccountProvider, AccountList>,
+        snapshots: (ClaudeCredentialsSnapshot, CodexCredentialsSnapshot, AgyCredentialsSnapshot),
+        force: bool,
+    ) {
         let now = Utc::now();
         let mut resolved: HashMap<(AccountProvider, String), AccountUsage> = HashMap::new();
         let mut pending_rows: Vec<(AccountProvider, String, String)> = Vec::new();
-        let mut needs_claude = false;
-        let mut needs_codex = false;
-        let mut needs_agy = false;
+        let mut pending_claude: HashSet<String> = HashSet::new();
+        let mut pending_codex: HashSet<String> = HashSet::new();
+        let mut pending_agy: HashSet<String> = HashSet::new();
 
         {
             let mut shared = self.lock();
@@ -673,19 +682,35 @@ impl Inner {
                     }
                     pending_rows.push((provider, row.id.clone(), row.identity.key()));
                     match provider {
-                        AccountProvider::Claude => needs_claude = true,
-                        AccountProvider::Codex => needs_codex = true,
-                        AccountProvider::Antigravity => needs_agy = true,
+                        AccountProvider::Claude => {
+                            pending_claude.insert(row.id.clone());
+                        }
+                        AccountProvider::Codex => {
+                            pending_codex.insert(row.id.clone());
+                        }
+                        AccountProvider::Antigravity => {
+                            pending_agy.insert(row.id.clone());
+                        }
                     }
                 }
             }
         }
 
         if !pending_rows.is_empty() {
+            let (claude_snap, codex_snap, agy_snap) = snapshots;
             let (claude_batch, codex_batch, agy_batch) = thread::scope(|scope| {
-                let claude = needs_claude.then(|| scope.spawn(|| self.claude.usage_credentials()));
-                let codex = needs_codex.then(|| scope.spawn(|| self.codex.usage_credentials()));
-                let agy = needs_agy.then(|| scope.spawn(|| self.agy.usage_credentials()));
+                let claude = (!pending_claude.is_empty()).then(|| {
+                    let ids = &pending_claude;
+                    scope.spawn(move || self.claude.resolve_usage_credentials(claude_snap, Some(ids)))
+                });
+                let codex = (!pending_codex.is_empty()).then(|| {
+                    let ids = &pending_codex;
+                    scope.spawn(move || self.codex.resolve_usage_credentials(codex_snap, Some(ids)))
+                });
+                let agy = (!pending_agy.is_empty()).then(|| {
+                    let ids = &pending_agy;
+                    scope.spawn(move || self.agy.resolve_usage_credentials(agy_snap, Some(ids)))
+                });
                 (
                     claude.and_then(|h| h.join().ok()).unwrap_or_default(),
                     codex.and_then(|h| h.join().ok()).unwrap_or_default(),

@@ -27,7 +27,9 @@ use crate::codex_segments;
 use crate::hermes::HermesTranscriptReader;
 use crate::omp::OmpSessionDecoder;
 use crate::opencode_reader::OpenCodeTranscriptReader;
-use crate::timeline::{AgentTimeline, AgentTranscriptDecoding, AgentTranscriptEntry, AgentTranscriptFormat};
+use crate::timeline::{
+    AgentTimeline, AgentTranscriptDecoding, AgentTranscriptEntry, AgentTranscriptFormat, IncrementalTimeline,
+};
 
 /// Where one agent's conversation is written, in which CLI's format.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -559,6 +561,7 @@ pub struct TranscriptFollower {
     make_decoder: fn() -> Box<dyn AgentTranscriptDecoding>,
     decoder: Box<dyn AgentTranscriptDecoding>,
     entries: Vec<AgentTranscriptEntry>,
+    timeline: IncrementalTimeline,
     minimum_prompts: usize,
     /// When a Codex thread was last checked for the file it goes on in after going back.
     last_segment_check: Option<Instant>,
@@ -595,6 +598,7 @@ impl TranscriptFollower {
             make_decoder,
             decoder: make_decoder(),
             entries: Vec::new(),
+            timeline: IncrementalTimeline::new(AgentTimeline::ITEM_LIMIT),
             minimum_prompts: Self::MINIMUM_PROMPTS,
             last_segment_check: None,
         }
@@ -743,11 +747,15 @@ impl TranscriptFollower {
         }
 
         let mut added = false;
+        let mut incremental_ok = true;
         while let Some(offset) = buffer[line_start..].iter().position(|&b| b == b'\n') {
             let newline = line_start + offset;
             if newline > line_start
                 && let Some(entry) = self.decoder.entry_for_line(&buffer[line_start..newline])
             {
+                if incremental_ok && !self.timeline.try_append(&entry) {
+                    incremental_ok = false;
+                }
                 self.entries.push(entry);
                 added = true;
             }
@@ -756,6 +764,10 @@ impl TranscriptFollower {
         self.remainder = buffer[line_start..].to_vec();
         if self.entries.len() > Self::ENTRY_LIMIT {
             self.entries.drain(..self.entries.len() - Self::ENTRY_LIMIT);
+            incremental_ok = false;
+        }
+        if added && !incremental_ok {
+            self.timeline.rebuild(&self.entries);
         }
         added
     }
@@ -764,6 +776,7 @@ impl TranscriptFollower {
         self.offset = 0;
         self.remainder.clear();
         self.entries.clear();
+        self.timeline.clear();
         self.decoder = (self.make_decoder)();
     }
 }
@@ -803,7 +816,7 @@ impl AgentTranscriptReader for TranscriptFollower {
             self.offset = size;
             changed
         };
-        changed.then(|| AgentTimeline::from_entries(&self.entries))
+        changed.then(|| self.timeline.snapshot())
     }
 }
 

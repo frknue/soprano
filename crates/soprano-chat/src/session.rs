@@ -1405,6 +1405,21 @@ impl AgentChatSession {
         }
     }
 
+    /// Replaces a queued prompt's text in place; an empty text removes it.
+    pub fn replace_queued_prompt_at(&mut self, index: usize, text: &str) -> bool {
+        if index >= self.queue.len() {
+            return false;
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            self.remove_queued_prompt_at(index);
+            return true;
+        }
+        self.queue[index].text = trimmed.to_owned();
+        self.changed();
+        true
+    }
+
     /// Starts editing a queued message: returns its text, and the queue waits at it until
     /// [`finish_queued_edit`](Self::finish_queued_edit) or
     /// [`cancel_queued_edit`](Self::cancel_queued_edit). `None` when it already went out.

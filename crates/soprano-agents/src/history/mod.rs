@@ -10,7 +10,8 @@ mod parsers;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OpenFlags, params};
@@ -23,7 +24,7 @@ use crate::timeline::{AgentTranscriptFormat, Date};
 pub(crate) use self::parsers::{
     discover_agy_transcript_paths, infer_agy_cwd_from_tool_call, read_jsonl_lines, short_model_name,
 };
-use self::parsers::{discover_sources, parse_source, profile_id_for_format};
+use self::parsers::{discover_sources, parse_source_with_cache, profile_id_for_format};
 
 /// Bumped whenever the cached `AgentSessionSummary` format changes; old cache rows are
 /// simply ignored and re-indexed cleanly.
@@ -89,8 +90,18 @@ impl From<FormatTag> for AgentTranscriptFormat {
     }
 }
 
+/// Precomputed per-session search text and `CwdInfo` populated off the UI thread during
+/// `AgentSessionIndex::refresh()` so `query_sessions` does zero synchronous fs/git walks
+/// and zero per-keystroke `.to_lowercase()` allocations.
+#[derive(Clone, Debug)]
+struct SessionSearchIndex {
+    meta_lower: String,
+    body_lower: String,
+    cwd_info: Option<Arc<CwdInfo>>,
+}
+
 /// One indexed agent session on disk.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct AgentSessionSummary {
     pub id: String,
     pub format: AgentTranscriptFormat,
@@ -109,7 +120,36 @@ pub struct AgentSessionSummary {
     pub transcript_path: Option<PathBuf>,
     pub recent_messages: Vec<HistoryTurnSnippet>,
     pub search_text: String,
+    /// Optional per-session fingerprint for SQLite-backed history sources (OpenCode / Hermes)
+    /// so WAL writes to one session reuse all other cached sessions without re-querying them.
+    pub(super) db_session_stamp: Option<u64>,
+    /// Lazily/eagerly precomputed lowercase metadata, search text, and `CwdInfo`.
+    search_index: Option<Arc<SessionSearchIndex>>,
 }
+
+impl PartialEq for AgentSessionSummary {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.format == other.format
+            && self.profile_id == other.profile_id
+            && self.title == other.title
+            && self.first_prompt == other.first_prompt
+            && self.last_message_role == other.last_message_role
+            && self.last_message_text == other.last_message_text
+            && self.cwd == other.cwd
+            && self.git_branch == other.git_branch
+            && self.model == other.model
+            && self.message_count == other.message_count
+            && self.subagent_count == other.subagent_count
+            && self.created_at == other.created_at
+            && self.updated_at == other.updated_at
+            && self.transcript_path == other.transcript_path
+            && self.recent_messages == other.recent_messages
+            && self.search_text == other.search_text
+    }
+}
+
+impl Eq for AgentSessionSummary {}
 
 impl AgentSessionSummary {
     /// Stable composite key across all CLIs.
@@ -187,6 +227,8 @@ struct CachedSummary {
     transcript_path: Option<String>,
     recent_messages: Vec<HistoryTurnSnippet>,
     search_text: String,
+    #[serde(default)]
+    db_session_stamp: Option<u64>,
 }
 
 impl From<&AgentSessionSummary> for CachedSummary {
@@ -208,6 +250,7 @@ impl From<&AgentSessionSummary> for CachedSummary {
             transcript_path: s.transcript_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
             recent_messages: s.recent_messages.clone(),
             search_text: s.search_text.clone(),
+            db_session_stamp: s.db_session_stamp,
         }
     }
 }
@@ -233,6 +276,8 @@ impl From<CachedSummary> for AgentSessionSummary {
             transcript_path: c.transcript_path.map(PathBuf::from),
             recent_messages: c.recent_messages,
             search_text: c.search_text,
+            db_session_stamp: c.db_session_stamp,
+            search_index: None,
         }
     }
 }
@@ -316,7 +361,8 @@ impl AgentSessionIndex {
                 cached_files += 1;
                 continue;
             }
-            let parsed = parse_source(&source);
+            let previous = self.files.get(&source.path).map(|entry| entry.sessions.as_slice());
+            let parsed = parse_source_with_cache(&source, previous);
             self.files.insert(
                 source.path.clone(),
                 CachedFile { size: source.size, modified_ms: source.modified_ms, sessions: parsed },
@@ -327,6 +373,31 @@ impl AgentSessionIndex {
 
         if !dirty_paths.is_empty() || !removed_paths.is_empty() {
             self.save_cache_delta(&dirty_paths, &removed_paths);
+        }
+
+        // Resolve CwdInfo once per unique cwd off the UI thread and populate pre-lowercased
+        // search indices so subsequent `query_sessions` calls do zero fs/git walks or lowercasing.
+        let mut cwd_cache: HashMap<String, Arc<CwdInfo>> = HashMap::new();
+        for entry in self.files.values_mut() {
+            for session in &mut entry.sessions {
+                let cwd_info = session.cwd.as_deref().filter(|c| !c.is_empty()).map(|cwd| {
+                    cwd_cache
+                        .entry(cwd.to_owned())
+                        .or_insert_with(|| {
+                            let info = Arc::new(resolve_cwd_info(cwd));
+                            cache_shared_cwd_info(cwd, &info);
+                            info
+                        })
+                        .clone()
+                });
+                let needs_index = match &session.search_index {
+                    Some(existing) => existing.cwd_info.as_deref() != cwd_info.as_deref(),
+                    None => true,
+                };
+                if needs_index {
+                    session.search_index = Some(Arc::new(build_session_search_index(session, cwd_info)));
+                }
+            }
         }
 
         // Deduplicate by (format, id), keeping the most recently updated entry if two files
@@ -522,7 +593,7 @@ pub struct HistoryQueryResult {
     pub groups: Vec<HistoryProjectGroup>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct CwdInfo {
     canonical: PathBuf,
     worktree_root: Option<PathBuf>,
@@ -531,6 +602,89 @@ struct CwdInfo {
     project_name: String,
     folder_label: String,
     live_branch: Option<String>,
+}
+
+const SHARED_CWD_CACHE_TTL: Duration = Duration::from_secs(5);
+
+type SharedCwdCache = HashMap<String, (Instant, Arc<CwdInfo>)>;
+
+fn shared_cwd_cache() -> &'static Mutex<SharedCwdCache> {
+    static CACHE: OnceLock<Mutex<SharedCwdCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_shared_cwd_info(raw: &str, info: &Arc<CwdInfo>) {
+    let mut cache = shared_cwd_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= 2048 {
+        cache.clear();
+    }
+    cache.insert(raw.to_owned(), (Instant::now(), Arc::clone(info)));
+}
+
+fn lookup_or_resolve_cwd_info(raw: &str) -> Arc<CwdInfo> {
+    {
+        let cache = shared_cwd_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((at, info)) = cache.get(raw)
+            && at.elapsed() < SHARED_CWD_CACHE_TTL
+        {
+            return Arc::clone(info);
+        }
+    }
+    let info = Arc::new(resolve_cwd_info(raw));
+    cache_shared_cwd_info(raw, &info);
+    info
+}
+
+fn build_session_search_index(
+    session: &AgentSessionSummary,
+    cwd_info: Option<Arc<CwdInfo>>,
+) -> SessionSearchIndex {
+    let project_name = cwd_info.as_deref().map_or("Other", |info| info.project_name.as_str());
+    let branch = session
+        .git_branch
+        .as_deref()
+        .or_else(|| cwd_info.as_deref().and_then(|info| info.live_branch.as_deref()))
+        .unwrap_or("");
+    let meta_lower = build_meta_lower(session, project_name, branch);
+    let body_lower = session.search_text.to_lowercase();
+    SessionSearchIndex { meta_lower, body_lower, cwd_info }
+}
+
+fn build_meta_lower(session: &AgentSessionSummary, project_name: &str, branch: &str) -> String {
+    let mut out = String::with_capacity(
+        session.title.len()
+            + session.last_message_text.as_deref().map_or(0, str::len)
+            + session.cwd.as_deref().map_or(0, str::len)
+            + branch.len()
+            + session.model.as_deref().map_or(0, str::len)
+            + project_name.len()
+            + session.id.len()
+            + 32,
+    );
+    let mut push = |s: &str| {
+        if !s.is_empty() {
+            if !out.is_empty() {
+                out.push('\0');
+            }
+            out.push_str(&s.to_lowercase());
+        }
+    };
+    push(&session.title);
+    if let Some(preview) = session.last_message_text.as_deref() {
+        push(preview);
+    }
+    if let Some(cwd) = session.cwd.as_deref() {
+        push(cwd);
+    }
+    push(branch);
+    if let Some(model) = session.model.as_deref() {
+        push(model);
+    }
+    push(AgentSessionSummary::full_agent_label(session.format));
+    push(session.short_agent_label());
+    push(project_name);
+    push(&session.id);
+    out
 }
 
 fn canonical_path(path: &Path) -> PathBuf {
@@ -578,12 +732,10 @@ fn path_in_root(path: &Path, root: &Path) -> bool {
 
 /// Filters, searches, sorts, and groups `sessions` according to `query`.
 pub fn query_sessions(sessions: &[AgentSessionSummary], query: &HistoryQuery) -> HistoryQueryResult {
-    let mut cwd_cache: HashMap<String, CwdInfo> = HashMap::new();
-    let active_info = query
-        .active_cwd
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(|cwd| cwd_cache.entry(cwd.to_owned()).or_insert_with(|| resolve_cwd_info(cwd)).clone());
+    let mut cwd_cache: HashMap<String, Arc<CwdInfo>> = HashMap::new();
+    let active_info = query.active_cwd.as_deref().filter(|s| !s.is_empty()).map(|cwd| {
+        cwd_cache.entry(cwd.to_owned()).or_insert_with(|| lookup_or_resolve_cwd_info(cwd)).clone()
+    });
 
     let active_workspace_root =
         active_info.as_ref().map(|info| info.worktree_root.as_ref().unwrap_or(&info.canonical).clone());
@@ -601,11 +753,13 @@ pub fn query_sessions(sessions: &[AgentSessionSummary], query: &HistoryQuery) ->
             continue;
         }
 
-        let info = session
-            .cwd
-            .as_deref()
-            .filter(|c| !c.is_empty())
-            .map(|cwd| cwd_cache.entry(cwd.to_owned()).or_insert_with(|| resolve_cwd_info(cwd)).clone());
+        let info = if let Some(cached_index) = &session.search_index {
+            cached_index.cwd_info.clone()
+        } else {
+            session.cwd.as_deref().filter(|c| !c.is_empty()).map(|cwd| {
+                cwd_cache.entry(cwd.to_owned()).or_insert_with(|| lookup_or_resolve_cwd_info(cwd)).clone()
+            })
+        };
 
         let is_current_worktree = match (&active_workspace_root, &info) {
             (Some(active_root), Some(sess_info)) => {
@@ -726,30 +880,31 @@ fn match_session(
     branch: Option<&str>,
     tokens: &[String],
 ) -> Option<Option<String>> {
-    let title_lower = session.title.to_lowercase();
-    let preview_lower = session.last_message_text.as_deref().unwrap_or("").to_lowercase();
-    let cwd_lower = session.cwd.as_deref().unwrap_or("").to_lowercase();
-    let branch_lower = branch.unwrap_or("").to_lowercase();
-    let model_lower = session.model.as_deref().unwrap_or("").to_lowercase();
-    let agent_lower = AgentSessionSummary::full_agent_label(session.format).to_lowercase();
-    let short_agent_lower = session.short_agent_label().to_lowercase();
-    let project_lower = project_name.to_lowercase();
-    let id_lower = session.id.to_lowercase();
+    if let Some(indexed) = &session.search_index {
+        let mut matched_in_body_token: Option<&str> = None;
+        for token in tokens {
+            if indexed.meta_lower.contains(token.as_str()) {
+                continue;
+            }
+            if indexed.body_lower.contains(token.as_str()) {
+                if matched_in_body_token.is_none() {
+                    matched_in_body_token = Some(token.as_str());
+                }
+            } else {
+                return None;
+            }
+        }
+        let snippet =
+            matched_in_body_token.and_then(|token| extract_match_snippet(&session.search_text, token));
+        return Some(snippet);
+    }
 
+    let meta_lower = build_meta_lower(session, project_name, branch.unwrap_or(""));
     let mut body_lower: Option<String> = None;
     let mut matched_in_body_token: Option<&str> = None;
 
     for token in tokens {
-        let in_meta = title_lower.contains(token.as_str())
-            || preview_lower.contains(token.as_str())
-            || cwd_lower.contains(token.as_str())
-            || branch_lower.contains(token.as_str())
-            || model_lower.contains(token.as_str())
-            || agent_lower.contains(token.as_str())
-            || short_agent_lower.contains(token.as_str())
-            || project_lower.contains(token.as_str())
-            || id_lower.contains(token.as_str());
-        if in_meta {
+        if meta_lower.contains(token.as_str()) {
             continue;
         }
         let body = body_lower.get_or_insert_with(|| session.search_text.to_lowercase());

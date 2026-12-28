@@ -31,6 +31,13 @@ enum ChunkKind {
     Thinking,
 }
 
+/// Upper bound on stored command output bytes per item (keeps the newest tail).
+const MAX_COMMAND_OUTPUT_BYTES: usize = 128 * 1024;
+/// Upper bound on stored tool output bytes per item (keeps the leading head).
+const MAX_TOOL_OUTPUT_BYTES: usize = 128 * 1024;
+/// Upper bound on stored unified diff bytes per file change (keeps the leading hunks/lines).
+const MAX_FILE_DIFF_BYTES: usize = 128 * 1024;
+
 /// What a tool call said about itself so far: the call carries the name and arguments, updates
 /// carry the output.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -39,8 +46,21 @@ struct Tool {
     kind: Option<String>,
     title: Option<String>,
     args: Value,
+    /// Cached pretty-printed `input_text(&args)`, invalidated only when `rawInput` changes.
+    formatted_input: Option<Option<String>>,
     raw_output: Option<Value>,
     content: Vec<Value>,
+}
+
+impl Tool {
+    fn formatted_input(&mut self) -> Option<String> {
+        if let Some(cached) = &self.formatted_input {
+            return cached.clone();
+        }
+        let formatted = input_text(&self.args);
+        self.formatted_input = Some(formatted.clone());
+        formatted
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -197,6 +217,7 @@ impl AcpTurnBuilder {
                 item.status = TurnItemStatus::Interrupted;
                 item.completed_at = Some(date);
             }
+            self.tools.remove(&item.id);
         }
         let reason = match stop_reason {
             Some("max_tokens") => Some("The reply reached the model's output limit."),
@@ -446,35 +467,136 @@ impl AcpTurnBuilder {
         self.tools = HashMap::new();
     }
 
+    /// Number of active tool entries still holding raw protocol payloads.
+    #[cfg(test)]
+    pub(crate) fn retained_tool_count(&self) -> usize {
+        self.tools.len()
+    }
+
     /// A generic command's plain text already lives in its turn. Restore the
     /// block only for a later metadata-only update that needs the old output.
+    /// Completed tools are evicted from `self.tools` to bound memory; if a late
+    /// `tool_call_update` arrives for one, reconstruct a minimal `Tool` from the
+    /// stored `TurnItem` so metadata or output changes still apply.
     fn take_tool(&mut self, id: &str, update: &Value) -> Option<Tool> {
-        let mut tool = self.tools.remove(id)?;
-        if self.tool_style == AcpToolStyle::Generic
-            && tool.kind.as_deref() == Some("execute")
-            && tool.content.is_empty()
-            && !update.get("content").is_some_and(Value::is_array)
-            && let Some(TurnItemKind::Command(command)) = self.item(id).map(|item| &item.kind)
-            && !command.output.is_empty()
-        {
-            tool.content.push(serde_json::json!({
-                "type": "content", "content": {"type": "text", "text": command.output}
-            }));
+        if let Some(mut tool) = self.tools.remove(id) {
+            if self.tool_style == AcpToolStyle::Generic
+                && tool.kind.as_deref() == Some("execute")
+                && tool.content.is_empty()
+                && !update.get("content").is_some_and(Value::is_array)
+                && let Some(TurnItemKind::Command(command)) = self.item(id).map(|item| &item.kind)
+                && !command.output.is_empty()
+            {
+                tool.content.push(serde_json::json!({
+                    "type": "content", "content": {"type": "text", "text": command.output}
+                }));
+            }
+            return Some(tool);
         }
+        let item = self.item(id)?;
+        let has_new_content = update.get("content").is_some_and(Value::is_array);
+        let has_new_raw_output = update.get("rawOutput").is_some();
+        let tool = match &item.kind {
+            TurnItemKind::Command(command) => {
+                let mut content = Vec::new();
+                if self.tool_style == AcpToolStyle::Generic && !has_new_content && !command.output.is_empty()
+                {
+                    content.push(serde_json::json!({
+                        "type": "content", "content": {"type": "text", "text": command.output}
+                    }));
+                }
+                let raw_output = if has_new_raw_output {
+                    None
+                } else if self.tool_style == AcpToolStyle::Omp {
+                    let mut map = serde_json::Map::new();
+                    if !command.output.is_empty() {
+                        map.insert("content".into(), Value::String(command.output.clone()));
+                    }
+                    if let Some(exit_code) = command.exit_code {
+                        map.insert("details".into(), serde_json::json!({"exitCode": exit_code}));
+                    }
+                    (!map.is_empty()).then_some(Value::Object(map))
+                } else {
+                    command.exit_code.map(|exit_code| serde_json::json!({"exitCode": exit_code}))
+                };
+                Tool {
+                    name: (self.tool_style == AcpToolStyle::Omp).then(|| "bash".to_owned()),
+                    kind: Some("execute".to_owned()),
+                    title: Some(command.command.clone()),
+                    args: Value::Null,
+                    formatted_input: Some(None),
+                    raw_output,
+                    content,
+                }
+            }
+            TurnItemKind::ToolCall(call) => {
+                let kind = match call.category {
+                    ToolCategory::Read => "read",
+                    ToolCategory::Search => "search",
+                    ToolCategory::Subagent => "subagent",
+                    ToolCategory::Other => call.name.as_str(),
+                };
+                let mut content = Vec::new();
+                if self.tool_style == AcpToolStyle::Generic
+                    && !has_new_content
+                    && let Some(output) = &call.output
+                    && !output.is_empty()
+                {
+                    content.push(serde_json::json!({
+                        "type": "content", "content": {"type": "text", "text": output}
+                    }));
+                }
+                let raw_output = if self.tool_style == AcpToolStyle::Omp && !has_new_raw_output {
+                    call.output.as_ref().map(|o| serde_json::json!({"content": o}))
+                } else {
+                    None
+                };
+                Tool {
+                    name: Some(call.name.clone()),
+                    kind: Some(kind.to_owned()),
+                    title: Some(call.title.clone()),
+                    args: Value::Null,
+                    formatted_input: Some(call.input.clone()),
+                    raw_output,
+                    content,
+                }
+            }
+            TurnItemKind::WebSearch { query } => Tool {
+                name: (self.tool_style == AcpToolStyle::Omp).then(|| "web_search".to_owned()),
+                kind: Some("web_search".to_owned()),
+                title: Some(query.clone()),
+                args: Value::Null,
+                formatted_input: Some(None),
+                raw_output: None,
+                content: Vec::new(),
+            },
+            TurnItemKind::FileChange(_) => Tool {
+                name: (self.tool_style == AcpToolStyle::Omp).then(|| "edit".to_owned()),
+                kind: Some("edit".to_owned()),
+                title: None,
+                args: Value::Null,
+                formatted_input: Some(None),
+                raw_output: None,
+                content: Vec::new(),
+            },
+            _ => return None,
+        };
         Some(tool)
     }
 
     fn store_tool(&mut self, id: &str, mut tool: Tool, status: TurnItemStatus) -> Option<TurnItemKind> {
-        let kind = self.item_kind(&tool, status);
-        if self.tool_style == AcpToolStyle::Generic
-            && matches!(kind, Some(TurnItemKind::Command(_)))
-            && let [block] = tool.content.as_slice()
-            && block.get("type").and_then(Value::as_str) == Some("content")
-            && block.pointer("/content/type").and_then(Value::as_str) == Some("text")
-        {
-            tool.content.clear();
+        let kind = self.item_kind(&mut tool, status);
+        if status.is_active() {
+            if self.tool_style == AcpToolStyle::Generic
+                && matches!(kind, Some(TurnItemKind::Command(_)))
+                && let [block] = tool.content.as_slice()
+                && block.get("type").and_then(Value::as_str) == Some("content")
+                && block.pointer("/content/type").and_then(Value::as_str) == Some("text")
+            {
+                tool.content.clear();
+            }
+            self.tools.insert(id.to_owned(), tool);
         }
-        self.tools.insert(id.to_owned(), tool);
         kind
     }
 
@@ -540,29 +662,19 @@ impl AcpTurnBuilder {
 
     /// The turn item a tool call reads as. `None` for calls the chat shows otherwise (omp's
     /// `ask`: its question).
-    fn item_kind(&self, tool: &Tool, status: TurnItemStatus) -> Option<TurnItemKind> {
+    fn item_kind(&self, tool: &mut Tool, status: TurnItemStatus) -> Option<TurnItemKind> {
         if self.tool_style == AcpToolStyle::Omp
-            && let Some(name) = &tool.name
+            && let Some(name) = tool.name.clone()
         {
-            return self.omp_item_kind(name, tool, status);
+            return self.omp_item_kind(&name, tool, status);
         }
         Some(self.generic_item_kind(tool))
     }
 
     /// omp's tools as Soprano Agents reads them (`OmpEventMapper.toolItem`).
-    fn omp_item_kind(&self, name: &str, tool: &Tool, status: TurnItemStatus) -> Option<TurnItemKind> {
-        let args = &tool.args;
-        let output = content_text(tool.raw_output.as_ref().and_then(|o| o.get("content")));
-        let path = args.get("path").and_then(Value::non_empty_string);
-        let tool_call = |category: ToolCategory, title: String| {
-            TurnItemKind::ToolCall(ToolCall {
-                name: name.to_owned(),
-                category,
-                title,
-                input: input_text(args),
-                output: output.clone(),
-            })
-        };
+    fn omp_item_kind(&self, name: &str, tool: &mut Tool, status: TurnItemStatus) -> Option<TurnItemKind> {
+        let raw_output = content_text(tool.raw_output.as_ref().and_then(|o| o.get("content")));
+        let path = tool.args.get("path").and_then(Value::non_empty_string).map(str::to_owned);
         Some(match name {
             "bash" => {
                 let details = tool.raw_output.as_ref().and_then(|o| o.get("details"));
@@ -571,34 +683,48 @@ impl AcpTurnBuilder {
                     .and_then(JsonValueExt::int)
                     .or((status == TurnItemStatus::Completed).then_some(0));
                 TurnItemKind::Command(TurnCommand::new(
-                    args.get("command")
+                    tool.args
+                        .get("command")
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                         .or_else(|| tool.title.clone())
                         .unwrap_or_default(),
-                    output.clone().unwrap_or_default(),
+                    keep_output_tail(raw_output.unwrap_or_default(), MAX_COMMAND_OUTPUT_BYTES),
                     exit_code,
                 ))
             }
             "write" | "edit" | "apply_patch" | "ast_edit" => {
                 TurnItemKind::FileChange(self.omp_file_changes(name, tool, status))
             }
-            "read" => tool_call(ToolCategory::Read, format!("Read {}", self.relative(path.unwrap_or("")))),
+            "read" => TurnItemKind::ToolCall(ToolCall {
+                name: name.to_owned(),
+                category: ToolCategory::Read,
+                title: format!("Read {}", self.relative(path.as_deref().unwrap_or(""))),
+                input: tool.formatted_input(),
+                output: raw_output.map(|o| truncate_head(o, MAX_TOOL_OUTPUT_BYTES)),
+            }),
             "grep" | "glob" | "find" | "ast_grep" => {
                 let pattern = ["pattern", "query", "pat"]
                     .iter()
-                    .find_map(|k| args.get(*k).and_then(Value::non_empty_string));
+                    .find_map(|k| tool.args.get(*k).and_then(Value::non_empty_string));
                 let title = match pattern {
-                    Some(pattern) => match path {
+                    Some(pattern) => match path.as_deref() {
                         Some(path) => format!("Searched {pattern} in {}", self.relative(path)),
                         None => format!("Searched {pattern}"),
                     },
-                    None => format!("Searched {}", self.relative(path.unwrap_or("."))),
+                    None => format!("Searched {}", self.relative(path.as_deref().unwrap_or("."))),
                 };
-                tool_call(ToolCategory::Search, title)
+                TurnItemKind::ToolCall(ToolCall {
+                    name: name.to_owned(),
+                    category: ToolCategory::Search,
+                    title,
+                    input: tool.formatted_input(),
+                    output: raw_output.map(|o| truncate_head(o, MAX_TOOL_OUTPUT_BYTES)),
+                })
             }
             "web_search" => TurnItemKind::WebSearch {
-                query: args
+                query: tool
+                    .args
                     .get("query")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
@@ -606,7 +732,8 @@ impl AcpTurnBuilder {
                     .unwrap_or_default(),
             },
             "task" => {
-                let names: Vec<&str> = args
+                let names: Vec<&str> = tool
+                    .args
                     .get("tasks")
                     .and_then(Value::as_array)
                     .map(|tasks| {
@@ -614,14 +741,29 @@ impl AcpTurnBuilder {
                     })
                     .unwrap_or_default();
                 let label = tool.title.clone().or_else(|| (!names.is_empty()).then(|| names.join(", ")));
-                tool_call(
-                    ToolCategory::Subagent,
-                    label.map_or_else(|| "Subagent".to_owned(), |l| format!("Subagent: {l}")),
-                )
+                TurnItemKind::ToolCall(ToolCall {
+                    name: name.to_owned(),
+                    category: ToolCategory::Subagent,
+                    title: label.map_or_else(|| "Subagent".to_owned(), |l| format!("Subagent: {l}")),
+                    input: tool.formatted_input(),
+                    output: raw_output.map(|o| truncate_head(o, MAX_TOOL_OUTPUT_BYTES)),
+                })
             }
-            "todo" => tool_call(ToolCategory::Other, "Updated tasks".into()),
+            "todo" => TurnItemKind::ToolCall(ToolCall {
+                name: name.to_owned(),
+                category: ToolCategory::Other,
+                title: "Updated tasks".into(),
+                input: tool.formatted_input(),
+                output: raw_output.map(|o| truncate_head(o, MAX_TOOL_OUTPUT_BYTES)),
+            }),
             "ask" => return None,
-            _ => tool_call(ToolCategory::Other, tool.title.clone().unwrap_or_else(|| name.to_owned())),
+            _ => TurnItemKind::ToolCall(ToolCall {
+                name: name.to_owned(),
+                category: ToolCategory::Other,
+                title: tool.title.clone().unwrap_or_else(|| name.to_owned()),
+                input: tool.formatted_input(),
+                output: raw_output.map(|o| truncate_head(o, MAX_TOOL_OUTPUT_BYTES)),
+            }),
         })
     }
 
@@ -629,22 +771,29 @@ impl AcpTurnBuilder {
     /// a write, which reports no diff) the code its arguments carry. A failed call changed
     /// nothing.
     fn omp_file_changes(&self, name: &str, tool: &Tool, status: TurnItemStatus) -> Vec<FileChange> {
-        let changes =
+        let mut changes =
             tool.raw_output.as_ref().map(|r| self.reported_changes(name, tool, r)).unwrap_or_default();
         if matches!(status, TurnItemStatus::Failed | TurnItemStatus::Declined)
             || changes.iter().any(|c| c.diff.is_some())
         {
+            bound_file_changes(&mut changes);
             return changes;
         }
         let relative = |path: &str| self.relative(path);
-        let preview = omp_edit_changes(name, &tool.args, &relative);
-        let Some(first) = preview.first() else { return changes };
+        let mut preview = omp_edit_changes(name, &tool.args, &relative);
+        let Some(first) = preview.first() else {
+            bound_file_changes(&mut changes);
+            return changes;
+        };
         if preview.len() == 1 && changes.len() == 1 && !changes[0].path.is_empty() {
             let mut change = changes[0].clone();
             change.diff.clone_from(&first.diff);
             change.is_full_content = first.is_full_content;
-            return vec![change];
+            let mut one = vec![change];
+            bound_file_changes(&mut one);
+            return one;
         }
+        bound_file_changes(&mut preview);
         preview
     }
 
@@ -703,7 +852,7 @@ impl AcpTurnBuilder {
     }
 
     /// Any other agent's tool call, from the protocol's kind, title and content.
-    fn generic_item_kind(&self, tool: &Tool) -> TurnItemKind {
+    fn generic_item_kind(&self, tool: &mut Tool) -> TurnItemKind {
         let title = tool.title.clone().unwrap_or_default();
         let output = tool
             .content
@@ -720,7 +869,7 @@ impl AcpTurnBuilder {
                     tool.raw_output.as_ref().and_then(|o| o.get("exitCode")).and_then(JsonValueExt::int);
                 TurnItemKind::Command(TurnCommand::new(
                     tool.args.get("command").and_then(Value::as_str).map(str::to_owned).unwrap_or(title),
-                    optional_output.unwrap_or_default(),
+                    keep_output_tail(optional_output.unwrap_or_default(), MAX_COMMAND_OUTPUT_BYTES),
                     exit_code,
                 ))
             }
@@ -767,6 +916,7 @@ impl AcpTurnBuilder {
                         _ => {}
                     }
                 }
+                bound_file_changes(&mut changes);
                 TurnItemKind::FileChange(changes)
             }
             Some("web_search") => TurnItemKind::WebSearch {
@@ -777,29 +927,33 @@ impl AcpTurnBuilder {
                 category: ToolCategory::Read,
                 title: if title.is_empty() { "Read file".into() } else { title },
                 input: None,
-                output: optional_output,
+                output: optional_output.map(|o| truncate_head(o, MAX_TOOL_OUTPUT_BYTES)),
             }),
             Some("search") => TurnItemKind::ToolCall(ToolCall {
                 name: "search".into(),
                 category: ToolCategory::Search,
                 title,
                 input: None,
-                output: optional_output,
+                output: optional_output.map(|o| truncate_head(o, MAX_TOOL_OUTPUT_BYTES)),
             }),
             Some("subagent") => TurnItemKind::ToolCall(ToolCall {
                 name: tool.name.clone().unwrap_or_else(|| "subagent".into()),
                 category: ToolCategory::Subagent,
                 title: if title.is_empty() { "Subagent".into() } else { title },
                 input: subagent_input(&tool.args),
-                output: optional_output,
+                output: optional_output.map(|o| truncate_head(o, MAX_TOOL_OUTPUT_BYTES)),
             }),
-            other => TurnItemKind::ToolCall(ToolCall {
-                name: other.unwrap_or("tool").to_owned(),
-                category: ToolCategory::Other,
-                title,
-                input: input_text(&tool.args),
-                output: optional_output,
-            }),
+            other => {
+                let name = other.unwrap_or("tool").to_owned();
+                let input = tool.formatted_input();
+                TurnItemKind::ToolCall(ToolCall {
+                    name,
+                    category: ToolCategory::Other,
+                    title,
+                    input,
+                    output: optional_output.map(|o| truncate_head(o, MAX_TOOL_OUTPUT_BYTES)),
+                })
+            }
         }
     }
 
@@ -853,6 +1007,7 @@ impl AcpTurnBuilder {
             if item.status.is_active() {
                 item.status = TurnItemStatus::Completed;
             }
+            self.tools.remove(&item.id);
         }
         turn.status = TurnStatus::Completed;
         mark_answer(turn);
@@ -870,14 +1025,59 @@ impl AcpTurnBuilder {
 }
 
 fn merge_tool_payload(tool: &mut Tool, update: &Value) {
-    if let Some(args) = update.get("rawInput") {
+    if let Some(args) = update.get("rawInput")
+        && tool.args != *args
+    {
         tool.args = args.clone();
+        tool.formatted_input = None;
     }
     if let Some(output) = update.get("rawOutput") {
         tool.raw_output = Some(output.clone());
     }
     if let Some(content) = update.get("content").and_then(Value::as_array) {
         tool.content.clone_from(content);
+    }
+}
+
+fn keep_output_tail(mut output: String, max: usize) -> String {
+    if output.len() <= max {
+        return output;
+    }
+    let mut cut = output.len() - max;
+    while !output.is_char_boundary(cut) {
+        cut += 1;
+    }
+    if let Some(newline) = output[cut..].find('\n')
+        && newline + 1 < output.len() - cut
+    {
+        cut += newline + 1;
+    }
+    output.drain(..cut);
+    output
+}
+
+fn truncate_head(mut text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let mut cut = max;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if let Some(newline) = text[..cut].rfind('\n')
+        && newline > 0
+    {
+        cut = newline;
+    }
+    text.truncate(cut);
+    text
+}
+
+fn bound_file_changes(changes: &mut [FileChange]) {
+    for change in changes {
+        if let Some(diff) = change.diff.take() {
+            change.diff = Some(truncate_head(diff, MAX_FILE_DIFF_BYTES));
+        }
     }
 }
 
@@ -1191,4 +1391,102 @@ fn diff_lines(text: &str) -> Vec<&str> {
         lines.pop();
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use serde_json::json;
+
+    #[test]
+    fn completed_tools_are_evicted_from_builder_and_large_outputs_are_bounded() {
+        let mut builder = AcpTurnBuilder::new(Some("/repo".into()), AcpToolStyle::Omp);
+        builder.add_prompt("Run big stuff", Utc::now());
+
+        let big_cmd_output: String =
+            (0..6000).map(|i| format!("line-{i:05}-xxxxxxxxxxxxxxxxxxxx\n")).collect();
+        assert!(big_cmd_output.len() > MAX_COMMAND_OUTPUT_BYTES);
+        builder.apply(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "cmd-1",
+                "name": "bash",
+                "status": "in_progress",
+                "rawInput": {"command": "cat huge.log"},
+            }),
+            Utc::now(),
+        );
+        assert_eq!(builder.retained_tool_count(), 1);
+        builder.apply(
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "cmd-1",
+                "status": "completed",
+                "rawOutput": {"content": big_cmd_output, "details": {"exitCode": 0}},
+            }),
+            Utc::now(),
+        );
+        assert_eq!(builder.retained_tool_count(), 0, "completed tool should be evicted");
+        let TurnItemKind::Command(cmd) = &builder.thread().turns[0].items[0].kind else { panic!("command") };
+        assert!(cmd.output.len() <= MAX_COMMAND_OUTPUT_BYTES);
+        assert!(cmd.output.ends_with("line-05999-xxxxxxxxxxxxxxxxxxxx\n"));
+
+        let big_read_output = "abcdefghij\n".repeat(20_000);
+        assert!(big_read_output.len() > MAX_TOOL_OUTPUT_BYTES);
+        builder.apply(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "read-1",
+                "name": "read",
+                "status": "completed",
+                "rawInput": {"path": "/repo/big.txt"},
+                "rawOutput": {"content": big_read_output},
+            }),
+            Utc::now(),
+        );
+        assert_eq!(builder.retained_tool_count(), 0);
+        let TurnItemKind::ToolCall(read) = &builder.thread().turns[0].items[1].kind else { panic!("read") };
+        assert!(read.output.as_ref().expect("output").len() <= MAX_TOOL_OUTPUT_BYTES);
+
+        let big_diff = format!("@@ -1,1 +1,20000 @@\n{}", "+added-line-0123456789\n".repeat(10_000));
+        assert!(big_diff.len() > MAX_FILE_DIFF_BYTES);
+        builder.apply(
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "edit-1",
+                "name": "edit",
+                "status": "completed",
+                "rawInput": {"path": "/repo/big.rs"},
+                "rawOutput": {"details": {"path": "/repo/big.rs", "diff": big_diff}},
+            }),
+            Utc::now(),
+        );
+        assert_eq!(builder.retained_tool_count(), 0);
+        let TurnItemKind::FileChange(changes) = &builder.thread().turns[0].items[2].kind else {
+            panic!("file change")
+        };
+        assert!(changes[0].diff.as_ref().expect("diff").len() <= MAX_FILE_DIFF_BYTES);
+    }
+
+    #[test]
+    fn tool_formatted_input_is_cached_across_updates_and_invalidated_on_raw_input_change() {
+        let mut tool = Tool {
+            name: Some("read".into()),
+            args: json!({"path": "/a.rs", "limit": 10}),
+            ..Tool::default()
+        };
+        let first = tool.formatted_input();
+        assert!(tool.formatted_input.is_some());
+        // Updating output/content without changing rawInput keeps the cached formatted input.
+        merge_tool_payload(&mut tool, &json!({"rawOutput": {"content": "hello"}}));
+        assert_eq!(tool.formatted_input, Some(first.clone()));
+        // Sending identical rawInput also keeps the cache warm.
+        merge_tool_payload(&mut tool, &json!({"rawInput": {"path": "/a.rs", "limit": 10}}));
+        assert_eq!(tool.formatted_input, Some(first));
+        // Changing rawInput invalidates the cache.
+        merge_tool_payload(&mut tool, &json!({"rawInput": {"path": "/b.rs"}}));
+        assert_eq!(tool.formatted_input, None);
+        assert!(tool.formatted_input().as_deref().unwrap_or("").contains("/b.rs"));
+    }
 }

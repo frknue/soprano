@@ -7,32 +7,144 @@ use gpui::{Bounds, Hsla, PathBuilder, Pixels, Window, fill, point, px, size};
 
 /// Per direction (up, right, down, left): 0 none, 1 light, 2 heavy, 3 double.
 fn lines(c: char) -> Option<[u8; 4]> {
-    const LIGHT_HEAVY: &str = "\
-        0101 0202 1010 2020 0101 0202 1010 2020 0101 0202 1010 2020 \
-        0110 0210 0120 0220 0011 0012 0021 0022 1100 1200 2100 2200 \
-        1001 1002 2001 2002 1110 1210 2110 1120 2120 2210 1220 2220 \
-        1011 1012 2011 1021 2021 2012 1022 2022 0111 0112 0211 0212 \
-        0121 0122 0221 0222 1101 1102 1201 1202 2101 2102 2201 2202 \
-        1111 1112 1211 1212 2111 1121 2121 2112 2211 1122 1221 2212 \
-        1222 2122 2221 2222 0101 0202 1010 2020";
-    const DOUBLE: &str = "\
-        0303 3030 0310 0130 0330 0013 0031 0033 1300 3100 3300 1003 \
-        3001 3003 1310 3130 3330 1013 3031 3033 0313 0131 0333 1303 \
-        3101 3303 1313 3131 3333 0110 0011 1001 1100";
-    const SINGLES: &str = "0001 1000 0100 0010 0002 2000 0200 0020 0201 1020 0102 2010";
+    const LIGHT_HEAVY: [[u8; 4]; 80] = [
+        [0, 1, 0, 1],
+        [0, 2, 0, 2],
+        [1, 0, 1, 0],
+        [2, 0, 2, 0],
+        [0, 1, 0, 1],
+        [0, 2, 0, 2],
+        [1, 0, 1, 0],
+        [2, 0, 2, 0],
+        [0, 1, 0, 1],
+        [0, 2, 0, 2],
+        [1, 0, 1, 0],
+        [2, 0, 2, 0],
+        [0, 1, 1, 0],
+        [0, 2, 1, 0],
+        [0, 1, 2, 0],
+        [0, 2, 2, 0],
+        [0, 0, 1, 1],
+        [0, 0, 1, 2],
+        [0, 0, 2, 1],
+        [0, 0, 2, 2],
+        [1, 1, 0, 0],
+        [1, 2, 0, 0],
+        [2, 1, 0, 0],
+        [2, 2, 0, 0],
+        [1, 0, 0, 1],
+        [1, 0, 0, 2],
+        [2, 0, 0, 1],
+        [2, 0, 0, 2],
+        [1, 1, 1, 0],
+        [1, 2, 1, 0],
+        [2, 1, 1, 0],
+        [1, 1, 2, 0],
+        [2, 1, 2, 0],
+        [2, 2, 1, 0],
+        [1, 2, 2, 0],
+        [2, 2, 2, 0],
+        [1, 0, 1, 1],
+        [1, 0, 1, 2],
+        [2, 0, 1, 1],
+        [1, 0, 2, 1],
+        [2, 0, 2, 1],
+        [2, 0, 1, 2],
+        [1, 0, 2, 2],
+        [2, 0, 2, 2],
+        [0, 1, 1, 1],
+        [0, 1, 1, 2],
+        [0, 2, 1, 1],
+        [0, 2, 1, 2],
+        [0, 1, 2, 1],
+        [0, 1, 2, 2],
+        [0, 2, 2, 1],
+        [0, 2, 2, 2],
+        [1, 1, 0, 1],
+        [1, 1, 0, 2],
+        [1, 2, 0, 1],
+        [1, 2, 0, 2],
+        [2, 1, 0, 1],
+        [2, 1, 0, 2],
+        [2, 2, 0, 1],
+        [2, 2, 0, 2],
+        [1, 1, 1, 1],
+        [1, 1, 1, 2],
+        [1, 2, 1, 1],
+        [1, 2, 1, 2],
+        [2, 1, 1, 1],
+        [1, 1, 2, 1],
+        [2, 1, 2, 1],
+        [2, 1, 1, 2],
+        [2, 2, 1, 1],
+        [1, 1, 2, 2],
+        [1, 2, 2, 1],
+        [2, 2, 1, 2],
+        [1, 2, 2, 2],
+        [2, 1, 2, 2],
+        [2, 2, 2, 1],
+        [2, 2, 2, 2],
+        [0, 1, 0, 1],
+        [0, 2, 0, 2],
+        [1, 0, 1, 0],
+        [2, 0, 2, 0],
+    ];
+    const DOUBLE: [[u8; 4]; 33] = [
+        [0, 3, 0, 3],
+        [3, 0, 3, 0],
+        [0, 3, 1, 0],
+        [0, 1, 3, 0],
+        [0, 3, 3, 0],
+        [0, 0, 1, 3],
+        [0, 0, 3, 1],
+        [0, 0, 3, 3],
+        [1, 3, 0, 0],
+        [3, 1, 0, 0],
+        [3, 3, 0, 0],
+        [1, 0, 0, 3],
+        [3, 0, 0, 1],
+        [3, 0, 0, 3],
+        [1, 3, 1, 0],
+        [3, 1, 3, 0],
+        [3, 3, 3, 0],
+        [1, 0, 1, 3],
+        [3, 0, 3, 1],
+        [3, 0, 3, 3],
+        [0, 3, 1, 3],
+        [0, 1, 3, 1],
+        [0, 3, 3, 3],
+        [1, 3, 0, 3],
+        [3, 1, 0, 1],
+        [3, 3, 0, 3],
+        [1, 3, 1, 3],
+        [3, 1, 3, 1],
+        [3, 3, 3, 3],
+        [0, 1, 1, 0],
+        [0, 0, 1, 1],
+        [1, 0, 0, 1],
+        [1, 1, 0, 0],
+    ];
+    const SINGLES: [[u8; 4]; 12] = [
+        [0, 0, 0, 1],
+        [1, 0, 0, 0],
+        [0, 1, 0, 0],
+        [0, 0, 1, 0],
+        [0, 0, 0, 2],
+        [2, 0, 0, 0],
+        [0, 2, 0, 0],
+        [0, 0, 2, 0],
+        [0, 2, 0, 1],
+        [1, 0, 2, 0],
+        [0, 1, 0, 2],
+        [2, 0, 1, 0],
+    ];
     let code = c as u32;
-    let (table, base) = match code {
-        0x2500..=0x254F => (LIGHT_HEAVY, 0x2500),
-        0x2550..=0x2570 => (DOUBLE, 0x2550),
-        0x2574..=0x257F => (SINGLES, 0x2574),
-        _ => return None,
-    };
-    let word = table.split_whitespace().nth((code - base) as usize)?;
-    let mut out = [0u8; 4];
-    for (o, b) in out.iter_mut().zip(word.bytes()) {
-        *o = b - b'0';
+    match code {
+        0x2500..=0x254F => Some(LIGHT_HEAVY[(code - 0x2500) as usize]),
+        0x2550..=0x2570 => Some(DOUBLE[(code - 0x2550) as usize]),
+        0x2574..=0x257F => Some(SINGLES[(code - 0x2574) as usize]),
+        _ => None,
     }
-    Some(out)
 }
 
 /// Rounded corners (╭╮╯╰): which way their two arms leave the center,
@@ -66,59 +178,65 @@ fn dashes(c: char) -> Option<(u8, bool, bool)> {
     })
 }
 
-/// Rectangles in cell fractions (x0, y0, x1, y1) and an alpha, for block elements.
-fn blocks(c: char) -> Option<(Vec<[f32; 4]>, f32)> {
+/// Rectangles in cell fractions (x0, y0, x1, y1), count, and an alpha, for block elements.
+fn blocks(c: char) -> Option<([[f32; 4]; 4], usize, f32)> {
     let e = 1.0 / 8.0;
     let r = |x0: f32, y0: f32, x1: f32, y1: f32| [x0, y0, x1, y1];
+    let one = |rect: [f32; 4], alpha: f32| ([rect, [0.0; 4], [0.0; 4], [0.0; 4]], 1, alpha);
     let quads = |ul: bool, ur: bool, ll: bool, lr: bool| {
-        let mut v = Vec::new();
+        let mut rects = [[0.0f32; 4]; 4];
+        let mut len = 0;
         if ul {
-            v.push(r(0.0, 0.0, 0.5, 0.5))
+            rects[len] = r(0.0, 0.0, 0.5, 0.5);
+            len += 1;
         }
         if ur {
-            v.push(r(0.5, 0.0, 1.0, 0.5))
+            rects[len] = r(0.5, 0.0, 1.0, 0.5);
+            len += 1;
         }
         if ll {
-            v.push(r(0.0, 0.5, 0.5, 1.0))
+            rects[len] = r(0.0, 0.5, 0.5, 1.0);
+            len += 1;
         }
         if lr {
-            v.push(r(0.5, 0.5, 1.0, 1.0))
+            rects[len] = r(0.5, 0.5, 1.0, 1.0);
+            len += 1;
         }
-        v
+        (rects, len, 1.0)
     };
     Some(match c {
-        '▀' => (vec![r(0.0, 0.0, 1.0, 0.5)], 1.0),
+        '▀' => one(r(0.0, 0.0, 1.0, 0.5), 1.0),
         '▁'..='█' => {
             let n = (c as u32 - '▁' as u32 + 1) as f32;
-            (vec![r(0.0, 1.0 - n * e, 1.0, 1.0)], 1.0)
+            one(r(0.0, 1.0 - n * e, 1.0, 1.0), 1.0)
         }
         '▉'..='▏' => {
             let n = (8 - (c as u32 - '▉' as u32 + 1)) as f32;
-            (vec![r(0.0, 0.0, n * e, 1.0)], 1.0)
+            one(r(0.0, 0.0, n * e, 1.0), 1.0)
         }
-        '▐' => (vec![r(0.5, 0.0, 1.0, 1.0)], 1.0),
-        '░' => (vec![r(0.0, 0.0, 1.0, 1.0)], 0.25),
-        '▒' => (vec![r(0.0, 0.0, 1.0, 1.0)], 0.5),
-        '▓' => (vec![r(0.0, 0.0, 1.0, 1.0)], 0.75),
-        '▔' => (vec![r(0.0, 0.0, 1.0, e)], 1.0),
-        '▕' => (vec![r(1.0 - e, 0.0, 1.0, 1.0)], 1.0),
-        '▖' => (quads(false, false, true, false), 1.0),
-        '▗' => (quads(false, false, false, true), 1.0),
-        '▘' => (quads(true, false, false, false), 1.0),
-        '▙' => (quads(true, false, true, true), 1.0),
-        '▚' => (quads(true, false, false, true), 1.0),
-        '▛' => (quads(true, true, true, false), 1.0),
-        '▜' => (quads(true, true, false, true), 1.0),
-        '▝' => (quads(false, true, false, false), 1.0),
-        '▞' => (quads(false, true, true, false), 1.0),
-        '▟' => (quads(false, true, true, true), 1.0),
+        '▐' => one(r(0.5, 0.0, 1.0, 1.0), 1.0),
+        '░' => one(r(0.0, 0.0, 1.0, 1.0), 0.25),
+        '▒' => one(r(0.0, 0.0, 1.0, 1.0), 0.5),
+        '▓' => one(r(0.0, 0.0, 1.0, 1.0), 0.75),
+        '▔' => one(r(0.0, 0.0, 1.0, e), 1.0),
+        '▕' => one(r(1.0 - e, 0.0, 1.0, 1.0), 1.0),
+        '▖' => quads(false, false, true, false),
+        '▗' => quads(false, false, false, true),
+        '▘' => quads(true, false, false, false),
+        '▙' => quads(true, false, true, true),
+        '▚' => quads(true, false, false, true),
+        '▛' => quads(true, true, true, false),
+        '▜' => quads(true, true, false, true),
+        '▝' => quads(false, true, false, false),
+        '▞' => quads(false, true, true, false),
+        '▟' => quads(false, true, true, true),
         _ => return None,
     })
 }
 
 /// Ghostty's dot sizing, with vertical spacing even across adjacent cells.
 /// Bit order is 1,2,3,7 down the left, 4,5,6,8 down the right.
-fn braille(c: char, width: i32, height: i32) -> Option<Vec<[i32; 4]>> {
+fn braille(c: char, width: i32, height: i32) -> Option<([[i32; 4]; 8], usize)> {
     if !('\u{2800}'..='\u{28FF}').contains(&c) {
         return None;
     }
@@ -156,40 +274,45 @@ fn braille(c: char, width: i32, height: i32) -> Option<Vec<[i32; 4]>> {
     if xr >= 2 && yr >= 4 {
         dot += 1;
     }
-    let mut rects = Vec::new();
+    let mut rects = [[0i32; 4]; 8];
+    let mut len = 0;
     for (bit, col, row) in
         [(0, 0, 0), (1, 0, 1), (2, 0, 2), (3, 1, 0), (4, 1, 1), (5, 1, 2), (6, 0, 3), (7, 1, 3)]
     {
         if (c as u32) & (1 << bit) != 0 {
             let x = xm + col * (dot + xs);
             let y = ((2 * row + 1) * height - 4 * dot + 4) / 8;
-            rects.push([x, y, x + dot, y + dot]);
+            rects[len] = [x, y, x + dot, y + dot];
+            len += 1;
         }
     }
-    Some(rects)
+    Some((rects, len))
 }
 
 /// ⏺ (Claude Code marks every step with it): few terminal fonts have it, and
 /// the fallback may draw nothing.
 const RECORD: char = '\u{23FA}';
 
-pub fn is_sprite(text: &str) -> bool {
-    let mut chars = text.chars();
-    match (chars.next(), chars.next()) {
-        (Some(c), None) => {
-            lines(c).is_some()
-                || blocks(c).is_some()
-                || ('\u{2800}'..='\u{28FF}').contains(&c)
-                || ('\u{E0B0}'..='\u{E0BF}').contains(&c)
-                || c == RECORD
-        }
-        _ => false,
-    }
+pub fn is_sprite_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x2500..=0x2570
+            | 0x2574..=0x257F
+            | 0x2580..=0x259F
+            | 0x2800..=0x28FF
+            | 0xE0B0..=0xE0BF
+            | 0x23FA
+    )
 }
 
-/// Paints `text` (one sprite character) into `cell`, snapped to device pixels.
-pub fn paint(text: &str, cell: Bounds<Pixels>, color: Hsla, window: &mut Window) {
-    let Some(c) = text.chars().next() else { return };
+#[cfg(test)]
+pub fn is_sprite(text: &str) -> bool {
+    let mut chars = text.chars();
+    matches!((chars.next(), chars.next()), (Some(c), None) if is_sprite_char(c))
+}
+
+/// Paints `c` (one sprite character) into `cell`, snapped to device pixels.
+pub fn paint(c: char, cell: Bounds<Pixels>, color: Hsla, window: &mut Window) {
     let scale = window.scale_factor();
     let snap = |v: f32| (v * scale).round() / scale;
     let (x, y, w, h) = (
@@ -208,8 +331,8 @@ pub fn paint(text: &str, cell: Bounds<Pixels>, color: Hsla, window: &mut Window)
 
     let (dx, dy) = ((x * scale).round(), (y * scale).round());
     let (dw, dh) = (((x + w) * scale).round() - dx, ((y + h) * scale).round() - dy);
-    if let Some(dots) = braille(c, dw as i32, dh as i32) {
-        for [x0, y0, x1, y1] in dots {
+    if let Some((dots, len)) = braille(c, dw as i32, dh as i32) {
+        for &[x0, y0, x1, y1] in &dots[..len] {
             rect(
                 (dx + x0 as f32) / scale,
                 (dy + y0 as f32) / scale,
@@ -233,10 +356,10 @@ pub fn paint(text: &str, cell: Bounds<Pixels>, color: Hsla, window: &mut Window)
         powerline(c, (x, y, w, h), line, color, window);
         return;
     }
-    if let Some((rects, alpha)) = blocks(c) {
+    if let Some((rects, len, alpha)) = blocks(c) {
         let mut color = color;
         color.a *= alpha;
-        for [x0, y0, x1, y1] in rects {
+        for &[x0, y0, x1, y1] in &rects[..len] {
             rect(x + x0 * w, y + y0 * h, x + x1 * w, y + y1 * h, color);
         }
         return;
@@ -308,13 +431,13 @@ pub fn paint(text: &str, cell: Bounds<Pixels>, color: Hsla, window: &mut Window)
         }
         // The crossing arms on each side of this arm (up/down for a horizontal arm).
         let (side_a, side_b) = if horizontal { (dirs[0], dirs[2]) } else { (dirs[3], dirs[1]) };
-        let lines: Vec<(f32, f32, u8, u8)> = if k == 3 {
-            vec![(-light, light, side_a, side_b), (light, light, side_b, side_a)]
+        let (arms, arm_count) = if k == 3 {
+            ([(-light, light, side_a, side_b), (light, light, side_b, side_a)], 2)
         } else {
             let (a, b) = if side_a >= side_b { (side_a, side_b) } else { (side_b, side_a) };
-            vec![(0.0, thick(k), a, b)]
+            ([(0.0, thick(k), a, b), (0.0, 0.0, 0, 0)], 1)
         };
-        for (off, t, before, after) in lines {
+        for &(off, t, before, after) in &arms[..arm_count] {
             let near = start(before, after, k == 3);
             let (c, edge) = if horizontal {
                 (cx, if sign > 0.0 { x + w } else { x })
@@ -395,16 +518,19 @@ mod tests {
                 .filter(|(bit, _)| pattern & (1 << bit) != 0)
                 .map(|(_, &(x, y))| [x, y, x + 2, y + 2])
                 .collect();
-            assert_eq!(braille(c, 8, 22).unwrap(), expected);
+            let (dots, len) = braille(c, 8, 22).unwrap();
+            assert_eq!(&dots[..len], expected.as_slice());
         }
         for w in 0..80 {
             for h in 0..160 {
-                for [x0, y0, x1, y1] in braille('⣿', w, h).unwrap() {
+                let (dots, len) = braille('⣿', w, h).unwrap();
+                for &[x0, y0, x1, y1] in &dots[..len] {
                     assert!(0 <= x0 && x0 <= x1 && x1 <= w);
                     assert!(0 <= y0 && y0 <= y1 && y1 <= h);
                     assert_eq!(x1 - x0, y1 - y0);
                 }
-                let dots = braille('⡇', w, h).unwrap();
+                let (dots, len) = braille('⡇', w, h).unwrap();
+                assert_eq!(len, 4);
                 let gaps = [
                     dots[1][1] - dots[0][1],
                     dots[2][1] - dots[1][1],
@@ -414,6 +540,26 @@ mod tests {
                 assert!(gaps.iter().max().unwrap() - gaps.iter().min().unwrap() <= 1, "{w}x{h}: {gaps:?}");
             }
         }
+    }
+
+    #[test]
+    fn is_sprite_char_matches_all_drawing_tables() {
+        for cp in 0x2300u32..=0x2950 {
+            if let Some(c) = char::from_u32(cp) {
+                let expected = lines(c).is_some()
+                    || blocks(c).is_some()
+                    || ('\u{2800}'..='\u{28FF}').contains(&c)
+                    || c == RECORD;
+                assert_eq!(is_sprite_char(c), expected, "U+{cp:04X}");
+            }
+        }
+        for cp in 0xE0A0u32..=0xE0CF {
+            if let Some(c) = char::from_u32(cp) {
+                assert_eq!(is_sprite_char(c), ('\u{E0B0}'..='\u{E0BF}').contains(&c), "U+{cp:04X}");
+            }
+        }
+        assert!(!is_sprite_char('A'));
+        assert!(!is_sprite_char('╱'));
     }
 
     #[test]

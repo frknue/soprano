@@ -1,7 +1,8 @@
 //! The dashboard driven headlessly: the inbox, the chat column, and drafting a new thread.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
     AppContext as _, Bounds, ClipboardEntry, ClipboardItem, Entity, ExternalPaths, FileDropEvent,
@@ -1477,4 +1478,84 @@ fn one_chip_drafts_a_thread_for_another_agents_model(cx: &mut TestAppContext) {
         Some(DashboardEvent::NewThread { profile_id, options, .. })
             if profile_id == "codex" && *options == [("model".to_owned(), "x/two".to_owned())]
     ));
+}
+
+#[gpui::test]
+fn ticks_skip_subagent_polling_when_drawer_is_closed_and_pause_when_hidden(cx: &mut TestAppContext) {
+    let mut workspace = Workspace::new();
+    let target = spawn(&mut workspace, "claude-code", "/tmp/soprano");
+    set_status(&mut workspace, &target, AgentStatus::Idle);
+
+    let subagent_polls = Rc::new(Cell::new(0usize));
+    let polls_clone = subagent_polls.clone();
+    let host = replying().subagents(move |_, _| {
+        polls_clone.set(polls_clone.get() + 1);
+        Vec::new()
+    });
+    let (harness, cx) = open(cx, workspace, host, 1000., 700.);
+    // Drawer starts closed and its SubagentDrawer entity reflects that.
+    assert!(harness.dashboard.read_with(cx, |d, cx| !d.drawer_open && !d.subagent_drawer.read(cx).is_open()));
+
+    // Observe dashboard notifications to ensure steady idle ticks do not trigger spurious notifies.
+    let notifies = Rc::new(Cell::new(0usize));
+    let notifies_clone = notifies.clone();
+    let dashboard = harness.dashboard.clone();
+    cx.update(|_, cx| {
+        cx.observe(&dashboard, move |_, _| notifies_clone.set(notifies_clone.get() + 1)).detach();
+    });
+
+    let polls_before = subagent_polls.get();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(subagent_polls.get(), polls_before, "closed drawer must not poll subagents on tick");
+    assert_eq!(notifies.get(), 0, "steady idle thread should not trigger cx.notify() on every 1s tick");
+
+    // Opening the drawer sets open=true and enables tick polling.
+    harness.dashboard.update(cx, |d, cx| d.toggle_subagent_drawer(cx));
+    cx.run_until_parked();
+    assert!(harness.dashboard.read_with(cx, |d, cx| d.drawer_open && d.subagent_drawer.read(cx).is_open()));
+    let polls_open = subagent_polls.get();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(subagent_polls.get() > polls_open, "open drawer polls subagents on tick while visible");
+
+    // Hiding the window drops the tick loop so zero polls happen while hidden.
+    cx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+    cx.run_until_parked();
+    let polls_hidden = subagent_polls.get();
+    cx.executor().advance_clock(Duration::from_secs(5));
+    cx.run_until_parked();
+    assert_eq!(subagent_polls.get(), polls_hidden, "hidden dashboard must not run 1s ticks");
+
+    // Becoming visible again triggers an immediate refresh and resumes ticking.
+    cx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+    cx.run_until_parked();
+    assert!(subagent_polls.get() > polls_hidden, "becoming visible refreshes immediately");
+}
+
+#[gpui::test]
+fn sidebar_viewport_culling_handles_many_threads_and_keeps_visible_bounds(cx: &mut TestAppContext) {
+    let mut workspace = Workspace::new();
+    let targets: Vec<TerminalTarget> = (0..12)
+        .map(|i| {
+            let target = spawn(&mut workspace, "claude-code", &format!("/tmp/proj-{i}"));
+            set_status(&mut workspace, &target, AgentStatus::Running);
+            target
+        })
+        .collect();
+    // 12 compact cards (12 * 63 = 756 px) inside a 360 px window so bottom rows sit offscreen.
+    let (harness, cx) = open(cx, workspace, replying(), 1000., 360.);
+    // First row is visible and keeps its exact compact card height (63 px).
+    assert_eq!(row_bounds(cx, &targets[0]).size.height, px(63.));
+    // Offscreen row far below the 360 px viewport is culled during prepaint.
+    let last_selector: &'static str = Box::leak(
+        format!("agent-dashboard-row-{}:{}", targets[11].pane_id, targets[11].tab_id).into_boxed_str(),
+    );
+    assert!(cx.debug_bounds(last_selector).is_none(), "offscreen row should be viewport-culled");
+    // Selection still reaches every item cleanly.
+    harness.dashboard.update_in(cx, |d, w, cx| {
+        d.select(&format!("{}:{}", targets[11].pane_id, targets[11].tab_id), w, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(selected_target(cx, &harness), Some(targets[11].clone()));
 }

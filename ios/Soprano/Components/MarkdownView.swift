@@ -172,7 +172,7 @@ struct CodeBlock: View {
             .padding(.vertical, 6)
             Rectangle().fill(palette.border).frame(height: 1)
             ScrollView(.horizontal) {
-                Text(code)
+                Text(palette.highlight(code, language: language))
                     .font(.mono)
                     .foregroundStyle(palette.foreground)
                     .textSelection(.enabled)

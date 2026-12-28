@@ -9,7 +9,8 @@
 //! Soprano's list on first sight. Before every switch, Soprano copies rotated
 //! refresh tokens from the live keyring back to the account they belong to.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -103,7 +104,17 @@ pub(crate) struct AgyAccountManager {
     /// Soprano's stored Antigravity logins (`MANAGED_SERVICE`).
     managed: Arc<dyn SecretStore>,
     runner: CommandRunner,
+    migrated: AtomicBool,
     queue: Mutex<()>,
+}
+
+/// Credentials already read during [`AgyAccountManager::list_with_credentials`] so usage
+/// resolution reuses them without re-reading the OS keyring.
+#[derive(Default)]
+pub(crate) struct AgyCredentialsSnapshot {
+    live: Option<AgyKeyringLogin>,
+    state: ManagedAccountsState,
+    stored: HashMap<String, AgyKeyringLogin>,
 }
 
 impl AgyAccountManager {
@@ -113,7 +124,7 @@ impl AgyAccountManager {
         managed: Arc<dyn SecretStore>,
         runner: CommandRunner,
     ) -> Self {
-        Self { store, live_keyring, managed, runner, queue: Mutex::new(()) }
+        Self { store, live_keyring, managed, runner, migrated: AtomicBool::new(false), queue: Mutex::new(()) }
     }
 
     fn serial(&self) -> MutexGuard<'_, ()> {
@@ -130,26 +141,41 @@ impl AgyAccountManager {
 
     // MARK: - Listing
 
+    #[cfg(test)]
     pub fn list(&self) -> AccountList {
+        self.list_with_credentials().0
+    }
+
+    /// Reads the live keyring and each managed slot at most once, returning both the UI rows
+    /// and a credential snapshot for [`Self::resolve_usage_credentials`].
+    pub(crate) fn list_with_credentials(&self) -> (AccountList, AgyCredentialsSnapshot) {
         let _serial = self.serial();
         let mut list = AccountList::new(AccountProvider::Antigravity);
         let _ = self.migrate_legacy_default_and_dedupe();
-        match self.read_live() {
+        let mut synced = None;
+        let live = match self.read_live() {
             Ok(live) => {
-                let _ = self.sync_live(live.as_ref());
+                synced = self.sync_live(live.as_ref()).ok().flatten();
+                live
             }
             Err(error) => {
                 list.unavailable_reason = Some(error.to_string());
+                None
             }
-        }
+        };
         let state = self.state();
         let now = Utc::now();
+        let mut stored_map = HashMap::with_capacity(state.accounts.len());
         list.accounts = state
             .accounts
             .iter()
             .map(|record| {
-                let stored = self.read_stored(&record.id).ok().flatten();
-                let problem = match stored {
+                let stored = if synced.as_ref().is_some_and(|(id, _)| id == &record.id) {
+                    synced.take().map(|(_, login)| login)
+                } else {
+                    self.read_stored(&record.id).ok().flatten()
+                };
+                let problem = match &stored {
                     None => Some(PROBLEM_SIGNED_OUT.to_owned()),
                     Some(login)
                         if login.is_expired(&now)
@@ -159,6 +185,9 @@ impl AgyAccountManager {
                     }
                     Some(_) => None,
                 };
+                if let Some(login) = stored {
+                    stored_map.insert(record.id.clone(), login);
+                }
                 AccountRow {
                     id: record.id.clone(),
                     identity: record.identity.clone(),
@@ -172,64 +201,83 @@ impl AgyAccountManager {
                 }
             })
             .collect();
-        list.selected_account_id = state.active_account_id;
-        list
+        list.selected_account_id = state.active_account_id.clone();
+        (list, AgyCredentialsSnapshot { live, state, stored: stored_map })
     }
 
     /// Valid access tokens for usage lookups across EVERY Antigravity account.
     /// If any account's 1-hour Google access token has expired and it has a
     /// refresh token, refreshes it through the official `agy models` command
     /// (restoring the live keyring immediately for inactive accounts).
+    #[cfg(test)]
     pub fn usage_credentials(&self) -> UsageCredentialsBatch {
-        let _serial = self.serial();
-        let _ = self.migrate_legacy_default_and_dedupe();
-        let mut batch = UsageCredentialsBatch::default();
-        let now = Utc::now();
+        let (_, snapshot) = self.list_with_credentials();
+        self.resolve_usage_credentials(snapshot, None)
+    }
 
-        let mut live = self.read_live().ok().flatten();
-        let _ = self.sync_live(live.as_ref());
-        if let Some(current) = live.as_ref()
-            && current.is_expired(&now)
-            && current.refresh_token.is_some()
+    /// Resolves usable access tokens from a snapshot captured by [`Self::list_with_credentials`],
+    /// avoiding duplicate keyring reads and refreshing expired tokens only for `only_row_ids`
+    /// (or all rows when `None`).
+    pub(crate) fn resolve_usage_credentials(
+        &self,
+        snapshot: AgyCredentialsSnapshot,
+        only_row_ids: Option<&HashSet<String>>,
+    ) -> UsageCredentialsBatch {
+        let _serial = self.serial();
+        let mut batch = UsageCredentialsBatch::default();
+        let wants = |row_id: &str| only_row_ids.is_none_or(|ids| ids.contains(row_id));
+
+        let AgyCredentialsSnapshot { mut live, state, mut stored } = snapshot;
+        let now = Utc::now();
+        if let Some(active_id) = state.active_account_id.as_deref()
+            && wants(active_id)
         {
-            self.refresh_live_token();
-            if let Ok(refreshed) = self.read_live() {
-                let _ = self.sync_live(refreshed.as_ref());
-                live = refreshed;
+            if let Some(current) = live.as_ref()
+                && current.is_expired(&now)
+                && current.refresh_token.is_some()
+            {
+                self.refresh_live_token();
+                if let Ok(refreshed) = self.read_live() {
+                    let _ = self.sync_live(refreshed.as_ref());
+                    if let Some(ref login) = refreshed {
+                        stored.insert(active_id.to_owned(), login.clone());
+                    }
+                    live = refreshed;
+                }
+            }
+            let now = Utc::now();
+            if let Some(live) = live.as_ref()
+                && let Some(token) = live.valid_access_token(&now)
+            {
+                batch.ready.push(UsageCredential {
+                    row_id: active_id.to_owned(),
+                    identity: live.identity.clone(),
+                    access_token: token,
+                    account_id: None,
+                });
             }
         }
 
-        let state = self.state();
-        let now = Utc::now();
-        if let Some(active_id) = state.active_account_id.as_deref()
-            && let Some(live) = live.as_ref()
-            && let Some(token) = live.valid_access_token(&now)
-        {
-            batch.ready.push(UsageCredential {
-                row_id: active_id.to_owned(),
-                identity: live.identity.clone(),
-                access_token: token,
-                account_id: None,
-            });
-        }
-
         for record in &state.accounts {
+            if !wants(&record.id) {
+                continue;
+            }
             if state.active_account_id.as_deref() == Some(record.id.as_str())
                 && batch.ready.iter().any(|c| c.row_id == record.id)
             {
                 continue;
             }
-            let Ok(Some(mut stored)) = self.read_stored(&record.id) else { continue };
+            let Some(mut login) = stored.remove(&record.id) else { continue };
             let now = Utc::now();
-            if stored.is_expired(&now)
-                && stored.refresh_token.is_some()
-                && let Some(refreshed) = self.refresh_inactive_slot(&record.id, &stored)
+            if login.is_expired(&now)
+                && login.refresh_token.is_some()
+                && let Some(refreshed) = self.refresh_inactive_slot(&record.id, &login)
             {
-                stored = refreshed;
+                login = refreshed;
             }
             let now = Utc::now();
-            let Some(token) = stored.valid_access_token(&now) else {
-                if stored.is_expired(&now) && stored.refresh_token.as_deref().is_none_or(str::is_empty) {
+            let Some(token) = login.valid_access_token(&now) else {
+                if login.is_expired(&now) && login.refresh_token.as_deref().is_none_or(str::is_empty) {
                     batch.auth_rejected.push(record.id.clone());
                 }
                 continue;
@@ -496,8 +544,12 @@ impl AgyAccountManager {
     }
 
     /// Migrates any legacy `system-default` Keychain slot into the flat `accounts`
-    /// list and removes duplicate entries for the same email.
+    /// list and removes duplicate entries for the same email. Runs at most once per
+    /// manager instance.
     fn migrate_legacy_default_and_dedupe(&self) -> AccountResult<()> {
+        if self.migrated.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
         if let Ok(Some(legacy)) = self.read_stored(LEGACY_DEFAULT_SLOT) {
             let state = self.state();
             if let Some(existing) = state.accounts.iter().find(|r| r.identity.matches(&legacy.identity)) {
@@ -560,9 +612,11 @@ impl AgyAccountManager {
 
     /// Reconciles the live keyring login into `state.accounts`: updates stored tokens
     /// when the account is already known, or auto-imports it if it is a new login.
-    fn sync_live(&self, live: Option<&AgyKeyringLogin>) -> AccountResult<()> {
+    /// Returns the synced account's id and login so callers can reuse it without
+    /// re-reading that keyring slot.
+    fn sync_live(&self, live: Option<&AgyKeyringLogin>) -> AccountResult<Option<(String, AgyKeyringLogin)>> {
         let Some(live) = live else {
-            return Ok(());
+            return Ok(None);
         };
         let state = self.state();
         if let Some(existing) = state.accounts.iter().find(|r| r.identity.matches(&live.identity)) {
@@ -579,6 +633,7 @@ impl AgyAccountManager {
                     record.plan = live.plan.clone();
                 }
             });
+            Ok(Some((existing_id, live.clone())))
         } else {
             let now = Utc::now();
             let record = ManagedAccountRecord {
@@ -590,12 +645,13 @@ impl AgyAccountManager {
                 last_authenticated_at: now,
             };
             self.managed.write(MANAGED_SERVICE, &record.id, &live.raw_secret)?;
+            let id = record.id.clone();
             self.update(|state| {
                 state.accounts.push(record.clone());
                 state.active_account_id = Some(record.id.clone());
             });
+            Ok(Some((id, live.clone())))
         }
-        Ok(())
     }
 }
 

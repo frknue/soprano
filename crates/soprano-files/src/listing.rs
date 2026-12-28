@@ -119,7 +119,13 @@ pub fn filter_matches(relative_path: &str, tokens: &[String]) -> bool {
         return true;
     }
     let haystack = relative_path.to_lowercase();
-    tokens.iter().all(|token| haystack.contains(token.as_str()))
+    filter_matches_lowercase(&haystack, tokens)
+}
+
+/// Like [`filter_matches`], taking an already-lowercased `lowercase_path` so callers
+/// filtering repeatedly avoid lowercasing every path on each keystroke.
+pub fn filter_matches_lowercase(lowercase_path: &str, tokens: &[String]) -> bool {
+    tokens.iter().all(|token| lowercase_path.contains(token.as_str()))
 }
 
 /// "stem copy.ext", then "stem copy 2.ext", "stem copy 3.ext", … — the

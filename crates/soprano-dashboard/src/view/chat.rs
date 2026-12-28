@@ -501,7 +501,7 @@ impl AgentDashboard {
 
     /// The `@` file-mention popup floating above the dashboard composer.
     fn render_mention_menu(&self, theme: &SopranoTheme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu = self.mention.as_ref()?;
+        let menu = &self.mention.as_ref()?.menu;
         let matches = self.shown_mentions();
         let empty = if menu.token.query.is_empty() {
             "No files found in this folder.".to_owned()
@@ -541,13 +541,13 @@ impl AgentDashboard {
                                 .child(empty),
                         );
                     }
-                    list.children(matches.into_iter().enumerate().map(|(index, path)| {
+                    list.children(matches.iter().enumerate().map(|(index, path)| {
                         let highlighted = menu.highlighted == Some(index);
-                        let (name, parent) = split_mention_path(&path);
+                        let (name, parent) = split_mention_path(path);
                         let name = name.to_owned();
                         let parent = parent.map(str::to_owned);
                         let icon_name = file_type_icon(&name);
-                        let insert = path;
+                        let insert = path.clone();
                         div()
                             .id(SharedString::from(format!("agent-dashboard-mention-{index}")))
                             .min_h(theme.z(28.))

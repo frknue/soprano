@@ -48,9 +48,14 @@ use crate::workspace::{WorkspaceHandle, WorkspaceUpdate};
 /// `runningCommandSampleInterval`). Shell integration reports the end of a command at once;
 /// the sample catches the start.
 pub const RUNNING_COMMAND_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
-/// How long, and how often, a command that just started is checked for being an agent.
+/// How long, and with what progressive backoff, a command that just started is checked for being an agent.
 const TYPED_AGENT_WATCH: Duration = Duration::from_secs(3);
-const TYPED_AGENT_POLL: Duration = Duration::from_millis(25);
+const TYPED_AGENT_BACKOFF: [Duration; 4] = [
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(350),
+];
 /// How long a starting Codex agent may stay "starting" before it counts as ready.
 pub const CODEX_READINESS_DELAY: Duration = Duration::from_millis(2500);
 /// How long an agent gets to say what a new thread would offer: its login shell starts first.
@@ -296,6 +301,9 @@ pub struct ContentHost {
     /// Tabs whose `Chat` view is being replaced by a plain shell after double `Ctrl+C`.
     returning_from_chat: HashSet<TerminalTarget>,
     last_restore_generation: u64,
+    /// Last synced `(maximized_pane_id, visible_targets)` so status/title-only workspace updates
+    /// can skip redundant orphan pruning, visibility syncs, and notifications.
+    last_visible_state: Option<(Option<String>, Vec<TerminalTarget>)>,
     copy_mode_target: Option<TerminalTarget>,
     /// The subagent monitor chat views show their tab agent's subagents from.
     subagents: Option<(Entity<SubagentFeed>, Subscription)>,
@@ -363,6 +371,7 @@ impl ContentHost {
             restarting: HashSet::new(),
             returning_from_chat: HashSet::new(),
             last_restore_generation,
+            last_visible_state: None,
             copy_mode_target: None,
             subagents: None,
             orchestrator: None,
@@ -377,6 +386,7 @@ impl ContentHost {
         host.remote_sessions = host.current_remote_sessions(cx);
         host.capture_login_shell_env_async(cx);
         host.sync_visible_contents(window, cx);
+        host.last_visible_state = Some(host.visible_content_state(cx));
         host.sync_comment_targets(cx);
         host
     }
@@ -605,28 +615,98 @@ impl ContentHost {
     // MARK: - Workspace changes
 
     fn handle_update(&mut self, update: &WorkspaceUpdate, window: &mut Window, cx: &mut Context<Self>) {
+        let did_lifecycle = !update.events.is_empty();
         for event in &update.events {
             match event {
                 WorkspaceEvent::Terminal(action) => self.handle_lifecycle(action, window, cx),
             }
         }
+        let mut did_document = false;
         for change in &update.changes {
             if let WorkspaceChange::Document(target) = change {
+                did_document = true;
                 self.handle_document_change(target, cx);
             }
         }
-        self.cancel_copy_mode_outside_active_terminal(cx);
         let generation = self.workspace.read(cx).workspace_restore_generation();
-        if generation != self.last_restore_generation {
+        let did_restore = generation != self.last_restore_generation;
+        if did_restore {
             self.last_restore_generation = generation;
             self.invalidate_all(cx);
         }
-        self.prune_orphans(cx);
-        self.sync_visible_contents(window, cx);
-        self.sync_content_visibility(window, cx);
+        // Pure title / working-directory / browser-URL changes never alter tab existence,
+        // visibility, or copy mode.
+        if !did_lifecycle
+            && !did_document
+            && !did_restore
+            && update.changes.iter().all(|c| {
+                matches!(
+                    c,
+                    WorkspaceChange::TabTitle(_)
+                        | WorkspaceChange::TabWorkingDirectory(_)
+                        | WorkspaceChange::BrowserUrl(_)
+                )
+            })
+        {
+            return;
+        }
+        self.cancel_copy_mode_outside_active_terminal(cx);
+        let has_orphans = did_restore || self.has_orphans(cx);
+        let visible_state = self.visible_content_state(cx);
+        let all_visible_present = visible_state.1.iter().all(|target| self.contents.contains_key(target));
+        let visible_changed = self.last_visible_state.as_ref() != Some(&visible_state);
+        // Status-only `WorkspaceChange::Model` updates leave the tab set and visible contents
+        // unchanged; skip expensive pruning, visibility updates, and redundant redraws.
+        if !did_lifecycle
+            && !did_document
+            && !did_restore
+            && !has_orphans
+            && all_visible_present
+            && !visible_changed
+        {
+            return;
+        }
+        if has_orphans {
+            self.prune_orphans(cx);
+        }
+        if !all_visible_present || visible_changed || did_lifecycle || did_document || did_restore {
+            self.sync_visible_contents(window, cx);
+            self.sync_content_visibility(window, cx);
+            self.last_visible_state = Some(self.visible_content_state(cx));
+        }
         self.sync_comment_targets(cx);
         self.refresh_unsaved(cx);
         cx.notify();
+    }
+
+    fn visible_content_state(&self, cx: &App) -> (Option<String>, Vec<TerminalTarget>) {
+        let workspace = self.workspace.read(cx);
+        let maximized = workspace.maximized_pane_id().map(str::to_owned);
+        let targets = workspace
+            .layout()
+            .map(|layout| {
+                layout
+                    .leaf_ids()
+                    .into_iter()
+                    .filter_map(|pane_id| {
+                        let tab = workspace.pane(&pane_id)?.active_tab()?;
+                        Some(TerminalTarget::new(&pane_id, &tab.id))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (maximized, targets)
+    }
+
+    fn has_orphans(&self, cx: &App) -> bool {
+        let workspace = self.workspace.read(cx);
+        if self.contents.keys().any(|target| workspace.tab(&target.pane_id, &target.tab_id).is_none()) {
+            return true;
+        }
+        if !self.remote_sessions.is_empty() {
+            return true;
+        }
+        workspace.panes().values().any(|pane| pane.tabs.iter().any(|tab| tab.remote.is_some()))
     }
 
     /// A file tab now shows another file (a rename or move, a reused preview): a reader
@@ -860,14 +940,17 @@ impl ContentHost {
         let orphans: Vec<TerminalTarget> =
             self.contents.keys().filter(|target| !live.contains(*target)).cloned().collect();
         for target in orphans {
+            cx.default_global::<soprano_ui::StatusClock>().forget(&target.tab_id);
             self.remove_content(&target, cx);
         }
         self.end_orphaned_remote_sessions(cx);
     }
 
     fn invalidate_all(&mut self, cx: &mut Context<Self>) {
+        self.last_visible_state = None;
         let targets: Vec<TerminalTarget> = self.contents.keys().cloned().collect();
         for target in targets {
+            cx.default_global::<soprano_ui::StatusClock>().forget(&target.tab_id);
             self.remove_content(&target, cx);
         }
         self.end_orphaned_remote_sessions(cx);
@@ -918,6 +1001,7 @@ impl ContentHost {
     }
 
     fn remove_content(&mut self, target: &TerminalTarget, cx: &mut Context<Self>) {
+        self.last_visible_state = None;
         self.subscriptions.remove(target);
         match self.contents.remove(target) {
             Some(PaneContent::Terminal(view)) => view.update(cx, |view, cx| view.destroy(cx)),
@@ -1506,6 +1590,42 @@ impl ContentHost {
         self.available_chat_agents(None, cx)
     }
 
+    /// Cached or live config options (model, effort, mode) for `profile_id`.
+    pub fn cached_chat_options(&self, profile_id: &str, cx: &App) -> Vec<AgentChatConfigOption> {
+        for content in self.contents.values() {
+            if let PaneContent::Chat(view) = content {
+                let session_rc = view.read(cx).session();
+                let session = session_rc.borrow();
+                if session.launch.profile_id == profile_id && !session.config_options().is_empty() {
+                    return session.config_options().to_vec();
+                }
+            }
+        }
+        self.chat_config_cache.get(profile_id).cloned().unwrap_or_default()
+    }
+
+    /// Hands off a live chat tab to `profile_id` in place (with optional model selection).
+    pub fn handoff_chat_agent(
+        &mut self,
+        target: &TerminalTarget,
+        profile_id: &str,
+        model: Option<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(view) = self.chat_for(target) else { return false };
+        self.switch_chat_agent(target, &view, profile_id, model, window, cx);
+        true
+    }
+
+    /// Current subagent snapshots for a thread tab.
+    pub fn subagents_for(&self, target: &TerminalTarget, cx: &App) -> Vec<soprano_agents::SubagentSnapshot> {
+        self.subagents
+            .as_ref()
+            .map(|(feed, _)| feed.read(cx).subagents(&target.tab_id, SystemTime::now(), cx))
+            .unwrap_or_default()
+    }
+
     /// What a new thread of `profile_id` would offer (its models, its thinking levels) once
     /// `opening` (option id, value) is applied: read off the UI thread from a throwaway
     /// conversation the agent keeps in a temporary folder. Nothing for an agent without a
@@ -1693,18 +1813,24 @@ impl ContentHost {
             },
             notify_parent_on_complete: false,
         };
-        match orch.update(cx, |o, cx| o.delegate(req, launch, opening, cx)) {
-            Ok(task_id) => {
-                let live = {
-                    let o = orch.read(cx);
-                    o.session(&task_id).zip(o.source(&task_id))
-                };
-                view.update(cx, |v, cx| v.subagent_delegated(&task_id, live, window, cx));
-            }
-            Err(err) => {
-                view.update(cx, |v, cx| v.subagent_delegate_failed(err, cx));
-            }
-        }
+        let task = orch.update(cx, |o, cx| o.delegate(req, launch, opening, cx));
+        let view = view.downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            let result = task.await;
+            let _ = view.update_in(cx, |v, window, cx| match result {
+                Ok(task_id) => {
+                    let live = {
+                        let o = orch.read(cx);
+                        o.session(&task_id).zip(o.source(&task_id))
+                    };
+                    v.subagent_delegated(&task_id, live, window, cx);
+                }
+                Err(err) => {
+                    v.subagent_delegate_failed(err, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn make_terminal(
@@ -1884,7 +2010,8 @@ impl ContentHost {
 
     /// A command started in a terminal: if it turns out to be an agent that opens in Chat UI by
     /// default (Settings ▸ Chat UI), the tab becomes its chat. Shell functions and launchers run
-    /// other programs first, so the foreground is looked at for a moment.
+    /// other programs first, so the foreground is looked at briefly off the UI thread with
+    /// progressive backoff, stopping early for commands that are not shells/wrappers/agents.
     fn watch_for_typed_agent(
         &mut self,
         target: &TerminalTarget,
@@ -1902,49 +2029,68 @@ impl ContentHost {
         let view = view.downgrade();
         cx.spawn(async move |this, cx| {
             let started = std::time::Instant::now();
+            let mut attempt = 0usize;
             while started.elapsed() < TYPED_AGENT_WATCH {
                 let Ok(Some(pid)) = view
                     .update(cx, |view, _| view.is_running_command().then(|| view.foreground_pid()).flatten())
                 else {
                     return;
                 };
-                if let Some(profile_id) = soprano_term::os::process_arguments(pid).and_then(|argv| {
-                    soprano_launch::typed_chat_agent(&argv).or_else(|| {
-                        let env = soprano_term::os::process_environment(pid)?;
-                        let marker = format!("SOPRANO_TYPED_CHAT={pid}:");
-                        let name = env.iter().find_map(|v| v.strip_prefix(&marker))?;
-                        soprano_launch::setup::PROFILES.iter().copied().find(|p| *p == name)
-                    })
-                }) {
-                    let _ = this.update(cx, |this, cx| this.open_typed_agent(&target, profile_id, pid, cx));
-                    return;
+                let probe = cx.background_spawn(async move { probe_typed_agent(pid) }).await;
+                match probe {
+                    TypedAgentProbe::Matched(profile_id) => {
+                        let Ok(Some(base_env)) = this.read_with(cx, |this, cx| {
+                            this.shell
+                                .read(cx)
+                                .launches_as_chat(profile_id)
+                                .then(|| this.launch_context.base_env.clone())
+                        }) else {
+                            return;
+                        };
+                        let outcome = cx
+                            .background_spawn(async move {
+                                if shell_has_other_jobs(pid) {
+                                    return None;
+                                }
+                                let env = soprano_term::os::process_environment(pid)?;
+                                if soprano_launch::typed_account_differs(&env, &base_env) {
+                                    return None;
+                                }
+                                Some(
+                                    soprano_term::os::process_cwd(pid)
+                                        .map(|cwd| cwd.to_string_lossy().into_owned()),
+                                )
+                            })
+                            .await;
+                        if let Some(cwd) = outcome {
+                            let _ = this.update(cx, |this, cx| {
+                                this.workspace.update(cx, |ws| {
+                                    ws.open_typed_agent_as_chat(
+                                        &target.pane_id,
+                                        &target.tab_id,
+                                        profile_id,
+                                        cwd.as_deref(),
+                                    )
+                                });
+                            });
+                        }
+                        return;
+                    }
+                    TypedAgentProbe::Stop => return,
+                    TypedAgentProbe::KeepWatching => {}
                 }
-                cx.background_executor().timer(TYPED_AGENT_POLL).await;
+                let delay = TYPED_AGENT_BACKOFF[attempt.min(TYPED_AGENT_BACKOFF.len() - 1)];
+                attempt += 1;
+                cx.background_executor().timer(delay).await;
             }
         })
         .detach();
     }
 
-    /// Opens the chat of the agent running as `pid` in `target`'s terminal.
-    fn open_typed_agent(
-        &mut self,
-        target: &TerminalTarget,
-        profile_id: &str,
-        pid: u32,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.opens_typed_agent(profile_id, pid, cx) {
-            return;
-        }
-        let cwd = soprano_term::os::process_cwd(pid).map(|cwd| cwd.to_string_lossy().into_owned());
-        self.workspace.update(cx, |ws| {
-            ws.open_typed_agent_as_chat(&target.pane_id, &target.tab_id, profile_id, cwd.as_deref())
-        });
-    }
-
     /// Whether the agent running as `pid` opens as a chat: not when its CLI is the default, when
     /// ending the shell would end other jobs of it, or when it runs with another account. An
     /// unreadable environment could name any account.
+    #[cfg(test)]
     fn opens_typed_agent(&self, profile_id: &str, pid: u32, cx: &App) -> bool {
         self.shell.read(cx).launches_as_chat(profile_id)
             && !shell_has_other_jobs(pid)
@@ -2153,6 +2299,80 @@ impl ContentHost {
             _ => {}
         }
     }
+}
+
+/// Outcome of inspecting a foreground process off the UI thread for [`ContentHost::watch_for_typed_agent`].
+enum TypedAgentProbe {
+    Matched(&'static str),
+    KeepWatching,
+    Stop,
+}
+
+fn probe_typed_agent(pid: u32) -> TypedAgentProbe {
+    let Some(argv) = soprano_term::os::process_arguments(pid) else {
+        return TypedAgentProbe::KeepWatching;
+    };
+    if let Some(profile_id) = soprano_launch::typed_chat_agent(&argv) {
+        return TypedAgentProbe::Matched(profile_id);
+    }
+    if let Some(env) = soprano_term::os::process_environment(pid) {
+        let marker = format!("SOPRANO_TYPED_CHAT={pid}:");
+        if let Some(name) = env.iter().find_map(|v| v.strip_prefix(&marker))
+            && let Some(profile_id) = soprano_launch::setup::PROFILES.iter().copied().find(|p| *p == name)
+        {
+            return TypedAgentProbe::Matched(profile_id);
+        }
+    }
+    if argv_could_become_typed_agent(&argv) { TypedAgentProbe::KeepWatching } else { TypedAgentProbe::Stop }
+}
+
+/// True only when `argv[0]` is a shell, version-manager/shim/wrapper, or JS runtime that might
+/// still `exec` into a chat agent. Ordinary commands (`git`, `cargo`, `vim`, `ls`, …) and agent
+/// binaries already invoked with non-chat flags (`claude -p …`, `codex exec …`) stop early.
+fn argv_could_become_typed_agent(argv: &[String]) -> bool {
+    let Some(program) = argv.first() else {
+        return false;
+    };
+    let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    let name = name.strip_prefix('-').unwrap_or(name);
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "ash"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "nu"
+            | "nushell"
+            | "pwsh"
+            | "elvish"
+            | "env"
+            | "nohup"
+            | "time"
+            | "nice"
+            | "timeout"
+            | "mise"
+            | "asdf"
+            | "volta"
+            | "fnm"
+            | "nvm"
+            | "nodenv"
+            | "nix"
+            | "direnv"
+            | "npx"
+            | "pnpx"
+            | "bunx"
+            | "node"
+            | "bun"
+            | "deno"
+            | "soprano"
+            | "soprano-dev"
+    )
 }
 
 /// Whether the shell that runs `pid` in its foreground has background jobs too. Copies of the
@@ -3626,5 +3846,20 @@ pub(crate) mod tests {
         assert_eq!(palette.background, theme.terminal.background);
         assert_eq!(palette.palette, theme.terminal.ansi);
         assert_eq!(palette.cursor_text, theme.terminal.cursor_accent);
+    }
+
+    #[test]
+    fn typed_agent_watch_stops_early_for_non_wrapper_commands() {
+        let args = |parts: &[&str]| parts.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(argv_could_become_typed_agent(&args(&["/bin/zsh", "-c", "claude"])));
+        assert!(argv_could_become_typed_agent(&args(&["-bash"])));
+        assert!(argv_could_become_typed_agent(&args(&["node", "/opt/bin/wrapper.js"])));
+        assert!(argv_could_become_typed_agent(&args(&["mise", "exec", "--", "codex"])));
+        assert!(argv_could_become_typed_agent(&args(&["soprano", "chat"])));
+        assert!(!argv_could_become_typed_agent(&args(&["git", "status"])));
+        assert!(!argv_could_become_typed_agent(&args(&["cargo", "test"])));
+        assert!(!argv_could_become_typed_agent(&args(&["vim", "README.md"])));
+        assert!(!argv_could_become_typed_agent(&args(&["claude", "-p", "hi"])));
+        assert!(!argv_could_become_typed_agent(&[]));
     }
 }

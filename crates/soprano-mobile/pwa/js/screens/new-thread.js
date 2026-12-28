@@ -47,6 +47,22 @@ export function mountNewThread(root) {
     showPath();
     const agent = h('select', { class: 'field' },
       agents.map((a) => h('option', { value: a.id, text: a.name, selected: a === initialAgent })));
+    const optionsWrap = h('div', { class: 'form-options' });
+    const selectedOptions = new Map();
+    const renderOptions = () => {
+      selectedOptions.clear();
+      const profile = agents.find((a) => a.id === agent.value);
+      const opts = profile?.default_options ?? [];
+      optionsWrap.replaceChildren(...opts.map((opt) => {
+        selectedOptions.set(opt.id, opt.current_value);
+        const select = h('select', { class: 'field' },
+          opt.values.map((v) => h('option', { value: v.value, text: v.name, selected: v.value === opt.current_value })));
+        select.addEventListener('change', () => selectedOptions.set(opt.id, select.value));
+        return field(opt.name, select);
+      }));
+    };
+    agent.addEventListener('change', renderOptions);
+    renderOptions();
     const message = h('textarea', {
       class: 'field message-field',
       rows: 5,
@@ -60,6 +76,7 @@ export function mountNewThread(root) {
     const form = h('form', { class: 'form' },
       field('Project', project, path),
       field('Agent', agent),
+      optionsWrap,
       field('Message', message),
       error,
       submit);
@@ -71,7 +88,8 @@ export function mountNewThread(root) {
       submit.disabled = true;
       submit.append(spinner('Starting'));
       try {
-        const created = await post('/api/threads', { profile_id: agent.value, cwd: project.value, prompt, options: [] });
+        const options = [...selectedOptions.entries()].filter(([, value]) => value);
+        const created = await post('/api/threads', { profile_id: agent.value, cwd: project.value, prompt, options });
         localStorage.setItem(LAST_PROJECT_KEY, project.value);
         localStorage.setItem(LAST_AGENT_KEY, agent.value);
         go(created?.thread_id ? threadHash(created.thread_id) : '#/', { replace: true });

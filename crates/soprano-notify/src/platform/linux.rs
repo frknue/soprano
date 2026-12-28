@@ -8,11 +8,15 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use notify_rust::{ActionResponse, Hint, Notification, NotificationHandle};
 use soprano_platform::AppIdentity;
 
 use super::{Banner, ClickHandler, NotificationBackend, SystemAuthorization};
+
+/// How long a cached D-Bus `get_server_information()` check stays valid before re-probing.
+const SERVER_CHECK_TTL: Duration = Duration::from_secs(60);
 
 pub(crate) fn backend(
     identity: &AppIdentity,
@@ -23,6 +27,7 @@ pub(crate) fn backend(
         desktop_entry: identity.id.clone(),
         on_click,
         shown: Arc::new(Mutex::new(HashMap::new())),
+        server_running: Arc::new(Mutex::new(None)),
         next_generation: AtomicU64::new(0),
     }))
 }
@@ -40,7 +45,30 @@ struct LinuxBackend {
     desktop_entry: String,
     on_click: ClickHandler,
     shown: Arc<Mutex<HashMap<String, Shown>>>,
+    /// Cached `(running, checked_at)` result of `get_server_information()` so `deliver()`
+    /// does not spawn a thread and do a D-Bus round-trip on every notification.
+    server_running: Arc<Mutex<Option<(bool, Instant)>>>,
     next_generation: AtomicU64,
+}
+
+impl LinuxBackend {
+    fn cached_server_running(&self) -> Option<bool> {
+        let guard = self.server_running.lock().unwrap_or_else(|p| p.into_inner());
+        guard.and_then(|(running, at)| (at.elapsed() < SERVER_CHECK_TTL).then_some(running))
+    }
+
+    fn probe_server_running(&self, done: impl FnOnce(bool) + Send + 'static) {
+        if let Some(running) = self.cached_server_running() {
+            done(running);
+            return;
+        }
+        let cache = self.server_running.clone();
+        thread::spawn(move || {
+            let running = server_is_running();
+            *cache.lock().unwrap_or_else(|p| p.into_inner()) = Some((running, Instant::now()));
+            done(running);
+        });
+    }
 }
 
 fn server_is_running() -> bool {
@@ -69,17 +97,13 @@ fn body_text(banner: &Banner) -> String {
 
 impl NotificationBackend for LinuxBackend {
     fn authorization_status(&self, done: Box<dyn FnOnce(SystemAuthorization) + Send>) {
-        thread::spawn(move || {
-            done(if server_is_running() {
-                SystemAuthorization::Authorized
-            } else {
-                SystemAuthorization::Unknown
-            })
+        self.probe_server_running(move |running| {
+            done(if running { SystemAuthorization::Authorized } else { SystemAuthorization::Unknown });
         });
     }
 
     fn request_authorization(&self, done: Box<dyn FnOnce(bool) + Send>) {
-        thread::spawn(move || done(server_is_running()));
+        self.probe_server_running(done);
     }
 
     fn post(&self, banner: Banner, done: Box<dyn FnOnce(Result<(), String>) + Send>) {
@@ -87,6 +111,7 @@ impl NotificationBackend for LinuxBackend {
         let desktop_entry = self.desktop_entry.clone();
         let on_click = self.on_click.clone();
         let shown = self.shown.clone();
+        let server_running = self.server_running.clone();
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         thread::spawn(move || {
             let body = body_text(&banner);
@@ -109,8 +134,14 @@ impl NotificationBackend for LinuxBackend {
                 notification.id(id);
             }
             let handle = match notification.show() {
-                Ok(handle) => handle,
-                Err(error) => return done(Err(error.to_string())),
+                Ok(handle) => {
+                    *server_running.lock().unwrap_or_else(|p| p.into_inner()) = Some((true, Instant::now()));
+                    handle
+                }
+                Err(error) => {
+                    *server_running.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                    return done(Err(error.to_string()));
+                }
             };
             let id = handle.id();
             shown.lock().expect("shown lock").insert(banner.identifier.clone(), Shown { handle, generation });

@@ -5,8 +5,10 @@
 //! (`EditorLineNumberRuler`) in the terminal font at 11, muted, right-aligned 10 px from its
 //! edge on the text's background with no rule; keywords semibold, comments italic.
 
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::ops::Range;
+use std::sync::Arc;
 
 use gpui::{
     App, Bounds, ContentMask, DispatchPhase, Element, ElementId, ElementInputHandler, Entity, Font,
@@ -33,6 +35,37 @@ pub(super) const SCROLLBAR_INSET: f32 = 4.0;
 use crate::colors::SurfaceColors;
 use crate::rich::diff::digit_width;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RowCacheKey {
+    text_version: u64,
+    highlights_version: u64,
+    zoom_bits: u32,
+    is_dark: bool,
+    fg_bits: [u32; 4],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NumberCacheKey {
+    zoom_bits: u32,
+    muted_bits: [u32; 4],
+}
+
+fn hsla_bits(color: gpui::Hsla) -> [u32; 4] {
+    [color.h.to_bits(), color.s.to_bits(), color.l.to_bits(), color.a.to_bits()]
+}
+
+/// Bounded per-view cache of shaped text lines, gutter numbers, and monospace digit metrics.
+#[derive(Default)]
+pub(super) struct EditorRenderCache {
+    row_key: Option<RowCacheKey>,
+    rows: HashMap<usize, Arc<LaidRow>>,
+    number_key: Option<NumberCacheKey>,
+    numbers: HashMap<usize, Arc<ShapedLine>>,
+    digits: Option<(f32, f32)>,
+}
+
+const ROW_CACHE_LIMIT: usize = 512;
+
 /// One visible row as laid out.
 #[derive(Clone)]
 pub(super) struct LaidRow {
@@ -54,7 +87,7 @@ pub(super) struct EditorLayout {
     pub gutter_width: Pixels,
     /// Window position of row 0, column 0 (scroll applied).
     pub text_origin: Point<Pixels>,
-    pub rows: Vec<LaidRow>,
+    pub rows: Vec<Arc<LaidRow>>,
     pub line_count: usize,
     pub zoom: f32,
 }
@@ -162,7 +195,7 @@ impl<T: Clone + Eq + Hash + 'static> EditorElement<T> {
 
 pub(super) struct EditorPaint {
     layout: EditorLayout,
-    numbers: Vec<(usize, ShapedLine)>,
+    numbers: Vec<(usize, Arc<ShapedLine>)>,
     selection: Range<usize>,
     caret: Option<(usize, CursorStyle)>,
     /// Text an input method is composing: underlined.
@@ -289,16 +322,6 @@ impl<T: Clone + Eq + Hash + 'static> Element for EditorElement<T> {
         let (anchor, head) = (view.anchor, view.head);
         let raw_selection = view.selected_range();
         let (mut scroll, autoscroll, mut widest) = (view.scroll, view.autoscroll, view.widest_columns);
-        let matches: Vec<(Range<usize>, bool)> = if view.find.visible {
-            view.find
-                .matches
-                .iter()
-                .enumerate()
-                .map(|(index, found)| (found.clone(), Some(index) == view.find.current))
-                .collect()
-        } else {
-            Vec::new()
-        };
         let documents = view.documents.read(cx);
         let document: &EditorDocument = documents.document(view.document)?;
         let selection =
@@ -312,9 +335,12 @@ impl<T: Clone + Eq + Hash + 'static> Element for EditorElement<T> {
             weight: FontWeight::NORMAL,
             ..window.text_style().font()
         };
-        let char_width = px(digit_width(FONT_SIZE, window) * zoom);
+        let mut cache = view.render_cache.borrow_mut();
+        let (font_digit, gutter_digit) = *cache
+            .digits
+            .get_or_insert_with(|| (digit_width(FONT_SIZE, window), digit_width(GUTTER_FONT_SIZE, window)));
+        let char_width = px(font_digit * zoom);
         let line_count = document.line_count();
-        let gutter_digit = digit_width(GUTTER_FONT_SIZE, window);
         let gutter_width = px(number_column_width(line_count, gutter_digit) * zoom);
         let inset = point(px(TEXT_INSET_X * zoom), px(TEXT_INSET_Y * zoom));
 
@@ -323,7 +349,7 @@ impl<T: Clone + Eq + Hash + 'static> Element for EditorElement<T> {
             let rope = document.rope();
             let row = rope.byte_to_line(head.min(rope.len_bytes()));
             let (range, text) = layout::line(document, row);
-            let line = DisplayLine::new(&text);
+            let line = DisplayLine::new_capped(&text);
             let column = line.column_of(line.display_offset(head.saturating_sub(range.start)));
             let top = line_height * row as f32 + inset.y;
             let viewport = bounds.size.height;
@@ -347,6 +373,27 @@ impl<T: Clone + Eq + Hash + 'static> Element for EditorElement<T> {
             LINE_HEIGHT,
             line_count,
         );
+        let row_key = RowCacheKey {
+            text_version: document.text_version(),
+            highlights_version: document.highlights_version(),
+            zoom_bits: zoom.to_bits(),
+            is_dark: colors.is_dark,
+            fg_bits: hsla_bits(colors.foreground),
+        };
+        if cache.row_key != Some(row_key) {
+            cache.rows.clear();
+            cache.row_key = Some(row_key);
+        } else if cache.rows.len() > ROW_CACHE_LIMIT {
+            cache.rows.retain(|&row, _| row >= rows_range.start && row < rows_range.end);
+        }
+        let number_key = NumberCacheKey { zoom_bits: zoom.to_bits(), muted_bits: hsla_bits(colors.muted) };
+        if cache.number_key != Some(number_key) {
+            cache.numbers.clear();
+            cache.number_key = Some(number_key);
+        } else if cache.numbers.len() > ROW_CACHE_LIMIT {
+            cache.numbers.retain(|&row, _| row >= rows_range.start && row < rows_range.end);
+        }
+
         let text_origin =
             point(bounds.origin.x + gutter_width + inset.x - scroll.x, bounds.origin.y + inset.y - scroll.y);
         let tokens = document.tokens();
@@ -354,38 +401,66 @@ impl<T: Clone + Eq + Hash + 'static> Element for EditorElement<T> {
         let mut numbers = Vec::with_capacity(rows_range.len());
         let number_font = Font { family: TERMINAL_FONT_FAMILY.into(), ..window.text_style().font() };
         for row in rows_range {
-            let (range, text) = layout::line(document, row);
-            let next_start =
-                if row + 1 < line_count { document.rope().line_to_byte(row + 1) } else { range.end };
-            let display = DisplayLine::new(&text);
-            widest = widest.max(display.columns());
-            let line_runs = runs(&range, &display, tokens, &colors, &font);
-            let shaped = window.text_system().shape_line(
-                SharedString::from(display.text.clone()),
-                font_size,
-                &line_runs,
-                None,
-            );
-            let label = (row + 1).to_string();
-            let number_run = TextRun {
-                len: label.len(),
-                font: number_font.clone(),
-                color: colors.muted,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
+            let laid = if let Some(cached) = cache.rows.get(&row) {
+                cached.clone()
+            } else {
+                let (range, text) = layout::line(document, row);
+                let next_start =
+                    if row + 1 < line_count { document.rope().line_to_byte(row + 1) } else { range.end };
+                let display = DisplayLine::new_capped(&text);
+                let line_runs = runs(&range, &display, tokens, &colors, &font);
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(display.text.clone()),
+                    font_size,
+                    &line_runs,
+                    None,
+                );
+                let laid = Arc::new(LaidRow { row, range, next_start, display, shaped });
+                cache.rows.insert(row, laid.clone());
+                laid
             };
-            numbers.push((
-                row,
-                window.text_system().shape_line(
+            widest = widest.max(laid.display.columns());
+            let number = if let Some(cached) = cache.numbers.get(&row) {
+                cached.clone()
+            } else {
+                let label = (row + 1).to_string();
+                let number_run = TextRun {
+                    len: label.len(),
+                    font: number_font.clone(),
+                    color: colors.muted,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = Arc::new(window.text_system().shape_line(
                     label.into(),
                     px(GUTTER_FONT_SIZE * zoom),
                     &[number_run],
                     None,
-                ),
-            ));
-            rows.push(LaidRow { row, range, next_start, display, shaped });
+                ));
+                cache.numbers.insert(row, shaped.clone());
+                shaped
+            };
+            numbers.push((row, number));
+            rows.push(laid);
         }
+        drop(cache);
+
+        // Slice only matches overlapping the visible byte range in O(log M + visible_matches).
+        let matches: Vec<(Range<usize>, bool)> =
+            if view.find.visible && !view.find.matches.is_empty() && !rows.is_empty() {
+                let vis_start = rows.first().map_or(0, |r| r.range.start);
+                let vis_end = rows.last().map_or(0, |r| r.next_start);
+                let first_idx = view.find.matches.partition_point(|found| found.end <= vis_start);
+                view.find.matches[first_idx..]
+                    .iter()
+                    .enumerate()
+                    .take_while(|(_, found)| found.start < vis_end)
+                    .map(|(offset, found)| (found.clone(), Some(first_idx + offset) == view.find.current))
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let layout = EditorLayout {
             bounds,
             line_height,
@@ -453,6 +528,7 @@ impl<T: Clone + Eq + Hash + 'static> Element for EditorElement<T> {
             bounds.bottom_right(),
         );
         window.with_content_mask(Some(ContentMask { bounds: text_area }), |window| {
+            let mut match_cursor = 0usize;
             for laid in &layout.rows {
                 let top = layout.row_top(laid.row);
                 let band = |range: &Range<usize>, extends: bool| -> Option<Bounds<Pixels>> {
@@ -474,7 +550,13 @@ impl<T: Clone + Eq + Hash + 'static> Element for EditorElement<T> {
                 {
                     window.paint_quad(fill(rect, colors.selection));
                 }
-                for (found, current) in &matches {
+                while match_cursor < matches.len() && matches[match_cursor].0.end <= laid.range.start {
+                    match_cursor += 1;
+                }
+                for (found, current) in &matches[match_cursor..] {
+                    if found.start >= laid.next_start {
+                        break;
+                    }
                     if let Some(rect) = band(found, false) {
                         window.paint_quad(fill(
                             rect,

@@ -246,6 +246,8 @@ pub struct InlineDiff {
     pub highlights: HunkHighlights,
     /// The largest line number shown (the number column's width).
     pub max_number: usize,
+    /// The widest line or separator, in monospaced columns (capped at `MAXIMUM_DRAWN_LENGTH`).
+    pub max_columns: usize,
     hunks: Vec<DiffHunk>,
     path: String,
     highlightable: bool,
@@ -271,6 +273,7 @@ impl InlineDiff {
             if index > 0 || !hunk.section.is_empty() {
                 let separator =
                     if hunk.section.is_empty() { "⋯".to_string() } else { hunk.section.clone() };
+                inline.max_columns = inline.max_columns.max(diff::columns(&separator));
                 inline.lines.push(InlineDiffLine::Separator(separator));
             }
             for line in &hunk.lines {
@@ -287,9 +290,11 @@ impl InlineDiff {
                     inline.max_number =
                         inline.max_number.max(line.old_number.unwrap_or(0)).max(line.new_number.unwrap_or(0));
                 }
+                inline.max_columns = inline.max_columns.max(line.columns());
                 inline.lines.push(InlineDiffLine::Line { line, numbered });
             }
         }
+        inline.max_columns = inline.max_columns.min(diff::MAXIMUM_DRAWN_LENGTH);
         // Unpositioned hunks share line numbers, so their tokens would collide.
         inline.highlightable = all_numbered && inline.lines.len() <= Self::HIGHLIGHT_LIMIT;
         inline.hunks = hunks;

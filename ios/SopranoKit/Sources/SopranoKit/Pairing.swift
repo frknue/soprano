@@ -50,11 +50,18 @@ public struct PairLink: Sendable, Hashable {
 }
 
 /// This phone's pairing with one Soprano: where it is and the session token it issued.
-public struct PairedSession: Codable, Sendable, Hashable {
+public struct PairedSession: Codable, Sendable, Hashable, Identifiable {
     public var server: URL
     public var token: String
     /// The computer's name when the session was made; the inbox shows the current one.
     public var hostName: String
+
+    public var id: String { server.absoluteString }
+
+    public var displayName: String {
+        if !hostName.isEmpty { return hostName }
+        return server.host() ?? server.absoluteString
+    }
 
     public init(server: URL, token: String, hostName: String = "") {
         self.server = server
@@ -81,26 +88,72 @@ public func sessionToken(fromSetCookie header: String) -> String? {
     return nil
 }
 
-/// Where the paired session is kept between launches.
+/// Where paired sessions are kept between launches.
 public protocol SessionStore: Sendable {
     func load() -> PairedSession?
     func save(_ session: PairedSession?)
+    func loadAll() -> [PairedSession]
+    func saveAll(_ sessions: [PairedSession], activeID: String?)
+}
+
+public extension SessionStore {
+    func loadAll() -> [PairedSession] {
+        load().map { [$0] } ?? []
+    }
+
+    func saveAll(_ sessions: [PairedSession], activeID: String?) {
+        let active = activeID.flatMap { id in sessions.first { $0.id == id } } ?? sessions.first
+        save(active)
+    }
 }
 
 /// A session store that forgets on quit: tests and previews.
 public final class MemorySessionStore: SessionStore, @unchecked Sendable {
     private let lock = NSLock()
-    private var session: PairedSession?
+    private var sessions: [PairedSession]
+    private var activeID: String?
 
     public init(_ session: PairedSession? = nil) {
-        self.session = session
+        self.sessions = session.map { [$0] } ?? []
+        self.activeID = session?.id
+    }
+
+    public init(sessions: [PairedSession], activeID: String? = nil) {
+        self.sessions = sessions
+        self.activeID = activeID ?? sessions.first?.id
     }
 
     public func load() -> PairedSession? {
-        lock.withLock { session }
+        lock.withLock {
+            if let activeID, let match = sessions.first(where: { $0.id == activeID }) { return match }
+            return sessions.first
+        }
     }
 
     public func save(_ session: PairedSession?) {
-        lock.withLock { self.session = session }
+        lock.withLock {
+            if let session {
+                if let index = sessions.firstIndex(where: { $0.id == session.id }) {
+                    sessions[index] = session
+                } else {
+                    sessions.append(session)
+                }
+                activeID = session.id
+            } else {
+                sessions.removeAll()
+                activeID = nil
+            }
+        }
+    }
+
+    public func loadAll() -> [PairedSession] {
+        lock.withLock { sessions }
+    }
+
+    public func saveAll(_ sessions: [PairedSession], activeID: String?) {
+        lock.withLock {
+            self.sessions = sessions
+            self.activeID = activeID ?? sessions.first?.id
+        }
     }
 }

@@ -1263,10 +1263,11 @@ impl ComposerView {
     /// The `@` file-mention menu: floats above the composer; the editor keeps the keyboard and
     /// forwards ↑/↓, Return, Tab and Escape.
     pub(crate) fn render_mention_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu = self.mention.clone()?;
+        let cached = self.mention.as_ref()?;
+        let menu = cached.menu.clone();
+        let matches = cached.matches.clone();
         let t = cx.soprano_theme().clone();
         let zoom = t.chat_zoom_factor();
-        let matches = self.shown_mentions();
         let empty = mention_empty_text(&menu.token.query, self.indexing_files());
         Some(
             div()

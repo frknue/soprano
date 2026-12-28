@@ -1535,13 +1535,16 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
                 // Deleting the final line without a trailing newline also removes the preceding `\n`.
                 let delete_range = if linewise {
                     self.with_document(cx, |doc| {
-                        let text = doc.rope().byte_slice(range.clone()).to_string();
-                        if !text.ends_with('\n') && range.start > 0 {
-                            let before = doc.rope().byte_slice(0..range.start).to_string();
-                            if before.ends_with("\r\n") {
-                                range.start - 2..range.end
-                            } else if before.ends_with('\n') {
-                                range.start - 1..range.end
+                        let rope = doc.rope();
+                        let ends_with_newline =
+                            range.end > range.start && rope.get_byte(range.end - 1) == Some(b'\n');
+                        if !ends_with_newline && range.start > 0 {
+                            if rope.get_byte(range.start - 1) == Some(b'\n') {
+                                if range.start >= 2 && rope.get_byte(range.start - 2) == Some(b'\r') {
+                                    range.start - 2..range.end
+                                } else {
+                                    range.start - 1..range.end
+                                }
                             } else {
                                 range.clone()
                             }

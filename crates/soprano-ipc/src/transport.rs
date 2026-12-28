@@ -364,13 +364,14 @@ enum Line {
     TooLong,
 }
 
-/// Reads one line by polling the stream in non-blocking mode until `deadline`. Polling holds the
-/// deadline on every platform: named pipes on Windows ignore receive timeouts, so a blocking read
-/// on a client that never writes would hold its thread forever. Leaves the stream non-blocking.
+/// Reads one line in non-blocking mode until `deadline`. Uses `libc::poll` on Unix for
+/// immediate wakeups without sleep latency; on Windows falls back to short exponential sleep
+/// polling because named pipes ignore receive timeouts. Leaves the stream non-blocking.
 fn read_line(stream: &Stream, cap: usize, deadline: Instant) -> io::Result<Line> {
     stream.set_nonblocking(true)?;
     let mut line = Vec::new();
     let mut chunk = [0u8; 64 * 1024];
+    #[cfg(not(unix))]
     let mut pause = Duration::from_millis(1);
     loop {
         match (&*stream).read(&mut chunk) {
@@ -385,19 +386,65 @@ fn read_line(stream: &Stream, cap: usize, deadline: Instant) -> io::Result<Line>
                 if line.len() > cap {
                     return Ok(Line::TooLong);
                 }
-                pause = Duration::from_millis(1);
+                #[cfg(not(unix))]
+                {
+                    pause = Duration::from_millis(1);
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for a line"));
+                #[cfg(unix)]
+                {
+                    wait_readable(stream, deadline)?;
                 }
-                thread::sleep(pause.min(deadline - now));
-                pause = (pause * 2).min(Duration::from_millis(20));
+                #[cfg(not(unix))]
+                {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for a line"));
+                    }
+                    thread::sleep(pause.min(deadline - now));
+                    pause = (pause * 2).min(Duration::from_millis(20));
+                }
             }
             Err(error) => return Err(error),
         }
+    }
+}
+
+#[cfg(unix)]
+fn wait_readable(stream: &Stream, deadline: Instant) -> io::Result<()> {
+    use std::os::fd::{AsFd, AsRawFd};
+
+    let Stream::UdSocket(uds) = stream;
+    let fd = uds.as_fd().as_raw_fd();
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for a line"));
+        }
+        let remaining = deadline - now;
+        let timeout_ms = remaining
+            .as_millis()
+            .saturating_add(u128::from(!remaining.subsec_nanos().is_multiple_of(1_000_000)))
+            .clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: `pfd` points to a single valid `pollfd` for the duration of `poll`.
+        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if ready > 0 {
+            return Ok(());
+        }
+        if ready == 0 {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for a line"));
+            }
+            continue;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(error);
     }
 }
 

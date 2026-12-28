@@ -216,51 +216,14 @@ impl AgentTimeline {
     }
 
     pub fn from_entries_with_limit(entries: &[AgentTranscriptEntry], limit: usize) -> Self {
-        let visible = current_branch(entries);
-        let mut items: Vec<AgentTimelineItem> = Vec::new();
-        let mut index_by_id: HashMap<String, usize> = HashMap::new();
-        let mut dropped: HashSet<String> = HashSet::new();
-        // Ids a second record rewrote: the finished item now stands there, and Codex reuses the
-        // provisional call's id for it.
-        let mut replaced: HashSet<String> = HashSet::new();
+        let refs: Vec<&AgentTranscriptEntry> = entries.iter().collect();
+        Self::from_entry_refs_with_limit(&refs, limit)
+    }
 
-        for entry in visible {
-            for item in &entry.items {
-                if item.is_prompt() {
-                    for existing in &mut items {
-                        if let TimelineItemKind::Tool(call) = &mut existing.kind
-                            && call.state == ToolCallState::Running
-                        {
-                            call.state = ToolCallState::Interrupted;
-                        }
-                    }
-                }
-                if let Some(&index) = index_by_id.get(&item.id) {
-                    items[index] = item.clone();
-                    replaced.insert(item.id.clone());
-                } else {
-                    index_by_id.insert(item.id.clone(), items.len());
-                    items.push(item.clone());
-                }
-            }
-            for (call_id, result) in &entry.results {
-                if let Some(&index) = index_by_id.get(call_id)
-                    && let TimelineItemKind::Tool(call) = &mut items[index].kind
-                {
-                    call.apply(result);
-                }
-            }
-            dropped.extend(entry.dropped_item_ids.iter().cloned());
-        }
-
-        dropped.retain(|id| !replaced.contains(id));
-        if !dropped.is_empty() {
-            items.retain(|item| !dropped.contains(&item.id));
-        }
-        if items.len() > limit {
-            items.drain(..items.len() - limit);
-        }
-        Self { items }
+    pub(crate) fn from_entry_refs_with_limit(entries: &[&AgentTranscriptEntry], limit: usize) -> Self {
+        let mut inc = IncrementalTimeline::new(limit);
+        inc.rebuild_refs(entries);
+        inc.into_timeline()
     }
 
     /// The newest tool call still waiting for its result.
@@ -272,21 +235,193 @@ impl AgentTimeline {
     }
 }
 
+/// Incremental folder for [`AgentTimeline`]: applies linearly appended transcript entries in O(1)
+/// and falls back to a full rebuild only on branch switches, rewinds, provisional drops, or
+/// entry-buffer truncation.
+pub(crate) struct IncrementalTimeline {
+    timeline: AgentTimeline,
+    index_by_id: HashMap<String, usize>,
+    last_leaf_id: Option<String>,
+    has_tree: bool,
+    limit: usize,
+}
+
+impl IncrementalTimeline {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            timeline: AgentTimeline::default(),
+            index_by_id: HashMap::new(),
+            last_leaf_id: None,
+            has_tree: false,
+            limit,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.timeline.items.clear();
+        self.index_by_id.clear();
+        self.last_leaf_id = None;
+        self.has_tree = false;
+    }
+
+    pub(crate) fn timeline(&self) -> &AgentTimeline {
+        &self.timeline
+    }
+
+    pub(crate) fn snapshot(&self) -> AgentTimeline {
+        self.timeline.clone()
+    }
+
+    pub(crate) fn into_timeline(self) -> AgentTimeline {
+        self.timeline
+    }
+
+    /// Attempts to fold a newly appended `entry` onto the current timeline in O(1).
+    /// Returns `false` when the entry may alter tree branching or drop provisional items,
+    /// signalling the caller to fall back to [`Self::rebuild`] / [`Self::rebuild_refs`].
+    pub(crate) fn try_append(&mut self, entry: &AgentTranscriptEntry) -> bool {
+        if entry.moved_leaf.is_some() || !entry.dropped_item_ids.is_empty() {
+            return false;
+        }
+        if entry.parent_id.is_some() {
+            if !self.has_tree || entry.parent_id != self.last_leaf_id {
+                return false;
+            }
+        } else if entry.id.is_some() && self.has_tree && self.last_leaf_id.is_some() {
+            return false;
+        }
+        if let Some(id) = &entry.id {
+            self.last_leaf_id = Some(id.clone());
+        }
+        self.apply_entry(entry);
+        self.enforce_limit();
+        true
+    }
+
+    pub(crate) fn rebuild(&mut self, entries: &[AgentTranscriptEntry]) {
+        let refs: Vec<&AgentTranscriptEntry> = entries.iter().collect();
+        self.rebuild_refs(&refs);
+    }
+
+    pub(crate) fn rebuild_refs(&mut self, entries: &[&AgentTranscriptEntry]) {
+        self.clear();
+        self.has_tree = entries.iter().any(|e| e.parent_id.is_some());
+        self.last_leaf_id = entries
+            .iter()
+            .rev()
+            .find_map(|e| match &e.moved_leaf {
+                Some(leaf) => Some(leaf.clone()),
+                None => e.id.as_ref().map(|id| Some(id.clone())),
+            })
+            .flatten();
+
+        let visible = current_branch(entries);
+        let mut dropped: HashSet<String> = HashSet::new();
+        // Ids a second record rewrote: the finished item now stands there, and Codex reuses the
+        // provisional call's id for it.
+        let mut replaced: HashSet<String> = HashSet::new();
+
+        for entry in visible {
+            for item in &entry.items {
+                if item.is_prompt() {
+                    interrupt_running_tools(&mut self.timeline.items);
+                }
+                if let Some(&index) = self.index_by_id.get(&item.id) {
+                    self.timeline.items[index] = item.clone();
+                    replaced.insert(item.id.clone());
+                } else {
+                    self.index_by_id.insert(item.id.clone(), self.timeline.items.len());
+                    self.timeline.items.push(item.clone());
+                }
+            }
+            for (call_id, result) in &entry.results {
+                if let Some(&index) = self.index_by_id.get(call_id)
+                    && let TimelineItemKind::Tool(call) = &mut self.timeline.items[index].kind
+                {
+                    call.apply(result);
+                }
+            }
+            dropped.extend(entry.dropped_item_ids.iter().cloned());
+        }
+
+        dropped.retain(|id| !replaced.contains(id));
+        let mut index_dirty = false;
+        if !dropped.is_empty() {
+            self.timeline.items.retain(|item| !dropped.contains(&item.id));
+            index_dirty = true;
+        }
+        if self.timeline.items.len() > self.limit {
+            let drain = self.timeline.items.len() - self.limit;
+            self.timeline.items.drain(..drain);
+            index_dirty = true;
+        }
+        if index_dirty {
+            self.reindex();
+        }
+    }
+
+    fn apply_entry(&mut self, entry: &AgentTranscriptEntry) {
+        for item in &entry.items {
+            if item.is_prompt() {
+                interrupt_running_tools(&mut self.timeline.items);
+            }
+            if let Some(&index) = self.index_by_id.get(&item.id) {
+                self.timeline.items[index] = item.clone();
+            } else {
+                self.index_by_id.insert(item.id.clone(), self.timeline.items.len());
+                self.timeline.items.push(item.clone());
+            }
+        }
+        for (call_id, result) in &entry.results {
+            if let Some(&index) = self.index_by_id.get(call_id)
+                && let TimelineItemKind::Tool(call) = &mut self.timeline.items[index].kind
+            {
+                call.apply(result);
+            }
+        }
+    }
+
+    fn enforce_limit(&mut self) {
+        if self.timeline.items.len() > self.limit {
+            let drain = self.timeline.items.len() - self.limit;
+            self.timeline.items.drain(..drain);
+            self.reindex();
+        }
+    }
+
+    fn reindex(&mut self) {
+        self.index_by_id.clear();
+        for (idx, item) in self.timeline.items.iter().enumerate() {
+            self.index_by_id.insert(item.id.clone(), idx);
+        }
+    }
+}
+
+fn interrupt_running_tools(items: &mut [AgentTimelineItem]) {
+    for existing in items {
+        if let TimelineItemKind::Tool(call) = &mut existing.kind
+            && call.state == ToolCallState::Running
+        {
+            call.state = ToolCallState::Interrupted;
+        }
+    }
+}
+
 /// Entries on the branch that ends at the newest tree record, in file order, plus side branches
 /// without a prompt: Claude Code hangs the second of two parallel tool calls and its result off
 /// the first call, so they leave the path to the leaf without being abandoned. A side branch
 /// that holds a prompt is what a rewind left behind and stays hidden. Records outside the tree
 /// always stay.
-fn current_branch(entries: &[AgentTranscriptEntry]) -> Vec<&AgentTranscriptEntry> {
+fn current_branch<'a>(entries: &[&'a AgentTranscriptEntry]) -> Vec<&'a AgentTranscriptEntry> {
     let end = entries.iter().rev().find_map(|e| match &e.moved_leaf {
         Some(leaf) => Some(leaf.as_deref()),
         None => e.id.as_deref().map(Some),
     });
     let leaf = match end {
         // Back to before the first message: nothing of the tree is left.
-        Some(None) => return entries.iter().filter(|e| e.id.is_none()).collect(),
+        Some(None) => return entries.iter().copied().filter(|e| e.id.is_none()).collect(),
         Some(Some(leaf)) if entries.iter().any(|e| e.parent_id.is_some()) => leaf,
-        _ => return entries.iter().collect(),
+        _ => return entries.to_vec(),
     };
 
     let mut parent_by_id: HashMap<&str, Option<&str>> = HashMap::new();
@@ -334,7 +469,7 @@ fn current_branch(entries: &[AgentTranscriptEntry]) -> Vec<&AgentTranscriptEntry
             }
         }
     }
-    entries.iter().filter(|e| e.id.as_deref().is_none_or(|id| visible.contains(id))).collect()
+    entries.iter().copied().filter(|e| e.id.as_deref().is_none_or(|id| visible.contains(id))).collect()
 }
 
 // MARK: - Text helpers shared by the decoders
@@ -500,5 +635,64 @@ mod tests {
         assert_eq!(relative_inside("/tmp/Repo/x", "/tmp/repo", false), None);
         assert_eq!(relative_inside(r"/tmp/repo\x", r"/tmp/repo", false), None);
         assert_eq!(relative_inside("/x", "/", false), Some("x"));
+    }
+
+    #[test]
+    fn incremental_timeline_appends_linear_entries_and_falls_back_on_branch_switches() {
+        use super::*;
+
+        let mut entries = Vec::new();
+        let mut inc = IncrementalTimeline::new(10);
+
+        let e1 = AgentTranscriptEntry {
+            id: Some("n1".into()),
+            parent_id: None,
+            items: vec![AgentTimelineItem::new("p1", None, TimelineItemKind::Prompt("First".into()))],
+            ..AgentTranscriptEntry::default()
+        };
+        let e2 = AgentTranscriptEntry {
+            id: Some("n2".into()),
+            parent_id: Some("n1".into()),
+            items: vec![AgentTimelineItem::new(
+                "t1",
+                None,
+                TimelineItemKind::Tool(AgentToolCall::new("Bash", "cargo test")),
+            )],
+            ..AgentTranscriptEntry::default()
+        };
+        let mut e3 = AgentTranscriptEntry::node("n3", Some("n2".into()));
+        e3.results.insert("t1".into(), AgentToolResult::new(ToolCallState::Succeeded));
+        let e4 = AgentTranscriptEntry {
+            id: Some("n4".into()),
+            parent_id: Some("n3".into()),
+            items: vec![AgentTimelineItem::new("r1", None, TimelineItemKind::Reply("All green".into()))],
+            ..AgentTranscriptEntry::default()
+        };
+
+        entries.push(e1.clone());
+        assert!(inc.try_append(&e1));
+        // Transition from non-tree to tree triggers one rebuild to establish tree tracking.
+        entries.push(e2.clone());
+        assert!(!inc.try_append(&e2));
+        inc.rebuild(&entries);
+
+        // Subsequent linear tree appends take the O(1) fast path.
+        entries.push(e3.clone());
+        assert!(inc.try_append(&e3));
+        entries.push(e4.clone());
+        assert!(inc.try_append(&e4));
+        assert_eq!(inc.snapshot(), AgentTimeline::from_entries_with_limit(&entries, 10));
+
+        // Branch switch (parent != last_leaf_id) signals fallback to full rebuild.
+        let branch = AgentTranscriptEntry {
+            id: Some("n2-alt".into()),
+            parent_id: Some("n1".into()),
+            items: vec![AgentTimelineItem::new("p2", None, TimelineItemKind::Prompt("Rewound".into()))],
+            ..AgentTranscriptEntry::default()
+        };
+        entries.push(branch.clone());
+        assert!(!inc.try_append(&branch));
+        inc.rebuild(&entries);
+        assert_eq!(inc.snapshot(), AgentTimeline::from_entries_with_limit(&entries, 10));
     }
 }

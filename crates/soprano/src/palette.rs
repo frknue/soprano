@@ -3,9 +3,11 @@
 //! `buildProjectPaletteItems`). The picker widget is soprano-ui's; this module decides what it
 //! lists and what each row does.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use gpui::{App, Entity, Window};
 use soprano_launch::ChatLaunch;
@@ -992,9 +994,21 @@ pub struct ProjectEntry {
     pub path: String,
 }
 
-/// The direct, non-hidden subfolders of every configured root, one per path, by name
-/// (case-insensitively, then by path).
-pub fn projects(roots: &[String]) -> Vec<ProjectEntry> {
+const PROJECTS_CACHE_TTL: Duration = Duration::from_secs(30);
+const PROJECTS_CACHE_MAX_KEYS: usize = 16;
+
+#[derive(Default)]
+struct ProjectsCache {
+    entries: HashMap<Vec<String>, (Instant, Vec<ProjectEntry>)>,
+    refreshing: HashSet<Vec<String>>,
+}
+
+fn projects_cache() -> &'static Mutex<ProjectsCache> {
+    static CACHE: OnceLock<Mutex<ProjectsCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ProjectsCache::default()))
+}
+
+fn scan_projects(roots: &[String]) -> Vec<ProjectEntry> {
     let mut by_path = std::collections::BTreeMap::new();
     for root in roots {
         let root = soprano_config::expand_path(root);
@@ -1019,36 +1033,110 @@ pub fn projects(roots: &[String]) -> Vec<ProjectEntry> {
     projects
 }
 
-/// "Open Project…": each project opens a terminal there; the last row picks any folder.
-pub fn project_items(
-    workspace: &WorkspaceHandle,
-    roots: &[String],
-    choose_directory: PaletteAction,
-) -> Vec<PaletteEntry> {
-    let mut entries: Vec<PaletteEntry> = projects(roots)
-        .into_iter()
-        .map(|project| {
-            let handle = workspace.clone();
-            let path = project.path.clone();
-            PaletteEntry {
-                item: PickerItem::new(format!("open-project-{}", project.path), project.name)
-                    .icon(IconName::Folder)
-                    .description(project.path),
-                action: Rc::new(move |_, _, cx| {
-                    handle.update(cx, |ws| {
-                        ws.spawn_terminal(Some(&path));
-                    })
-                }),
+fn store_projects_cache(key: Vec<String>, entries: Vec<ProjectEntry>) {
+    let mut cache = projects_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if cache.entries.len() >= PROJECTS_CACHE_MAX_KEYS
+        && !cache.entries.contains_key(&key)
+        && let Some(oldest) =
+            cache.entries.iter().min_by_key(|(_, (cached_at, _))| *cached_at).map(|(k, _)| k.clone())
+    {
+        cache.entries.remove(&oldest);
+    }
+    cache.refreshing.remove(&key);
+    cache.entries.insert(key, (now, entries));
+}
+
+/// Scans `roots` on disk and updates the in-memory projects cache. Safe to call on a
+/// background thread.
+pub fn refresh_projects(roots: &[String]) -> Vec<ProjectEntry> {
+    let entries = scan_projects(roots);
+    store_projects_cache(roots.to_vec(), entries.clone());
+    entries
+}
+
+/// Triggers a non-blocking background refresh for `roots` if one is not already in flight.
+pub fn spawn_projects_refresh(roots: Vec<String>) {
+    if roots.is_empty() {
+        return;
+    }
+    {
+        let mut cache = projects_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if !cache.refreshing.insert(roots.clone()) {
+            return;
+        }
+    }
+    std::thread::Builder::new()
+        .name("soprano-projects-scan".into())
+        .spawn(move || {
+            let entries = scan_projects(&roots);
+            store_projects_cache(roots, entries);
+        })
+        .ok();
+}
+
+/// Returns cached projects for `roots` without blocking on disk I/O. If the entry is stale,
+/// kicks off a background refresh and returns the cached slice immediately; returns `None` on
+/// a cold miss (or `Some(Vec::new())` when `roots` is empty).
+pub fn projects_cached_nonblocking(roots: &[String]) -> Option<Vec<ProjectEntry>> {
+    if roots.is_empty() {
+        return Some(Vec::new());
+    }
+    let key = roots.to_vec();
+    let (result, should_refresh) = {
+        let mut cache = projects_cache().lock().unwrap_or_else(|e| e.into_inner());
+        match cache.entries.get(&key).map(|(cached_at, entries)| (cached_at.elapsed(), entries.clone())) {
+            Some((elapsed, entries)) => {
+                let stale = elapsed >= PROJECTS_CACHE_TTL;
+                let trigger = stale && cache.refreshing.insert(key.clone());
+                (Some(entries), trigger)
             }
+            None => (None, false),
+        }
+    };
+    if should_refresh {
+        std::thread::Builder::new()
+            .name("soprano-projects-scan".into())
+            .spawn(move || {
+                let entries = scan_projects(&key);
+                store_projects_cache(key, entries);
+            })
+            .ok();
+    }
+    result
+}
+
+/// The direct, non-hidden subfolders of every configured root, one per path, by name
+/// (case-insensitively, then by path). Cached briefly in memory with stale-while-revalidate
+/// background refreshes.
+pub fn projects(roots: &[String]) -> Vec<ProjectEntry> {
+    if let Some(cached) = projects_cached_nonblocking(roots) {
+        return cached;
+    }
+    refresh_projects(roots)
+}
+
+/// Row id prefix for a configured project in "Open Project…".
+pub const OPEN_PROJECT_PATH_PREFIX: &str = "open-project-";
+/// Row id for the native directory chooser in "Open Project…".
+pub const CHOOSE_PROJECT_DIR_ID: &str = "choose-project-directory";
+
+/// Picker items for "Open Project…" from a pre-fetched list of projects.
+pub fn project_picker_items(listed: &[ProjectEntry]) -> Vec<PickerItem> {
+    let mut items: Vec<PickerItem> = listed
+        .iter()
+        .map(|project| {
+            PickerItem::new(format!("{OPEN_PROJECT_PATH_PREFIX}{}", project.path), project.name.clone())
+                .icon(IconName::Folder)
+                .description(project.path.clone())
         })
         .collect();
-    entries.push(PaletteEntry {
-        item: PickerItem::new("choose-project-directory", "Choose Directory…")
+    items.push(
+        PickerItem::new(CHOOSE_PROJECT_DIR_ID, "Choose Directory…")
             .icon(IconName::FolderPlus)
             .description("Open a terminal in any directory"),
-        action: choose_directory,
-    });
-    entries
+    );
+    items
 }
 
 /// Row id for opening a new window in the active tab's place (e.g. a remote machine or default shell).
@@ -1114,7 +1202,14 @@ fn directory_picker_item(path: &Path, icon: IconName) -> (String, PickerItem) {
 
 /// "New Window…": current directory first, then open workspace folders, then configured
 /// `projectDirectories` subfolders, then the native folder chooser.
+#[cfg(test)]
 pub fn new_window_items(workspace: &Workspace, roots: &[String]) -> Vec<PickerItem> {
+    new_window_items_with_projects(workspace, &projects(roots))
+}
+
+/// [`new_window_items`] using a pre-fetched list of configured projects so callers can avoid
+/// blocking the UI thread on directory scans.
+pub fn new_window_items_with_projects(workspace: &Workspace, listed: &[ProjectEntry]) -> Vec<PickerItem> {
     let mut items = Vec::new();
     let mut seen = HashSet::new();
 
@@ -1185,15 +1280,15 @@ pub fn new_window_items(workspace: &Workspace, roots: &[String]) -> Vec<PickerIt
         }
     }
 
-    for project in projects(roots) {
+    for project in listed {
         if seen.insert(project.path.clone()) {
             let abbrev = soprano_config::config_file::abbreviating_home(&project.path);
             items.push(
-                PickerItem::new(format!("{NEW_WINDOW_PATH_PREFIX}{}", project.path), project.name)
+                PickerItem::new(format!("{NEW_WINDOW_PATH_PREFIX}{}", project.path), project.name.clone())
                     .icon(IconName::Folder)
                     .description(abbrev)
                     .group("Projects")
-                    .search_text(project.path),
+                    .search_text(project.path.clone()),
             );
         }
     }
@@ -1432,5 +1527,17 @@ mod tests {
             Some(format!("~{sep}projects{sep}", sep = std::path::MAIN_SEPARATOR))
         );
         assert_eq!(directory_tab_completion(&PickerItem::new(NEW_WINDOW_CHOOSE_ID, "Choose")), None);
+    }
+
+    #[test]
+    fn projects_cache_returns_none_when_cold_and_hits_after_refresh() {
+        let dir = tempfile::tempdir().expect("temp");
+        std::fs::create_dir(dir.path().join("demo")).expect("demo");
+        let roots = vec![dir.path().to_string_lossy().into_owned()];
+        assert_eq!(projects_cached_nonblocking(&roots), None);
+        let refreshed = refresh_projects(&roots);
+        assert_eq!(refreshed.len(), 1);
+        assert_eq!(refreshed[0].name, "demo");
+        assert_eq!(projects_cached_nonblocking(&roots), Some(refreshed));
     }
 }

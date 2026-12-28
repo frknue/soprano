@@ -42,6 +42,10 @@
 	</dict>
 	<key>NSCameraUsageDescription</key>
 	<string>Soprano scans the pairing QR code shown in Settings ▸ Mobile on your computer.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Soprano uses the microphone for voice dictation into agent prompts.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Soprano transcribes your voice directly into agent messages.</string>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>
@@ -50,6 +54,13 @@
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UISupportedInterfaceOrientations~ipad</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationPortraitUpsideDown</string>
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>

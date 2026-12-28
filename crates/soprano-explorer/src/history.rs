@@ -35,8 +35,11 @@ use crate::{ResumeMode, SidebarEvent, ui};
 const AUTO_REFRESH_COOLDOWN: Duration = Duration::from_secs(3);
 
 /// Maximum sessions rendered per group before showing a "Show all" toggle so giant histories
-/// stay snappy in GPUI.
+/// stay snappy in GPUI (applies during search too so 1–2 char queries never render thousands
+/// of cards at once).
 const INITIAL_GROUP_LIMIT: usize = 60;
+/// Debounce for interactive typing in the History search input.
+const SEARCH_DEBOUNCE: Duration = Duration::from_millis(80);
 
 pub struct HistoryPanel {
     focus_handle: FocusHandle,
@@ -65,6 +68,7 @@ pub struct HistoryPanel {
     last_auto_refresh: Option<Instant>,
     refresh_generation: u64,
     _refresh_task: Option<Task<()>>,
+    search_debounce: Option<Task<()>>,
     scroll: ScrollHandle,
     embedded: bool,
     context_menu: Option<(Entity<ContextMenu>, Subscription)>,
@@ -84,9 +88,11 @@ impl HistoryPanel {
                     match event {
                         InputEvent::Change => {
                             let query = input.read(cx).value().to_string();
-                            this.set_search_query(query, cx);
+                            this.schedule_search_query(query, cx);
                         }
                         InputEvent::PressEnter { .. } => {
+                            let query = input.read(cx).value().to_string();
+                            this.set_search_query(query, cx);
                             this.resume_selected_or_first(ResumeMode::Default, true, cx);
                         }
                         _ => {
@@ -124,6 +130,7 @@ impl HistoryPanel {
             last_auto_refresh: None,
             refresh_generation: 0,
             _refresh_task: None,
+            search_debounce: None,
             scroll: ScrollHandle::new(),
             embedded: false,
             context_menu: None,
@@ -223,11 +230,24 @@ impl HistoryPanel {
     }
 
     pub fn set_search_query(&mut self, query: String, cx: &mut Context<Self>) {
+        self.search_debounce = None;
         if self.search_query == query {
             return;
         }
         self.search_query = query;
+        self.uncapped_groups.clear();
         self.recompute(cx);
+    }
+
+    fn schedule_search_query(&mut self, query: String, cx: &mut Context<Self>) {
+        if query.is_empty() {
+            self.set_search_query(query, cx);
+            return;
+        }
+        self.search_debounce = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+            let _ = this.update(cx, |this, cx| this.set_search_query(query, cx));
+        }));
     }
 
     /// Make the previous chat resumable even if History was already open, or the agent
@@ -337,11 +357,7 @@ impl HistoryPanel {
     }
 
     fn group_limit(&self, group_key: &str) -> usize {
-        if self.uncapped_groups.contains(group_key) || !self.search_query.trim().is_empty() {
-            usize::MAX
-        } else {
-            INITIAL_GROUP_LIMIT
-        }
+        if self.uncapped_groups.contains(group_key) { usize::MAX } else { INITIAL_GROUP_LIMIT }
     }
 
     fn find_session_by_key(&self, key: &str) -> Option<&HistorySessionItem> {

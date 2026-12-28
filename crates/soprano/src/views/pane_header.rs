@@ -261,9 +261,17 @@ impl HeaderModel {
         Some(CloseTarget::PaneTab { pane_id: self.pane_id.clone(), tab_id })
     }
 
-    /// Whether the status shows a live duration ("Working 12s").
-    pub fn has_live_time(&self) -> bool {
-        matches!(self.status, Some(HeaderStatus::Pill(pill)) if pill.since.is_some())
+    /// Tick cadence for the header's live duration: per-second under 60s (`"12s"`), per-minute
+    /// once it reads minutes/hours (`"2m"`, `"1h 5m"`), or `None` without a live duration.
+    pub fn live_time_cadence(&self, now: SystemTime) -> Option<soprano_ui::live_time::TickCadence> {
+        let Some(HeaderStatus::Pill(pill)) = self.status else { return None };
+        let since = pill.since?;
+        let elapsed = now.duration_since(since).unwrap_or_default();
+        Some(if elapsed < std::time::Duration::from_secs(60) {
+            soprano_ui::live_time::TickCadence::Second
+        } else {
+            soprano_ui::live_time::TickCadence::Minute
+        })
     }
 }
 
@@ -472,9 +480,10 @@ impl RenderOnce for PaneHeader {
         let mut clock = std::mem::take(cx.default_global::<StatusClock>());
         let model = HeaderModel::new(self.workspace.read(cx), &self.pane_id, &home, &mut clock, now);
         *cx.default_global::<StatusClock>() = clock;
-        if model.has_live_time() {
-            soprano_ui::live_time::tick_while_visible(
+        if let Some(cadence) = model.live_time_cadence(now) {
+            soprano_ui::live_time::tick_with_cadence(
                 ElementId::Name(format!("pane-header-clock-{}", self.pane_id).into()),
+                cadence,
                 window,
                 cx,
             );
@@ -1187,5 +1196,32 @@ mod tests {
         ws.record_agent_conversation(soprano_types::AgentConversation::new("agy-conv"), &pane, &tab, None);
         assert_eq!(hint(&ws), None);
         assert_eq!(model(&ws, &pane).chat_toggle, Some(false));
+    }
+
+    #[test]
+    fn header_live_time_cadence_ticks_every_second_under_a_minute_and_every_minute_after() {
+        use soprano_ui::live_time::TickCadence;
+        use std::time::Duration;
+
+        let mut ws = Workspace::new();
+        let pane = ws.spawn_agent("codex", Some("/tmp/soprano"), false).expect("agent");
+        let tab = active_tab_id(&ws, &pane);
+        ws.update_agent_status(&pane, &tab, AgentStatus::Running, None, None);
+
+        let mut clock = StatusClock::default();
+        let now = SystemTime::now();
+        let fresh = HeaderModel::new(&ws, &pane, HOME, &mut clock, now);
+        let since = match fresh.status {
+            Some(HeaderStatus::Pill(pill)) => pill.since.expect("working since"),
+            other => panic!("expected working pill, got {other:?}"),
+        };
+        assert_eq!(fresh.live_time_cadence(since + Duration::from_secs(15)), Some(TickCadence::Second));
+        assert_eq!(fresh.live_time_cadence(since + Duration::from_secs(59)), Some(TickCadence::Second));
+        assert_eq!(fresh.live_time_cadence(since + Duration::from_secs(60)), Some(TickCadence::Minute));
+        assert_eq!(fresh.live_time_cadence(since + Duration::from_secs(360)), Some(TickCadence::Minute));
+
+        ws.update_agent_status(&pane, &tab, AgentStatus::Idle, None, None);
+        let idle = HeaderModel::new(&ws, &pane, HOME, &mut clock, now + Duration::from_secs(10));
+        assert_eq!(idle.live_time_cadence(now + Duration::from_secs(10)), None);
     }
 }

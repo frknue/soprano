@@ -10,18 +10,22 @@
 
 pub mod controller;
 pub mod pairing;
+pub mod preview;
 pub mod protocol;
 pub mod pwa;
 pub mod server;
 pub mod tailscale;
+pub mod terminal_ws;
+pub mod workspace_ops;
 
 pub use controller::{MobileController, MobileObserver, MobileSource, MobileStateSnapshot};
 pub use pairing::{DEVICES_STATE_KEY, PAIRING_TTL_SECONDS, PairError, PairedDevice, PairingOffer, QrMatrix};
 pub use protocol::{
-    ClientEvent, DEFAULT_TURN_LIMIT, MobileAction, MobileActionResponse, MobileAgentProfile, MobileAnswer,
-    MobileApproval, MobileApprovalOption, MobileCommand, MobileConfigOption, MobileConfigOptionValue,
-    MobileFileChange, MobileProject, MobileSnapshot, MobileTheme, MobileThreadDetail, MobileThreadSummary,
-    MobileTurn, MobileTurnItem, MobileUserInput, MobileUserQuestion, MobileUserQuestionOption, ServerEvent,
+    ClientEvent, DEFAULT_TURN_LIMIT, MobileAccount, MobileAccountGroup, MobileAction, MobileActionResponse,
+    MobileAgentProfile, MobileAnswer, MobileApproval, MobileApprovalOption, MobileCommand,
+    MobileConfigOption, MobileConfigOptionValue, MobileFileChange, MobileProject, MobileSnapshot,
+    MobileSubagent, MobileTheme, MobileThreadDetail, MobileThreadSummary, MobileTurn, MobileTurnItem,
+    MobileUsageWindow, MobileUserInput, MobileUserQuestion, MobileUserQuestionOption, ServerEvent,
     items_from_turn_items, turns_from_chat_thread, user_input_from_request,
 };
 pub use server::{MobileClients, RunningServer, start_server};

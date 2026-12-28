@@ -18,6 +18,7 @@ mod vim;
 
 pub use vim::VimMode;
 
+use std::cell::RefCell;
 use std::hash::Hash;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -44,7 +45,7 @@ use crate::comment::{CommentsOnLines, LineComment, LineCommenter, render_comment
 use crate::documents::{DocumentsEvent, EditorDocuments, TextEdit};
 use crate::keys;
 use crate::surface::{SurfaceMessage, SurfaceToolbar, breadcrumbs, display_path, toolbar_button};
-use element::{EditorElement, EditorLayout};
+use element::{EditorElement, EditorLayout, EditorRenderCache};
 use layout::{DisplayLine, next_boundary, previous_boundary, word_end, word_range, word_start};
 use vim::VimState;
 
@@ -224,6 +225,8 @@ struct FindBar {
     replacement: Entity<InputState>,
     matches: Vec<Range<usize>>,
     current: Option<usize>,
+    matches_version: u64,
+    matches_query: String,
 }
 
 pub struct EditorView<T: Clone + Eq + Hash + 'static> {
@@ -246,6 +249,7 @@ pub struct EditorView<T: Clone + Eq + Hash + 'static> {
     drag_scrolling: bool,
     drag_scroll: Option<Task<()>>,
     layout: Option<EditorLayout>,
+    render_cache: RefCell<EditorRenderCache>,
     find: FindBar,
     pending_restore: Option<(Vec<Range<usize>>, Point<Pixels>)>,
     dialog: Option<Entity<Dialog>>,
@@ -381,7 +385,16 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
             drag_scrolling: false,
             drag_scroll: None,
             layout: None,
-            find: FindBar { visible: false, input, replacement, matches: Vec::new(), current: None },
+            render_cache: RefCell::new(EditorRenderCache::default()),
+            find: FindBar {
+                visible: false,
+                input,
+                replacement,
+                matches: Vec::new(),
+                current: None,
+                matches_version: u64::MAX,
+                matches_query: String::new(),
+            },
             pending_restore: None,
             dialog: None,
             image: None,
@@ -457,6 +470,10 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
         let (anchor, head) = clamped.unwrap_or_default();
         self.anchor = anchor;
         self.head = head;
+        if self.vim.is_visual() {
+            self.vim.mode = VimMode::Normal;
+            self.vim.clear_pending();
+        }
         self.goal_column = None;
         self.autoscroll = true;
         self.break_coalescing(cx);
@@ -544,7 +561,9 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
             self.anchor = anchor;
             self.head = head;
         }
-        if self.find.visible {
+        if self.find.visible
+            && changes.iter().any(|change| matches!(change, DocumentChange::Edited | DocumentChange::Content))
+        {
             self.update_matches(false, cx);
         }
         cx.notify();
@@ -659,6 +678,8 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
         self.find.visible = false;
         self.find.matches.clear();
         self.find.current = None;
+        self.find.matches_version = u64::MAX;
+        self.find.matches_query.clear();
         self.focus.focus(window, cx);
         cx.notify();
     }
@@ -671,13 +692,20 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
     /// or after the selection, as incremental search does.
     fn update_matches(&mut self, select_first: bool, cx: &mut Context<Self>) {
         let query = self.query(cx);
-        self.find.matches = self.with_document(cx, |document| document.find_all(&query)).unwrap_or_default();
+        let version = self.with_document(cx, EditorDocument::text_version).unwrap_or(0);
+        if self.find.matches_version != version || self.find.matches_query != query {
+            self.find.matches =
+                self.with_document(cx, |document| document.find_all(&query)).unwrap_or_default();
+            self.find.matches_version = version;
+            self.find.matches_query = query;
+        }
         let from = self.selected_range().start;
-        self.find.current = self.find.matches.iter().position(|found| found.start >= from).or((!self
-            .find
-            .matches
-            .is_empty())
-        .then_some(0));
+        let idx = self.find.matches.partition_point(|found| found.start < from);
+        self.find.current = if idx < self.find.matches.len() {
+            Some(idx)
+        } else {
+            (!self.find.matches.is_empty()).then_some(0)
+        };
         if select_first && let Some(found) = self.find.current.map(|index| self.find.matches[index].clone()) {
             self.anchor = found.start;
             self.head = found.end;
@@ -687,16 +715,40 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
     }
 
     fn find_next(&mut self, _: &FindNext, _: &mut Window, cx: &mut Context<Self>) {
-        let query = self.query(cx);
         let from = self.selected_range().end;
+        if self.find.visible {
+            self.update_matches(false, cx);
+            if self.find.matches.is_empty() {
+                return;
+            }
+            let idx = self.find.matches.partition_point(|found| found.start < from);
+            let idx = if idx < self.find.matches.len() { idx } else { 0 };
+            let found = self.find.matches[idx].clone();
+            self.find.current = Some(idx);
+            self.select(found, cx);
+            return;
+        }
+        let query = self.query(cx);
         if let Some(found) = self.with_document(cx, |document| document.find_next(&query, from)).flatten() {
             self.select_match(found, cx);
         }
     }
 
     fn find_previous(&mut self, _: &FindPrevious, _: &mut Window, cx: &mut Context<Self>) {
-        let query = self.query(cx);
         let before = self.selected_range().start;
+        if self.find.visible {
+            self.update_matches(false, cx);
+            if self.find.matches.is_empty() {
+                return;
+            }
+            let idx = self.find.matches.partition_point(|found| found.end <= before);
+            let idx = if idx > 0 { idx - 1 } else { self.find.matches.len() - 1 };
+            let found = self.find.matches[idx].clone();
+            self.find.current = Some(idx);
+            self.select(found, cx);
+            return;
+        }
+        let query = self.query(cx);
         if let Some(found) =
             self.with_document(cx, |document| document.find_previous(&query, before)).flatten()
         {
@@ -705,7 +757,12 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
     }
 
     fn select_match(&mut self, found: Range<usize>, cx: &mut Context<Self>) {
-        self.find.current = self.find.matches.iter().position(|candidate| *candidate == found);
+        self.find.current = self
+            .find
+            .matches
+            .binary_search_by_key(&found.start, |candidate| candidate.start)
+            .ok()
+            .filter(|&idx| self.find.matches[idx] == found);
         self.select(found, cx);
     }
 
@@ -1263,18 +1320,15 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
     }
 
     fn image_element(&mut self, cx: &App) -> Option<Arc<Image>> {
-        let (version, bytes, path) = self.with_document(cx, |document| {
-            (
-                document.text_version(),
-                document.image_bytes().map(<[u8]>::to_vec),
-                document.path().to_path_buf(),
-            )
-        })?;
+        let version = self.with_document(cx, EditorDocument::text_version)?;
         if let Some((cached, image)) = &self.image
             && *cached == version
         {
             return Some(image.clone());
         }
+        let (bytes, path) = self.with_document(cx, |document| {
+            (document.image_bytes().map(<[u8]>::to_vec), document.path().to_path_buf())
+        })?;
         let format = image_format(&path)?;
         let image = Arc::new(Image::from_bytes(format, bytes?));
         self.image = Some((version, image.clone()));
@@ -1789,9 +1843,16 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
         if !self.is_editable(cx) || self.query(cx).is_empty() {
             return;
         }
+        self.update_matches(false, cx);
         let selection = self.selected_range();
         let replacement = self.find.replacement.read(cx).value().to_string();
-        if self.find.matches.contains(&selection) {
+        let is_selected_match = self
+            .find
+            .matches
+            .binary_search_by_key(&selection.start, |found| found.start)
+            .ok()
+            .is_some_and(|idx| self.find.matches[idx] == selection);
+        if is_selected_match {
             if let Some(inserted) =
                 self.edit_text(cx, |document| Some(document.replace(selection, &replacement)))
             {
@@ -1800,11 +1861,15 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
             }
             self.update_matches(false, cx);
         }
-        let query = self.query(cx);
-        let from = self.selected_range().end;
-        if let Some(found) = self.with_document(cx, |document| document.find_next(&query, from)).flatten() {
-            self.select_match(found, cx);
+        if self.find.matches.is_empty() {
+            return;
         }
+        let from = self.selected_range().end;
+        let idx = self.find.matches.partition_point(|found| found.start < from);
+        let idx = if idx < self.find.matches.len() { idx } else { 0 };
+        let found = self.find.matches[idx].clone();
+        self.find.current = Some(idx);
+        self.select(found, cx);
     }
 
     /// Replace All: every match at once, as one undo step.
@@ -1813,15 +1878,19 @@ impl<T: Clone + Eq + Hash + 'static> EditorView<T> {
         if !self.is_editable(cx) || query.is_empty() {
             return;
         }
+        self.update_matches(false, cx);
+        if self.find.matches.is_empty() {
+            return;
+        }
         let replacement = self.find.replacement.read(cx).value().to_string();
+        let matches = &self.find.matches;
         let Some((span, rebuilt)) = self
             .with_document(cx, |document| {
-                let matches = document.find_all(&query);
                 let (first, last) = (matches.first()?.start, matches.last()?.end);
                 let source = document.rope().byte_slice(first..last).to_string();
                 let mut rebuilt = String::with_capacity(source.len());
                 let mut at = first;
-                for found in &matches {
+                for found in matches {
                     rebuilt.push_str(&source[at - first..found.start - first]);
                     rebuilt.push_str(&replacement);
                     at = found.end;

@@ -1,14 +1,16 @@
 //! Streaming parsers that extract session metadata, recent turns, and searchable text from
 //! Claude Code, omp, Codex, OpenCode, Antigravity, and Hermes transcripts on disk.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::DateTime;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, params_from_iter};
 use serde_json::Value;
 use soprano_types::AgentConversation;
 
@@ -260,8 +262,16 @@ fn discover_agy(home: &Path, out: &mut Vec<DiscoveredSource>) {
     }
 }
 
-/// Parses one discovered file or database into zero or more session summaries.
-pub(super) fn parse_source(source: &DiscoveredSource) -> Vec<AgentSessionSummary> {
+/// Maximum number of session IDs bound in a single `WHERE session_id IN (...)` batch query,
+/// staying well below SQLite's default 999 bind parameter limit.
+const SQLITE_BATCH_SIZE: usize = 400;
+
+/// Parses one discovered file or database into zero or more session summaries, reusing
+/// unchanged per-session records from `previous` for SQLite-backed sources (OpenCode / Hermes).
+pub(super) fn parse_source_with_cache(
+    source: &DiscoveredSource,
+    previous: Option<&[AgentSessionSummary]>,
+) -> Vec<AgentSessionSummary> {
     match source.format {
         AgentTranscriptFormat::ClaudeCode => {
             parse_claude_file(&source.path, source.modified_ms).into_iter().collect()
@@ -270,9 +280,9 @@ pub(super) fn parse_source(source: &DiscoveredSource) -> Vec<AgentSessionSummary
         AgentTranscriptFormat::Codex => {
             parse_codex_file(&source.path, source.modified_ms).into_iter().collect()
         }
-        AgentTranscriptFormat::OpenCode => parse_opencode_db(&source.path),
+        AgentTranscriptFormat::OpenCode => parse_opencode_db(&source.path, previous),
         AgentTranscriptFormat::Agy => parse_agy_file(&source.path, source.modified_ms).into_iter().collect(),
-        AgentTranscriptFormat::Hermes => parse_hermes_db(&source.path),
+        AgentTranscriptFormat::Hermes => parse_hermes_db(&source.path, previous),
     }
 }
 
@@ -381,6 +391,8 @@ impl SessionAccumulator {
             transcript_path: transcript_path.into(),
             recent_messages: self.recent_messages,
             search_text: self.search_text,
+            db_session_stamp: None,
+            search_index: None,
         })
     }
 }
@@ -927,7 +939,7 @@ fn codex_thread_id_from_filename(path: &Path) -> Option<String> {
 
 // MARK: - OpenCode SQLite
 
-fn parse_opencode_db(path: &Path) -> Vec<AgentSessionSummary> {
+fn parse_opencode_db(path: &Path, previous: Option<&[AgentSessionSummary]>) -> Vec<AgentSessionSummary> {
     let Ok(db) =
         Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
     else {
@@ -936,12 +948,26 @@ fn parse_opencode_db(path: &Path) -> Vec<AgentSessionSummary> {
     let _ = db.busy_timeout(Duration::from_millis(2_000));
 
     if table_exists(&db, "session_v2") {
-        parse_opencode_v2(&db, path)
+        parse_opencode_v2(&db, path, previous)
     } else if table_exists(&db, "session") {
-        parse_opencode_legacy(&db, path)
+        parse_opencode_legacy(&db, path, previous)
     } else {
         Vec::new()
     }
+}
+
+fn opencode_session_stamp(row: &OpenCodeSessionRow, subagent_count: usize) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    row.time_updated.hash(&mut hasher);
+    row.time_created.hash(&mut hasher);
+    row.title.hash(&mut hasher);
+    row.directory.hash(&mut hasher);
+    subagent_count.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn previous_by_id(previous: Option<&[AgentSessionSummary]>) -> HashMap<&str, &AgentSessionSummary> {
+    previous.unwrap_or_default().iter().map(|summary| (summary.id.as_str(), summary)).collect()
 }
 
 fn table_exists(db: &Connection, name: &str) -> bool {
@@ -992,7 +1018,11 @@ fn load_opencode_session_rows(db: &Connection, table: &str) -> Vec<OpenCodeSessi
     rows.flatten().collect()
 }
 
-fn parse_opencode_v2(db: &Connection, path: &Path) -> Vec<AgentSessionSummary> {
+fn parse_opencode_v2(
+    db: &Connection,
+    path: &Path,
+    previous: Option<&[AgentSessionSummary]>,
+) -> Vec<AgentSessionSummary> {
     let rows = load_opencode_session_rows(db, "session_v2");
     if rows.is_empty() {
         return Vec::new();
@@ -1004,8 +1034,10 @@ fn parse_opencode_v2(db: &Connection, path: &Path) -> Vec<AgentSessionSummary> {
         }
     }
 
+    let prev_map = previous_by_id(previous);
     let mut sessions = Vec::new();
-    let has_parts = table_exists(db, "session_part");
+    let mut dirty: Vec<(OpenCodeSessionRow, usize, u64)> = Vec::new();
+
     for row in rows {
         if row.parent_id.as_deref().is_some_and(|p| !p.is_empty()) {
             continue;
@@ -1013,13 +1045,96 @@ fn parse_opencode_v2(db: &Connection, path: &Path) -> Vec<AgentSessionSummary> {
         if !AgentConversation::valid_id(&row.id) {
             continue;
         }
+        let subagents = subagent_counts.get(&row.id).copied().unwrap_or(0);
+        let stamp = opencode_session_stamp(&row, subagents);
+        if row.time_updated > 0
+            && let Some(cached) = prev_map.get(row.id.as_str())
+            && cached.db_session_stamp == Some(stamp)
+        {
+            sessions.push((*cached).clone());
+            continue;
+        }
+        dirty.push((row, subagents, stamp));
+    }
+
+    if dirty.is_empty() {
+        return sessions;
+    }
+
+    struct OpenCodeV2MessageRow {
+        id: String,
+        kind: String,
+        created: i64,
+        updated: i64,
+        data: String,
+    }
+
+    let has_parts = table_exists(db, "session_part");
+    let mut parts_by_session_msg: HashMap<(String, String), Vec<String>> = HashMap::new();
+    let mut msgs_by_session: HashMap<String, Vec<OpenCodeV2MessageRow>> = HashMap::new();
+
+    for chunk in dirty.chunks(SQLITE_BATCH_SIZE) {
+        let ids: Vec<&str> = chunk.iter().map(|(r, _, _)| r.id.as_str()).collect();
+        let ph = crate::hermes::placeholders(ids.len());
+        if has_parts {
+            let sql = format!(
+                "SELECT session_id, message_id, type, data FROM session_part WHERE session_id IN ({ph}) ORDER BY ordinal ASC"
+            );
+            if let Ok(mut stmt) = db.prepare(&sql)
+                && let Ok(part_rows) = stmt.query_map(params_from_iter(ids.iter().copied()), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2).unwrap_or_default(),
+                        r.get::<_, String>(3).unwrap_or_default(),
+                    ))
+                })
+            {
+                for (sess_id, msg_id, ptype, data) in part_rows.flatten() {
+                    if ptype == "text"
+                        && let Some(obj) = parse_object(data.as_bytes())
+                        && let Some(text) = str_at(&obj, "text").filter(|t| !t.trim().is_empty())
+                    {
+                        parts_by_session_msg.entry((sess_id, msg_id)).or_default().push(text.to_owned());
+                    }
+                }
+            }
+        }
+        let sql = format!(
+            "SELECT session_id, id, type, time_created, time_updated, data FROM session_message WHERE session_id IN ({ph}) ORDER BY seq ASC"
+        );
+        if let Ok(mut stmt) = db.prepare(&sql)
+            && let Ok(msg_rows) = stmt.query_map(params_from_iter(ids.iter().copied()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2).unwrap_or_default(),
+                    r.get::<_, i64>(3).unwrap_or(0),
+                    r.get::<_, i64>(4).unwrap_or(0),
+                    r.get::<_, String>(5).unwrap_or_default(),
+                ))
+            })
+        {
+            for (sess_id, msg_id, kind, created, updated, data) in msg_rows.flatten() {
+                msgs_by_session.entry(sess_id).or_default().push(OpenCodeV2MessageRow {
+                    id: msg_id,
+                    kind,
+                    created,
+                    updated,
+                    data,
+                });
+            }
+        }
+    }
+
+    for (row, subagents, stamp) in dirty {
         let mut acc = SessionAccumulator::new();
         acc.id = Some(row.id.clone());
         acc.cwd = row.directory.filter(|d| !d.is_empty());
         if let Some(title) = row.title.map(|t| normalize_whitespace(&t)).filter(|t| !t.is_empty()) {
             acc.explicit_title = Some(truncate_chars(&title, MAX_TITLE_CHARS));
         }
-        acc.subagent_count = subagent_counts.get(&row.id).copied().unwrap_or(0);
+        acc.subagent_count = subagents;
         if row.time_created > 0 {
             acc.note_timestamp(DateTime::from_timestamp_millis(row.time_created));
         }
@@ -1027,42 +1142,9 @@ fn parse_opencode_v2(db: &Connection, path: &Path) -> Vec<AgentSessionSummary> {
             acc.note_timestamp(DateTime::from_timestamp_millis(row.time_updated));
         }
 
-        // Load parts grouped by message_id if session_part exists.
-        let mut parts_by_msg: HashMap<String, Vec<String>> = HashMap::new();
-        if has_parts
-            && let Ok(mut stmt) = db.prepare(
-                "SELECT message_id, type, data FROM session_part WHERE session_id = ? ORDER BY ordinal ASC",
-            )
-            && let Ok(part_rows) = stmt.query_map([&row.id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1).unwrap_or_default(),
-                    r.get::<_, String>(2).unwrap_or_default(),
-                ))
-            })
-        {
-            for (msg_id, ptype, data) in part_rows.flatten() {
-                if ptype == "text"
-                    && let Some(obj) = parse_object(data.as_bytes())
-                    && let Some(text) = str_at(&obj, "text").filter(|t| !t.trim().is_empty())
-                {
-                    parts_by_msg.entry(msg_id).or_default().push(text.to_owned());
-                }
-            }
-        }
-
-        if let Ok(mut stmt) = db.prepare(
-            "SELECT id, type, time_created, time_updated, data FROM session_message WHERE session_id = ? ORDER BY seq ASC",
-        ) && let Ok(msg_rows) = stmt.query_map([&row.id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1).unwrap_or_default(),
-                r.get::<_, i64>(2).unwrap_or(0),
-                r.get::<_, i64>(3).unwrap_or(0),
-                r.get::<_, String>(4).unwrap_or_default(),
-            ))
-        }) {
-            for (msg_id, kind, created, updated, data) in msg_rows.flatten() {
+        if let Some(msg_rows) = msgs_by_session.remove(&row.id) {
+            for msg in msg_rows {
+                let OpenCodeV2MessageRow { id: msg_id, kind, created, updated, data } = msg;
                 if created > 0 {
                     acc.note_timestamp(DateTime::from_timestamp_millis(created));
                 }
@@ -1073,11 +1155,12 @@ fn parse_opencode_v2(db: &Connection, path: &Path) -> Vec<AgentSessionSummary> {
                 if let Some(model) = extract_opencode_model(&obj) {
                     acc.model = Some(model);
                 }
+                let part_key = (row.id.clone(), msg_id);
                 match kind.as_str() {
                     "user" => {
                         let text = str_at(&obj, "text")
                             .map(str::to_owned)
-                            .or_else(|| parts_by_msg.get(&msg_id).map(|p| p.join(" ")))
+                            .or_else(|| parts_by_session_msg.get(&part_key).map(|p| p.join(" ")))
                             .unwrap_or_default();
                         acc.push_message(HistoryMessageRole::User, &text);
                     }
@@ -1088,7 +1171,7 @@ fn parse_opencode_v2(db: &Connection, path: &Path) -> Vec<AgentSessionSummary> {
                             .filter_map(|p| str_at(p, "text"))
                             .map(str::to_owned)
                             .collect();
-                        if let Some(extra) = parts_by_msg.get(&msg_id) {
+                        if let Some(extra) = parts_by_session_msg.get(&part_key) {
                             texts.extend(extra.iter().cloned());
                         }
                         if !texts.is_empty() {
@@ -1100,16 +1183,21 @@ fn parse_opencode_v2(db: &Connection, path: &Path) -> Vec<AgentSessionSummary> {
             }
         }
 
-        if let Some(summary) =
+        if let Some(mut summary) =
             acc.finish(AgentTranscriptFormat::OpenCode, Some(row.id), row.time_updated, path.to_path_buf())
         {
+            summary.db_session_stamp = Some(stamp);
             sessions.push(summary);
         }
     }
     sessions
 }
 
-fn parse_opencode_legacy(db: &Connection, path: &Path) -> Vec<AgentSessionSummary> {
+fn parse_opencode_legacy(
+    db: &Connection,
+    path: &Path,
+    previous: Option<&[AgentSessionSummary]>,
+) -> Vec<AgentSessionSummary> {
     let rows = load_opencode_session_rows(db, "session");
     if rows.is_empty() {
         return Vec::new();
@@ -1121,8 +1209,10 @@ fn parse_opencode_legacy(db: &Connection, path: &Path) -> Vec<AgentSessionSummar
         }
     }
 
+    let prev_map = previous_by_id(previous);
     let mut sessions = Vec::new();
-    let has_parts = table_exists(db, "part");
+    let mut dirty: Vec<(OpenCodeSessionRow, usize, u64)> = Vec::new();
+
     for row in rows {
         if row.parent_id.as_deref().is_some_and(|p| !p.is_empty()) {
             continue;
@@ -1130,13 +1220,80 @@ fn parse_opencode_legacy(db: &Connection, path: &Path) -> Vec<AgentSessionSummar
         if !AgentConversation::valid_id(&row.id) {
             continue;
         }
+        let subagents = subagent_counts.get(&row.id).copied().unwrap_or(0);
+        let stamp = opencode_session_stamp(&row, subagents);
+        if row.time_updated > 0
+            && let Some(cached) = prev_map.get(row.id.as_str())
+            && cached.db_session_stamp == Some(stamp)
+        {
+            sessions.push((*cached).clone());
+            continue;
+        }
+        dirty.push((row, subagents, stamp));
+    }
+
+    if dirty.is_empty() {
+        return sessions;
+    }
+
+    let has_parts = table_exists(db, "part");
+    let mut parts_by_session_msg: HashMap<(String, String), Vec<String>> = HashMap::new();
+    let mut msgs_by_session: HashMap<String, Vec<(String, i64, i64, String)>> = HashMap::new();
+
+    for chunk in dirty.chunks(SQLITE_BATCH_SIZE) {
+        let ids: Vec<&str> = chunk.iter().map(|(r, _, _)| r.id.as_str()).collect();
+        let ph = crate::hermes::placeholders(ids.len());
+        if has_parts {
+            let sql = format!(
+                "SELECT session_id, message_id, data FROM part WHERE session_id IN ({ph}) ORDER BY time_created ASC, id ASC"
+            );
+            if let Ok(mut stmt) = db.prepare(&sql)
+                && let Ok(part_rows) = stmt.query_map(params_from_iter(ids.iter().copied()), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2).unwrap_or_default(),
+                    ))
+                })
+            {
+                for (sess_id, msg_id, data) in part_rows.flatten() {
+                    if let Some(obj) = parse_object(data.as_bytes())
+                        && str_at(&obj, "type") == Some("text")
+                        && let Some(text) = str_at(&obj, "text").filter(|t| !t.trim().is_empty())
+                    {
+                        parts_by_session_msg.entry((sess_id, msg_id)).or_default().push(text.to_owned());
+                    }
+                }
+            }
+        }
+        let sql = format!(
+            "SELECT session_id, id, time_created, time_updated, data FROM message WHERE session_id IN ({ph}) ORDER BY time_created ASC, id ASC"
+        );
+        if let Ok(mut stmt) = db.prepare(&sql)
+            && let Ok(msg_rows) = stmt.query_map(params_from_iter(ids.iter().copied()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2).unwrap_or(0),
+                    r.get::<_, i64>(3).unwrap_or(0),
+                    r.get::<_, String>(4).unwrap_or_default(),
+                ))
+            })
+        {
+            for (sess_id, msg_id, created, updated, data) in msg_rows.flatten() {
+                msgs_by_session.entry(sess_id).or_default().push((msg_id, created, updated, data));
+            }
+        }
+    }
+
+    for (row, subagents, stamp) in dirty {
         let mut acc = SessionAccumulator::new();
         acc.id = Some(row.id.clone());
         acc.cwd = row.directory.filter(|d| !d.is_empty());
         if let Some(title) = row.title.map(|t| normalize_whitespace(&t)).filter(|t| !t.is_empty()) {
             acc.explicit_title = Some(truncate_chars(&title, MAX_TITLE_CHARS));
         }
-        acc.subagent_count = subagent_counts.get(&row.id).copied().unwrap_or(0);
+        acc.subagent_count = subagents;
         if row.time_created > 0 {
             acc.note_timestamp(DateTime::from_timestamp_millis(row.time_created));
         }
@@ -1144,36 +1301,8 @@ fn parse_opencode_legacy(db: &Connection, path: &Path) -> Vec<AgentSessionSummar
             acc.note_timestamp(DateTime::from_timestamp_millis(row.time_updated));
         }
 
-        let mut parts_by_msg: HashMap<String, Vec<String>> = HashMap::new();
-        if has_parts
-            && let Ok(mut stmt) = db.prepare(
-                "SELECT message_id, data FROM part WHERE session_id = ? ORDER BY time_created ASC, id ASC",
-            )
-            && let Ok(part_rows) = stmt.query_map([&row.id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1).unwrap_or_default()))
-            })
-        {
-            for (msg_id, data) in part_rows.flatten() {
-                if let Some(obj) = parse_object(data.as_bytes())
-                    && str_at(&obj, "type") == Some("text")
-                    && let Some(text) = str_at(&obj, "text").filter(|t| !t.trim().is_empty())
-                {
-                    parts_by_msg.entry(msg_id).or_default().push(text.to_owned());
-                }
-            }
-        }
-
-        if let Ok(mut stmt) = db.prepare(
-            "SELECT id, time_created, time_updated, data FROM message WHERE session_id = ? ORDER BY time_created ASC, id ASC",
-        ) && let Ok(msg_rows) = stmt.query_map([&row.id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1).unwrap_or(0),
-                r.get::<_, i64>(2).unwrap_or(0),
-                r.get::<_, String>(3).unwrap_or_default(),
-            ))
-        }) {
-            for (msg_id, created, updated, data) in msg_rows.flatten() {
+        if let Some(msg_rows) = msgs_by_session.remove(&row.id) {
+            for (msg_id, created, updated, data) in msg_rows {
                 if created > 0 {
                     acc.note_timestamp(DateTime::from_timestamp_millis(created));
                 }
@@ -1189,15 +1318,16 @@ fn parse_opencode_legacy(db: &Connection, path: &Path) -> Vec<AgentSessionSummar
                     Some("assistant") => HistoryMessageRole::Assistant,
                     _ => continue,
                 };
-                if let Some(parts) = parts_by_msg.get(&msg_id) {
+                if let Some(parts) = parts_by_session_msg.get(&(row.id.clone(), msg_id)) {
                     acc.push_message(role, &parts.join(" "));
                 }
             }
         }
 
-        if let Some(summary) =
+        if let Some(mut summary) =
             acc.finish(AgentTranscriptFormat::OpenCode, Some(row.id), row.time_updated, path.to_path_buf())
         {
+            summary.db_session_stamp = Some(stamp);
             sessions.push(summary);
         }
     }
@@ -1382,9 +1512,32 @@ fn existing_directory_for(path: &Path) -> Option<&Path> {
 /// summary carries the live tip's id, title and folder, as Hermes' own picker does, so
 /// `hermes --resume` and the pane's reported session agree; archived sessions stay listed (Hermes
 /// archives idle ones on its own).
-fn parse_hermes_db(path: &Path) -> Vec<AgentSessionSummary> {
+fn hermes_conversation_stamp(
+    chain: &[&crate::hermes::SessionRow],
+    subagent_count: usize,
+    msg_stats: &HashMap<String, (i64, i64)>,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    chain.len().hash(&mut hasher);
+    subagent_count.hash(&mut hasher);
+    for seg in chain {
+        seg.id.hash(&mut hasher);
+        seg.transcript_revision.hash(&mut hasher);
+        seg.last_activity_at.map(f64::to_bits).hash(&mut hasher);
+        seg.ended_at.map(f64::to_bits).hash(&mut hasher);
+        seg.title.hash(&mut hasher);
+        seg.cwd.hash(&mut hasher);
+        seg.git_branch.hash(&mut hasher);
+        seg.model.hash(&mut hasher);
+        msg_stats.get(&seg.id).copied().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn parse_hermes_db(path: &Path, previous: Option<&[AgentSessionSummary]>) -> Vec<AgentSessionSummary> {
     use crate::hermes::{
-        SessionGraph, load_sessions, message_columns, placeholders, query_rows, user_prompt_text,
+        SessionGraph, load_sessions, message_columns, placeholders, query_rows_with_session_id,
+        user_prompt_text,
     };
 
     let Some(db) = crate::hermes::open_read_only(path) else { return Vec::new() };
@@ -1406,7 +1559,38 @@ fn parse_hermes_db(path: &Path) -> Vec<AgentSessionSummary> {
         filters.join(" AND ")
     };
 
+    // One aggregate query gives (count, max(id)) per session_id so unchanged conversations skip
+    // message queries even when a WAL write touches an active session.
+    let mut msg_stats: HashMap<String, (i64, i64)> = HashMap::new();
+    if columns.is_some()
+        && let Ok(mut stmt) = db.prepare(&format!(
+            "SELECT session_id, count(*), coalesce(max(id), 0) FROM messages WHERE {message_filters} GROUP BY session_id"
+        ))
+        && let Ok(stat_rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1).unwrap_or(0),
+                r.get::<_, i64>(2).unwrap_or(0),
+            ))
+        })
+    {
+        for (sid, count, max_id) in stat_rows.flatten() {
+            msg_stats.insert(sid, (count, max_id));
+        }
+    }
+
+    let prev_map = previous_by_id(previous);
     let mut sessions = Vec::new();
+    struct DirtyHermes<'a> {
+        root: &'a crate::hermes::SessionRow,
+        tip: &'a crate::hermes::SessionRow,
+        chain: Vec<&'a crate::hermes::SessionRow>,
+        cwd: String,
+        subagent_count: usize,
+        stamp: u64,
+    }
+    let mut dirty: Vec<DirtyHermes<'_>> = Vec::new();
+
     for root in graph.rows.values() {
         if !root.is_conversation(graph.parent_of(root)) {
             continue;
@@ -1418,13 +1602,58 @@ fn parse_hermes_db(path: &Path) -> Vec<AgentSessionSummary> {
             continue;
         }
         let Some(cwd) = chain.iter().rev().find_map(|s| s.cwd.clone()) else { continue };
+        let subagent_count = chain
+            .iter()
+            .flat_map(|segment| graph.children_of(&segment.id))
+            .filter(|child| child.is_subagent())
+            .count();
+        let stamp = hermes_conversation_stamp(&chain, subagent_count, &msg_stats);
+        if let Some(cached) = prev_map.get(tip.id.as_str())
+            && cached.db_session_stamp == Some(stamp)
+        {
+            sessions.push((*cached).clone());
+            continue;
+        }
+        dirty.push(DirtyHermes { root, tip, chain, cwd, subagent_count, stamp });
+    }
 
+    if dirty.is_empty() {
+        return sessions;
+    }
+
+    // Batch-load messages for all dirty conversation segments in 1 query per chunk.
+    let mut messages_by_session: HashMap<String, Vec<crate::hermes::MessageRow>> = HashMap::new();
+    if let Some(columns) = &columns {
+        let mut all_segment_ids: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        for item in &dirty {
+            for seg in &item.chain {
+                if seen.insert(seg.id.as_str()) {
+                    all_segment_ids.push(seg.id.clone());
+                }
+            }
+        }
+        for chunk in all_segment_ids.chunks(SQLITE_BATCH_SIZE) {
+            let sql = format!(
+                "SELECT session_id, {columns} FROM messages WHERE session_id IN ({}) AND {message_filters} ORDER BY id",
+                placeholders(chunk.len())
+            );
+            let arguments = chunk.iter().cloned().map(rusqlite::types::Value::Text).collect();
+            for (sid, msg) in query_rows_with_session_id(&db, &sql, arguments).unwrap_or_default() {
+                messages_by_session.entry(sid).or_default().push(msg);
+            }
+        }
+    }
+
+    let seconds = |s: f64| DateTime::from_timestamp_millis((s * 1000.0) as i64);
+    for item in dirty {
         let mut acc = SessionAccumulator::new();
-        acc.id = Some(tip.id.clone());
-        acc.cwd = Some(cwd);
-        acc.git_branch = chain.iter().rev().find_map(|s| s.git_branch.clone());
-        acc.model = chain.iter().rev().find_map(|s| s.model.as_deref()).map(short_model_name);
-        if let Some(title) = chain
+        acc.id = Some(item.tip.id.clone());
+        acc.cwd = Some(item.cwd);
+        acc.git_branch = item.chain.iter().rev().find_map(|s| s.git_branch.clone());
+        acc.model = item.chain.iter().rev().find_map(|s| s.model.as_deref()).map(short_model_name);
+        if let Some(title) = item
+            .chain
             .iter()
             .rev()
             .find_map(|s| s.title.as_deref())
@@ -1433,42 +1662,43 @@ fn parse_hermes_db(path: &Path) -> Vec<AgentSessionSummary> {
         {
             acc.explicit_title = Some(truncate_chars(&title, MAX_TITLE_CHARS));
         }
-        acc.subagent_count = chain
-            .iter()
-            .flat_map(|segment| graph.children_of(&segment.id))
-            .filter(|child| child.is_subagent())
-            .count();
-        let seconds = |s: f64| DateTime::from_timestamp_millis((s * 1000.0) as i64);
-        for segment in &chain {
+        acc.subagent_count = item.subagent_count;
+        for segment in &item.chain {
             acc.note_timestamp(segment.started_at.and_then(seconds));
             acc.note_timestamp(segment.last_activity_at.and_then(seconds));
         }
 
-        if let Some(columns) = &columns {
-            let ids: Vec<String> = chain.iter().map(|s| s.id.clone()).collect();
-            let sql = format!(
-                "SELECT {columns} FROM messages WHERE session_id IN ({}) AND {message_filters} ORDER BY id",
-                placeholders(ids.len())
-            );
-            let arguments = ids.into_iter().map(rusqlite::types::Value::Text).collect();
-            for message in query_rows(&db, &sql, arguments).unwrap_or_default() {
-                acc.note_timestamp(message.date());
-                let Some(content) = message.content.as_deref() else { continue };
-                match message.role.as_str() {
-                    "user" => {
-                        if let Some(prompt) = user_prompt_text(content) {
-                            acc.push_message(HistoryMessageRole::User, &prompt);
-                        }
+        // Gather messages across the conversation's segments in global message id order.
+        let mut conv_messages: Vec<&crate::hermes::MessageRow> = item
+            .chain
+            .iter()
+            .filter_map(|seg| messages_by_session.get(&seg.id))
+            .flat_map(|msgs| msgs.iter())
+            .collect();
+        if item.chain.len() > 1 {
+            conv_messages.sort_by_key(|m| m.id);
+        }
+        for message in conv_messages {
+            acc.note_timestamp(message.date());
+            let Some(content) = message.content.as_deref() else { continue };
+            match message.role.as_str() {
+                "user" => {
+                    if let Some(prompt) = user_prompt_text(content) {
+                        acc.push_message(HistoryMessageRole::User, &prompt);
                     }
-                    _ => acc.push_message(HistoryMessageRole::Assistant, content),
                 }
+                _ => acc.push_message(HistoryMessageRole::Assistant, content),
             }
         }
 
-        let started_ms = root.started_at.map_or(0, |s| (s * 1000.0) as i64);
-        if let Some(summary) =
-            acc.finish(AgentTranscriptFormat::Hermes, Some(tip.id.clone()), started_ms, path.to_path_buf())
-        {
+        let started_ms = item.root.started_at.map_or(0, |s| (s * 1000.0) as i64);
+        if let Some(mut summary) = acc.finish(
+            AgentTranscriptFormat::Hermes,
+            Some(item.tip.id.clone()),
+            started_ms,
+            path.to_path_buf(),
+        ) {
+            summary.db_session_stamp = Some(item.stamp);
             sessions.push(summary);
         }
     }

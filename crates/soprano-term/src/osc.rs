@@ -111,6 +111,8 @@ enum ScanState {
 
 /// Longer OSC 52 bodies can't be a read request (`52;` + a few selection letters + `;?`).
 const MAX_READ_BODY: usize = 32;
+/// Maximum retained capacity of `OscScanner::body` across sequences so huge buffers shrink.
+const MAX_RETAINED_BODY_CAP: usize = 4096;
 const OSC52: &[u8] = b"52;";
 const OSC7501: &[u8] = b"7501;";
 const OSC7577: &[u8] = b"7577;";
@@ -130,31 +132,72 @@ impl OscScanner {
 
     pub fn scan(&mut self, bytes: &[u8]) -> Vec<ScannedOsc> {
         let mut found = Vec::new();
-        for &b in bytes {
-            self.state = match (self.state, b) {
-                (ScanState::Ground, 0x1b) => ScanState::Escape,
-                (ScanState::Ground, _) => ScanState::Ground,
-                (ScanState::Escape, b']') => self.start(),
-                (ScanState::Escape, 0x1b) => ScanState::Escape,
-                (ScanState::Escape, _) => ScanState::Ground,
-                (ScanState::Osc, 0x07) => {
-                    found.extend(self.finish());
-                    ScanState::Ground
+        let mut i = 0;
+        while i < bytes.len() {
+            match self.state {
+                ScanState::Ground => {
+                    // Fast-skip plain bytes until the next ESC.
+                    if let Some(rel) = bytes[i..].iter().position(|&b| b == 0x1b) {
+                        i += rel + 1;
+                        self.state = ScanState::Escape;
+                    } else {
+                        break;
+                    }
                 }
-                (ScanState::Osc, 0x1b) => ScanState::OscEscape,
-                (ScanState::Osc, b) => {
-                    self.push(b);
-                    ScanState::Osc
+                ScanState::Escape => {
+                    let b = bytes[i];
+                    i += 1;
+                    self.state = match b {
+                        b']' => self.start(),
+                        0x1b => ScanState::Escape,
+                        _ => ScanState::Ground,
+                    };
                 }
-                (ScanState::OscEscape, b'\\') => {
-                    found.extend(self.finish());
-                    ScanState::Ground
+                ScanState::Osc if self.skipping => {
+                    // Fast-skip unwanted or oversized OSC payload until BEL or ESC.
+                    if let Some(rel) = bytes[i..].iter().position(|&b| b == 0x07 || b == 0x1b) {
+                        let b = bytes[i + rel];
+                        i += rel + 1;
+                        if b == 0x07 {
+                            self.skipping = false;
+                            self.state = ScanState::Ground;
+                        } else {
+                            self.state = ScanState::OscEscape;
+                        }
+                    } else {
+                        break;
+                    }
                 }
-                // ESC inside an OSC aborts it and starts a new sequence.
-                (ScanState::OscEscape, b']') => self.start(),
-                (ScanState::OscEscape, 0x1b) => ScanState::Escape,
-                (ScanState::OscEscape, _) => ScanState::Ground,
-            };
+                ScanState::Osc => {
+                    let b = bytes[i];
+                    i += 1;
+                    self.state = match b {
+                        0x07 => {
+                            found.extend(self.finish());
+                            ScanState::Ground
+                        }
+                        0x1b => ScanState::OscEscape,
+                        b => {
+                            self.push(b);
+                            ScanState::Osc
+                        }
+                    };
+                }
+                ScanState::OscEscape => {
+                    let b = bytes[i];
+                    i += 1;
+                    self.state = match b {
+                        b'\\' => {
+                            found.extend(self.finish());
+                            ScanState::Ground
+                        }
+                        // ESC inside an OSC aborts it and starts a new sequence.
+                        b']' => self.start(),
+                        0x1b => ScanState::Escape,
+                        _ => ScanState::Ground,
+                    };
+                }
+            }
         }
         found
     }
@@ -190,16 +233,22 @@ impl OscScanner {
     }
 
     fn finish(&mut self) -> Option<ScannedOsc> {
-        let body = std::mem::take(&mut self.body);
-        if std::mem::take(&mut self.skipping) {
-            return None;
+        let skipping = std::mem::take(&mut self.skipping);
+        let parsed = if skipping { None } else { Self::parse_body(&self.body, self.resume_token.as_deref()) };
+        self.body.clear();
+        if self.body.capacity() > MAX_RETAINED_BODY_CAP {
+            self.body.shrink_to(MAX_RETAINED_BODY_CAP);
         }
-        let body = std::str::from_utf8(&body).ok()?;
+        parsed
+    }
+
+    fn parse_body(body: &[u8], resume_token: Option<&str>) -> Option<ScannedOsc> {
+        let body = std::str::from_utf8(body).ok()?;
         if let Some(rest) = body.strip_prefix("7501;") {
             return crate::program_status::parse(rest).map(ScannedOsc::ProgramStatus);
         }
         if let Some(rest) = body.strip_prefix("7577;") {
-            let token = self.resume_token.as_deref()?;
+            let token = resume_token?;
             return crate::program_resume::parse(rest, token).map(ScannedOsc::ProgramResume);
         }
         let rest = body.strip_prefix("52;")?;
@@ -321,5 +370,24 @@ mod tests {
         let read = Osc52Read { selection: "c".into() };
         assert_eq!(read.reply("hello"), b"\x1b]52;c;aGVsbG8=\x1b\\");
         assert_eq!(read.reply(""), b"\x1b]52;c;\x1b\\");
+    }
+
+    #[test]
+    fn fast_skip_reuses_body_buffer_and_ignores_utf8_continuation_bytes() {
+        let mut scanner = OscScanner::default();
+        // UTF-8 prompt glyph `❯` contains 0x9d; it must not enter OSC state.
+        let plain = format!("{} \u{276f} plain text", "x".repeat(512));
+        assert!(scanner.scan(plain.as_bytes()).is_empty());
+        assert_eq!(scanner.scan(b"\x1b]52;c;?\x07"), vec![read("c")]);
+        let cap_after_first = scanner.body.capacity();
+        assert!(cap_after_first > 0, "body buffer should be retained across sequences");
+        assert_eq!(scanner.scan(b"\x1b]52;c;?\x1b\\"), vec![read("c")]);
+        assert_eq!(scanner.body.capacity(), cap_after_first);
+        // Oversized skipped OSC (ST-terminated and BEL-terminated) recovers cleanly.
+        let huge_st = format!("\x1b]0;{}\x1b\\\x1b]52;c;?\x07", "a".repeat(8192));
+        assert_eq!(scanner.scan(huge_st.as_bytes()), vec![read("c")]);
+        // Aborted skipped OSC (`ESC ]` mid-payload) starts the next OSC cleanly.
+        let aborted = format!("\x1b]0;{}\x1b]52;c;?\x07", "b".repeat(128));
+        assert_eq!(scanner.scan(aborted.as_bytes()), vec![read("c")]);
     }
 }

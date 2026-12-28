@@ -260,7 +260,7 @@ fn find_in_chat_finds_and_opens_a_command_inside_a_folded_turn(cx: &mut TestAppC
             .find(|(ix, _)| t.row_find_state(*ix) == Some(true))
             .map(|(_, r)| r.clone())
     });
-    let Some(TimelineRowContent::WorkEntry(entry)) = current.map(|row| row.content) else {
+    let Some(TimelineRowContent::WorkEntry(entry)) = current.map(|row| row.content.clone()) else {
         panic!("the current match is a step")
     };
     assert!(entry.expanded, "its output shows");

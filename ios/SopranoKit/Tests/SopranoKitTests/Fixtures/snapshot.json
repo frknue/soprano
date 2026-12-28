@@ -42,6 +42,7 @@
             "can_stop": true,
             "can_restart": true,
             "branch": "feat/mobile-pwa",
+            "cwd": "/Users/demo/git/soprano",
             "since_ms": 1796598463100
         },
         {
@@ -127,7 +128,18 @@
     "agents": [
         {
             "id": "omp",
-            "name": "omp"
+            "name": "omp",
+            "default_options": [
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "current_value": "claude-sonnet-4.5",
+                    "values": [
+                        { "value": "claude-sonnet-4.5", "name": "Claude Sonnet 4.5" },
+                        { "value": "claude-opus-4.5", "name": "Claude Opus 4.5" }
+                    ]
+                }
+            ]
         },
         {
             "id": "claude",
@@ -136,6 +148,23 @@
         {
             "id": "codex",
             "name": "Codex"
+        }
+    ],
+    "accounts": [
+        {
+            "provider_id": "claude",
+            "provider_name": "Claude",
+            "active_account_id": "acct-1",
+            "accounts": [
+                {
+                    "id": "acct-1",
+                    "email": "demo@soprano.dev",
+                    "plan": "max",
+                    "windows": [
+                        { "label": "5h", "used_percent": 42, "resets_at_ms": 1796605663100 }
+                    ]
+                }
+            ]
         }
     ]
 }

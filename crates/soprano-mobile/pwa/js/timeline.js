@@ -279,7 +279,17 @@ export function renderTimeline(container, thread, actions) {
     entries.push({
       key: `q:${index}`,
       sig: text,
-      build: () => userBubble(text, { label: [icon('clock', { size: 13 }), ' Queued'], cls: 'queued' }),
+      build: () => {
+        const remove = actions.removeQueued
+          ? h('button', {
+            type: 'button',
+            class: 'button small ghost',
+            text: 'Remove',
+            onclick: () => actions.removeQueued(index),
+          })
+          : null;
+        return userBubble(text, { label: [icon('clock', { size: 13 }), ' Queued ', remove], cls: 'queued' });
+      },
     });
   }
   reconcile(container, entries);

@@ -11,7 +11,7 @@ pub use model::{agent_target, watched_cwds};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Context, Div, ElementId, Entity, FontWeight, Hsla, IntoElement,
@@ -29,6 +29,7 @@ use soprano_text::context_line::{ContextLine, ContextPart};
 use soprano_types::AgentCatalog;
 use soprano_ui::button::IconButtonSize;
 use soprano_ui::keycaps::KeyPlatform;
+use soprano_ui::live_time::TickCadence;
 use soprano_ui::status::{StatusClock, relative_time};
 use soprano_ui::tooltip::tooltip;
 use soprano_ui::{
@@ -1099,7 +1100,6 @@ impl Render for Sidebar {
         let shell = self.shell.read(cx);
         let control_held = shell.control_held;
         let page = shell.page;
-        let resize_highlighted = shell.sidebar_resize_highlighted;
         let hide_window_bar = shell.settings.hide_window_bar;
         let platform = KeyPlatform::current();
         let now = SystemTime::now();
@@ -1137,17 +1137,8 @@ impl Render for Sidebar {
         {
             self.windows_scroll.scroll_to_item(index);
         }
-        let live = rows.iter().any(|row| match &row.row {
-            RowModel::Pane(pane) => {
-                pane.pill.is_some_and(|p| p.since.is_some()) || (pane.pill.is_none() && pane.since.is_some())
-            }
-            RowModel::Subagent(subagent) => subagent.pill.since.is_some(),
-            RowModel::Window(_) => false,
-        }) || groups.iter().flat_map(|(_, rows)| rows).any(|row| {
-            row.since.is_some() || row.subagents.iter().any(|subagent| subagent.pill.since.is_some())
-        });
-        if live {
-            soprano_ui::live_time::tick_while_visible("sidebar-time", window, cx);
+        if let Some(cadence) = sidebar_tick_cadence(&rows, &groups, now) {
+            soprano_ui::live_time::tick_with_cadence("sidebar-time", cadence, window, cx);
         }
         let divider = self.agents_divider(cx);
         let split = self.agents_split.0;
@@ -1175,7 +1166,7 @@ impl Render for Sidebar {
             .overflow_hidden()
             .bg(theme.chrome)
             .border_r_1()
-            .border_color(if resize_highlighted { theme.input } else { theme.border })
+            .border_color(theme.border)
             .text_size(z(soprano_ui::fonts::size::UI))
             .text_color(theme.foreground)
             .child(self.brand_row(inset, session_name, cx))
@@ -1216,6 +1207,69 @@ impl Render for Sidebar {
 fn grow(mut section: Div, weight: f32) -> Div {
     section.style().flex_grow = Some(weight);
     section
+}
+
+/// Tick cadence needed by the sidebar's live elapsed-time labels:
+/// - `TickCadence::Second` only when a running/working pill displays a sub-minute duration (`< 60s`),
+/// - `TickCadence::Minute` when any row displays minute/hour/day durations or relative times,
+/// - `None` when no row displays a timestamp.
+fn sidebar_tick_cadence(
+    rows: &[ListRow],
+    groups: &[(AgentDashboardSection, Vec<AgentRow>)],
+    now: SystemTime,
+) -> Option<TickCadence> {
+    let mut cadence: Option<TickCadence> = None;
+    let duration_cadence = |since: SystemTime| {
+        if now.duration_since(since).unwrap_or_default() < Duration::from_secs(60) {
+            TickCadence::Second
+        } else {
+            TickCadence::Minute
+        }
+    };
+    let update = |cadence: &mut Option<TickCadence>, next: TickCadence| {
+        if *cadence != Some(TickCadence::Second) {
+            *cadence = Some(next);
+        }
+    };
+
+    for row in rows {
+        match &row.row {
+            RowModel::Pane(pane) => {
+                if let Some(since) = pane.pill.and_then(|p| p.since) {
+                    update(&mut cadence, duration_cadence(since));
+                } else if pane.pill.is_none() && pane.since.is_some() {
+                    update(&mut cadence, TickCadence::Minute);
+                }
+            }
+            RowModel::Subagent(subagent) => {
+                if let Some(since) = subagent.pill.since {
+                    update(&mut cadence, duration_cadence(since));
+                }
+            }
+            RowModel::Window(_) => {}
+        }
+        if cadence == Some(TickCadence::Second) {
+            return cadence;
+        }
+    }
+
+    for row in groups.iter().flat_map(|(_, rows)| rows) {
+        if let Some(since) = row.pill.and_then(|p| p.since) {
+            update(&mut cadence, duration_cadence(since));
+        } else if row.since.is_some() {
+            update(&mut cadence, TickCadence::Minute);
+        }
+        for subagent in &row.subagents {
+            if let Some(since) = subagent.pill.since {
+                update(&mut cadence, duration_cadence(since));
+            }
+        }
+        if cadence == Some(TickCadence::Second) {
+            return cadence;
+        }
+    }
+
+    cadence
 }
 
 /// Linux and Windows have no menu bar for the Commands menu, so the brand row offers it.
@@ -1703,5 +1757,48 @@ mod tests {
         let label = saved_workspace_label(&session);
         assert!(label.starts_with("Work — "));
         assert!(label.ends_with("AM") || label.ends_with("PM"));
+    }
+
+    #[test]
+    fn sidebar_tick_cadence_uses_seconds_only_for_sub_minute_working_rows() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        let no_branch = |_: &str| -> Option<String> { None };
+        let empty_subagents = HashMap::new();
+        let empty_folded = HashSet::new();
+
+        // Plain terminal workspace: no timestamps, so no tick at all.
+        let mut ws = Workspace::new();
+        let mut clock = StatusClock::default();
+        let input = ListInput {
+            now,
+            home: "/",
+            branch: &no_branch,
+            subagents: &empty_subagents,
+            folded: &empty_folded,
+        };
+        let rows = model::window_list(&ws, &input, &mut clock);
+        let groups = model::agent_groups(&ws, &mut clock, now, "/", &empty_subagents, false);
+        assert_eq!(sidebar_tick_cadence(&rows, &groups, now), None);
+
+        // Idle agent displays minute-granularity relative time -> TickCadence::Minute.
+        let pane = ws.spawn_agent("codex", Some("/tmp/soprano"), false).expect("agent");
+        let tab = ws.pane(&pane).and_then(|p| p.active_tab()).expect("tab").id.clone();
+        ws.update_agent_status(&pane, &tab, soprano_types::AgentStatus::Idle, None, None);
+        let rows = model::window_list(&ws, &input, &mut clock);
+        let groups = model::agent_groups(&ws, &mut clock, now, "/", &empty_subagents, false);
+        assert_eq!(sidebar_tick_cadence(&rows, &groups, now), Some(TickCadence::Minute));
+
+        // Working agent under 60s -> TickCadence::Second; once >= 60s -> TickCadence::Minute.
+        ws.update_agent_status(&pane, &tab, soprano_types::AgentStatus::Running, None, None);
+        let rows = model::window_list(&ws, &input, &mut clock);
+        let groups = model::agent_groups(&ws, &mut clock, now, "/", &empty_subagents, false);
+        assert_eq!(
+            sidebar_tick_cadence(&rows, &groups, now + Duration::from_secs(10)),
+            Some(TickCadence::Second)
+        );
+        assert_eq!(
+            sidebar_tick_cadence(&rows, &groups, now + Duration::from_secs(60)),
+            Some(TickCadence::Minute)
+        );
     }
 }

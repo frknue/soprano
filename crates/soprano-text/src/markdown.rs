@@ -8,6 +8,7 @@
 //! reach what [`resolve_link`] and [`resolve_image`] allow, and code is highlighted text.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use percent_encoding::percent_decode_str;
@@ -148,9 +149,173 @@ pub enum MarkdownBlock {
     Html(String),
 }
 
+const CODE_CACHE_LIMIT: usize = 512;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CodeCacheKey {
+    language: Option<String>,
+    len: usize,
+    hash1: u64,
+    hash2: u64,
+}
+
+impl CodeCacheKey {
+    fn new(language: Option<&str>, code: &str) -> Self {
+        let mut h1 = std::collections::hash_map::DefaultHasher::new();
+        code.hash(&mut h1);
+        let hash1 = h1.finish();
+        // Independent FNV-1a 64-bit hash to make collisions practically impossible.
+        let mut hash2: u64 = 0xcbf29ce484222325;
+        for &byte in code.as_bytes() {
+            hash2 ^= byte as u64;
+            hash2 = hash2.wrapping_mul(0x100000001b3);
+        }
+        Self { language: language.map(str::to_owned), len: code.len(), hash1, hash2 }
+    }
+}
+
+/// Bounded cache of syntax tokens for highlighted Markdown code blocks, keyed by
+/// `(language, code_len, hash1, hash2)`.
+#[derive(Default)]
+pub struct CodeHighlightCache {
+    entries: HashMap<CodeCacheKey, Vec<SyntaxToken>>,
+}
+
+impl CodeHighlightCache {
+    pub fn tokens(&mut self, code: &str, language: Option<&str>) -> Vec<SyntaxToken> {
+        let Some(lang) = language.and_then(CodeLanguage::named) else {
+            return Vec::new();
+        };
+        let key = CodeCacheKey::new(language, code);
+        if let Some(cached) = self.entries.get(&key) {
+            return cached.clone();
+        }
+        let tokens = syntax::tokens(code, lang);
+        if self.entries.len() >= CODE_CACHE_LIMIT {
+            self.entries.clear();
+        }
+        self.entries.insert(key, tokens.clone());
+        tokens
+    }
+}
+
+/// Frozen completed prefix from a streaming Markdown parse, allowing subsequent streaming
+/// ticks to parse only the active tail after the last completed top-level block boundary.
+#[derive(Clone, Debug)]
+pub struct StreamingPrefix {
+    prefix_len: usize,
+    prefix: String,
+    line_breaks: bool,
+    blocks: Vec<MarkdownBlock>,
+    slugs: HashMap<String, usize>,
+}
+
+impl StreamingPrefix {
+    /// Byte length of the frozen prefix.
+    pub fn prefix_len(&self) -> usize {
+        self.prefix_len
+    }
+
+    /// Whether `text` begins with this frozen prefix under the same `line_breaks` mode.
+    pub fn matches_prefix(&self, text: &str, line_breaks: bool) -> bool {
+        self.line_breaks == line_breaks
+            && self.prefix_len > 0
+            && text.len() >= self.prefix_len
+            && text.is_char_boundary(self.prefix_len)
+            && text.as_bytes()[..self.prefix_len] == *self.prefix.as_bytes()
+    }
+}
+
 /// Parses Markdown into blocks. `line_breaks` turns soft line breaks into hard ones (user
 /// messages keep their lines).
 pub fn parse(text: &str, line_breaks: bool) -> Vec<MarkdownBlock> {
+    parse_inner(text, line_breaks, HashMap::new(), None).0
+}
+
+/// Parses Markdown while reusing cached syntax tokens for code blocks.
+pub fn parse_with_code_cache(
+    text: &str,
+    line_breaks: bool,
+    code_cache: &mut CodeHighlightCache,
+) -> Vec<MarkdownBlock> {
+    parse_inner(text, line_breaks, HashMap::new(), Some(code_cache)).0
+}
+
+/// Incrementally parses a growing streaming Markdown document: reuses completed prefix blocks
+/// before the last top-level block boundary when `previous` matches the start of `text`, and
+/// caches code-block syntax highlighting in `code_cache`.
+pub fn parse_incremental(
+    text: &str,
+    line_breaks: bool,
+    previous: Option<&StreamingPrefix>,
+    code_cache: &mut CodeHighlightCache,
+) -> (Vec<MarkdownBlock>, Option<StreamingPrefix>) {
+    let can_reuse = previous.is_some_and(|prev| {
+        prev.line_breaks == line_breaks
+            && prev.prefix_len > 0
+            && text.len() >= prev.prefix_len
+            && text.is_char_boundary(prev.prefix_len)
+            && text.as_bytes()[..prev.prefix_len] == *prev.prefix.as_bytes()
+            && !text[prev.prefix_len..].contains("]:")
+    });
+
+    if can_reuse && let Some(prev) = previous {
+        let tail = &text[prev.prefix_len..];
+        let (tail_blocks, last_split) = parse_inner(tail, line_breaks, prev.slugs.clone(), Some(code_cache));
+        let mut all_blocks = Vec::with_capacity(prev.blocks.len() + tail_blocks.len());
+        all_blocks.extend(prev.blocks.iter().cloned());
+        all_blocks.extend(tail_blocks);
+
+        let next_prefix = if let Some((split_in_tail, slugs_before_last)) = last_split
+            && split_in_tail > 0
+            && tail.is_char_boundary(split_in_tail)
+            && tail[..split_in_tail].ends_with('\n')
+        {
+            let new_len = prev.prefix_len + split_in_tail;
+            Some(StreamingPrefix {
+                prefix_len: new_len,
+                prefix: text[..new_len].to_owned(),
+                line_breaks,
+                blocks: all_blocks[..all_blocks.len().saturating_sub(1)].to_vec(),
+                slugs: slugs_before_last,
+            })
+        } else {
+            Some(prev.clone())
+        };
+        return (all_blocks, next_prefix);
+    }
+
+    let (blocks, last_split) = parse_inner(text, line_breaks, HashMap::new(), Some(code_cache));
+    let next_prefix = if !text.contains("]:")
+        && let Some((split_at, slugs_before_last)) = last_split
+        && split_at > 0
+        && text.is_char_boundary(split_at)
+        && text[..split_at].ends_with('\n')
+    {
+        Some(StreamingPrefix {
+            prefix_len: split_at,
+            prefix: text[..split_at].to_owned(),
+            line_breaks,
+            blocks: blocks[..blocks.len().saturating_sub(1)].to_vec(),
+            slugs: slugs_before_last,
+        })
+    } else {
+        None
+    };
+    (blocks, next_prefix)
+}
+
+type BlockSplit = (usize, HashMap<String, usize>);
+
+/// Parses `text`, returning the top-level blocks and (when there are at least 2 top-level
+/// blocks) the byte start offset of the last top-level block plus the heading-slug table
+/// immediately before that block.
+fn parse_inner(
+    text: &str,
+    line_breaks: bool,
+    slugs: HashMap<String, usize>,
+    code_cache: Option<&mut CodeHighlightCache>,
+) -> (Vec<MarkdownBlock>, Option<BlockSplit>) {
     // `Document(parsing:)` turns on smart punctuation: ’ “” – — ….
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_TASKLISTS
@@ -159,8 +324,8 @@ pub fn parse(text: &str, line_breaks: bool) -> Vec<MarkdownBlock> {
     let (events, ranges): (Vec<Event>, Vec<std::ops::Range<usize>>) =
         Parser::new_ext(text, options).into_offset_iter().unzip();
     let mut builder =
-        Builder { events: &events, ranges: &ranges, position: 0, line_breaks, slugs: HashMap::new() };
-    builder.blocks_until(None)
+        Builder { events: &events, ranges: &ranges, position: 0, line_breaks, slugs, code_cache };
+    builder.top_level_blocks()
 }
 
 /// Text of inlines as it reads (alt text for images, breaks as spaces/newlines).
@@ -265,7 +430,7 @@ pub fn heading_slug(text: &str) -> String {
     if slug.is_empty() { "section".to_string() } else { slug }
 }
 
-struct Builder<'a, 'e> {
+struct Builder<'a, 'e, 'c> {
     events: &'a [Event<'e>],
     /// The source range of each event (an empty table cell's range tells `||` from `| |`).
     ranges: &'a [std::ops::Range<usize>],
@@ -273,9 +438,10 @@ struct Builder<'a, 'e> {
     line_breaks: bool,
     /// How often each heading slug was used, for unique anchors (`a`, `a-1`, …).
     slugs: HashMap<String, usize>,
+    code_cache: Option<&'c mut CodeHighlightCache>,
 }
 
-impl<'a, 'e> Builder<'a, 'e> {
+impl<'a, 'e, 'c> Builder<'a, 'e, 'c> {
     fn next(&mut self) -> Option<&'a Event<'e>> {
         let events = self.events;
         let event = events.get(self.position);
@@ -286,6 +452,24 @@ impl<'a, 'e> Builder<'a, 'e> {
     fn peek(&self) -> Option<&'a Event<'e>> {
         let events = self.events;
         events.get(self.position)
+    }
+
+    fn top_level_blocks(&mut self) -> (Vec<MarkdownBlock>, Option<BlockSplit>) {
+        let mut blocks = Vec::new();
+        let mut last_split: Option<(usize, HashMap<String, usize>)> = None;
+        while self.peek().is_some() {
+            let start_pos = self.position;
+            let slugs_before = if blocks.is_empty() { None } else { Some(self.slugs.clone()) };
+            if let Some(block) = self.block() {
+                if let Some(slugs_before) = slugs_before
+                    && let Some(range) = self.ranges.get(start_pos)
+                {
+                    last_split = Some((range.start, slugs_before));
+                }
+                blocks.push(block);
+            }
+        }
+        (blocks, last_split)
     }
 
     /// Blocks until the end tag `end` (or the end of the events).
@@ -337,7 +521,10 @@ impl<'a, 'e> Builder<'a, 'e> {
                     }
                     CodeBlockKind::Indented => None,
                 };
-                let tokens = highlighted_code(&code, language.as_deref());
+                let tokens = match self.code_cache.as_deref_mut() {
+                    Some(cache) => cache.tokens(&code, language.as_deref()),
+                    None => highlighted_code(&code, language.as_deref()),
+                };
                 Some(MarkdownBlock::Code { language, code, tokens })
             }
             Event::Start(Tag::HtmlBlock) => {
@@ -1135,5 +1322,28 @@ mod tests {
         assert!(!history.record("/x/../b.md".into()));
         assert!(history.can_go_forward());
         assert_eq!(history.forward(), Some(Path::new("/d.md")));
+    }
+
+    #[test]
+    fn incremental_streaming_parse_matches_full_parse_at_every_step() {
+        let doc = concat!(
+            "# Title\n\n",
+            "First paragraph with **bold** and `code`.\n\n",
+            "```rust\nfn main() {\n    println!(\"hi\");\n}\n```\n\n",
+            "# Title\n\n",
+            "- item one\n- item two\n\n",
+            "Setext heading\n---\n\n",
+            "Final paragraph.\n",
+        );
+        let mut cache = CodeHighlightCache::default();
+        let mut prefix: Option<StreamingPrefix> = None;
+        for end in (1..=doc.len()).filter(|&i| doc.is_char_boundary(i)) {
+            let chunk = &doc[..end];
+            let (incremental, next_prefix) = parse_incremental(chunk, false, prefix.as_ref(), &mut cache);
+            let full = parse(chunk, false);
+            assert_eq!(incremental, full, "mismatch at byte {end}: {chunk:?}");
+            prefix = next_prefix;
+        }
+        assert!(prefix.is_some());
     }
 }

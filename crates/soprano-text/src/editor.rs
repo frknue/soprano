@@ -93,10 +93,93 @@ pub fn number_column_width(largest: usize, digit_width: f32) -> f32 {
     (digits as f32 * digit_width).ceil() + GUTTER_PADDING * 2.0
 }
 
+/// Collision-resistant digest (byte length + SHA-256) of the file contents last read from
+/// or written to disk, avoiding retaining up to 8 MB of raw bytes per open text file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ContentDigest {
+    len: u64,
+    sha256: [u8; 32],
+}
+
+impl ContentDigest {
+    fn of(data: &[u8]) -> Self {
+        Self { len: data.len() as u64, sha256: sha256(data) }
+    }
+}
+
+/// Pure-Rust SHA-256 (FIPS 180-4) for comparing synced file contents without retaining
+/// multi-megabyte buffers or pulling in an extra crate.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] =
+        [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let compress = |h: &mut [u32; 8], block: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        for (i, &chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(chunk);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(add);
+        }
+    };
+
+    let (blocks, rem) = data.as_chunks::<64>();
+    for block in blocks {
+        compress(&mut h, block);
+    }
+    let mut pad = [0u8; 128];
+    pad[..rem.len()].copy_from_slice(rem);
+    pad[rem.len()] = 0x80;
+    let total_len = if rem.len() < 56 { 64 } else { 128 };
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    pad[total_len - 8..total_len].copy_from_slice(&bit_len.to_be_bytes());
+    compress(&mut h, pad[..64].try_into().expect("first pad block"));
+    if total_len == 128 {
+        compress(&mut h, pad[64..128].try_into().expect("second pad block"));
+    }
+
+    let mut out = [0u8; 32];
+    for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        *dst = word.to_be_bytes();
+    }
+    out
+}
+
 /// What is on disk, without reading it: comparing these costs one stat call, while the
 /// watcher fires for every write in the file's folder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DiskSignature {
+pub struct DiskSignature {
     size: u64,
     modified: Option<SystemTime>,
     inode: u64,
@@ -106,6 +189,44 @@ impl DiskSignature {
     fn of(path: &Path) -> io::Result<Self> {
         let metadata = fs::metadata(path)?;
         Ok(Self { size: metadata.len(), modified: metadata.modified().ok(), inode: inode(&metadata) })
+    }
+}
+
+/// A disk check run off the UI thread, ready to pass to [`EditorDocument::apply_disk_snapshot`].
+pub struct DiskSnapshot {
+    read: DiskRead,
+    signature: Option<DiskSignature>,
+    digest: Option<ContentDigest>,
+}
+
+/// Checks `path` off the UI thread, skipping the read when its stat signature matches `known`.
+pub fn check_disk_snapshot(path: &Path, known: Option<DiskSignature>) -> Option<DiskSnapshot> {
+    let signature = DiskSignature::of(path).ok();
+    if signature == known {
+        return None;
+    }
+    let (read, signature) = read_disk_path(path);
+    let digest = match &read {
+        DiskRead::Data(data) => Some(ContentDigest::of(data)),
+        _ => None,
+    };
+    Some(DiskSnapshot { read, signature, digest })
+}
+
+fn read_disk_path(path: &Path) -> (DiskRead, Option<DiskSignature>) {
+    let signature = match DiskSignature::of(path) {
+        Ok(signature) => signature,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return (DiskRead::Missing, None),
+        Err(error) => return (DiskRead::Failed(error), None),
+    };
+    let limit = if is_image_file(path) { MAXIMUM_IMAGE_BYTES } else { MAXIMUM_TEXT_BYTES };
+    if signature.size > limit {
+        return (DiskRead::TooLarge(signature.size), Some(signature));
+    }
+    match fs::read(path) {
+        Ok(data) => (DiskRead::Data(data), Some(signature)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (DiskRead::Missing, None),
+        Err(error) => (DiskRead::Failed(error), Some(signature)),
     }
 }
 
@@ -169,12 +290,21 @@ pub struct EditorDocument {
     is_read_only: bool,
     language: Option<&'static CodeLanguage>,
     tokens: Vec<SyntaxToken>,
-    /// The bytes last read from or written to the file, to tell another program's change
-    /// from our own save.
-    disk_data: Option<Vec<u8>>,
+    /// Raw bytes retained ONLY for image documents; text files keep only `disk_digest`.
+    image_data: Option<Vec<u8>>,
+    /// Digest of the bytes last read from or written to disk, to tell another program's
+    /// change from our own save without retaining up to 8 MB per open text file.
+    disk_digest: Option<ContentDigest>,
     disk_signature: Option<DiskSignature>,
     text_version: u64,
+    highlights_version: u64,
     history: UndoHistory,
+    /// Depth of `history.undo` at which the buffer matches `saved` exactly, or `None` once
+    /// that state was discarded by a new edit after undoing.
+    saved_undo_depth: Option<usize>,
+    /// A byte offset known to differ between `buffer` and `saved` when both have equal length,
+    /// avoiding repeated full-rope equality scans on same-length edits.
+    saved_diff_witness: Option<usize>,
     changes: Vec<DocumentChange>,
 }
 
@@ -193,10 +323,14 @@ impl EditorDocument {
             is_read_only: false,
             language,
             tokens: Vec::new(),
-            disk_data: None,
+            image_data: None,
+            disk_digest: None,
             disk_signature: None,
             text_version: 0,
+            highlights_version: 0,
             history: UndoHistory::default(),
+            saved_undo_depth: Some(0),
+            saved_diff_witness: None,
             changes: Vec::new(),
         };
         document.load();
@@ -239,7 +373,12 @@ impl EditorDocument {
 
     /// The image's file bytes, for an image document.
     pub fn image_bytes(&self) -> Option<&[u8]> {
-        matches!(self.content, DocumentContent::Image { .. }).then_some(self.disk_data.as_deref()).flatten()
+        matches!(self.content, DocumentContent::Image { .. }).then_some(self.image_data.as_deref()).flatten()
+    }
+
+    /// Last observed stat signature, for passing to [`check_disk_snapshot`] off the UI thread.
+    pub fn disk_signature(&self) -> Option<DiskSignature> {
+        self.disk_signature
     }
 
     pub fn rope(&self) -> &Rope {
@@ -262,6 +401,11 @@ impl EditorDocument {
     /// Bumped by every change of the text.
     pub fn text_version(&self) -> u64 {
         self.text_version
+    }
+
+    /// Bumped whenever syntax highlight tokens change or are cleared.
+    pub fn highlights_version(&self) -> u64 {
+        self.highlights_version
     }
 
     /// The changes since the last call, oldest first.
@@ -314,29 +458,21 @@ impl EditorDocument {
     /// any file, and a multi-gigabyte video must not be read into memory just to say it is
     /// too large.
     fn read_disk(&self) -> (DiskRead, Option<DiskSignature>) {
-        let signature = match DiskSignature::of(&self.path) {
-            Ok(signature) => signature,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return (DiskRead::Missing, None),
-            Err(error) => return (DiskRead::Failed(error), None),
-        };
-        let limit = if is_image_file(&self.path) { MAXIMUM_IMAGE_BYTES } else { MAXIMUM_TEXT_BYTES };
-        if signature.size > limit {
-            return (DiskRead::TooLarge(signature.size), Some(signature));
-        }
-        match fs::read(&self.path) {
-            Ok(data) => (DiskRead::Data(data), Some(signature)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (DiskRead::Missing, None),
-            Err(error) => (DiskRead::Failed(error), Some(signature)),
-        }
+        read_disk_path(&self.path)
     }
 
     fn load(&mut self) {
         let (read, signature) = self.read_disk();
         self.disk_signature = signature;
+        self.apply_disk_read(read, None);
+    }
+
+    fn apply_disk_read(&mut self, read: DiskRead, digest: Option<ContentDigest>) {
         match read {
-            DiskRead::Data(data) => self.apply(data),
+            DiskRead::Data(data) => self.apply(data, digest),
             DiskRead::TooLarge(size) => {
-                self.disk_data = None;
+                self.image_data = None;
+                self.disk_digest = None;
                 self.content = DocumentContent::Unavailable(format!(
                     "“{}” is {}, too large to open in Soprano.",
                     self.name(),
@@ -346,14 +482,16 @@ impl EditorDocument {
             }
             DiskRead::Missing => {
                 // Deleted since its tab was saved: an empty buffer that saving writes back.
-                self.disk_data = None;
+                self.image_data = None;
+                self.disk_digest = None;
                 self.content = DocumentContent::Text;
                 self.replace_text("");
                 self.saved = Rope::new();
                 self.disk_state = DiskState::Deleted;
             }
             DiskRead::Failed(error) => {
-                self.disk_data = None;
+                self.image_data = None;
+                self.disk_digest = None;
                 self.content =
                     DocumentContent::Unavailable(format!("Soprano couldn't read “{}”: {error}", self.name()));
                 self.replace_text("");
@@ -361,18 +499,19 @@ impl EditorDocument {
         }
     }
 
-    fn apply(&mut self, data: Vec<u8>) {
+    fn apply(&mut self, data: Vec<u8>, digest: Option<ContentDigest>) {
+        self.disk_digest = Some(digest.unwrap_or_else(|| ContentDigest::of(&data)));
         if is_image_file(&self.path)
             && let Ok(size) = imagesize::blob_size(&data)
         {
-            self.disk_data = Some(data);
+            self.image_data = Some(data);
             self.content = DocumentContent::Image { width: size.width as u32, height: size.height as u32 };
             self.replace_text("");
             return;
         }
+        self.image_data = None;
         let binary = data[..data.len().min(8192)].contains(&0);
         let text = if binary { None } else { std::str::from_utf8(&data).ok().map(Rope::from_str) };
-        self.disk_data = Some(data);
         let Some(text) = text else {
             self.content =
                 DocumentContent::Unavailable(format!("“{}” isn't a UTF-8 text file.", self.name()));
@@ -393,6 +532,8 @@ impl EditorDocument {
         self.buffer = buffer;
         self.text_version += 1;
         self.history = UndoHistory::default();
+        self.saved_undo_depth = Some(0);
+        self.saved_diff_witness = None;
         self.invalidate_highlights();
     }
 
@@ -448,8 +589,11 @@ impl EditorDocument {
         self.history.composition = Some(composition);
         if start < end || !text.is_empty() {
             self.splice(start, end, text);
+            if self.saved_undo_depth.is_some_and(|depth| depth > self.history.undo.len()) {
+                self.saved_undo_depth = None;
+            }
             self.history.redo.clear();
-            self.did_edit();
+            self.did_edit(start);
         }
         start..start + text.len()
     }
@@ -499,12 +643,15 @@ impl EditorDocument {
         }
         self.splice(start, end, text);
         self.record(Edit { start, removed, inserted: text.to_string() }, typing);
-        self.did_edit();
+        self.did_edit(start);
         start..start + text.len()
     }
 
     /// Adds an applied edit to the undo history.
     fn record(&mut self, edit: Edit, typing: bool) {
+        if self.saved_undo_depth.is_some_and(|depth| depth > self.history.undo.len()) {
+            self.saved_undo_depth = None;
+        }
         self.history.redo.clear();
         let (start, end) = (edit.start, edit.start + edit.removed.len());
         // Keystrokes join the typing step while they continue at its caret: typing on,
@@ -516,7 +663,11 @@ impl EditorDocument {
                 (start == caret && edit.removed.is_empty())
                     || (edit.inserted.is_empty() && (end == caret || start == caret))
             });
+        let undo_len = self.history.undo.len();
         if joins && let Some(group) = self.history.undo.last_mut() {
+            if self.saved_undo_depth == Some(undo_len) {
+                self.saved_undo_depth = None;
+            }
             group.push(edit);
         } else {
             self.history.undo.push(vec![edit]);
@@ -554,8 +705,9 @@ impl EditorDocument {
                 }
             });
         }
+        let hint = selection.as_ref().map_or(0, |range| range.start);
         self.history.redo.push(group);
-        self.did_edit();
+        self.did_edit(hint);
         selection
     }
 
@@ -581,8 +733,9 @@ impl EditorDocument {
                 }
             });
         }
+        let hint = selection.as_ref().map_or(0, |range| range.start);
         self.history.undo.push(group);
-        self.did_edit();
+        self.did_edit(hint);
         selection
     }
 
@@ -600,16 +753,34 @@ impl EditorDocument {
         floor_char_boundary(&self.buffer, offset)
     }
 
-    fn did_edit(&mut self) {
+    fn did_edit(&mut self, hint: usize) {
         self.text_version += 1;
         let was_dirty = self.is_dirty;
-        self.is_dirty = self.buffer != self.saved;
+        self.is_dirty =
+            if self.history.composition.is_none() && self.saved_undo_depth == Some(self.history.undo.len()) {
+                self.saved_diff_witness = None;
+                false
+            } else if self.buffer.len_bytes() != self.saved.len_bytes()
+                || self
+                    .saved_diff_witness
+                    .is_some_and(|w| w < self.buffer.len_bytes() && self.buffer.byte(w) != self.saved.byte(w))
+            {
+                true
+            } else if hint < self.buffer.len_bytes() && self.buffer.byte(hint) != self.saved.byte(hint) {
+                self.saved_diff_witness = Some(hint);
+                true
+            } else {
+                let mismatch = first_diff_byte(&self.buffer, &self.saved);
+                self.saved_diff_witness = mismatch;
+                mismatch.is_some()
+            };
         if was_dirty != self.is_dirty {
             self.changes.push(DocumentChange::State);
         }
         self.changes.push(DocumentChange::Edited);
         if !self.tokens.is_empty() && !self.highlightable() {
             self.tokens.clear();
+            self.highlights_version += 1;
             self.changes.push(DocumentChange::Highlights);
         }
     }
@@ -655,6 +826,7 @@ impl EditorDocument {
         if !self.highlightable() {
             if !self.tokens.is_empty() {
                 self.tokens.clear();
+                self.highlights_version += 1;
                 self.changes.push(DocumentChange::Highlights);
             }
             return None;
@@ -668,6 +840,7 @@ impl EditorDocument {
             return false;
         }
         self.tokens = tokens;
+        self.highlights_version += 1;
         self.changes.push(DocumentChange::Highlights);
         true
     }
@@ -683,6 +856,7 @@ impl EditorDocument {
     fn invalidate_highlights(&mut self) {
         if !self.tokens.is_empty() {
             self.tokens.clear();
+            self.highlights_version += 1;
             self.changes.push(DocumentChange::Highlights);
         }
     }
@@ -702,9 +876,13 @@ impl EditorDocument {
         if let Some(permissions) = permissions {
             let _ = fs::set_permissions(&target, permissions);
         }
-        self.disk_data = Some(text.into_bytes());
+        self.disk_digest = Some(ContentDigest::of(text.as_bytes()));
+        self.image_data = None;
         self.disk_signature = DiskSignature::of(&self.path).ok();
         self.saved = self.buffer.clone();
+        self.history.typing_open = false;
+        self.saved_undo_depth = Some(self.history.undo.len());
+        self.saved_diff_witness = None;
         self.is_dirty = false;
         self.disk_state = DiskState::InSync;
         self.is_read_only = false;
@@ -724,8 +902,10 @@ impl EditorDocument {
             return false;
         }
         // A different size is a different file; only an equal size needs the bytes.
-        match (&self.disk_data, fs::read(&self.path)) {
-            (Some(data), Ok(current)) if data.len() as u64 == signature.size => current != *data,
+        match self.disk_digest {
+            Some(digest) if digest.len == signature.size => {
+                fs::read(&self.path).map_or(true, |current| ContentDigest::of(&current) != digest)
+            }
             _ => true,
         }
     }
@@ -736,12 +916,16 @@ impl EditorDocument {
     /// with unsaved edits keeps them and is marked "Changed on disk".
     pub fn disk_did_change(&mut self) {
         // Another file in the same folder changed: nothing to read.
-        if DiskSignature::of(&self.path).ok() == self.disk_signature {
-            return;
+        if let Some(snapshot) = check_disk_snapshot(&self.path, self.disk_signature) {
+            self.apply_disk_snapshot(snapshot);
         }
-        let (read, signature) = self.read_disk();
-        self.disk_signature = signature;
-        match read {
+    }
+
+    /// Applies a [`DiskSnapshot`] previously read off the UI thread by [`check_disk_snapshot`],
+    /// reusing the already-read bytes without re-reading disk.
+    pub fn apply_disk_snapshot(&mut self, snapshot: DiskSnapshot) {
+        self.disk_signature = snapshot.signature;
+        match snapshot.read {
             DiskRead::Missing => {
                 if self.disk_state != DiskState::Deleted {
                     self.disk_state = DiskState::Deleted;
@@ -749,19 +933,19 @@ impl EditorDocument {
                 }
             }
             DiskRead::Failed(_) => {}
-            DiskRead::Data(data) if Some(&data) == self.disk_data.as_ref() => {
+            DiskRead::Data(_) if snapshot.digest.is_some() && snapshot.digest == self.disk_digest => {
                 // Touched, or written back unchanged.
                 if self.disk_state != DiskState::InSync {
                     self.disk_state = DiskState::InSync;
                     self.changes.push(DocumentChange::State);
                 }
             }
-            DiskRead::Data(_) | DiskRead::TooLarge(_) => {
+            read @ (DiskRead::Data(_) | DiskRead::TooLarge(_)) => {
                 if self.is_dirty {
                     self.disk_state = DiskState::Changed;
                     self.changes.push(DocumentChange::State);
                 } else {
-                    self.reload_content();
+                    self.apply_reloaded(read, snapshot.digest);
                 }
             }
         }
@@ -774,14 +958,16 @@ impl EditorDocument {
             self.changes.push(DocumentChange::State);
             return;
         }
-        self.reload_content();
+        let (read, signature) = self.read_disk();
+        self.disk_signature = signature;
+        self.apply_reloaded(read, None);
     }
 
-    fn reload_content(&mut self) {
+    fn apply_reloaded(&mut self, read: DiskRead, digest: Option<ContentDigest>) {
         self.changes.push(DocumentChange::WillReplaceContent);
         self.disk_state = DiskState::InSync;
         self.is_dirty = false;
-        self.load();
+        self.apply_disk_read(read, digest);
         self.changes.push(DocumentChange::Content);
         self.changes.push(DocumentChange::State);
     }
@@ -795,6 +981,9 @@ impl EditorDocument {
             self.reload_from_disk();
         } else {
             self.saved = self.buffer.clone();
+            self.history.typing_open = false;
+            self.saved_undo_depth = Some(self.history.undo.len());
+            self.saved_diff_witness = None;
             self.is_dirty = false;
             self.changes.push(DocumentChange::State);
         }
@@ -828,6 +1017,37 @@ pub fn restore_selection(selection: &[Range<usize>], text: &Rope) -> Vec<Range<u
 fn floor_char_boundary(text: &Rope, offset: usize) -> usize {
     let offset = offset.min(text.len_bytes());
     text.char_to_byte(text.byte_to_char(offset))
+}
+
+/// First byte offset at which two equal-length ropes differ, or `None` when identical.
+fn first_diff_byte(a: &Rope, b: &Rope) -> Option<usize> {
+    let mut a_chunks = a.chunks();
+    let mut b_chunks = b.chunks();
+    let mut a_slice: &[u8] = a_chunks.next().map_or(&[], str::as_bytes);
+    let mut b_slice: &[u8] = b_chunks.next().map_or(&[], str::as_bytes);
+    let mut offset = 0usize;
+    loop {
+        if a_slice.is_empty() {
+            match a_chunks.next() {
+                Some(chunk) => a_slice = chunk.as_bytes(),
+                None => return (!b_slice.is_empty() || b_chunks.next().is_some()).then_some(offset),
+            }
+        }
+        if b_slice.is_empty() {
+            match b_chunks.next() {
+                Some(chunk) => b_slice = chunk.as_bytes(),
+                None => return Some(offset),
+            }
+        }
+        let n = a_slice.len().min(b_slice.len());
+        if a_slice[..n] != b_slice[..n] {
+            let rel = a_slice[..n].iter().zip(&b_slice[..n]).position(|(x, y)| x != y).unwrap_or(0);
+            return Some(offset + rel);
+        }
+        offset += n;
+        a_slice = &a_slice[n..];
+        b_slice = &b_slice[n..];
+    }
 }
 
 /// `ByteCountFormatter` with the file count style (decimal units): "1 byte", "999 bytes",
@@ -1268,5 +1488,38 @@ mod tests {
         assert_eq!(document.text(), "one two");
         assert!(!folder.exists());
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors_and_text_docs_do_not_retain_raw_bytes() {
+        let hex = |bytes: [u8; 32]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(hex(sha256(b"")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(hex(sha256(b"abc")), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("big.txt");
+        write(&path, b"hello world\n");
+        let mut document = EditorDocument::open(&path);
+        assert!(document.image_data.is_none());
+        assert!(document.disk_digest.is_some());
+
+        // Same-length edits track dirty state via witness and undo back to saved cleanly.
+        document.replace(0..5, "HELLO");
+        assert!(document.is_dirty());
+        document.undo();
+        assert!(!document.is_dirty());
+        document.redo();
+        assert!(document.is_dirty());
+        document.replace(0..5, "hello");
+        assert!(!document.is_dirty());
+
+        // Saving after edits marks the new undo depth as saved and preserves undo history.
+        document.replace(0..5, "HOWDY");
+        document.save().unwrap();
+        assert!(!document.is_dirty());
+        document.undo();
+        assert!(document.is_dirty());
+        document.redo();
+        assert!(!document.is_dirty());
     }
 }

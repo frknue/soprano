@@ -33,8 +33,8 @@ use soprano_ui::{IconName, SopranoTheme, icon};
 
 use crate::colors::SurfaceColors;
 use crate::rich::code::CodeBlock;
-use crate::rich::inline::{InlinePiece, InlineText, flatten};
-use crate::rich::text::{LinkHandler, RichText, overlay_range};
+use crate::rich::inline::{InlinePiece, InlineText, flatten, flatten_text};
+use crate::rich::text::{LinkHandler, RichText, overlay_ranges};
 
 /// How a piece of Markdown is set (Swift `MarkdownStyle`, plus the reader's style sheet).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -174,6 +174,12 @@ impl AnchorTracker {
 struct MarkdownCache {
     entries: HashMap<CacheKey, Arc<[MarkdownBlock]>>,
     streaming: HashMap<CacheKey, Arc<[MarkdownBlock]>>,
+    /// Frozen completed prefixes for active streams so ticks only parse the active tail.
+    streaming_prefixes: Vec<model::StreamingPrefix>,
+    /// Shared syntax-highlight cache for code blocks across streaming ticks and final parse.
+    code_highlights: model::CodeHighlightCache,
+    /// Bounded cache of decoded `data:image/` URIs so frames never re-decode base64.
+    data_images: Rc<RefCell<HashMap<String, Option<Arc<Image>>>>>,
 }
 
 /// The source text and whether soft breaks were hard.
@@ -183,6 +189,7 @@ impl Global for MarkdownCache {}
 
 const CACHE_LIMIT: usize = 600;
 const STREAMING_CACHE_LIMIT: usize = 16;
+const DATA_IMAGE_CACHE_LIMIT: usize = 64;
 
 /// The blocks of `text`, from the cache when it was parsed before.
 pub fn parsed(text: &SharedString, line_breaks: bool, streaming: bool, cx: &mut App) -> Arc<[MarkdownBlock]> {
@@ -194,19 +201,43 @@ pub fn parsed(text: &SharedString, line_breaks: bool, streaming: bool, cx: &mut 
     if streaming && let Some(blocks) = cache.streaming.get(&key) {
         return blocks.clone();
     }
-    let blocks: Arc<[MarkdownBlock]> = model::parse(text, line_breaks).into();
     if streaming {
+        // Find the best matching frozen prefix for this growing stream.
+        let prev_index = cache
+            .streaming_prefixes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.matches_prefix(text, line_breaks))
+            .max_by_key(|(_, p)| p.prefix_len())
+            .map(|(idx, _)| idx);
+        let prev = prev_index.map(|idx| cache.streaming_prefixes[idx].clone());
+        let (parsed_blocks, next_prefix) =
+            model::parse_incremental(text, line_breaks, prev.as_ref(), &mut cache.code_highlights);
+        if let Some(next_prefix) = next_prefix {
+            if let Some(idx) = prev_index {
+                cache.streaming_prefixes[idx] = next_prefix;
+            } else {
+                if cache.streaming_prefixes.len() >= STREAMING_CACHE_LIMIT {
+                    cache.streaming_prefixes.remove(0);
+                }
+                cache.streaming_prefixes.push(next_prefix);
+            }
+        }
+        let blocks: Arc<[MarkdownBlock]> = parsed_blocks.into();
         if cache.streaming.len() >= STREAMING_CACHE_LIMIT {
             cache.streaming.clear();
         }
         cache.streaming.insert(key, blocks.clone());
+        blocks
     } else {
+        let blocks: Arc<[MarkdownBlock]> =
+            model::parse_with_code_cache(text, line_breaks, &mut cache.code_highlights).into();
         if cache.entries.len() > CACHE_LIMIT {
             cache.entries.clear();
         }
         cache.entries.insert(key, blocks.clone());
+        blocks
     }
-    blocks
 }
 
 // MARK: - Element
@@ -346,6 +377,7 @@ impl RenderOnce for Markdown {
             Source::Text(text) => parsed(text, self.style.line_breaks, self.streaming, cx),
             Source::Blocks(blocks) => blocks.clone(),
         };
+        let data_images = cx.default_global::<MarkdownCache>().data_images.clone();
         let colors = SurfaceColors::of(cx);
         let theme_zoom = cx.try_global::<SopranoTheme>().map_or(1.0, SopranoTheme::zoom);
         let zoom = self.scale.unwrap_or(theme_zoom);
@@ -373,6 +405,7 @@ impl RenderOnce for Markdown {
             order: std::cell::Cell::new(0),
             text_system: cx.text_system().clone(),
             anchors: self.anchors.clone().zip(self.scroll.clone()),
+            data_images,
         };
         let rendered = ctx.blocks(&blocks, Nest::default());
         let style = self.style;
@@ -428,6 +461,8 @@ struct Ctx {
     anchors: Option<(Rc<AnchorTracker>, ScrollHandle)>,
     /// Measures table cells for their columns' widths.
     text_system: Arc<gpui::TextSystem>,
+    /// Persistent cache of decoded `data:image/` images.
+    data_images: Rc<RefCell<HashMap<String, Option<Arc<Image>>>>>,
 }
 
 /// Where a block sits: inside a list item (tight spacing), how deep in lists and quotes.
@@ -692,33 +727,28 @@ impl Ctx {
                 highlights.push((span.range.clone(), style));
             }
         }
-        let links: Vec<(std::ops::Range<usize>, SharedString)> = text
-            .links
-            .iter()
-            .filter(|link| {
-                self.document
-                    .as_ref()
-                    .is_none_or(|document| document.resolve_link(&link.destination).is_some())
-            })
-            .map(|link| (link.range.clone(), SharedString::from(link.destination.clone())))
-            .collect();
-        let titles: Vec<Option<SharedString>> = text
-            .links
-            .iter()
-            .filter(|link| {
-                self.document
-                    .as_ref()
-                    .is_none_or(|document| document.resolve_link(&link.destination).is_some())
-            })
-            .map(|link| link.title.clone().filter(|title| !title.is_empty()).map(SharedString::from))
-            .collect();
-        if self.reader() {
-            for (range, _) in &links {
-                highlights = overlay_range(&highlights, range.clone(), |style| HighlightStyle {
-                    color: Some(link_color),
-                    ..style
-                });
+        let mut links: Vec<(std::ops::Range<usize>, SharedString)> = Vec::new();
+        let mut titles: Vec<Option<SharedString>> = Vec::new();
+        let mut link_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+        for link in &text.links {
+            let allowed = self
+                .document
+                .as_ref()
+                .is_none_or(|document| document.resolve_link(&link.destination).is_some());
+            if !allowed {
+                continue;
             }
+            if self.reader() {
+                link_ranges.push(link.range.clone());
+            }
+            links.push((link.range.clone(), SharedString::from(link.destination.clone())));
+            titles.push(link.title.clone().filter(|title| !title.is_empty()).map(SharedString::from));
+        }
+        if self.reader() && !link_ranges.is_empty() {
+            highlights = overlay_ranges(&highlights, &link_ranges, |style| HighlightStyle {
+                color: Some(link_color),
+                ..style
+            });
         }
         let (id, order) = self.next_id();
         let mut element = RichText::new(id, SharedString::from(text.text))
@@ -752,7 +782,7 @@ impl Ctx {
         let image = match resolved {
             Some(ImageSource::File(path)) => Some(img(path)),
             Some(ImageSource::Remote(url)) => Some(img(url)),
-            Some(ImageSource::Data(uri)) => decode_data_image(&uri).map(|image| img(Arc::new(image))),
+            Some(ImageSource::Data(uri)) => self.cached_data_image(&uri).map(img),
             None => None,
         };
         let Some(image) = image else { return alt_text(self) };
@@ -780,6 +810,19 @@ impl Ctx {
                 image.cursor_pointer().on_click(move |_, window, cx| on_link(&destination, window, cx))
             })
             .into_any_element()
+    }
+
+    fn cached_data_image(&self, uri: &str) -> Option<Arc<Image>> {
+        let mut cache = self.data_images.borrow_mut();
+        if let Some(cached) = cache.get(uri) {
+            return cached.clone();
+        }
+        let decoded = decode_data_image(uri).map(Arc::new);
+        if cache.len() >= DATA_IMAGE_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(uri.to_owned(), decoded.clone());
+        decoded
     }
 
     fn list(&self, ordered: bool, start: u64, items: &[MarkdownListItem], nest: Nest) -> Rendered {
@@ -1003,23 +1046,37 @@ impl Ctx {
         };
         let mut natural = vec![0.0f32; count];
         let mut minimum = vec![0.0f32; count];
+        let mut fonts: HashMap<(bool, u16), gpui::FontId> = HashMap::new();
+        // Flatten each cell once and reuse the flattened `InlineText` for both measurement
+        // and rendering.
+        type FlattenedRow = (TextLook, Vec<Option<(usize, InlineText)>>);
+        let mut flattened_rows: Vec<FlattenedRow> = Vec::with_capacity(rows.len());
+        let empty = TableCell::new(Vec::new());
         for (look, cells) in &rows {
-            for (column, cell) in cells.iter().enumerate().take(count) {
-                if cell.is_covered() || cell.colspan > 1 {
+            let mut flattened_cells = Vec::with_capacity(count);
+            for column in 0..count {
+                let cell = cells.get(column).unwrap_or(&empty);
+                if cell.is_covered() {
+                    flattened_cells.push(None);
                     continue;
                 }
-                let (left, right) = pad(column, 1);
-                let (whole, word) = self.measure(&cell.inlines, *look);
-                natural[column] = natural[column].max(whole + left + right);
-                minimum[column] = minimum[column].max(word + left + right);
+                let span = cell.colspan.clamp(1, count - column);
+                let text = flatten_text(&cell.inlines);
+                if span == 1 {
+                    let (left, right) = pad(column, 1);
+                    let (whole, word) = self.measure_flattened(&text, *look, &mut fonts);
+                    natural[column] = natural[column].max(whole + left + right);
+                    minimum[column] = minimum[column].max(word + left + right);
+                }
+                flattened_cells.push(Some((span, text)));
             }
+            flattened_rows.push((*look, flattened_cells));
         }
         let tracks = column_tracks(&natural, &minimum);
         let rule = self.colors.border.opacity(0.6);
-        let row_count = rows.len();
-        let empty = TableCell::new(Vec::new());
+        let row_count = flattened_rows.len();
         let mut column_box = div().flex().flex_col().w_full();
-        for (row_index, (look, cells)) in rows.into_iter().enumerate() {
+        for (row_index, (look, cells)) in flattened_rows.into_iter().enumerate() {
             let header = look.weight == FontWeight::SEMIBOLD;
             let mut row = div()
                 .w_full()
@@ -1028,17 +1085,24 @@ impl Ctx {
                 .text_size(self.z(look.size))
                 .line_height(self.z(look.line_height))
                 .when(row_index + 1 < row_count, |row| row.border_b_1().border_color(rule));
-            for column in 0..count {
-                // A cell covered by a neighbor's span is not drawn; a short row gets empty cells.
-                let cell = cells.get(column).unwrap_or(&empty);
-                if cell.is_covered() {
+            for (column, entry) in cells.into_iter().enumerate() {
+                let Some((span, text)) = entry else {
                     continue;
-                }
-                let span = cell.colspan.clamp(1, count - column);
+                };
                 let (basis, grow) = tracks[column..column + span]
                     .iter()
                     .fold((0.0, 0.0), |(basis, grow), track| (basis + track.0, grow + track.1));
                 let (left, right) = pad(column, span);
+                let content = div()
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .min_w_0()
+                    .text_size(self.z(look.size))
+                    .line_height(self.z(look.line_height))
+                    .font_weight(look.weight)
+                    .text_color(look.color)
+                    .child(self.rich_text(text, look));
                 let cell_box = div()
                     .debug_selector(|| format!("markdown-table-cell-{row_index}-{column}"))
                     .flex_basis(self.z(basis))
@@ -1053,7 +1117,7 @@ impl Ctx {
                         Some(TableAlignment::Right) => cell_box.text_right(),
                         _ => cell_box,
                     })
-                    .child(self.paragraph(&cell.inlines, look));
+                    .child(content);
                 row = row.child(cell_box);
             }
             column_box = column_box.child(row);
@@ -1061,49 +1125,57 @@ impl Ctx {
         column_box.into_any_element()
     }
 
-    /// How wide `inlines` are set on one line in `look`, and their longest word (designed
-    /// px): inline code in the code font, strong text in its weight.
-    fn measure(&self, inlines: &[MarkdownInline], look: TextLook) -> (f32, f32) {
-        let mut fonts: HashMap<(bool, u16), gpui::FontId> = HashMap::new();
+    /// How wide a flattened cell is on one line in `look`, and its longest word (designed
+    /// px): inline code in the code font, strong text in its weight. Uses a shared font map
+    /// and a single forward span cursor.
+    fn measure_flattened(
+        &self,
+        text: &InlineText,
+        look: TextLook,
+        fonts: &mut HashMap<(bool, u16), gpui::FontId>,
+    ) -> (f32, f32) {
         let (mut widest_line, mut longest_word) = (0.0f32, 0.0f32);
-        for piece in flatten(inlines, false) {
-            let InlinePiece::Text(text) = piece else { continue };
-            let (mut line, mut word) = (0.0f32, 0.0f32);
-            for (index, ch) in text.text.char_indices() {
-                if ch == '\n' {
-                    widest_line = widest_line.max(line);
-                    longest_word = longest_word.max(word);
-                    (line, word) = (0.0, 0.0);
-                    continue;
-                }
-                let marks = text.spans.iter().find(|span| span.range.contains(&index)).map(|span| span.marks);
-                let code = marks.is_some_and(|marks| marks.code);
-                let weight = match marks {
-                    Some(marks) if marks.strong && look.weight.0 >= FontWeight::SEMIBOLD.0 => {
-                        FontWeight::BOLD
-                    }
-                    Some(marks) if marks.strong => FontWeight::SEMIBOLD,
-                    _ => look.weight,
-                };
-                let font_id = *fonts.entry((code, weight.0 as u16)).or_insert_with(|| {
-                    let family = if code { TERMINAL_FONT_FAMILY } else { UI_FONT_FAMILY };
-                    self.text_system.resolve_font(&gpui::Font { weight, ..gpui::font(family) })
-                });
-                let advance = self
-                    .text_system
-                    .advance(font_id, px(look.size), ch)
-                    .map_or(look.size * 0.6, |size| f32::from(size.width));
-                line += advance;
-                if ch.is_whitespace() {
-                    longest_word = longest_word.max(word);
-                    word = 0.0;
-                } else {
-                    word += advance;
-                }
+        let (mut line, mut word) = (0.0f32, 0.0f32);
+        let mut span_ix = 0usize;
+        let spans = &text.spans;
+        for (index, ch) in text.text.char_indices() {
+            if ch == '\n' {
+                widest_line = widest_line.max(line);
+                longest_word = longest_word.max(word);
+                (line, word) = (0.0, 0.0);
+                continue;
             }
-            widest_line = widest_line.max(line);
-            longest_word = longest_word.max(word);
+            while span_ix < spans.len() && spans[span_ix].range.end <= index {
+                span_ix += 1;
+            }
+            let marks = spans
+                .get(span_ix)
+                .filter(|span| span.range.start <= index && index < span.range.end)
+                .map(|span| span.marks);
+            let code = marks.is_some_and(|marks| marks.code);
+            let weight = match marks {
+                Some(marks) if marks.strong && look.weight.0 >= FontWeight::SEMIBOLD.0 => FontWeight::BOLD,
+                Some(marks) if marks.strong => FontWeight::SEMIBOLD,
+                _ => look.weight,
+            };
+            let font_id = *fonts.entry((code, weight.0 as u16)).or_insert_with(|| {
+                let family = if code { TERMINAL_FONT_FAMILY } else { UI_FONT_FAMILY };
+                self.text_system.resolve_font(&gpui::Font { weight, ..gpui::font(family) })
+            });
+            let advance = self
+                .text_system
+                .advance(font_id, px(look.size), ch)
+                .map_or(look.size * 0.6, |size| f32::from(size.width));
+            line += advance;
+            if ch.is_whitespace() {
+                longest_word = longest_word.max(word);
+                word = 0.0;
+            } else {
+                word += advance;
+            }
         }
+        widest_line = widest_line.max(line);
+        longest_word = longest_word.max(word);
         (widest_line, longest_word)
     }
 }

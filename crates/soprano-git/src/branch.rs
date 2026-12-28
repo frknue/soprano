@@ -30,7 +30,7 @@ struct Inner {
     /// Only the latest set matters when the sidebar changes during registration.
     pending: Option<HashSet<PathBuf>>,
     on_change: Option<ChangeHandler>,
-    /// cwd -> resolved HEAD file path (`None` resolutions are re-derived on each call).
+    /// cwd -> resolved HEAD file path (`None` caches negative lookups outside git repos).
     head_path_by_cwd: HashMap<String, Option<PathBuf>>,
     /// HEAD path -> cached branch name.
     branch_by_head_path: HashMap<PathBuf, String>,
@@ -87,8 +87,10 @@ impl GitBranchMonitor {
             let mut needed = HashSet::new();
             let mut by_cwd = HashMap::new();
             for cwd in paths.iter().collect::<HashSet<_>>() {
-                let head =
-                    inner.head_path_by_cwd.get(cwd).cloned().flatten().or_else(|| resolve_head_path(cwd));
+                let head = match inner.head_path_by_cwd.get(cwd) {
+                    Some(cached) => cached.clone(),
+                    None => resolve_head_path(cwd),
+                };
                 if let Some(path) = &head {
                     needed.insert(path.clone());
                 }
@@ -153,8 +155,8 @@ fn watch_branches(inner: Weak<Mutex<Inner>>, requests: mpsc::Receiver<()>) {
 impl Inner {
     fn branch(&mut self, cwd: &str) -> Option<String> {
         let head_path = match self.head_path_by_cwd.get(cwd) {
-            Some(Some(cached)) => cached.clone(),
-            _ => {
+            Some(cached) => cached.clone()?,
+            None => {
                 let resolved = resolve_head_path(cwd);
                 self.head_path_by_cwd.insert(cwd.to_owned(), resolved.clone());
                 resolved?
@@ -405,7 +407,9 @@ mod tests {
 
     #[test]
     fn a_folder_outside_any_repository_has_no_branch() {
-        assert_eq!(GitBranchMonitor::new().notable_branch("/"), None);
+        let monitor = GitBranchMonitor::new();
+        assert_eq!(monitor.notable_branch("/"), None);
+        assert_eq!(lock(&monitor.inner).head_path_by_cwd.get("/"), Some(&None));
     }
 
     #[test]

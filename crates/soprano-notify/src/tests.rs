@@ -1510,3 +1510,29 @@ fn an_answer_the_swift_app_stored_is_read_back() {
         assert_eq!(Authorization::from_raw(value.raw_value()), Some(value));
     }
 }
+
+#[test]
+fn closing_a_tab_prunes_its_hook_reported_entry() {
+    let mut workspace = Workspace::new();
+    let target = agent_tab(&mut workspace, "claude-code");
+    let fake = Fake::new(SystemAuthorization::Authorized);
+    let mut notifications = manager(&fake);
+
+    notifications
+        .handle_agent_event(&mut workspace, event(&["running", "--profile", "claude-code"], &target));
+    assert_eq!(notifications.hook_reported_count(), 1);
+    // While the tab is open, hook_reported suppresses in-band OSC 7501 updates for it.
+    notifications.handle_program_status(
+        &mut workspace,
+        target.clone(),
+        report(ProgramState::Done, None, Some("claude")),
+    );
+    assert_eq!(workspace.agent(&target.pane_id, &target.tab_id).unwrap().status, AgentStatus::Running);
+
+    let _ = workspace.take_changes();
+    workspace.close_pane(&target.pane_id);
+    assert!(workspace.tab(&target.pane_id, &target.tab_id).is_none());
+    let changes = workspace.take_changes();
+    notifications.workspace_did_change(&mut workspace, &changes);
+    assert_eq!(notifications.hook_reported_count(), 0);
+}

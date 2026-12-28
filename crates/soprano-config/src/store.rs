@@ -188,16 +188,27 @@ impl ConfigStore {
 
     /// Seeds the file on first run from the pre-`settings.json` preferences kept in `state`
     /// (`soprano-app-settings`, `soprano-keybindings`), loads it, and optionally starts
-    /// watching.
+    /// watching. When `settings.json` already exists, skips constructing the first-run seed.
     pub fn start_with_state(&self, watching: bool, state: &StateStore) {
-        self.start(watching, &AppSettings::load(state), &DefaultKeybindings::load(state));
+        self.start_inner(watching, |path| {
+            if let Some(existing) = config_file::read(path)? {
+                return Ok(existing);
+            }
+            config_file::create_if_missing(&AppSettings::load(state), &DefaultKeybindings::load(state), path)
+        });
     }
 
     /// Seeds the file on first run with `seed_settings`/`seed_keybindings`, loads it, and
     /// optionally starts watching.
     pub fn start(&self, watching: bool, seed_settings: &AppSettings, seed_keybindings: &KeyBindingConfig) {
+        self.start_inner(watching, |path| {
+            config_file::create_if_missing(seed_settings, seed_keybindings, path)
+        });
+    }
+
+    fn start_inner(&self, watching: bool, load_or_create: impl FnOnce(&Path) -> std::io::Result<String>) {
         let path = &self.shared.file_path;
-        match config_file::create_if_missing(seed_settings, seed_keybindings, path) {
+        match load_or_create(path) {
             Ok(text) => {
                 {
                     let mut state = self.state();

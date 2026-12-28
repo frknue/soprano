@@ -1634,7 +1634,9 @@ fn incremental_rows_match_a_full_rebuild_through_queued_turns_and_late_results(c
             let timeline = view.timeline().read(cx);
             let thread = view.session().borrow().thread();
             let expected = crate::rows::timeline_rows(&thread, "", timeline.expansion());
-            assert_eq!(timeline.rows(), expected);
+            let actual: Vec<crate::rows::TimelineRow> =
+                timeline.rows().iter().map(|r| (**r).clone()).collect();
+            assert_eq!(actual, expected);
         });
     };
     chat.type_text("First", cx);
@@ -1656,4 +1658,90 @@ fn incremental_rows_match_a_full_rebuild_through_queued_turns_and_late_results(c
     check(cx);
     chat.agent.end_turn();
     check(cx);
+}
+
+#[gpui::test]
+fn subagent_drawer_tracks_open_state_and_refreshes_only_active_live_tab_incrementally(
+    cx: &mut TestAppContext,
+) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    let session = chat.view.read_with(cx, |v, _| v.session().clone());
+    let source = Rc::new(crate::source::SessionSource::new(session.clone()));
+
+    let drawer = cx.update(|window, cx| cx.new(|cx| crate::SubagentDrawer::new(window, cx)));
+    let notifications = Rc::new(Cell::new(0usize));
+    let n = notifications.clone();
+    let _sub = cx.update(|_, cx| cx.observe(&drawer, move |_, _| n.set(n.get() + 1)));
+
+    // Empty drawer: refresh_live_timelines should not notify.
+    assert!(drawer.read_with(cx, |d, _| d.is_open()));
+    drawer.update(cx, |d, cx| d.refresh_live_timelines(cx));
+    assert_eq!(notifications.get(), 0, "empty drawer should not notify on refresh_live_timelines");
+
+    // Open a live subagent tab.
+    cx.update(|window, cx| {
+        drawer.update(cx, |d, cx| {
+            d.open_subagent("sub-1", Some((session.clone(), source.clone())), None, window, cx)
+        });
+    });
+    notifications.set(0);
+
+    // No session changes yet -> refresh_live_timelines skips notify.
+    drawer.update(cx, |d, cx| d.refresh_live_timelines(cx));
+    assert_eq!(notifications.get(), 0, "unchanged live tab should not notify");
+
+    // Stream a reply into the session -> active tab refreshes incrementally and notifies once.
+    chat.type_text("Go", cx);
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    chat.agent.send(
+        json!({"sessionUpdate":"agent_message_chunk","messageId":"m","content":{"type":"text","text":"Hi"}}),
+    );
+    settle(cx);
+    notifications.set(0);
+    drawer.update(cx, |d, cx| d.refresh_live_timelines(cx));
+    assert_eq!(notifications.get(), 1, "active changed live tab should refresh and notify");
+
+    // Closing the drawer suppresses live refreshes.
+    drawer.update(cx, |d, _| d.set_open(false));
+    assert!(!drawer.read_with(cx, |d, _| d.is_open()));
+    chat.agent.send(json!({"sessionUpdate":"agent_message_chunk","messageId":"m","content":{"type":"text","text":" more"}}));
+    settle(cx);
+    notifications.set(0);
+    drawer.update(cx, |d, cx| d.refresh_live_timelines(cx));
+    assert_eq!(notifications.get(), 0, "closed drawer should skip live timeline refresh");
+}
+
+#[gpui::test]
+fn composer_mention_menu_caches_matches_across_highlights_and_updates_when_files_reload(
+    cx: &mut TestAppContext,
+) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    let composer = chat.view.read_with(cx, |v, _| v.composer().clone());
+    composer.update(cx, |c, cx| {
+        c.set_project_files(
+            vec!["src/alpha.rs".into(), "src/composer.rs".into(), "src/composer_parts.rs".into()],
+            cx,
+        );
+    });
+    chat.type_text("@comp", cx);
+    settle(cx);
+
+    let first_matches = composer.read_with(cx, |c, _| c.shown_mentions().to_vec());
+    assert_eq!(first_matches, vec!["src/composer.rs", "src/composer_parts.rs"]);
+
+    // Moving highlight reuses the cached matches without altering them.
+    composer.update(cx, |c, cx| c.set_mention_highlight(1, cx));
+    assert_eq!(composer.read_with(cx, |c, _| c.shown_mentions().to_vec()), first_matches);
+
+    // Reloading project_files refreshes the cached matches for the open menu.
+    composer.update(cx, |c, cx| {
+        c.set_project_files(vec!["src/composer_new.rs".into()], cx);
+    });
+    assert_eq!(composer.read_with(cx, |c, _| c.shown_mentions().to_vec()), vec!["src/composer_new.rs"]);
 }

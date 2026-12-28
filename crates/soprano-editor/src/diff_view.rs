@@ -9,10 +9,10 @@
 //! lines can be commented on ([`crate::comment`]). The diff reloads when the file or git's
 //! state changes, and when the app becomes active again.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
@@ -100,6 +100,9 @@ pub struct DiffView {
     state: StateStore,
     focus: FocusHandle,
     document: Option<Box<DiffDocument>>,
+    /// Cached `DiffSide` (including `StyledLine`) per `(line_index, old_side)` for the current
+    /// `document`, avoiding rebuilding styled spans on every render frame.
+    side_cache: HashMap<(usize, bool), DiffSide>,
     list: DiffList,
     layout: DiffListLayout,
     collapsed: bool,
@@ -226,6 +229,7 @@ impl DiffView {
             state,
             focus: cx.focus_handle(),
             document: None,
+            side_cache: HashMap::new(),
             list: DiffList::default(),
             layout,
             collapsed: false,
@@ -370,6 +374,7 @@ impl DiffView {
         match result.content {
             DiffContent::Message(text) => {
                 self.document = None;
+                self.side_cache.clear();
                 self.list = DiffList::default();
                 self.message = Some(text);
                 self.list_state.reset(0);
@@ -383,6 +388,7 @@ impl DiffView {
                 if changed {
                     let keep = self.document.is_some().then(|| self.list_state.logical_scroll_top());
                     self.document = Some(document);
+                    self.side_cache.clear();
                     self.rebuild_list();
                     if let Some(top) = keep {
                         self.list_state.scroll_to(top);
@@ -433,8 +439,22 @@ impl DiffView {
         self.watcher.watch_tree(location.watched_paths(external.as_deref()), move |paths, needs_rescan| {
             let _ = sender.try_send((paths, needs_rescan));
         });
+        let started_at = Instant::now();
         let task = cx.spawn(async move |this, cx| {
+            let mut skipped_initial_rescan = false;
             while let Ok((paths, needs_rescan)) = receiver.recv().await {
+                // `watch_tree` emits one synthetic empty rescan right after registration.
+                // Suppress it when we just finished the initial load so opening a diff
+                // does not immediately spawn a duplicate `git diff`.
+                if !skipped_initial_rescan
+                    && paths.is_empty()
+                    && needs_rescan
+                    && started_at.elapsed() < Duration::from_secs(2)
+                {
+                    skipped_initial_rescan = true;
+                    continue;
+                }
+                skipped_initial_rescan = true;
                 // Only the file itself and git's own state can change its diff.
                 let relevant = location.needs_reload(&paths, needs_rescan, external.as_deref());
                 if relevant && this.update(cx, |this, cx| this.schedule_reload(false, cx)).is_err() {
@@ -850,13 +870,23 @@ impl DiffView {
 
     // MARK: - Rows
 
-    /// What a layout row draws on one side; `None` for a filler.
-    fn side(
+    /// What a layout row draws on one side; `None` for a filler. Cached per `(line_index, old_side)`.
+    fn cached_side(
+        cache: &mut HashMap<(usize, bool), DiffSide>,
         document: &DiffDocument,
         row: &soprano_git::changes::GitDiffRow,
         old_side: bool,
     ) -> Option<DiffSide> {
-        document.side(row, old_side)
+        let index = row.line_index?;
+        if row.kind == GitDiffRowKind::Filler {
+            return None;
+        }
+        if let Some(cached) = cache.get(&(index, old_side)) {
+            return Some(cached.clone());
+        }
+        let side = document.side(row, old_side)?;
+        cache.insert((index, old_side), side.clone());
+        Some(side)
     }
 
     fn render_row(&mut self, index: usize, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -877,8 +907,12 @@ impl DiffView {
             }
             DiffListRow::Line(ix) => {
                 let layout_row = &document.unified.rows[*ix];
-                let Some(side) = Self::side(document, layout_row, layout_row.kind == GitDiffRowKind::Removed)
-                else {
+                let Some(side) = Self::cached_side(
+                    &mut self.side_cache,
+                    document,
+                    layout_row,
+                    layout_row.kind == GitDiffRowKind::Removed,
+                ) else {
                     return div().into_any_element();
                 };
                 DiffLineRow::new(("diff-line", index), side, layout)
@@ -887,8 +921,8 @@ impl DiffView {
             }
             DiffListRow::Pair(ix) => DiffSplitRow::new(
                 ("diff-pair", index),
-                Self::side(document, &document.old.rows[*ix], true),
-                Self::side(document, &document.new.rows[*ix], false),
+                Self::cached_side(&mut self.side_cache, document, &document.old.rows[*ix], true),
+                Self::cached_side(&mut self.side_cache, document, &document.new.rows[*ix], false),
                 layout,
             )
             .selected_side(selected.map(|selection| selection.old_side))

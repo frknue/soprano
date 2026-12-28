@@ -120,8 +120,12 @@ pub struct SettingsView {
     pub(crate) agent_inputs: HashMap<(String, AgentField), Entity<InputState>>,
     pub(crate) new_agent_inputs: [Entity<InputState>; 3],
     pub(crate) new_agent_error: Option<&'static str>,
-    /// Confirmation dialog (removing a saved account).
-    dialog: Option<Entity<Dialog>>,
+    /// Cached `is_reachable_directory` results populated on `background_executor` so rendering
+    /// never calls `Path::is_dir()` synchronously.
+    pub(crate) directory_reachability: HashMap<String, bool>,
+    directory_check_task: Option<Task<()>>,
+    /// Confirmation dialog (removing a saved account) and its dismiss subscription.
+    dialog: Option<(Entity<Dialog>, Subscription)>,
     /// The Agent Profiles row that is open for editing.
     pub(crate) expanded_agent: Option<String>,
     pub(crate) library_page: crate::agent_setup::LibraryPage,
@@ -344,7 +348,7 @@ impl SettingsView {
         let accounts_snapshot = accounts.snapshot();
         let mobile_snapshot = mobile.snapshot();
         let authorization = notifications.authorization();
-        Self {
+        let mut view = Self {
             store,
             accounts,
             mobile,
@@ -372,6 +376,8 @@ impl SettingsView {
             agent_inputs: HashMap::new(),
             new_agent_inputs,
             new_agent_error: None,
+            directory_reachability: HashMap::new(),
+            directory_check_task: None,
             dialog: None,
             expanded_agent: None,
             library_page: Default::default(),
@@ -380,7 +386,9 @@ impl SettingsView {
             scroll: ScrollHandle::new(),
             subscriptions,
             _tasks: vec![config_task, accounts_task, mobile_task],
-        }
+        };
+        view.refresh_directory_reachability(cx);
+        view
     }
 
     // MARK: - Public API
@@ -394,8 +402,11 @@ impl SettingsView {
     pub fn switch_tab(&mut self, tab: SettingsTab, window: &mut Window, cx: &mut Context<Self>) {
         let changed = tab != self.tab;
         self.tab = tab;
+        if tab == SettingsTab::General {
+            self.refresh_directory_reachability(cx);
+        }
         if tab == SettingsTab::AgentSetup {
-            self.read_library();
+            self.read_library(cx);
         }
         self.recording = None;
         if changed {
@@ -460,7 +471,37 @@ impl SettingsView {
             cx,
         );
         self.sync_agent_inputs(window, cx);
+        self.refresh_directory_reachability(cx);
         cx.notify();
+    }
+
+    /// Checks `general::is_reachable_directory` for all configured project directories on the
+    /// background executor and caches the results so `render()` never calls `stat()`.
+    pub(crate) fn refresh_directory_reachability(&mut self, cx: &mut Context<Self>) {
+        let directories = general::configured_project_directories(&self.store);
+        self.directory_reachability.retain(|dir, _| directories.contains(dir));
+        if directories.is_empty() {
+            self.directory_check_task = None;
+            return;
+        }
+        let check = cx.background_spawn(async move {
+            directories
+                .into_iter()
+                .map(|dir| {
+                    let reachable = general::is_reachable_directory(&dir);
+                    (dir, reachable)
+                })
+                .collect::<HashMap<String, bool>>()
+        });
+        self.directory_check_task = Some(cx.spawn(async move |this, cx| {
+            let results = check.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.directory_reachability != results {
+                    this.directory_reachability = results;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     pub(crate) fn commit_mobile_port(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -855,18 +896,23 @@ impl SettingsView {
                 }
             });
         });
-        self.subscriptions.push(cx.subscribe_in(&dialog, window, |this, _, _: &DismissEvent, window, cx| {
+        let subscription = cx.subscribe_in(&dialog, window, |this, _, _: &DismissEvent, window, cx| {
             this.dialog = None;
             this.focus_handle.focus(window, cx);
             cx.notify();
-        }));
-        self.dialog = Some(dialog);
+        });
+        self.dialog = Some((dialog, subscription));
         cx.notify();
     }
 
     /// The account confirmation on screen, if any.
     pub fn is_confirming(&self) -> bool {
         self.dialog.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subscription_count(&self) -> usize {
+        self.subscriptions.len()
     }
 
     pub(crate) fn push_subscription(&mut self, subscription: Subscription) {
@@ -1125,6 +1171,6 @@ impl Render for SettingsView {
             // The workspace underneath must not take scroll.
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(card)
-            .children(self.dialog.clone())
+            .children(self.dialog.as_ref().map(|(dialog, _)| dialog.clone()))
     }
 }

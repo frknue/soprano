@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -26,6 +27,7 @@ use soprano_keys::{
     BindingCommand, FocusedContent, KeyContext, KeyOutcome, KeybindingResolver, PaneNavigationClaimRegistry,
     Platform, ResolverChange,
 };
+use soprano_mobile::MobileSource as _;
 use soprano_model::{CloseOutcome, CloseRequest, WorkspaceChange};
 use soprano_notify::{Authorization, BannerClick, NotificationManager, TerminalNotification};
 use soprano_settings::{
@@ -145,15 +147,18 @@ pub struct MainView {
     /// The focused tab id `subagent_drawer` is currently showing.
     drawer_parent_tab: Option<String>,
     toasts: Entity<ToastStack>,
-    picker: Option<Entity<Picker>>,
+    picker: Option<(Entity<Picker>, Subscription)>,
+    /// Background tasks owned by the currently open picker (async directory completion and
+    /// cold-cache project discovery), cancelled immediately when the picker closes.
+    picker_tasks: Vec<Task<()>>,
     dialog: Option<Entity<Dialog>>,
     queued_dialogs: Vec<(DialogContent, DialogCompletion)>,
-    settings: Option<Entity<SettingsView>>,
+    settings: Option<(Entity<SettingsView>, Subscription)>,
     /// The Agents window while it is open, with the subscription to its dashboard.
     agents: Option<(AgentsWindowHandle, Subscription)>,
     /// This window: keys typed in the Agents window are not the workspace's.
     window_id: gpui::WindowId,
-    statistics: Option<Entity<StatisticsBoard>>,
+    statistics: Option<(Entity<StatisticsBoard>, Subscription)>,
     /// The focused tab's folder the right sidebar last followed.
     explorer_directory: Option<Option<String>>,
     notifications: Rc<RefCell<NotificationManager>>,
@@ -165,9 +170,14 @@ pub struct MainView {
     focus: FocusHandle,
     /// The sidebar edge is being dragged: the pointer's start and the width it started at.
     sidebar_drag: Option<(Pixels, f32)>,
+    /// The 8 px sidebar resize strip is hovered: kept local to `MainView` so hovering it does
+    /// not notify `Shell` and redraw unrelated chrome views.
+    sidebar_resize_highlighted: bool,
     /// The pending frame save while the window moves or resizes.
     frame_save: Option<Task<()>>,
     mobile_bridge: crate::mobile::MobileBridge,
+    /// 1 Hz mobile sync loop, active ONLY while Mobile Access is enabled and >= 1 phone is connected.
+    mobile_tick_task: Option<Task<()>>,
     _ipc_server: Option<IpcServer>,
     _subscriptions: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
@@ -195,9 +205,14 @@ impl MainView {
         let sidebar =
             cx.new(|cx| Sidebar::new(workspace.clone(), shell.clone(), services.clone(), window, cx));
         let right_sidebar = cx.new(|cx| RightSidebar::new(services.state.clone(), window, cx));
+        let drawer_initially_open = {
+            let sidebar = right_sidebar.read(cx);
+            sidebar.is_open() && sidebar.active_tab() == Some(soprano_explorer::RightSidebarTab::Subagents)
+        };
         let subagent_drawer = cx.new(|cx| {
             let mut drawer = SubagentDrawer::new(window, cx);
             drawer.set_embedded(true);
+            drawer.set_open(drawer_initially_open);
             drawer
         });
         right_sidebar
@@ -256,7 +271,10 @@ impl MainView {
                 this.with_dashboard(cx, |dashboard, _, cx| dashboard.refresh_subagents(cx));
             }),
             cx.observe(&shell, |_, _, cx| cx.notify()),
-            cx.observe(&right_sidebar, |_, _, cx| cx.notify()),
+            cx.observe(&right_sidebar, |this, _, cx| {
+                this.sync_main_subagent_drawer(cx);
+                cx.notify();
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 this.window_activation_changed(window, cx)
             }),
@@ -274,8 +292,28 @@ impl MainView {
         ];
         subscriptions.push(cx.on_release(|this, _| {
             this.notifications.borrow_mut().app_did_resign_active();
+            this.services.mobile.remove_observer("soprano-main-mobile");
             this.services.mobile.shutdown_local_server();
         }));
+
+        // Wake the UI thread whenever mobile enabled/client count changes so snapshots publish
+        // immediately on a 0 -> >0 connect and the 1 Hz tick stays off while idle.
+        let (mobile_wake_tx, mobile_wake_rx) = async_channel::bounded::<()>(1);
+        services.mobile.add_observer(
+            "soprano-main-mobile",
+            Arc::new(move |_| {
+                let _ = mobile_wake_tx.try_send(());
+            }),
+        );
+
+        // Pre-warm the configured project directories cache off the UI thread at startup.
+        let initial_roots = shell.read(cx).settings.project_directories.clone();
+        if !initial_roots.is_empty() {
+            cx.background_spawn(async move {
+                let _ = palette::refresh_projects(&initial_roots);
+            })
+            .detach();
+        }
 
         let mut tasks = Vec::new();
         let (ipc_server, ipc_receiver) = match startup.ipc {
@@ -355,9 +393,9 @@ impl MainView {
             }
         }));
         tasks.push(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let alive = this.update(cx, |this, cx| this.tick_mobile(cx));
+            while mobile_wake_rx.recv().await.is_ok() {
+                while mobile_wake_rx.try_recv().is_ok() {}
+                let alive = this.update(cx, |this, cx| this.on_mobile_state_changed(cx));
                 if alive.is_err() {
                     break;
                 }
@@ -384,7 +422,7 @@ impl MainView {
             }
         }));
         cx.defer_in(window, |this, _window, cx| {
-            this.publish_mobile_snapshot(cx);
+            this.on_mobile_state_changed(cx);
         });
 
         let mut view = Self {
@@ -402,6 +440,7 @@ impl MainView {
             drawer_parent_tab: None,
             toasts,
             picker: None,
+            picker_tasks: Vec::new(),
             dialog: None,
             queued_dialogs: Vec::new(),
             settings: None,
@@ -417,8 +456,10 @@ impl MainView {
             clipboard_answers,
             focus: cx.focus_handle(),
             sidebar_drag: None,
+            sidebar_resize_highlighted: false,
             frame_save: None,
             mobile_bridge: crate::mobile::MobileBridge::default(),
+            mobile_tick_task: None,
             _ipc_server: ipc_server,
             _subscriptions: subscriptions,
             _tasks: tasks,
@@ -493,7 +534,6 @@ impl MainView {
                     cx.notify();
                 });
                 self.sync_right_sidebar(window, cx);
-                self.sync_main_subagent_drawer(cx);
             }
             Command::ToggleRightSidebar => {
                 self.right_sidebar.update(cx, |sidebar, cx| sidebar.toggle_open(window, cx));
@@ -512,8 +552,8 @@ impl MainView {
                 self.after_right_sidebar_toggle(window, cx);
             }
             Command::ToggleSubagents => {
-                self.sync_main_subagent_drawer(cx);
                 self.right_sidebar.update(cx, |sidebar, cx| sidebar.toggle_subagents(window, cx));
+                self.sync_main_subagent_drawer(cx);
                 self.after_right_sidebar_toggle(window, cx);
             }
             Command::OpenSettings => self.show_settings(None, window, cx),
@@ -634,6 +674,10 @@ impl MainView {
             Command::OpenSubagent { pane_id, tab_id, subagent_id, reveal } => {
                 self.run(Command::LeavePage, window, cx);
                 self.workspace.update(cx, |ws| ws.focus_tab(&pane_id, &tab_id, reveal));
+                self.right_sidebar.update(cx, |sidebar, cx| {
+                    sidebar.select_tab(soprano_explorer::RightSidebarTab::Subagents, window, cx);
+                    sidebar.set_open(true, window, cx);
+                });
                 self.sync_main_subagent_drawer(cx);
                 let live = {
                     let orch = self.services.orchestrator.read(cx);
@@ -643,10 +687,6 @@ impl MainView {
                 self.services.subagents.read(cx).pin(&tab_id, Some(&subagent_id));
                 self.subagent_drawer.update(cx, |drawer, cx| {
                     drawer.open_subagent(&subagent_id, live, native, window, cx);
-                });
-                self.right_sidebar.update(cx, |sidebar, cx| {
-                    sidebar.select_tab(soprano_explorer::RightSidebarTab::Subagents, window, cx);
-                    sidebar.set_open(true, window, cx);
                 });
             }
             Command::ShowNotice { title, message } => {
@@ -1180,13 +1220,15 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.picker_tasks.clear();
         let on_confirm = Rc::new(on_confirm);
         let subscription =
             cx.subscribe_in(&picker, window, move |this, picker, event: &PickerEvent, window, cx| {
-                if this.picker.as_ref() != Some(picker) {
+                if this.picker.as_ref().map(|(current, _)| current) != Some(picker) {
                     return;
                 }
                 this.picker = None;
+                this.picker_tasks.clear();
                 let confirmed = match event {
                     PickerEvent::Confirmed { id, query } => Some((id.clone(), query.clone())),
                     PickerEvent::Dismissed => None,
@@ -1207,8 +1249,7 @@ impl MainView {
                     None => this.sync_keyboard_focus(window, cx),
                 }
             });
-        self._subscriptions.push(subscription);
-        self.picker = Some(picker);
+        self.picker = Some((picker, subscription));
         cx.notify();
     }
 
@@ -1245,9 +1286,12 @@ impl MainView {
     fn open_new_window_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let roots = self.shell.read(cx).settings.project_directories.clone();
         let caps = self.shell.read(cx).shortcut(&["new-window"]);
+        let cached_projects = palette::projects_cached_nonblocking(&roots);
+        let needs_project_scan = cached_projects.is_none();
+        let initial_projects = cached_projects.unwrap_or_default();
         let (items, base_dir) = {
             let ws = self.workspace.read(cx);
-            let items = palette::new_window_items(ws, &roots);
+            let items = palette::new_window_items_with_projects(ws, &initial_projects);
             let base_dir = ws
                 .machine_of_pane(ws.active_pane_id())
                 .is_none()
@@ -1257,16 +1301,100 @@ impl MainView {
                 .unwrap_or_else(soprano_platform::paths::home_dir);
             (items, base_dir)
         };
+
+        struct AsyncDirQuery {
+            last_requested: String,
+            completed_query: String,
+            completed_items: Vec<soprano_ui::PickerItem>,
+        }
+        let query_state = Rc::new(RefCell::new(AsyncDirQuery {
+            last_requested: String::new(),
+            completed_query: String::new(),
+            completed_items: Vec::new(),
+        }));
+        let (req_tx, req_rx) = async_channel::unbounded::<String>();
+
         let picker = Picker::new(items, window, cx);
+        let state_for_provider = query_state.clone();
         picker.update(cx, |picker, cx| {
             picker.set_placeholder("Choose directory or type a path…", window, cx);
             picker.set_search_keycaps(caps);
             picker.set_query_items(
-                move |query| palette::directory_query_items(query, Some(base_dir.as_path())),
+                move |query| {
+                    let trimmed = query.trim();
+                    if trimmed.is_empty() {
+                        return Vec::new();
+                    }
+                    let mut st = state_for_provider.borrow_mut();
+                    if st.completed_query == trimmed {
+                        return st.completed_items.clone();
+                    }
+                    if st.last_requested != trimmed {
+                        st.last_requested = trimmed.to_owned();
+                        let _ = req_tx.try_send(trimmed.to_owned());
+                    }
+                    Vec::new()
+                },
                 cx,
             );
             picker.set_tab_complete(palette::directory_tab_completion);
         });
+
+        let weak_picker = picker.downgrade();
+        let query_task = cx.spawn(async move |_, cx| {
+            while let Ok(mut query) = req_rx.recv().await {
+                // Coalesce rapid typing to the latest query before hitting disk.
+                while let Ok(newer) = req_rx.try_recv() {
+                    query = newer;
+                }
+                if weak_picker.upgrade().is_none() {
+                    break;
+                }
+                let query_bg = query.clone();
+                let base_bg = base_dir.clone();
+                let computed = cx
+                    .background_spawn(async move {
+                        palette::directory_query_items(&query_bg, Some(base_bg.as_path()))
+                    })
+                    .await;
+                if !req_rx.is_empty() {
+                    continue;
+                }
+                let should_apply = {
+                    let mut st = query_state.borrow_mut();
+                    if st.last_requested == query {
+                        st.completed_query = query;
+                        st.completed_items = computed;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if should_apply
+                    && weak_picker
+                        .update(cx, |picker, cx| {
+                            let items = picker.state().items().to_vec();
+                            picker.set_items(items, cx);
+                        })
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let project_scan_task = needs_project_scan.then(|| {
+            let weak_picker = picker.downgrade();
+            let workspace = self.workspace.clone();
+            cx.spawn(async move |_, cx| {
+                let listed = cx.background_spawn(async move { palette::refresh_projects(&roots) }).await;
+                let _ = weak_picker.update(cx, |picker, cx| {
+                    let items = palette::new_window_items_with_projects(workspace.read(cx), &listed);
+                    picker.set_items(items, cx);
+                });
+            })
+        });
+
         let workspace = self.workspace.clone();
         self.present_picker(
             picker,
@@ -1299,6 +1427,10 @@ impl MainView {
             window,
             cx,
         );
+        self.picker_tasks.push(query_task);
+        if let Some(task) = project_scan_task {
+            self.picker_tasks.push(task);
+        }
     }
 
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1311,27 +1443,54 @@ impl MainView {
 
     fn open_project_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let roots = self.shell.read(cx).settings.project_directories.clone();
-        let workspace = self.workspace.clone();
-        let choose: PaletteAction = Rc::new(move |_, _, cx| {
-            let workspace = workspace.clone();
-            let paths = cx.prompt_for_paths(PathPromptOptions {
-                files: false,
-                directories: true,
-                multiple: false,
-                prompt: Some("Open".into()),
-            });
-            cx.spawn(async move |cx| {
-                if let Ok(Ok(Some(paths))) = paths.await
-                    && let Some(path) = paths.first()
-                {
-                    let path = path.to_string_lossy().into_owned();
-                    cx.update(|cx| workspace.update(cx, |ws| ws.spawn_terminal(Some(&path))));
-                }
-            })
-            .detach();
+        let cached_projects = palette::projects_cached_nonblocking(&roots);
+        let needs_project_scan = cached_projects.is_none();
+        let initial_projects = cached_projects.unwrap_or_default();
+        let items = palette::project_picker_items(&initial_projects);
+        let picker = Picker::new(items, window, cx);
+        picker.update(cx, |picker, cx| {
+            picker.set_placeholder("Search projects...", window, cx);
         });
-        let entries = palette::project_items(&self.workspace, &roots, choose);
-        self.show_picker(entries, Some("Search projects..."), Vec::new(), window, cx);
+        let scan_task = needs_project_scan.then(|| {
+            let weak_picker = picker.downgrade();
+            cx.spawn(async move |_, cx| {
+                let listed = cx.background_spawn(async move { palette::refresh_projects(&roots) }).await;
+                let _ = weak_picker.update(cx, |picker, cx| {
+                    picker.set_items(palette::project_picker_items(&listed), cx);
+                });
+            })
+        });
+        let workspace = self.workspace.clone();
+        self.present_picker(
+            picker,
+            move |id, _, _, cx| {
+                if id == palette::CHOOSE_PROJECT_DIR_ID {
+                    let workspace = workspace.clone();
+                    let paths = cx.prompt_for_paths(PathPromptOptions {
+                        files: false,
+                        directories: true,
+                        multiple: false,
+                        prompt: Some("Open".into()),
+                    });
+                    cx.spawn(async move |cx| {
+                        if let Ok(Ok(Some(paths))) = paths.await
+                            && let Some(path) = paths.first()
+                        {
+                            let path = path.to_string_lossy().into_owned();
+                            cx.update(|cx| workspace.update(cx, |ws| ws.spawn_terminal(Some(&path))));
+                        }
+                    })
+                    .detach();
+                } else if let Some(path) = id.strip_prefix(palette::OPEN_PROJECT_PATH_PREFIX) {
+                    workspace.update(cx, |ws| ws.spawn_terminal(Some(path)));
+                }
+            },
+            window,
+            cx,
+        );
+        if let Some(task) = scan_task {
+            self.picker_tasks.push(task);
+        }
     }
 
     fn open_chat_file(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1417,7 +1576,7 @@ impl MainView {
         }
         self.notifications.borrow().refresh_authorization();
         let view = match &self.settings {
-            Some(view) => {
+            Some((view, _)) => {
                 view.update(cx, |view, cx| view.reload(window, cx));
                 view.clone()
             }
@@ -1447,8 +1606,7 @@ impl MainView {
                         }
                     },
                 );
-                self._subscriptions.push(subscription);
-                self.settings = Some(view.clone());
+                self.settings = Some((view.clone(), subscription));
                 view
             }
         };
@@ -1481,9 +1639,8 @@ impl MainView {
                 cx.subscribe_in(&board, window, |this, _, event: &StatisticsEvent, window, cx| match event {
                     StatisticsEvent::Close => this.close_page(true, window, cx),
                 });
-            self._subscriptions.push(subscription);
             let handle = board.focus_handle(cx);
-            self.statistics = Some(board);
+            self.statistics = Some((board, subscription));
             window.focus(&handle, cx);
         }
         self.shell.update(cx, |shell, cx| {
@@ -1741,20 +1898,24 @@ impl MainView {
                     },
                     notify_parent_on_complete: false,
                 };
-                let result =
+                let delegate_task =
                     self.services.orchestrator.update(cx, |orch, cx| orch.delegate(req, launch, opening, cx));
-                match result {
-                    Ok(task_id) => {
-                        self.with_dashboard(cx, |dashboard, window, cx| {
-                            dashboard.subagent_delegated(&task_id, window, cx);
-                        });
-                    }
-                    Err(err) => {
-                        self.with_dashboard(cx, |dashboard, _, cx| {
-                            dashboard.subagent_delegate_failed(err, cx);
-                        });
-                    }
-                }
+                cx.spawn(async move |this, cx| {
+                    let result = delegate_task.await;
+                    let _ = this.update(cx, |this, cx| match result {
+                        Ok(task_id) => {
+                            this.with_dashboard(cx, |dashboard, window, cx| {
+                                dashboard.subagent_delegated(&task_id, window, cx);
+                            });
+                        }
+                        Err(err) => {
+                            this.with_dashboard(cx, |dashboard, _, cx| {
+                                dashboard.subagent_delegate_failed(err, cx);
+                            });
+                        }
+                    });
+                })
+                .detach();
             }
             DashboardEvent::SubagentFollowUp { task_id, message } => {
                 if let Err(err) = self
@@ -1879,22 +2040,24 @@ impl MainView {
     // MARK: - Workspace and content
 
     fn workspace_changed(&mut self, update: &WorkspaceUpdate, window: &mut Window, cx: &mut Context<Self>) {
-        // Passthrough claims of closed tabs go; a restored workspace drops them all.
-        let (valid, generation) = {
-            let ws = self.workspace.read(cx);
-            let valid: HashSet<soprano_types::TerminalTarget> = ws
-                .panes()
-                .values()
-                .flat_map(|pane| {
-                    pane.tabs.iter().map(|tab| soprano_types::TerminalTarget::new(&pane.id, &tab.id))
-                })
-                .collect();
-            (valid, ws.workspace_restore_generation())
-        };
-        self.claims.synchronize(&valid, generation as i64);
-        let changes = update.changes.clone();
-        let notifications = self.notifications.clone();
-        if changes.iter().any(|c| matches!(c, WorkspaceChange::Model | WorkspaceChange::Layout)) {
+        let has_model_or_layout =
+            update.changes.iter().any(|c| matches!(c, WorkspaceChange::Model | WorkspaceChange::Layout));
+        if has_model_or_layout {
+            // Passthrough claims of closed tabs go; a restored workspace drops them all.
+            let (valid, generation) = {
+                let ws = self.workspace.read(cx);
+                let valid: HashSet<soprano_types::TerminalTarget> = ws
+                    .panes()
+                    .values()
+                    .flat_map(|pane| {
+                        pane.tabs.iter().map(|tab| soprano_types::TerminalTarget::new(&pane.id, &tab.id))
+                    })
+                    .collect();
+                (valid, ws.workspace_restore_generation())
+            };
+            self.claims.synchronize(&valid, generation as i64);
+            let changes = update.changes.clone();
+            let notifications = self.notifications.clone();
             self.workspace.update(cx, |ws| notifications.borrow_mut().workspace_did_change(ws, &changes));
         }
         if self.services.sessions.update(cx, |sessions, _| sessions.take_changed()) {
@@ -2049,22 +2212,32 @@ impl MainView {
         self.content.update(cx, |host, _| host.set_agent_setup(setup));
         let editor_vim_mode = settings.editor_vim_mode;
         self.content.update(cx, |host, cx| host.set_editor_vim_mode(editor_vim_mode, cx));
+        let project_roots = settings.project_directories.clone();
         self.shell.update(cx, |shell, cx| {
             shell.settings = settings;
             shell.keybindings = keybindings;
             shell.machines = snapshot.resolved.machines.clone();
             cx.notify();
         });
+        if !project_roots.is_empty() {
+            cx.background_spawn(async move {
+                let _ = palette::refresh_projects(&project_roots);
+            })
+            .detach();
+        }
         let surface_shortcuts = right_sidebar_shortcuts(self.shell.read(cx));
         self.right_sidebar.update(cx, |sidebar, cx| sidebar.set_shortcuts(surface_shortcuts, cx));
-        if let Some(view) = &self.settings {
+        if let Some((view, _)) = &self.settings {
             view.update(cx, |view, cx| view.reload(window, cx));
         }
         self.apply_resolver_changes(window, cx);
-        self.publish_mobile_snapshot(cx);
+        self.on_mobile_state_changed(cx);
     }
 
     fn publish_mobile_snapshot(&mut self, cx: &mut Context<Self>) {
+        if !self.services.mobile.is_enabled() || self.services.mobile.connected_clients() == 0 {
+            return;
+        }
         let snapshot = crate::mobile::with_status_clock(cx, |clock, cx| {
             crate::mobile::build_snapshot(
                 self.workspace.read(cx),
@@ -2078,12 +2251,37 @@ impl MainView {
         self.services.mobile.publish_snapshot(snapshot);
     }
 
-    /// Every second: while a phone is connected, keeps its inbox and the threads it shows
-    /// current.
-    fn tick_mobile(&mut self, cx: &mut Context<Self>) {
-        if self.services.mobile.connected_clients() == 0 {
+    /// Starts or stops the 1 Hz mobile sync loop when Mobile Access or client count changes,
+    /// publishing a fresh snapshot immediately as soon as the first phone connects.
+    fn on_mobile_state_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.services.mobile.is_enabled() || self.services.mobile.connected_clients() == 0 {
+            self.mobile_tick_task = None;
             self.mobile_bridge.release();
             return;
+        }
+        self.publish_mobile_snapshot(cx);
+        if self.mobile_tick_task.is_none() {
+            self.mobile_tick_task = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    let Ok(keep_going) = this.update(cx, |this, cx| this.tick_mobile(cx)) else {
+                        break;
+                    };
+                    if !keep_going {
+                        break;
+                    }
+                }
+            }));
+        }
+    }
+
+    /// Every second while a phone is connected: keeps its inbox and the threads it shows
+    /// current. Returns false once mobile is disabled or no clients remain.
+    fn tick_mobile(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.services.mobile.is_enabled() || self.services.mobile.connected_clients() == 0 {
+            self.mobile_tick_task = None;
+            self.mobile_bridge.release();
+            return false;
         }
         self.publish_mobile_snapshot(cx);
         crate::mobile::with_status_clock(cx, |clock, cx| {
@@ -2095,6 +2293,7 @@ impl MainView {
                 cx,
             );
         });
+        true
     }
 
     fn theme_changed(&mut self, cx: &mut Context<Self>) {
@@ -2158,7 +2357,7 @@ impl MainView {
             || self
                 .settings
                 .as_ref()
-                .is_some_and(|view| view.read(cx).captures_keys() || view.read(cx).is_confirming())
+                .is_some_and(|(view, _)| view.read(cx).captures_keys() || view.read(cx).is_confirming())
             // A chat's model picker and menus keep their keys (⌘1–⌘9 pick a model there).
             || self.content.read(cx).active_chat(cx).is_some_and(|chat| {
                 let chat = chat.read(cx);
@@ -2478,7 +2677,7 @@ impl MainView {
                 });
                 let available = self.content.read(cx).available_chat_agents_snapshot(cx);
                 let content = self.content.clone();
-                let response = self.services.orchestrator.update(cx, |orch, cx| {
+                let reply = self.services.orchestrator.update(cx, |orch, cx| {
                     orch.handle_ipc(
                         &action,
                         &arguments_json,
@@ -2491,7 +2690,15 @@ impl MainView {
                         cx,
                     )
                 });
-                respond(response);
+                match reply {
+                    crate::orchestrator::OrchestratorIpcReply::Ready(response) => respond(response),
+                    crate::orchestrator::OrchestratorIpcReply::Pending(task) => {
+                        cx.spawn(async move |_, _| {
+                            respond(task.await);
+                        })
+                        .detach();
+                    }
+                }
             }
             Request::Browser { command, arguments, target_pane_id, .. } => {
                 if soprano_browser::is_open_command(&command) {
@@ -2525,8 +2732,18 @@ impl MainView {
     }
 
     /// Keeps the main window's Right Sidebar Subagents drawer synced to the active tab (both
-    /// terminal-mode agents and Chat UI tabs).
+    /// terminal-mode agents and Chat UI tabs). Skips syncing while the drawer is closed.
     fn sync_main_subagent_drawer(&mut self, cx: &mut Context<Self>) {
+        let drawer_open = {
+            let sidebar = self.right_sidebar.read(cx);
+            sidebar.is_open() && sidebar.active_tab() == Some(soprano_explorer::RightSidebarTab::Subagents)
+        };
+        if self.subagent_drawer.read(cx).is_open() != drawer_open {
+            self.subagent_drawer.update(cx, |drawer, _| drawer.set_open(drawer_open));
+        }
+        if !drawer_open {
+            return;
+        }
         let active_tab = {
             let ws = self.workspace.read(cx);
             ws.pane(ws.active_pane_id()).and_then(|pane| pane.active_tab()).map(|tab| tab.id.clone())
@@ -2642,23 +2859,27 @@ impl MainView {
                     },
                     notify_parent_on_complete: false,
                 };
-                let result =
+                let delegate_task =
                     self.services.orchestrator.update(cx, |orch, cx| orch.delegate(req, launch, opening, cx));
-                match result {
-                    Ok(task_id) => {
-                        let live = {
-                            let orch = self.services.orchestrator.read(cx);
-                            orch.session(&task_id).zip(orch.source(&task_id))
-                        };
-                        self.sync_main_subagent_drawer(cx);
-                        self.subagent_drawer.update(cx, |drawer, cx| {
-                            drawer.delegate_succeeded(&task_id, live, window, cx);
-                        });
-                    }
-                    Err(err) => {
-                        self.subagent_drawer.update(cx, |drawer, cx| drawer.set_delegate_error(err, cx));
-                    }
-                }
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = delegate_task.await;
+                    let _ = this.update_in(cx, |this, window, cx| match result {
+                        Ok(task_id) => {
+                            let live = {
+                                let orch = this.services.orchestrator.read(cx);
+                                orch.session(&task_id).zip(orch.source(&task_id))
+                            };
+                            this.sync_main_subagent_drawer(cx);
+                            this.subagent_drawer.update(cx, |drawer, cx| {
+                                drawer.delegate_succeeded(&task_id, live, window, cx);
+                            });
+                        }
+                        Err(err) => {
+                            this.subagent_drawer.update(cx, |drawer, cx| drawer.set_delegate_error(err, cx));
+                        }
+                    });
+                })
+                .detach();
             }
             SubagentDrawerEvent::SendFollowUp { task_id, message } => {
                 if let Err(err) = self
@@ -2766,8 +2987,8 @@ impl MainView {
         let theme = cx.soprano_theme();
         let shell = self.shell.read(cx);
         let width = theme.z(shell.sidebar_width);
-        let highlighted = shell.sidebar_resize_highlighted || self.sidebar_drag.is_some();
-        let border = theme.border;
+        let highlighted = self.sidebar_resize_highlighted || self.sidebar_drag.is_some();
+        let border = if highlighted { theme.input } else { theme.border };
         let handle_color = if highlighted { theme.input } else { gpui::transparent_black() };
         let handle_width = theme.z(SIDEBAR_HANDLE_WIDTH);
         let dragging = self.sidebar_drag.is_some();
@@ -2808,12 +3029,9 @@ impl MainView {
                     )
                     .tooltip(soprano_ui::tooltip("Drag to resize the sidebar, double-click to reset"))
                     .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        if this.sidebar_drag.is_none() {
-                            let hovered = *hovered;
-                            this.shell.update(cx, |shell, cx| {
-                                shell.sidebar_resize_highlighted = hovered;
-                                cx.notify();
-                            });
+                        if this.sidebar_drag.is_none() && this.sidebar_resize_highlighted != *hovered {
+                            this.sidebar_resize_highlighted = *hovered;
+                            cx.notify();
                         }
                     }))
                     .on_mouse_down(
@@ -2881,17 +3099,14 @@ impl MainView {
         });
         if changed {
             self.sync_right_sidebar(window, cx);
-            self.sync_main_subagent_drawer(cx);
         }
     }
 
     fn end_sidebar_drag(&mut self, cx: &mut Context<Self>) {
         if self.sidebar_drag.take().is_some() {
-            self.shell.update(cx, |shell, cx| {
-                shell.save_sidebar_width();
-                shell.sidebar_resize_highlighted = false;
-                cx.notify();
-            });
+            self.shell.read(cx).save_sidebar_width();
+            self.sidebar_resize_highlighted = false;
+            cx.notify();
         }
     }
 
@@ -2960,7 +3175,7 @@ impl MainView {
 
     fn render_page(&mut self, page: Page, cx: &mut Context<Self>) -> AnyElement {
         let view: Option<gpui::AnyView> = match page {
-            Page::Statistics => self.statistics.clone().map(Into::into),
+            Page::Statistics => self.statistics.as_ref().map(|(board, _)| board.clone().into()),
         };
         let theme = cx.soprano_theme();
         div()
@@ -3043,8 +3258,8 @@ impl Render for MainView {
             }))
             .children(sidebar)
             .child(work)
-            .when_some(self.settings.clone(), |root, settings| root.child(settings))
-            .when_some(self.picker.clone(), |root, picker| root.child(picker))
+            .when_some(self.settings.as_ref().map(|(v, _)| v.clone()), |root, settings| root.child(settings))
+            .when_some(self.picker.as_ref().map(|(v, _)| v.clone()), |root, picker| root.child(picker))
             .when_some(popup, |root, popup| root.child(popup))
             .when_some(self.dialog.clone(), |root, dialog| root.child(dialog))
             .child(self.toasts.clone())
