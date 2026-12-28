@@ -3,16 +3,20 @@
 //!
 //! `cargo run -p soprano-editor --example editor_demo -- [file] [markdown-file]`
 //! (defaults: this example's source and the repository README).
+//! `-- --snapshot /abs/dir [--size 1500x900] [--appearance dark|light]` writes the file with a
+//! comment on its lines instead.
 
 use std::path::PathBuf;
 
 use gpui::{
-    App, AppContext as _, Bounds, Context, Entity, IntoElement, ParentElement, Render, Styled, Window,
-    WindowBounds, WindowOptions, div, px, size,
+    App, AppContext as _, AsyncWindowContext, Bounds, Context, Entity, IntoElement, ParentElement, Render,
+    Styled, Window, WindowBounds, WindowOptions, div, point, px, size,
 };
 use gpui_component::Root;
+use soprano_editor::comment::open_comment_box;
 use soprano_editor::{DiffView, EditorDocuments, EditorView, MarkdownReaderView, diff_view, editor, reader};
 use soprano_platform::state::StateStore;
+use soprano_ui::snapshot::{self, Args};
 use soprano_ui::{ActiveSopranoTheme, AppearancePreference, SopranoAssets};
 
 struct Demo {
@@ -51,14 +55,41 @@ impl Render for Demo {
     }
 }
 
+/// Writes the "Comment" pill beside lines selected with the mouse, and the box it opens.
+async fn write_snapshots(
+    directory: PathBuf,
+    editor: Entity<EditorView<String>>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    std::fs::create_dir_all(&directory)?;
+    let at = point(px(240.), px(190.));
+    editor.update(cx, |editor, cx| editor.set_comment_target(Some("Claude Code".into()), cx));
+    snapshot::redraw(cx).await;
+    cx.update(|window, cx| snapshot::drag(point(px(90.), px(130.)), at, window, cx))?;
+    snapshot::redraw(cx).await;
+    cx.update(|window, _| snapshot::write_png(window, &directory.join("01-comment-pill.png")))??;
+    cx.update(|window, cx| editor.update(cx, |editor, cx| open_comment_box(editor, at, window, cx)))?;
+    snapshot::redraw(cx).await;
+    cx.update(|window, _| snapshot::write_png(window, &directory.join("02-comment-box.png")))?
+}
+
 fn main() {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let mut args = std::env::args().skip(1);
-    let file = args.next().map(PathBuf::from).unwrap_or_else(|| manifest.join("examples/editor_demo.rs"));
-    let markdown = args.next().map(PathBuf::from).unwrap_or_else(|| manifest.join("../../README.md"));
+    let snapshots =
+        std::env::args().nth(1).is_some_and(|arg| arg.starts_with("--")).then(|| Args::parse(1500., 900.));
+    let mut files = std::env::args().skip(1).filter(|_| snapshots.is_none());
+    let file = files.next().map(PathBuf::from).unwrap_or_else(|| manifest.join("examples/editor_demo.rs"));
+    let markdown = files.next().map(PathBuf::from).unwrap_or_else(|| manifest.join("../../README.md"));
+    let args = snapshots.unwrap_or(Args {
+        directory: None,
+        width: 1500.,
+        height: 900.,
+        appearance: AppearancePreference::System,
+        rest: Vec::new(),
+    });
 
     gpui_platform::application().with_assets(SopranoAssets::from_resources_dir()).run(move |cx: &mut App| {
-        soprano_ui::init(cx, soprano_ui::theme::FOLIO_ID, AppearancePreference::System);
+        soprano_ui::init(cx, soprano_ui::theme::FOLIO_ID, args.appearance);
         let bindings: Vec<_> = editor::key_bindings(cx)
             .into_iter()
             .chain(diff_view::key_bindings(cx))
@@ -66,7 +97,8 @@ fn main() {
             .collect();
         cx.bind_keys(bindings);
         let documents = cx.new(|_| EditorDocuments::<String>::new());
-        let bounds = Bounds::centered(None, size(px(1500.0), px(900.0)), cx);
+        let bounds = Bounds::centered(None, size(px(args.width), px(args.height)), cx);
+        let interactive = args.directory.is_none();
         let opened = cx.open_window(
             WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..WindowOptions::default() },
             |window, cx| {
@@ -76,6 +108,15 @@ fn main() {
                 let diff =
                     cx.new(|cx| DiffView::new(file.clone(), false, StateStore::in_memory(), window, cx));
                 let reader = cx.new(|cx| MarkdownReaderView::new(&markdown, window, cx));
+                if let Some(directory) = args.directory {
+                    let editor = editor.clone();
+                    window
+                        .spawn(cx, async move |cx| {
+                            let result = write_snapshots(directory, editor, cx).await;
+                            snapshot::finish(result, cx);
+                        })
+                        .detach();
+                }
                 let demo = cx.new(|_| Demo { editor, diff, reader });
                 cx.new(|cx| Root::new(demo, window, cx))
             },
@@ -84,6 +125,8 @@ fn main() {
             eprintln!("cannot open a window: {error:#}");
             cx.quit();
         }
-        cx.activate(true);
+        if interactive {
+            cx.activate(true);
+        }
     });
 }

@@ -26,7 +26,7 @@ use gpui::{
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{
-    Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState,
+    Enter, Escape, IndentInline, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
 };
 use soprano_agents::{ApprovalOptions, UserInputRequest};
 use soprano_chat::{AgentChatPermission, AgentChatQuestion, ChatInteraction, ChatPhase};
@@ -48,6 +48,7 @@ use crate::mentions::{
     BranchTrigger, ComposerContextInfo, MENTION_ROW_LIMIT, MentionMenu, MentionToken, list_project_files,
     matching_files, render_composer_context_bar,
 };
+use crate::notes::{self, ComposerNote};
 use crate::popovers::{Popover, PopoverKind};
 use crate::source::SharedSession;
 use crate::timeline_view::CHAT_MAX_WIDTH;
@@ -75,6 +76,45 @@ pub enum ComposerEvent {
     SwitchAgent { profile_id: String, model: Option<(String, String)> },
     /// The editor took (`true`) or lost the keyboard.
     FocusChanged(bool),
+}
+
+/// What the composer holds besides the keyboard: a message being written.
+#[derive(Default)]
+struct Draft {
+    text: String,
+    attachments: Vec<Attachment>,
+    notes: Vec<ComposerNote>,
+}
+
+impl Draft {
+    /// A message that was sent or queued, taken apart again.
+    fn of_message(message: &str) -> Self {
+        let (text, attachments) = attachments::split_message_attachments(message);
+        Self { text, attachments, notes: Vec::new() }
+    }
+
+    /// This draft, then `other`.
+    fn followed_by(mut self, other: Draft) -> Self {
+        self.text = [self.text.trim_end(), other.text.as_str()]
+            .into_iter()
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        for attachment in other.attachments {
+            if !self.attachments.iter().any(|a| a.path == attachment.path) {
+                self.attachments.push(attachment);
+            }
+        }
+        self.notes.extend(other.notes);
+        self
+    }
+}
+
+/// The open comment field of one of the composer's notes.
+pub(crate) struct NoteEditor {
+    pub index: usize,
+    pub input: Entity<InputState>,
+    _changes: Subscription,
 }
 
 /// The `/` menu while it shows.
@@ -144,6 +184,11 @@ pub struct ComposerView {
     attachments_dir: PathBuf,
     /// The files and pasted images the composer's message brings along.
     pub(crate) attachments: Vec<Attachment>,
+    /// The quotes and commented lines the message refers to.
+    pub(crate) notes: Vec<ComposerNote>,
+    pub(crate) note_editor: Option<NoteEditor>,
+    /// The composer's own draft while it edits a queued message.
+    queued_edit: Option<Draft>,
     /// Why the last pasted image is not among them.
     pub(crate) attach_error: Option<String>,
     /// The microphone beside the send button.
@@ -154,7 +199,7 @@ pub struct ComposerView {
 
 impl Drop for ComposerView {
     fn drop(&mut self) {
-        self.attachments.drain(..).for_each(Attachment::discard);
+        self.discard_attachments();
     }
 }
 
@@ -263,6 +308,9 @@ impl ComposerView {
             anchors: Rc::new(Anchors::default()),
             attachments_dir: std::env::temp_dir().join("soprano-attachments"),
             attachments: Vec::new(),
+            notes: Vec::new(),
+            note_editor: None,
+            queued_edit: None,
             attach_error: None,
             dictation,
             width: CHAT_MAX_WIDTH,
@@ -281,9 +329,17 @@ impl ComposerView {
         self.file_index_task = None;
         self.auto_advance = None;
         self.dictation.update(cx, |dictation, cx| dictation.cancel(cx));
-        self.attachments.drain(..).for_each(Attachment::discard);
+        self.discard_attachments();
+        self.notes.clear();
+        self.note_editor = None;
         self.attach_error = None;
         cx.notify();
+    }
+
+    /// Drops what was never sent, also from a draft set aside.
+    fn discard_attachments(&mut self) {
+        let aside = self.queued_edit.take().map(|draft| draft.attachments).unwrap_or_default();
+        self.attachments.drain(..).chain(aside).for_each(Attachment::discard);
     }
 
     /// The composer's voice input.
@@ -489,6 +545,159 @@ impl ComposerView {
         }
     }
 
+    // MARK: Quotes and comments
+
+    /// The quotes and commented lines the message refers to.
+    pub fn notes(&self) -> &[ComposerNote] {
+        &self.notes
+    }
+
+    /// Adds commented lines of a file or diff to the message.
+    pub fn add_note(&mut self, note: ComposerNote, cx: &mut Context<Self>) {
+        self.notes.push(note);
+        cx.notify();
+    }
+
+    /// Quotes `text` of the conversation and asks for a comment on it.
+    pub fn quote(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_note(ComposerNote::quote(text), cx);
+        self.open_note(self.notes.len() - 1, window, cx);
+    }
+
+    /// Takes one note out of the message again (its ✕).
+    pub fn remove_note(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index < self.notes.len() {
+            self.notes.remove(index);
+            self.close_note(window, cx);
+        }
+    }
+
+    /// Opens the comment of a note for typing; what is typed is the note's at once.
+    pub(crate) fn open_note(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(note) = self.notes.get(index) else { return };
+        let comment = note.comment.clone();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Add a comment (optional)"));
+        input.update(cx, |input, cx| {
+            input.set_value(comment, window, cx);
+            input.focus(window, cx);
+        });
+        let changes =
+            cx.subscribe_in(&input, window, move |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    if let Some(note) = this.notes.get_mut(index) {
+                        note.comment = input.read(cx).value().to_string();
+                    }
+                }
+                InputEvent::PressEnter { .. } => this.close_note(window, cx),
+                InputEvent::Focus => cx.emit(ComposerEvent::FocusChanged(true)),
+                InputEvent::Blur => {}
+            });
+        self.note_editor = Some(NoteEditor { index, input, _changes: changes });
+        cx.notify();
+    }
+
+    /// Closes the comment field, whose text stays, and gives the editor the keyboard.
+    pub(crate) fn close_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.note_editor = None;
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    // MARK: Editing messages
+
+    /// Takes the message being written out of the composer.
+    fn take_draft(&mut self, cx: &mut Context<Self>) -> Draft {
+        self.note_editor = None;
+        self.attach_error = None;
+        Draft {
+            text: self.text(cx),
+            attachments: std::mem::take(&mut self.attachments),
+            notes: std::mem::take(&mut self.notes),
+        }
+    }
+
+    fn put_draft(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
+        self.attachments = draft.attachments;
+        self.notes = draft.notes;
+        self.history = ComposerHistory::default();
+        self.set_text(&draft.text, window, cx);
+    }
+
+    /// Whether the composer holds a queued message's text.
+    pub fn is_editing_queued(&self) -> bool {
+        self.queued_edit.is_some()
+    }
+
+    /// Puts a queued message's text into the composer; what was there comes back when the edit
+    /// is saved (Return) or cancelled (Escape).
+    pub fn edit_queued(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question_request_id.is_some() {
+            return;
+        }
+        self.cancel_queued_edit(window, cx);
+        let Some(message) = self.session.borrow_mut().edit_queued_prompt(id) else { return };
+        self.queued_edit = Some(self.take_draft(cx));
+        self.put_draft(Draft::of_message(&message), window, cx);
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    /// Leaves the queued message as it was and takes the composer's own draft back.
+    pub fn cancel_queued_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.queued_edit.take() else { return };
+        self.session.borrow_mut().cancel_queued_edit();
+        self.put_draft(draft, window, cx);
+        cx.notify();
+    }
+
+    fn save_queued_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(message) = self.message(cx) else { return };
+        let Some(draft) = self.queued_edit.take() else { return };
+        self.session.borrow_mut().finish_queued_edit(&message);
+        self.put_draft(draft, window, cx);
+        cx.notify();
+    }
+
+    /// Puts a message the conversation went back to into the composer, before what is there.
+    pub fn take_back(&mut self, message: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let taken = Draft::of_message(message);
+        if let Some(aside) = self.queued_edit.take() {
+            self.queued_edit = Some(taken.followed_by(aside));
+            return;
+        }
+        let draft = self.take_draft(cx);
+        self.put_draft(taken.followed_by(draft), window, cx);
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    /// The queued message left the queue in another way (another agent took over): its edited
+    /// text is kept, before the draft set aside for it.
+    fn keep_orphaned_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question_request_id.is_some() || self.session.borrow().editing_queued().is_some() {
+            return;
+        }
+        if let Some(aside) = self.queued_edit.take() {
+            let edited = self.take_draft(cx);
+            self.put_draft(edited.followed_by(aside), window, cx);
+        }
+    }
+
+    // MARK: Usage limit
+
+    /// Whether the turn the usage limit ended goes on by itself after the reset.
+    pub(crate) fn set_resume_at_reset(&mut self, resumes: bool, cx: &mut Context<Self>) {
+        self.session.borrow_mut().set_resume_at_reset(resumes);
+        cx.notify();
+    }
+
+    pub(crate) fn resume_after_limit(&mut self, cx: &mut Context<Self>) {
+        if self.session.borrow_mut().resume_after_limit() {
+            cx.emit(ComposerEvent::Submitted);
+        }
+        cx.notify();
+    }
+
     pub fn focus_editor(&self, window: &mut Window, cx: &mut App) {
         self.editor.update(cx, |editor, cx| editor.focus(window, cx));
     }
@@ -544,8 +753,17 @@ impl ComposerView {
         if self.question_request_id.is_some() {
             !self.text(cx).trim().is_empty()
         } else {
-            attachments::message_text(&self.text(cx), &self.attachments).is_some()
+            self.message(cx).is_some()
         }
+    }
+
+    /// The message as the agent reads it: the quotes and comments, the text, the files' paths.
+    fn message(&self, cx: &App) -> Option<String> {
+        let text = {
+            let session = self.session.borrow();
+            notes::with_notes(&self.notes, &self.text(cx), &session.launch.spec.cwd)
+        };
+        attachments::message_text(&text, &self.attachments)
     }
 
     fn is_stopped(&self) -> bool {
@@ -620,6 +838,7 @@ impl ComposerView {
     /// Re-reads the session.
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.update_question(window, cx);
+        self.keep_orphaned_edit(window, cx);
         self.sync_placeholder(window, cx);
         if self.permission().is_some() || self.question_request_id.is_some() {
             self.slash = None;
@@ -972,6 +1191,10 @@ impl ComposerView {
             self.dictation.update(cx, |dictation, cx| dictation.finish(Some(alternate), cx));
             return;
         }
+        if self.queued_edit.is_some() && self.question_request_id.is_none() {
+            self.save_queued_edit(window, cx);
+            return;
+        }
         if self.is_stopped() {
             cx.emit(ComposerEvent::RestartRequested);
             return;
@@ -980,9 +1203,7 @@ impl ComposerView {
             self.advance_question(window, cx);
             return;
         }
-        let Some(text) = attachments::message_text(&self.text(cx), &self.attachments) else {
-            return;
-        };
+        let Some(text) = self.message(cx) else { return };
         let sent = {
             let declinable = self.permission().is_some_and(|p| p.options.decline_option().is_some());
             let mut session = self.session.borrow_mut();
@@ -998,6 +1219,8 @@ impl ComposerView {
         }
         // Sent: the files stay for the agent to read.
         self.attachments.clear();
+        self.notes.clear();
+        self.note_editor = None;
         self.attach_error = None;
         self.set_text("", window, cx);
         self.history = ComposerHistory::default();
@@ -1005,9 +1228,9 @@ impl ComposerView {
         cx.notify();
     }
 
-    /// Escape: closes the `/` or `@` menu or a popover, else discards a recording, else stops the
-    /// running turn.
-    pub(crate) fn escape(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Escape: closes the `/` or `@` menu or a popover, else discards a recording, else leaves a
+    /// queued message's edit, else stops the running turn.
+    pub(crate) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.slash.is_some() {
             self.dismiss_slash_menu(cx);
             return true;
@@ -1029,6 +1252,10 @@ impl ComposerView {
             return true;
         }
         if self.dictation.update(cx, |dictation, cx| dictation.cancel(cx)) {
+            return true;
+        }
+        if self.queued_edit.is_some() && self.question_request_id.is_none() {
+            self.cancel_queued_edit(window, cx);
             return true;
         }
         if !self.is_working() {
@@ -1276,8 +1503,8 @@ impl ComposerView {
         }
     }
 
-    fn on_escape(&mut self, _: &Escape, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.escape(cx) {
+    fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.escape(window, cx) {
             cx.stop_propagation();
         }
     }
@@ -1392,8 +1619,12 @@ impl Render for ComposerView {
         self.sync_placeholder(window, cx);
         let t = cx.soprano_theme().clone();
         let can_attach = self.can_attach();
-        let has_attachments = self.question_request_id.is_none() && !self.attachments.is_empty();
-        let has_panel = self.permission().is_some() || self.question_request_id.is_some() || has_attachments;
+        let has_extras = self.question_request_id.is_none()
+            && (!self.attachments.is_empty() || !self.notes.is_empty() || self.queued_edit.is_some());
+        let has_panel = self.permission().is_some()
+            || self.question_request_id.is_some()
+            || has_extras
+            || self.session.borrow().usage_limit().is_some();
         let anchors = self.anchors.clone();
         let composer = cx.entity().downgrade();
         let accent = t.accent;
@@ -1446,6 +1677,9 @@ impl Render for ComposerView {
                     .children(self.render_plan(cx))
                     .children(self.render_approval(cx))
                     .children(self.render_question(cx))
+                    .children(self.render_usage_limit(cx))
+                    .children(self.render_queued_edit(cx))
+                    .children(self.render_notes(cx))
                     .children(self.render_attachments(cx))
                     .child(
                         div()

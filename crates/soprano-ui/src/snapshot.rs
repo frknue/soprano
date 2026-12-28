@@ -109,6 +109,31 @@ pub fn click(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
     );
 }
 
+/// Drags with the left button from `from` to `to`, as selecting text does.
+pub fn drag(from: Point<Pixels>, to: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    let modifiers = window.modifiers();
+    let button = MouseButton::Left;
+    let moved = |position, pressed_button| {
+        PlatformInput::MouseMove(MouseMoveEvent { position, pressed_button, modifiers })
+    };
+    window.dispatch_event(moved(from, None), cx);
+    window.dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position: from,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    window.dispatch_event(moved(to, Some(button)), cx);
+    window.dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent { button, position: to, modifiers, click_count: 1 }),
+        cx,
+    );
+}
+
 /// Scrolls what is under `position` by `distance` toward its end, as a wheel turned down does.
 pub fn scroll(position: Point<Pixels>, distance: Pixels, window: &mut Window, cx: &mut App) {
     let modifiers = window.modifiers();

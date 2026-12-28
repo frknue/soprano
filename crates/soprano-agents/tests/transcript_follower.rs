@@ -213,3 +213,64 @@ fn an_append_during_the_first_callback_is_picked_up_even_before_the_watch_starts
     changes.recv_timeout(Duration::from_secs(10)).expect("catch-up read");
     assert_eq!(store.timeline("pane:tab").map(|t| t.items.len()), Some(2));
 }
+
+fn codex_message(id: &str, kind: &str, text: &str) -> String {
+    serde_json::json!({
+        "type": "event_msg", "timestamp": "2026-12-27T10:00:00Z",
+        "payload": {"type": "item_completed", "item": {
+            "type": kind, "id": id, "content": [{"type": "text", "text": text}],
+        }},
+    })
+    .to_string()
+        + "\n"
+}
+
+fn codex_header(base: Option<(&str, usize)>) -> String {
+    let base = base.map(|(id, end)| serde_json::json!({"thread_id": id, "end_byte_offset": end}));
+    serde_json::json!({"type": "session_meta", "payload": {"id": "thr-1", "cwd": "/work", "history_base": base}})
+        .to_string()
+        + "\n"
+}
+
+#[test]
+fn a_codex_thread_taken_back_is_followed_into_the_file_it_goes_on_in() {
+    let home = tempfile::tempdir().expect("home");
+    let day = |day: &str| {
+        let folder = home.path().join(".codex/sessions/2026/12").join(day);
+        std::fs::create_dir_all(&folder).expect("dir");
+        folder
+    };
+    let first = day("26").join("rollout-2026-12-26T10-00-00-thr-1.jsonl");
+    let kept = codex_header(None) + &codex_message("a", "UserMessage", "One");
+    std::fs::write(&first, kept.clone() + &codex_message("b", "UserMessage", "Two")).expect("write");
+
+    let texts = |timeline: Option<AgentTimeline>| -> Vec<String> {
+        timeline
+            .expect("timeline")
+            .items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                TimelineItemKind::Prompt(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let source = AgentTranscriptSource::new("codex", Some(&conversation("thr-1", &first))).expect("source");
+    assert_eq!(texts(source.make_reader(home.path()).read_appended()), ["One", "Two"]);
+
+    // Back to before "Two", on another day; then back again within the second file. The reader
+    // still gets the first file from the agent's hooks.
+    let second = codex_header(Some(("thr-1", kept.len()))) + &codex_message("c", "UserMessage", "Three");
+    let cut = second.len();
+    std::fs::write(
+        day("27").join("rollout-2026-12-27T10-00-00-thr-1_seg-1.jsonl"),
+        second + &codex_message("d", "UserMessage", "Four"),
+    )
+    .expect("write");
+    std::fs::write(
+        day("27").join("rollout-2026-12-27T11-00-00-thr-1_seg-2.jsonl"),
+        codex_header(Some(("seg-1", cut))) + &codex_message("e", "UserMessage", "Five"),
+    )
+    .expect("write");
+    assert_eq!(texts(source.make_reader(home.path()).read_appended()), ["One", "Three", "Five"]);
+}

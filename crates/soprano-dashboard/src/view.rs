@@ -33,7 +33,8 @@ use soprano_chat_ui::mentions::{
 use soprano_chat_ui::timeline_view::{gutter, lane_width_for};
 use soprano_chat_ui::{
     BranchSwitcher, BranchSwitcherEvent, ModelPicker, ModelPickerContext, ModelPickerEvent, SessionSource,
-    SharedSession, SubagentDrawer, SubagentDrawerEvent, TimelineSource, TimelineView, TranscriptSource,
+    SharedSession, SubagentDrawer, SubagentDrawerEvent, TimelineEvent, TimelineSource, TimelineView,
+    TranscriptSource,
 };
 use soprano_model::Workspace;
 use soprano_platform::StateStore;
@@ -401,6 +402,11 @@ impl AgentDashboard {
                     if send.is_some() {
                         this.send(window, cx);
                     }
+                }
+            }),
+            cx.subscribe_in(&timeline, window, |this, _, event: &TimelineEvent, window, cx| {
+                if let TimelineEvent::QuoteRequested(text) = event {
+                    this.quote(text, window, cx);
                 }
             }),
             cx.observe_in(&workspace, window, |this, _, window, cx| this.refresh(window, cx)),
@@ -824,6 +830,8 @@ impl AgentDashboard {
         let enabled = self.composer_enabled();
         let _ = window;
         self.editor.update(cx, |editor, cx| editor.set_disabled(!enabled, cx));
+        // Quoting puts text into the composer.
+        self.timeline.update(cx, |timeline, _| timeline.set_has_composer(enabled));
         self.refresh_composer_context();
     }
 
@@ -902,6 +910,20 @@ impl AgentDashboard {
     /// Replaces what the composer holds.
     pub fn set_composer_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |editor, cx| editor.set_value(text.to_owned(), window, cx));
+        cx.notify();
+    }
+
+    /// Adds text quoted from the conversation to what the composer holds, ready for a comment
+    /// below it.
+    fn quote(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.editor.read(cx).value().trim_end().to_owned();
+        let gap = if typed.is_empty() { "" } else { "\n\n" };
+        let text = format!("{typed}{gap}{}\n\n", soprano_chat_ui::notes::quoted(text));
+        self.editor.update(cx, |editor, cx| {
+            editor.set_value(text.clone(), window, cx);
+            editor.set_selected_range(text.len()..text.len(), cx);
+        });
+        self.focus_composer(window, cx);
         cx.notify();
     }
 

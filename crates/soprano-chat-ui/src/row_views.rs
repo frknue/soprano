@@ -25,7 +25,7 @@ use crate::rows::{
     AssistantRowModel, ChangedFilesModel, ExpansionSet, FileDiffRowModel, FoldRowModel, LiveWorkRowModel,
     TimelineRowContent, UserRowModel, WorkEntryRowModel, WorkGroupRowModel,
 };
-use crate::timeline_view::TimelineView;
+use crate::timeline_view::{TimelineEvent, TimelineView};
 use crate::widgets::{
     BODY_INSET, CODE_FONT_FAMILY, Chevron, TimelineButton, TimelineButtonStyle, WorkLogLine, icon_slot,
     label, text_size,
@@ -143,8 +143,8 @@ impl TimelineView {
 
     /// A right-aligned bubble (`max-w-[80%] rounded-2xl p-3 bg-message`): long text folded at
     /// 176 px with "Show full message", the "↪ Steer" marker, attached images/files rendered as
-    /// thumbnails and chips above the bubble, and a hover footer with the timestamp and
-    /// "Copy message".
+    /// thumbnails and chips above the bubble, and a hover footer with the timestamp, "Edit from
+    /// here" (when the conversation can go back to the message) and "Copy message".
     fn render_user(
         &mut self,
         row_id: &str,
@@ -178,6 +178,7 @@ impl TimelineView {
         let copied = self.copied.as_deref() == Some(row_id);
         let row = row_id.to_owned();
         let attachment_strip = render_message_attachments(row_id, &attachments, max_bubble, &t);
+        let rewinds = model.turn_id.clone().filter(|turn| self.rewind_support(turn).is_some());
         let text_bubble = has_body.then(|| {
             let markdown =
                 Markdown::new(SharedString::from(format!("{row_id}-text")), body, MarkdownStyle::USER)
@@ -264,7 +265,29 @@ impl TimelineView {
                     .opacity(0.0)
                     .group_hover(group, |s| s.opacity(1.0))
                     .child(time_label(model.message.created_at, &t, cx))
-                    .child(self.copy_button(&row, copy_text, copied, cx)),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(t.cz(2.0))
+                            .when_some(rewinds, |buttons, turn_id| {
+                                buttons.child(
+                                    IconButton::new(
+                                        SharedString::from(format!("{row_id}-edit")),
+                                        IconName::SquarePen,
+                                    )
+                                    .size(IconButtonSize::Pane)
+                                    .scale(t.chat_zoom_factor())
+                                    .tooltip("Edit from here")
+                                    .on_click(cx.listener(
+                                        move |this, event: &gpui::ClickEvent, window, cx| {
+                                            this.show_rewind_menu(event.position(), &turn_id, window, cx)
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(self.copy_button(&row, copy_text, copied, cx)),
+                    ),
             )
             .into_any_element()
     }
@@ -342,7 +365,8 @@ impl TimelineView {
     }
 
     /// A message waiting for the running turn: dashed bubble at the end with "Send now" (steers
-    /// it in, when the agent can be steered) and "Remove".
+    /// it in, when the agent can be steered), "Edit" (its text goes to the composer; the bubble
+    /// says so and offers nothing meanwhile) and "Remove".
     fn render_queued(
         &mut self,
         row_id: &str,
@@ -355,6 +379,8 @@ impl TimelineView {
         let max_bubble = (lane * 0.8).floor();
         let send_id = message.id.clone();
         let remove_id = message.id.clone();
+        let edit_id = message.id.clone();
+        let editing = self.editing_queued().as_ref() == Some(&message.id);
         let (body, attachments) = split_message_attachments(&message.text);
         let has_body = !body.is_empty();
         let attachment_strip = render_message_attachments(row_id, &attachments, max_bubble - 24.0, &t);
@@ -369,7 +395,8 @@ impl TimelineView {
                     .rounded(t.cz(16.0))
                     .border_1()
                     .border_dashed()
-                    .border_color(t.input)
+                    .border_color(if editing { t.accent } else { t.input })
+                    .when(editing, |bubble| bubble.opacity(0.6))
                     .p(t.cz(12.0))
                     .flex()
                     .flex_col()
@@ -396,8 +423,13 @@ impl TimelineView {
                     .flex()
                     .items_center()
                     .gap(t.cz(4.0))
-                    .child(div().mr(t.cz(4.0)).child(label("Queued", text_size::SMALL, t.muted, cx)))
-                    .when(self.can_send_queued_now(), |footer| {
+                    .child(div().mr(t.cz(4.0)).child(label(
+                        if editing { "Editing in the composer" } else { "Queued" },
+                        text_size::SMALL,
+                        t.muted,
+                        cx,
+                    )))
+                    .when(!editing && self.can_send_queued_now(), |footer| {
                         footer.child(
                             TimelineButton::new(
                                 format!("{row_id}-send"),
@@ -408,15 +440,30 @@ impl TimelineView {
                             .on_click(cx.listener(move |this, _, _, cx| this.send_queued_now(&send_id, cx))),
                         )
                     })
-                    .child(
-                        TimelineButton::new(
-                            format!("{row_id}-remove"),
-                            "Remove",
-                            TimelineButtonStyle::GhostMuted,
+                    .when(!editing && self.can_edit_queued(), |footer| {
+                        footer.child(
+                            TimelineButton::new(
+                                format!("{row_id}-edit"),
+                                "Edit",
+                                TimelineButtonStyle::GhostMuted,
+                            )
+                            .icon(IconName::SquarePen)
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.emit(TimelineEvent::EditQueuedRequested(edit_id.clone()))
+                            })),
                         )
-                        .icon(timeline_icon::CLOSE)
-                        .on_click(cx.listener(move |this, _, _, cx| this.remove_queued(&remove_id, cx))),
-                    ),
+                    })
+                    .when(!editing, |footer| {
+                        footer.child(
+                            TimelineButton::new(
+                                format!("{row_id}-remove"),
+                                "Remove",
+                                TimelineButtonStyle::GhostMuted,
+                            )
+                            .icon(timeline_icon::CLOSE)
+                            .on_click(cx.listener(move |this, _, _, cx| this.remove_queued(&remove_id, cx))),
+                        )
+                    }),
             )
             .into_any_element()
     }

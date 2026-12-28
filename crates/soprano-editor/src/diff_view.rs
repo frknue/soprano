@@ -5,8 +5,9 @@
 //! its path, Copy path and counts; the changes with three lines of context, longer unmodified
 //! runs folded behind "N unmodified lines" strips that open on a click. Lines select by
 //! pressing and dragging (⇧-click extends); ⌘C copies them, ⌘A selects all, Esc clears, a
-//! right click offers Copy / Copy Line / Copy File Path. The diff reloads when the file or
-//! git's state changes, and when the app becomes active again.
+//! right click offers Copy / Copy Line / Copy File Path. With a chat to send them to, selected
+//! lines can be commented on ([`crate::comment`]). The diff reloads when the file or git's
+//! state changes, and when the app becomes active again.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -21,7 +22,7 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use soprano_files::{BackgroundWatch, FileSystemWatcher};
-use soprano_git::changes::GitDiffRowKind;
+use soprano_git::changes::{GitDiffLineKind, GitDiffRowKind};
 use soprano_platform::state::StateStore;
 use soprano_text::diff::{
     DiffContent, DiffDocument, DiffFold, DiffList, DiffListLayout, DiffListRow, DiffLoadResult, DiffLocation,
@@ -35,6 +36,7 @@ use soprano_ui::menu::{ContextMenu, MenuItem};
 use soprano_ui::{ActiveSopranoTheme, IconName, icon};
 
 use crate::colors::SurfaceColors;
+use crate::comment::{CommentsOnLines, LineComment, LineCommenter, open_comment_box, render_commenter};
 use crate::rich::diff::{
     DIFF_FONT_SIZE, DiffFoldRow, DiffLineRow, DiffRowLayout, DiffSplitRow, DiffStat, digit_width,
 };
@@ -81,6 +83,8 @@ pub fn key_bindings(cx: &App) -> Vec<KeyBinding> {
 pub enum DiffEvent {
     /// Open File: show the working-tree file in the editor.
     OpenFile(PathBuf),
+    /// The person commented on lines: put it in the chat's composer.
+    CommentAdded(LineComment),
     /// The view was clicked or took the keyboard: focus its pane.
     FocusRequested,
 }
@@ -131,10 +135,62 @@ pub struct DiffView {
     drag_point: Option<Point<Pixels>>,
     drag_scrolling: bool,
     drag_scroll: Option<Task<()>>,
+    commenter: LineCommenter,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<DiffEvent> for DiffView {}
+
+impl CommentsOnLines for DiffView {
+    fn commenter(&mut self) -> &mut LineCommenter {
+        &mut self.commenter
+    }
+
+    fn lines_to_comment(&self, _: &App) -> Option<LineComment> {
+        let (selection, document) = (self.selection?, self.document.as_deref()?);
+        let lines: Vec<_> =
+            selection.rows().filter_map(|row| self.list.line(row, selection.old_side, document)).collect();
+        // The new file's numbers where the selection has any: that is the file on disk.
+        let new_numbers = || lines.iter().filter_map(|line| line.new_number);
+        let old_numbers = || lines.iter().filter_map(|line| line.old_number);
+        let before_change =
+            selection.old_side && self.layout == DiffListLayout::Split || new_numbers().next().is_none();
+        let (first, last) = if before_change {
+            (old_numbers().min()?, old_numbers().max()?)
+        } else {
+            (new_numbers().min()?, new_numbers().max()?)
+        };
+        let code = lines
+            .iter()
+            .map(|line| {
+                let marker = match line.kind {
+                    GitDiffLineKind::Added => '+',
+                    GitDiffLineKind::Removed => '-',
+                    _ => ' ',
+                };
+                format!("{marker}{}", line.text)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(LineComment {
+            path: self.file.clone(),
+            lines: first..=last,
+            before_change,
+            code,
+            is_diff: true,
+            comment: String::new(),
+        })
+    }
+
+    fn comment_added(&mut self, comment: LineComment, cx: &mut Context<Self>) {
+        self.set_selection(None, cx);
+        cx.emit(DiffEvent::CommentAdded(comment));
+    }
+
+    fn focus_after_comment(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+}
 
 impl Focusable for DiffView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -201,6 +257,7 @@ impl DiffView {
             drag_point: None,
             drag_scrolling: false,
             drag_scroll: None,
+            commenter: LineCommenter::default(),
             _subscriptions: vec![activation],
         };
         view.load(cx);
@@ -424,6 +481,13 @@ impl DiffView {
         }
     }
 
+    /// The agent whose chat takes comments on this diff's lines; `None` offers none.
+    pub fn set_comment_target(&mut self, target: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.commenter.set_target(target) {
+            cx.notify();
+        }
+    }
+
     /// The selected lines as the file has them, one per line.
     pub fn selected_text(&self) -> Option<String> {
         let (selection, document) = (self.selection?, self.document.as_deref()?);
@@ -443,6 +507,7 @@ impl DiffView {
     }
 
     fn clear_selection(&mut self, _: &ClearSelection, _: &mut Window, cx: &mut Context<Self>) {
+        self.commenter.withdraw();
         if self.selected_text().is_some_and(|text| !text.is_empty()) {
             self.set_selection(None, cx);
         } else {
@@ -450,8 +515,9 @@ impl DiffView {
         }
     }
 
-    /// Right click: Copy (with a selection), Copy Line (the clicked line, on the clicked
-    /// side), Copy File Path.
+    /// Right click: Comment (on the selection when it was clicked, else on the clicked line),
+    /// Copy (with a selection), Copy Line (the clicked line, on the clicked side), Copy File
+    /// Path.
     fn context_menu(
         &mut self,
         row: Option<usize>,
@@ -461,6 +527,30 @@ impl DiffView {
     ) {
         let Some(document) = self.document.as_deref() else { return };
         let mut items = Vec::new();
+        let clicked_side = self.is_old_side(position.x);
+        if self.commenter.target().is_some()
+            && let Some(row) = row.filter(|row| self.list.line(*row, clicked_side, document).is_some())
+        {
+            let selected = self
+                .selection
+                .is_some_and(|s| s.rows().contains(&row) && (s.old_side == clicked_side || !self.is_split()));
+            let view = cx.weak_entity();
+            items.push(MenuItem::new("Comment…").icon(IconName::MessageSquarePlus).on_select(
+                move |window, cx| {
+                    let view = view.clone();
+                    // The menu gives the keyboard back as it closes; the comment box takes it then.
+                    window.defer(cx, move |window, cx| {
+                        view.update(cx, |this, cx| {
+                            if !selected {
+                                this.begin_selection(row, clicked_side, false, cx);
+                            }
+                            open_comment_box(this, position, window, cx);
+                        })
+                        .ok();
+                    });
+                },
+            ));
+        }
         if let Some(text) = self.selected_text().filter(|text| !text.is_empty()) {
             items.push(
                 MenuItem::new("Copy")
@@ -486,6 +576,10 @@ impl DiffView {
         });
         self.menu = Some((menu, subscription));
         cx.notify();
+    }
+
+    fn is_split(&self) -> bool {
+        self.layout == DiffListLayout::Split
     }
 
     // MARK: - Dragging
@@ -539,8 +633,12 @@ impl DiffView {
         true
     }
 
-    fn drag_end(&mut self) {
-        self.dragging = false;
+    /// The button came up at `pointer`: a selection it made can be commented on there.
+    fn drag_end(&mut self, pointer: Point<Pixels>, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.dragging) && self.lines_to_comment(cx).is_some() {
+            self.commenter.offer(pointer, cx.soprano_theme());
+            cx.notify();
+        }
         self.drag_point = None;
         self.drag_scrolling = false;
         self.drag_scroll = None;
@@ -1011,7 +1109,7 @@ impl DiffView {
                     let entity = entity.clone();
                     move |event: &gpui::MouseUpEvent, phase, _, cx| {
                         if phase == gpui::DispatchPhase::Bubble && event.button == MouseButton::Left {
-                            entity.update(cx, |this, _| this.drag_end());
+                            entity.update(cx, |this, cx| this.drag_end(event.position, cx));
                         }
                     }
                 });
@@ -1107,17 +1205,23 @@ impl Render for DiffView {
             .on_action(cx.listener(Self::select_all_lines))
             .on_action(cx.listener(Self::clear_selection))
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.emit(DiffEvent::FocusRequested)))
+            .on_scroll(cx.listener(|this, _: &ScrollEvent, _, cx| {
+                if this.commenter.withdraw() {
+                    cx.notify();
+                }
+            }))
             .child(self.render_subheader(cx))
             .child(div().h(theme.z(8.0)).flex_shrink_0())
             .child(body)
             .when_some(self.menu.as_ref().map(|(menu, _)| menu.clone()), |root, menu| root.child(menu))
+            .children(render_commenter(self, cx))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{AppContext as _, TestAppContext};
     use soprano_ui::menu::MenuItem;
 
     fn setup(cx: &mut TestAppContext) {
@@ -1263,6 +1367,124 @@ mod tests {
         std::fs::write(&path, original.replace("line 5\n", "five\n").replace("line 90\n", "ninety\n"))
             .unwrap();
         (root, path)
+    }
+
+    /// The diff in a window whose root lets text fields work.
+    fn open_in_root(path: &Path, cx: &mut TestAppContext) -> (Entity<DiffView>, gpui::VisualTestContext) {
+        let slot: std::rc::Rc<std::cell::RefCell<Option<Entity<DiffView>>>> = Default::default();
+        let (stash, path) = (slot.clone(), path.to_path_buf());
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| DiffView::new(path, false, StateStore::in_memory(), window, cx));
+            *stash.borrow_mut() = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        let view = slot.borrow().clone().expect("the diff");
+        (view, cx.clone())
+    }
+
+    #[gpui::test]
+    async fn selected_lines_take_a_comment_for_the_chat(cx: &mut TestAppContext) {
+        setup(cx);
+        if soprano_git::reader::executable().is_none() {
+            return;
+        }
+        let (_root, path) = repository_with_changes(120);
+        let (view, mut cx) = open_in_root(&path, cx);
+        let cx = &mut cx;
+        let events: std::rc::Rc<std::cell::RefCell<Vec<DiffEvent>>> = Default::default();
+        let seen = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, event: &DiffEvent, _| seen.borrow_mut().push(event.clone())).detach()
+        });
+        let row = view.read_with(cx, |view, _| view.list.change_rows[0]);
+        let select = |cx: &mut gpui::VisualTestContext| {
+            let bounds = |row: usize, cx: &mut gpui::VisualTestContext| {
+                view.read_with(cx, |view, _| view.list_state.bounds_for_item(row)).expect("drawn")
+            };
+            let (first, second) = (bounds(row, cx).center(), bounds(row + 1, cx).center());
+            cx.simulate_mouse_down(first, MouseButton::Left, Default::default());
+            cx.simulate_mouse_move(second, MouseButton::Left, Default::default());
+            cx.simulate_mouse_up(second, MouseButton::Left, Default::default());
+            cx.run_until_parked();
+        };
+        // Without a chat nothing is offered.
+        select(cx);
+        assert!(cx.debug_bounds("line-comment-offer").is_none());
+
+        view.update(cx, |view, cx| view.set_comment_target(Some("Codex".into()), cx));
+        select(cx);
+        let pill = cx.debug_bounds("line-comment-offer").expect("the pill");
+        cx.simulate_click(pill.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("line-comment-box").is_some());
+        cx.simulate_input("Spell it out");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let comments: Vec<LineComment> = events
+            .borrow()
+            .iter()
+            .filter_map(|event| match event {
+                DiffEvent::CommentAdded(comment) => Some(comment.clone()),
+                _ => None,
+            })
+            .collect();
+        let expected = LineComment {
+            path: path.clone(),
+            lines: 5..=5,
+            before_change: false,
+            code: "-line 5\n+five".into(),
+            is_diff: true,
+            comment: "Spell it out".into(),
+        };
+        assert_eq!(comments, [expected]);
+        assert!(cx.debug_bounds("line-comment-box").is_none());
+        view.read_with(cx, |view, _| assert!(view.selection.is_none()));
+
+        // Escape drops the comment and leaves the selection.
+        select(cx);
+        let pill = cx.debug_bounds("line-comment-offer").expect("the pill");
+        cx.simulate_click(pill.center(), Default::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("line-comment-box").is_none());
+        view.read_with(cx, |view, _| assert!(view.selection.is_some()));
+        // The removed line alone counts in the version before the change.
+        view.update(cx, |view, cx| {
+            view.begin_selection(row, false, false, cx);
+            let lines = view.lines_to_comment(cx).expect("a line");
+            assert!(lines.before_change);
+            assert_eq!((lines.lines, lines.code.as_str()), (5..=5, "-line 5"));
+        });
+    }
+
+    /// The menu's "Comment…" is about the clicked line unless the click was on the selection.
+    #[gpui::test]
+    async fn the_menus_comment_opens_the_box_for_the_clicked_line(cx: &mut TestAppContext) {
+        setup(cx);
+        if soprano_git::reader::executable().is_none() {
+            return;
+        }
+        let (_root, path) = repository_with_changes(120);
+        let (view, mut cx) = open_in_root(&path, cx);
+        let cx = &mut cx;
+        view.update(cx, |view, cx| view.set_comment_target(Some("Codex".into()), cx));
+        let row = view.read_with(cx, |view, _| view.list.change_rows[0]);
+        view.update_in(cx, |view, window, cx| {
+            view.context_menu(Some(row), gpui::point(px(50.0), px(50.0)), window, cx)
+        });
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("line-comment-box").is_some());
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.selection.map(|s| (s.anchor, s.head)), Some((row, row)))
+        });
+        // The box has the keyboard, not the diff the menu took it from.
+        cx.simulate_input("Hm");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("line-comment-box").is_none());
     }
 
     #[gpui::test]

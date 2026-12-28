@@ -25,6 +25,7 @@ use gpui::{
 use gpui_component::input::{self as component_input, Input, InputEvent, InputState};
 use soprano_agents::{AgentTimeline, ChatThread, SubagentSnapshot};
 use soprano_chat::{AgentChatEvent, AgentChatSession, ChatPhase};
+use soprano_editor::LineComment;
 use soprano_ui::button::{IconButton, IconButtonSize};
 use soprano_ui::fonts::UI_FONT_FAMILY;
 use soprano_ui::{
@@ -34,14 +35,17 @@ use soprano_ui::{
 use crate::composer::{ComposerEvent, ComposerView};
 use crate::composer_logic::AvailableChatAgent;
 use crate::keys;
+use crate::notes::ComposerNote;
 use crate::source::{SessionSource, SharedSession, TranscriptSource};
 use crate::subagent_drawer::{SubagentDrawer, SubagentDrawerEvent};
 use crate::subagents::{SubagentsPanel, SubagentsPanelEvent};
-use crate::timeline_view::{TimelineView, gutter, lane_width_for};
+use crate::timeline_view::{TimelineEvent, TimelineView, gutter, lane_width_for};
 use crate::widgets::text_size;
 
 /// Delay that batches streamed chunks into one redraw.
 const RENDER_DELAY: Duration = Duration::from_millis(50);
+/// How often a chat that goes on after a usage limit's reset looks at the clock.
+pub(crate) const LIMIT_CHECK_INTERVAL: Duration = Duration::from_secs(20);
 /// How long a first `Ctrl+C` stays armed for a second press to return to a plain terminal.
 pub(crate) const RETURN_TO_TERMINAL_WINDOW: Duration = Duration::from_millis(1500);
 
@@ -111,6 +115,8 @@ pub struct ChatView {
     open_subagent: Option<OpenSubagent>,
     return_armed: bool,
     return_arm_timer: Option<Task<()>>,
+    /// Looks at the clock while a turn waits for its usage limit to reset.
+    limit_timer: Option<Task<()>>,
     _pump: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -162,6 +168,7 @@ impl ChatView {
         }
         let source = Rc::new(SessionSource::new(session.clone()));
         let timeline = cx.new(|cx| TimelineView::new(source.clone(), agent_name.clone(), window, cx));
+        timeline.update(cx, |timeline, _| timeline.set_has_composer(true));
         let composer = cx.new(|cx| ComposerView::new(session.clone(), agent_name.clone(), window, cx));
         let subagents = cx.new(|_| SubagentsPanel::new());
         let drawer = cx.new(|cx| SubagentDrawer::new(window, cx));
@@ -177,6 +184,15 @@ impl ChatView {
             }
         });
         let subscriptions = vec![
+            cx.subscribe_in(&timeline, window, |this, _, event: &TimelineEvent, window, cx| match event {
+                TimelineEvent::QuoteRequested(text) => {
+                    this.composer.update(cx, |composer, cx| composer.quote(text, window, cx));
+                }
+                TimelineEvent::EditQueuedRequested(id) => {
+                    this.composer.update(cx, |composer, cx| composer.edit_queued(id, window, cx));
+                }
+                TimelineEvent::FollowingChanged(_) => {}
+            }),
             cx.subscribe_in(&composer, window, |this, _, event: &ComposerEvent, _window, cx| match event {
                 ComposerEvent::Submitted => {
                     this.timeline.update(cx, |timeline, cx| timeline.jump_to_latest(cx))
@@ -281,6 +297,7 @@ impl ChatView {
             open_subagent: None,
             return_armed: false,
             return_arm_timer: None,
+            limit_timer: None,
             _pump: pump,
             _subscriptions: subscriptions,
         }
@@ -299,6 +316,7 @@ impl ChatView {
             || !session.queued_messages().is_empty()
             || !composer.text(cx).is_empty()
             || !composer.attachments().is_empty()
+            || !composer.notes().is_empty()
     }
 
     /// The agent's own conversation, excluding earlier agents' turns above the divider.
@@ -645,6 +663,7 @@ impl ChatView {
         self.subagent_pending = false;
         self.return_armed = false;
         self.return_arm_timer = None;
+        self.limit_timer = None;
     }
 
     /// Whether the keyboard is anywhere in the chat: the composer, one of its popovers, or
@@ -695,6 +714,12 @@ impl ChatView {
             composer.focus_editor(window, cx);
         });
         cx.emit(ChatViewEvent::FocusRequested);
+    }
+
+    /// Puts commented lines of a file or diff into the composer's message. The keyboard stays
+    /// where it is: there may be more to comment on.
+    pub fn add_line_comment(&mut self, comment: LineComment, cx: &mut Context<Self>) {
+        self.composer.update(cx, |composer, cx| composer.add_note(ComposerNote::lines(comment), cx));
     }
 
     /// Opens the Find-in-Chat bar and focuses its search input.
@@ -823,6 +848,10 @@ impl ChatView {
         if std::mem::take(&mut self.render_pending) {
             self.timeline.update(cx, |timeline, cx| timeline.refresh_session(&self.source, cx));
             self.composer.update(cx, |composer, cx| composer.refresh(window, cx));
+            let rewound = self.session.borrow_mut().take_rewound_prompt();
+            if let Some(message) = rewound {
+                self.composer.update(cx, |composer, cx| composer.take_back(&message, window, cx));
+            }
         }
         cx.notify();
     }
@@ -834,6 +863,7 @@ impl ChatView {
             let _ = self.wake.try_send(());
         }
         self.flush_events(cx);
+        self.sync_limit_timer(cx);
         if !self.tab_shown || !window.is_visible() {
             self.render_pending = true;
             return yield_ui;
@@ -850,6 +880,29 @@ impl ChatView {
             .ok();
         }));
         yield_ui
+    }
+
+    /// Runs while the turn a usage limit ended is to go on by itself, also in a hidden tab. It
+    /// compares the time of day, which a computer that slept in between has right again.
+    fn sync_limit_timer(&mut self, cx: &mut Context<Self>) {
+        let waits = self.session.borrow().usage_limit().is_some_and(|limit| limit.resumes);
+        if !waits {
+            self.limit_timer = None;
+        } else if self.limit_timer.is_none() {
+            self.limit_timer = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(LIMIT_CHECK_INTERVAL).await;
+                    let Ok(resumed) = this
+                        .update(cx, |this, _| this.session.borrow_mut().resume_if_reset(chrono::Utc::now()))
+                    else {
+                        break;
+                    };
+                    if resumed {
+                        break;
+                    }
+                }
+            }));
+        }
     }
 
     fn flush_events(&mut self, cx: &mut Context<Self>) {

@@ -40,6 +40,7 @@ enum PendingCodexRequest {
     ThreadResume { acp_id: u64 },
     TurnStart { acp_id: u64 },
     TurnSteer { acp_id: u64 },
+    Revert { acp_id: u64, turn_id: String },
 }
 
 #[derive(Clone, Debug)]
@@ -77,6 +78,9 @@ struct BridgeState {
     /// Stop was pressed before Codex named the turn: it is interrupted as soon as its id
     /// arrives (`turn/start`'s response or `turn/started`).
     cancel_requested: bool,
+    /// The account's usage windows as last reported: used percent and reset (unix seconds).
+    /// Updates are sparse, so a window keeps what an update leaves out.
+    windows: HashMap<String, (i64, Option<i64>)>,
 }
 
 /// How much of a running command's streamed output the row keeps: the latest part, which is
@@ -91,6 +95,25 @@ struct CodexAgent {
 }
 
 impl BridgeState {
+    fn note_rate_limits(&mut self, limits: &Value) {
+        let limit = limits.get("limitId").and_then(Value::as_str).unwrap_or("");
+        for window in ["primary", "secondary"] {
+            let Some(report) = limits.get(window).filter(|w| w.is_object()) else { continue };
+            let known = self.windows.entry(format!("{limit}/{window}")).or_default();
+            if let Some(used) = report.get("usedPercent").and_then(JsonValueExt::int) {
+                known.0 = used;
+            }
+            if let Some(resets_at) = report.get("resetsAt").and_then(JsonValueExt::int) {
+                known.1 = Some(resets_at);
+            }
+        }
+    }
+
+    /// When the account can run again: once every used-up window has reset.
+    fn limit_resets_at(&self) -> Option<i64> {
+        self.windows.values().filter(|(used, _)| *used >= 100).filter_map(|(_, resets_at)| *resets_at).max()
+    }
+
     fn alloc_acp_id(&mut self) -> u64 {
         self.next_acp_id += 1;
         self.next_acp_id
@@ -332,6 +355,25 @@ impl JsonRpcPeer for CodexAppServerPeer {
                     PendingCodexRequest::TurnSteer { acp_id },
                 )?;
             }
+            "_session/rewind" => {
+                let thread_id = lock(&self.state).thread_id.clone();
+                let target = params
+                    .get("promptIds")
+                    .and_then(Value::as_array)
+                    .and_then(|ids| ids.last())
+                    .and_then(Value::non_empty_string)
+                    .map(str::to_owned);
+                let (Some(thread_id), Some(turn_id)) = (thread_id, target) else {
+                    return Err(JsonRpcError::new(JsonRpcError::INTERNAL_ERROR, "No message to go back to."));
+                };
+                send_codex_request(
+                    &self.inner,
+                    &self.state,
+                    "thread/revert",
+                    json!({"threadId": thread_id, "beforeTurnId": turn_id}),
+                    PendingCodexRequest::Revert { acp_id, turn_id },
+                )?;
+            }
             "session/set_config_option" => {
                 let config_id = params.get("configId").and_then(Value::as_str).unwrap_or("");
                 let value = params.get("value").and_then(Value::as_str).unwrap_or("");
@@ -553,7 +595,10 @@ fn handle_inner_event(
                             result: Ok(json!({
                                 "protocolVersion": 1,
                                 "agentCapabilities": { "loadSession": true },
-                                "_meta": { "steering": { "supported": true } },
+                                "_meta": {
+                                    "steering": { "supported": true },
+                                    "rewind": { "supported": true, "files": false },
+                                },
                             })),
                         });
                     }
@@ -631,6 +676,10 @@ fn handle_inner_event(
                         if let Some(turn_id) =
                             value.get("turn").and_then(|t| t.get("id")).and_then(Value::as_str)
                         {
+                            sink.send(PeerEvent::Notification {
+                                method: "_session/prompt_id".into(),
+                                params: json!({"promptId": turn_id}),
+                            });
                             record_active_turn(inner, state, turn_id);
                         }
                     }
@@ -651,6 +700,10 @@ fn handle_inner_event(
                     };
                     sink.send(PeerEvent::Response { id: acp_id, result: Ok(outcome) });
                 }
+                PendingCodexRequest::Revert { acp_id, turn_id } => sink.send(PeerEvent::Response {
+                    id: acp_id,
+                    result: result.map(|_| json!({"rewoundTo": turn_id, "filesRestored": false})),
+                }),
             }
         }
         PeerEvent::Notification { method, params } => {
@@ -671,7 +724,8 @@ fn handle_inner_event(
                         | PendingCodexRequest::ThreadStart { acp_id }
                         | PendingCodexRequest::ThreadResume { acp_id }
                         | PendingCodexRequest::TurnStart { acp_id }
-                        | PendingCodexRequest::TurnSteer { acp_id } => Some(acp_id),
+                        | PendingCodexRequest::TurnSteer { acp_id }
+                        | PendingCodexRequest::Revert { acp_id, .. } => Some(acp_id),
                         PendingCodexRequest::ModelList => None,
                     })
                     .collect();
@@ -754,6 +808,10 @@ fn handle_codex_notification(
     state: &Arc<Mutex<BridgeState>>,
     sink: &PeerSink,
 ) {
+    if method == "account/rateLimits/updated" {
+        lock(state).note_rate_limits(params.get("rateLimits").unwrap_or(&Value::Null));
+        return;
+    }
     if method == "thread/started" {
         record_agent_thread(state, params.get("thread").unwrap_or(&Value::Null));
         return;
@@ -799,6 +857,14 @@ fn handle_codex_notification(
                         .and_then(|e| e.get("message"))
                         .and_then(Value::non_empty_string)
                         .unwrap_or("Codex turn failed");
+                    if turn.pointer("/error/codexErrorInfo").and_then(Value::as_str)
+                        == Some("usageLimitExceeded")
+                    {
+                        sink.send(PeerEvent::Notification {
+                            method: "_session/usage_limit".into(),
+                            params: json!({"resetsAt": lock(state).limit_resets_at()}),
+                        });
+                    }
                     Err(JsonRpcError::new(JsonRpcError::INTERNAL_ERROR, message))
                 }
                 _ => Ok(json!({"stopReason": "end_turn"})),
@@ -1173,6 +1239,8 @@ fn handle_codex_request(
 fn replay_codex_turns(sink: &PeerSink, session_id: &str, turns: &[Value]) {
     for turn in turns {
         let Some(items) = turn.get("items").and_then(Value::as_array) else { continue };
+        // The turn's first message started it; later ones were steered in.
+        let mut prompt_id = turn.get("id").and_then(Value::as_str);
         for item in items {
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
             let item_id = item.get("id").and_then(Value::as_str).unwrap_or("replayed");
@@ -1186,6 +1254,7 @@ fn replay_codex_turns(sink: &PeerSink, session_id: &str, turns: &[Value]) {
                             json!({
                                 "sessionUpdate": "user_message_chunk",
                                 "messageId": item_id,
+                                "_meta": {"promptId": prompt_id.take()},
                                 "content": {"type": "text", "text": text},
                             }),
                         );
@@ -1893,6 +1962,9 @@ mod tests {
                         })),
                     });
                 }
+                "thread/revert" => {
+                    sink.send(PeerEvent::Response { id, result: Ok(json!({"thread": {"id": "thr-1"}})) });
+                }
                 "turn/start" if self.hold_turn_start => {}
                 "turn/start" => {
                     let tid = params.get("threadId").and_then(Value::as_str).unwrap_or("thr-1");
@@ -2492,5 +2564,66 @@ mod tests {
         assert!(thread.turns[0].items.iter().any(|i| {
             matches!(&i.kind, TurnItemKind::AssistantMessage { text, .. } if text == "Hi there!")
         }));
+    }
+
+    #[test]
+    fn a_codex_chat_goes_back_to_before_the_turn_a_message_started() {
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&received);
+        let user = |id: &str, text: &str| json!({"type": "userMessage", "id": id, "content": [{"type": "text", "text": text}]});
+        let history = vec![
+            json!({"id": "turn-a", "items": [user("u0", "One")]}),
+            json!({"id": "turn-b", "items": [user("u1", "Two"), user("u2", "steered in")]}),
+        ];
+        let launch = AgentChatLaunch::new(
+            &DefaultAgents::codex(),
+            LaunchSpec { argv: vec!["codex".into()], cwd: PathBuf::from("/work"), env: Vec::new() },
+        )
+        .expect("codex supports chat");
+        let mut session = AgentChatSession::with_peer_factory(
+            launch,
+            Box::new(move |_| {
+                let server = FakeCodexServer::new(Arc::clone(&recorded), history.clone());
+                Box::new(CodexAppServerPeer::with_inner(Box::new(server)))
+            }),
+        );
+        session.start(Some("thr-1"));
+        drain(&mut session);
+        let turns: Vec<String> = session.thread().turns.iter().map(|t| t.id.clone()).collect();
+        assert!(session.can_rewind_to(&turns[0]) && session.can_rewind_to(&turns[1]));
+        assert!(!session.can_rewind_to(&turns[2]), "a steered message started no turn");
+
+        assert!(session.send("Three"));
+        drain(&mut session);
+        assert!(session.rewind_to(&turns[1], true));
+        drain(&mut session);
+        let texts: Vec<String> =
+            session.thread().turns.iter().map(|turn| turn.user_message.text.clone()).collect();
+        assert_eq!(texts, ["One"]);
+        assert_eq!(session.take_rewound_prompt().as_deref(), Some("Two"));
+        let revert = lock(&received).iter().find(|(m, _)| m == "thread/revert").map(|(_, p)| p.clone());
+        assert_eq!(revert, Some(json!({"threadId": "thr-1", "beforeTurnId": "turn-b"})));
+    }
+
+    #[test]
+    fn a_used_up_codex_window_ends_the_turn_as_a_usage_limit_with_its_reset() {
+        let session = codex_session_with_turn(vec![
+            ("turn/started", json!({"threadId": "thr-1", "turn": {"id": "turn-1"}})),
+            (
+                "account/rateLimits/updated",
+                json!({"rateLimits": {
+                    "primary": {"usedPercent": 100, "resetsAt": 4_000_000_000_i64},
+                    "secondary": {"usedPercent": 40, "resetsAt": 4_100_000_000_i64},
+                }}),
+            ),
+            (
+                "turn/completed",
+                json!({"threadId": "thr-1", "turn": {"id": "turn-1", "status": "failed", "error": {
+                    "message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded",
+                }}}),
+            ),
+        ]);
+        let limit = session.usage_limit().expect("limited");
+        assert_eq!(limit.resets_at.map(|at| at.timestamp()), Some(4_000_000_000));
     }
 }

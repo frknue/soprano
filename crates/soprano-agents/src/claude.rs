@@ -51,6 +51,13 @@ impl AgentTranscriptDecoding for ClaudeTranscriptDecoder {
         if !self.sidechain && bool_true(&record, "isSidechain") {
             return None;
         }
+        // Going back in the chat writes no node, only where the conversation now ends.
+        if str_at(&record, "type") == Some("last-prompt") && bool_true(&record, "rewound") {
+            return Some(AgentTranscriptEntry {
+                moved_leaf: Some(str_at(&record, "leafUuid").map(str::to_owned)),
+                ..AgentTranscriptEntry::default()
+            });
+        }
         let uuid = str_at(&record, "uuid")?.to_owned();
 
         // Compaction restarts the chain with a null parent and keeps the link in

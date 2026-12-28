@@ -7,7 +7,7 @@
 //! `SOPRANO_CLAUDE_RESUME_ID`. On `session/load`, any existing transcript on disk is replayed via
 //! `soprano-agents` so switching from Terminal CLI to Chat UI preserves the conversation history.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStdin, Command, Stdio};
@@ -35,6 +35,23 @@ const CLAUDE_MODELS: &[(&str, &str)] =
 /// Request id prefixes of the `control_request`s Soprano sends, by which their replies route.
 const SETTINGS_REQUEST: &str = "soprano-settings-";
 const MODEL_REQUEST: &str = "soprano-model-";
+const REWIND_REQUEST: &str = "soprano-rewind-";
+const REWIND_FILES_REQUEST: &str = "soprano-rewindfiles-";
+
+/// Makes Claude Code keep the files its tools change, so `rewind_files` can put them back.
+const FILE_CHECKPOINTING: (&str, &str) = ("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "1");
+
+/// Going back to an earlier message. Claude Code only takes back its latest message, so the
+/// prompts after the target go first, one request each.
+#[derive(Clone, Debug)]
+struct PendingRewind {
+    acp_id: u64,
+    /// The prompts still to take back, newest first; the last is the target.
+    prompt_ids: VecDeque<String>,
+    /// The oldest prompt taken back so far.
+    rewound_to: Option<String>,
+    files_restored: bool,
+}
 
 /// A model Claude Code offers, as its `initialize` reply lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,6 +170,44 @@ pub struct ClaudeStreamTranslator {
     last_message_usage: Option<i64>,
     /// Latest known context window size for `current_model` (from `result.modelUsage`).
     context_window: Option<i64>,
+    pending_rewind: Option<PendingRewind>,
+    next_rewind_request: u64,
+    /// The usage windows the account has used up, by type, with their reset (unix seconds).
+    /// Claude Code reports a window once, not again on every turn it refuses.
+    used_up: HashMap<String, Option<i64>>,
+    /// The running turn was refused because of a usage window.
+    limited_this_turn: bool,
+}
+
+/// What a `rate_limit_info` says about its window.
+enum ClaudeWindow {
+    UsedUp { kind: String, resets_at: Option<i64> },
+    Open { kind: String },
+}
+
+/// Reads a `rate_limit_info`. `None` when it says nothing about waiting: a refusal that waiting
+/// does not lift (credits that are not set up), or one without a window, which is a brief API
+/// limit.
+fn claude_window(info: &Value) -> Option<ClaudeWindow> {
+    let text = |key: &str| info.get(key).and_then(Value::as_str);
+    let is = |key: &str| info.get(key).and_then(Value::as_bool) == Some(true);
+    let kind = text("rateLimitType").unwrap_or("unknown").to_owned();
+    let on_credits = matches!(text("overageStatus"), Some("allowed" | "allowed_warning"))
+        || is("isUsingOverage")
+        || is("overageInUse");
+    match text("status") {
+        Some("allowed" | "allowed_warning") => Some(ClaudeWindow::Open { kind }),
+        Some("rejected") if on_credits => Some(ClaudeWindow::Open { kind }),
+        Some("rejected") => {
+            let has_window = info.get("rateLimitType").is_some() || info.get("overageStatus").is_some();
+            let never_resets = text("errorCode") == Some("credits_required") || kind == "overage";
+            (has_window && !never_resets).then(|| ClaudeWindow::UsedUp {
+                kind,
+                resets_at: info.get("resetsAt").and_then(JsonValueExt::int).filter(|at| *at > 0),
+            })
+        }
+        _ => None,
+    }
 }
 
 impl ClaudeStreamTranslator {
@@ -184,6 +239,134 @@ impl ClaudeStreamTranslator {
             last_message_input_tokens: None,
             last_message_usage: None,
             context_window: None,
+            pending_rewind: None,
+            next_rewind_request: 0,
+            used_up: HashMap::new(),
+            limited_this_turn: false,
+        }
+    }
+
+    /// Starts going back to before the last of `prompt_ids` (newest first). Returns the first
+    /// request to write; `outgoing` carries the others as the replies come.
+    pub fn begin_rewind(
+        &mut self,
+        acp_id: u64,
+        prompt_ids: Vec<String>,
+        restore_files: bool,
+    ) -> Option<Value> {
+        let target = prompt_ids.last()?.clone();
+        self.pending_rewind = Some(PendingRewind {
+            acp_id,
+            prompt_ids: prompt_ids.into(),
+            rewound_to: None,
+            files_restored: false,
+        });
+        if restore_files {
+            // Before the messages go: Claude Code finds the files by the message.
+            return Some(self.rewind_request(
+                REWIND_FILES_REQUEST,
+                json!({"subtype": "rewind_files", "user_message_id": target}),
+            ));
+        }
+        self.next_rewind_step()
+    }
+
+    fn next_rewind_step(&mut self) -> Option<Value> {
+        let prompt_id = self.pending_rewind.as_ref()?.prompt_ids.front()?.clone();
+        Some(self.rewind_request(
+            REWIND_REQUEST,
+            json!({"subtype": "rewind_conversation", "target_message_uuid": prompt_id}),
+        ))
+    }
+
+    fn rewind_request(&mut self, prefix: &str, request: Value) -> Value {
+        self.next_rewind_request += 1;
+        json!({
+            "type": "control_request",
+            "request_id": format!("{prefix}{}", self.next_rewind_request),
+            "request": request,
+        })
+    }
+
+    /// The end of going back; `error` says why it stopped before the target.
+    fn end_rewind(&mut self, error: Option<String>) -> Option<PeerEvent> {
+        let rewind = self.pending_rewind.take()?;
+        // What the context held is not known until the next reply.
+        self.last_message_usage = None;
+        self.last_message_input_tokens = None;
+        Some(PeerEvent::Response {
+            id: rewind.acp_id,
+            result: Ok(json!({
+                "rewoundTo": rewind.rewound_to,
+                "filesRestored": rewind.files_restored,
+                "error": error,
+            })),
+        })
+    }
+
+    /// A reply to `rewind_files`: the messages follow, or nothing does when it failed.
+    fn files_rewound(&mut self, body: Option<&Value>, error: Option<&str>) -> Option<PeerEvent> {
+        let restored = body.and_then(|b| b.get("canRewind")).and_then(Value::as_bool) == Some(true);
+        if !restored {
+            let reason = body
+                .and_then(|b| b.get("error"))
+                .and_then(Value::non_empty_string)
+                .or(error)
+                .unwrap_or("Claude Code could not restore the files.")
+                .to_owned();
+            return self.end_rewind(Some(reason));
+        }
+        self.pending_rewind.as_mut()?.files_restored = true;
+        let next = self.next_rewind_step()?;
+        self.outgoing.push(next);
+        None
+    }
+
+    /// A reply to `rewind_conversation`: the next prompt follows, or the answer.
+    fn conversation_rewound(&mut self, body: Option<&Value>, error: Option<&str>) -> Option<PeerEvent> {
+        let rewind = self.pending_rewind.as_mut()?;
+        let prompt_id = rewind.prompt_ids.pop_front()?;
+        let rewound = body.and_then(|b| b.get("rewound")).and_then(Value::as_bool) == Some(true);
+        if rewound {
+            rewind.rewound_to = Some(prompt_id);
+        }
+        let reason = body.and_then(|b| b.get("reason")).and_then(Value::as_str);
+        let known = body.is_some_and(|b| b.get("rewound").is_some());
+        // A prompt Claude Code does not count as a message leaves the ones before it reachable.
+        let goes_on = rewound || (known && !matches!(reason, Some("turn_running" | "open_elsewhere")));
+        if goes_on && !rewind.prompt_ids.is_empty() {
+            let next = self.next_rewind_step()?;
+            self.outgoing.push(next);
+            return None;
+        }
+        let failure = (!rewound).then(|| match reason {
+            Some("target_not_found" | "stale_target") => {
+                "Claude Code no longer has it in this conversation (it was cleared or compacted).".to_owned()
+            }
+            Some("turn_running") => "Claude Code is still working.".to_owned(),
+            Some("open_elsewhere") => "the conversation is also open somewhere else.".to_owned(),
+            _ => body
+                .and_then(|b| b.get("error"))
+                .and_then(Value::non_empty_string)
+                .or(error)
+                .unwrap_or("Claude Code refused.")
+                .to_owned(),
+        });
+        self.end_rewind(failure)
+    }
+
+    /// Follows the account's usage windows. True when this one is used up.
+    fn note_window(&mut self, info: &Value) -> bool {
+        match claude_window(info) {
+            Some(ClaudeWindow::UsedUp { kind, resets_at }) => {
+                self.used_up.insert(kind, resets_at);
+                true
+            }
+            Some(ClaudeWindow::Open { kind }) => {
+                self.used_up.remove(&kind);
+                false
+            }
+            None => false,
         }
     }
 
@@ -241,6 +424,9 @@ impl ClaudeStreamTranslator {
         self.pending_prompt_acp_id = Some(acp_id);
         self.interrupt_requested = false;
         self.replied_this_turn = false;
+        self.limited_this_turn = false;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        self.used_up.retain(|_, resets_at| resets_at.is_none_or(|at| at > now));
     }
 
     /// The person stopped the running turn, so its `result` answers as cancelled.
@@ -411,7 +597,25 @@ impl ClaudeStreamTranslator {
                     _ => {}
                 }
             }
+            "rate_limit_event" => {
+                if let Some(info) = msg.get("rate_limit_info")
+                    && self.note_window(info)
+                {
+                    self.limited_this_turn = true;
+                }
+            }
             "assistant" => {
+                if msg.get("error").and_then(Value::as_str) == Some("rate_limit") {
+                    if let Some(info) = msg.pointer("/api_error_params/rate_limit_info") {
+                        self.note_window(info);
+                    }
+                    if !self.used_up.is_empty() {
+                        // The refusal is the turn's error, not a reply.
+                        self.limited_this_turn = true;
+                        self.replied_this_turn = true;
+                        return out;
+                    }
+                }
                 if let Some(parts) =
                     msg.get("message").and_then(|m| m.get("content")).and_then(Value::as_array)
                 {
@@ -556,9 +760,20 @@ impl ClaudeStreamTranslator {
                         .get("terminal_reason")
                         .and_then(Value::as_str)
                         .is_some_and(|reason| reason.starts_with("aborted"));
+                    let limited = std::mem::take(&mut self.limited_this_turn)
+                        && !self.used_up.is_empty()
+                        && (is_error
+                            || msg.get("api_error_status").and_then(JsonValueExt::int) == Some(429)
+                            || msg.get("terminal_reason").and_then(Value::as_str) == Some("api_error"));
                     let result = if std::mem::take(&mut self.interrupt_requested) || aborted {
                         Ok(json!({"stopReason": "cancelled"}))
-                    } else if is_error {
+                    } else if is_error || limited {
+                        if limited {
+                            out.push(PeerEvent::Notification {
+                                method: "_session/usage_limit".into(),
+                                params: json!({"resetsAt": self.used_up.values().flatten().max()}),
+                            });
+                        }
                         let message = msg
                             .get("result")
                             .and_then(Value::non_empty_string)
@@ -640,6 +855,15 @@ impl ClaudeStreamTranslator {
                 let body = response
                     .get("response")
                     .filter(|_| response.get("subtype").and_then(Value::as_str) == Some("success"));
+                let error = response.get("error").and_then(Value::non_empty_string);
+                if request_id.starts_with(REWIND_FILES_REQUEST) {
+                    out.extend(self.files_rewound(body, error));
+                    return out;
+                }
+                if request_id.starts_with(REWIND_REQUEST) {
+                    out.extend(self.conversation_rewound(body, error));
+                    return out;
+                }
                 let mut changed = false;
                 // The `initialize` reply lists the account's models with Claude Code's labels.
                 let models = body
@@ -864,6 +1088,7 @@ impl ClaudeStreamJsonPeer {
                 command.args(["--model", &current_model]);
             }
         }
+        env_pairs.push((FILE_CHECKPOINTING.0.into(), FILE_CHECKPOINTING.1.into()));
         if self.env.is_some() {
             command.env_clear();
         }
@@ -972,6 +1197,7 @@ impl JsonRpcPeer for ClaudeStreamJsonPeer {
                     result: Ok(json!({
                         "protocolVersion": 1,
                         "agentCapabilities": { "loadSession": true },
+                        "_meta": { "rewind": { "supported": true, "files": true } },
                     })),
                 });
             }
@@ -1006,8 +1232,15 @@ impl JsonRpcPeer for ClaudeStreamJsonPeer {
             "session/prompt" => {
                 let text = extract_prompt_text(&params);
                 lock(&self.translator).begin_prompt(acp_id);
+                // Our own id for the message, which going back to it names.
+                let prompt_id = generate_uuid_v4();
+                sink.send(PeerEvent::Notification {
+                    method: "_session/prompt_id".into(),
+                    params: json!({"promptId": prompt_id}),
+                });
                 let payload = json!({
                     "type": "user",
+                    "uuid": prompt_id,
                     "message": {
                         "role": "user",
                         "content": text,
@@ -1015,6 +1248,22 @@ impl JsonRpcPeer for ClaudeStreamJsonPeer {
                 });
                 if !self.child.write_json(&payload) {
                     lock(&self.translator).pending_prompt_acp_id = None;
+                    return Err(JsonRpcError::closed());
+                }
+            }
+            "_session/rewind" => {
+                let prompt_ids: Vec<String> = params
+                    .get("promptIds")
+                    .and_then(Value::as_array)
+                    .map(|ids| ids.iter().filter_map(Value::non_empty_string).map(str::to_owned).collect())
+                    .unwrap_or_default();
+                let restore_files = params.get("restoreFiles").and_then(Value::as_bool) == Some(true);
+                let request = lock(&self.translator).begin_rewind(acp_id, prompt_ids, restore_files);
+                let Some(request) = request else {
+                    return Err(JsonRpcError::new(JsonRpcError::INTERNAL_ERROR, "No message to go back to."));
+                };
+                if !self.child.write_json(&request) {
+                    lock(&self.translator).pending_rewind = None;
                     return Err(JsonRpcError::closed());
                 }
             }
@@ -1167,6 +1416,7 @@ fn replay_claude_transcript(sink: &PeerSink, session_id: &str, home: &Path) {
                     json!({
                         "sessionUpdate": "user_message_chunk",
                         "messageId": item.id,
+                        "_meta": {"promptId": item.id},
                         "content": {"type": "text", "text": text},
                     }),
                 );
@@ -2277,5 +2527,116 @@ mod tests {
         );
         let messages = fed.updates.iter().filter(|u| u["sessionUpdate"] == "agent_message_chunk").count();
         assert_eq!(messages, 1);
+    }
+
+    fn control_reply(request: &Value, body: Value) -> Value {
+        json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": request["request_id"], "response": body,
+        }})
+    }
+
+    #[test]
+    fn claude_goes_back_one_message_at_a_time_after_restoring_the_files() {
+        let mut tr = ClaudeStreamTranslator::new("sess-1");
+        let first = tr.begin_rewind(7, vec!["c".into(), "b".into(), "a".into()], true).expect("request");
+        assert_eq!(first["request"], json!({"subtype": "rewind_files", "user_message_id": "a"}));
+
+        let mut request = first;
+        let mut body = json!({"canRewind": true});
+        // "b" is a message Claude Code does not count; the ones before it are still reached.
+        let replies = [
+            json!({"rewound": true}),
+            json!({"rewound": false, "reason": "target_not_found"}),
+            json!({"rewound": true}),
+        ];
+        for (id, reply) in ["c", "b", "a"].into_iter().zip(replies) {
+            assert_eq!(tr.handle_message(&control_reply(&request, body)), []);
+            request = tr.outgoing.remove(0);
+            assert_eq!(
+                request["request"],
+                json!({"subtype": "rewind_conversation", "target_message_uuid": id})
+            );
+            body = reply;
+        }
+        assert_eq!(
+            tr.handle_message(&control_reply(&request, body)),
+            [PeerEvent::Response {
+                id: 7,
+                result: Ok(json!({"rewoundTo": "a", "filesRestored": true, "error": null}))
+            }]
+        );
+    }
+
+    #[test]
+    fn claude_keeps_the_messages_when_the_files_cannot_be_restored() {
+        let mut tr = ClaudeStreamTranslator::new("sess-1");
+        let request = tr.begin_rewind(7, vec!["a".into()], true).expect("request");
+        let refusal = json!({"type": "control_response", "response": {
+            "subtype": "error", "request_id": request["request_id"],
+            "error": "No file checkpoint found for this message.",
+        }});
+        let events = tr.handle_message(&refusal);
+        assert_eq!(
+            events,
+            [PeerEvent::Response {
+                id: 7,
+                result: Ok(json!({
+                    "rewoundTo": null, "filesRestored": false,
+                    "error": "No file checkpoint found for this message.",
+                }))
+            }]
+        );
+        assert!(tr.outgoing.is_empty());
+    }
+
+    /// The events a turn ends with that shows `messages`.
+    fn claude_turn(messages: &[Value]) -> Vec<PeerEvent> {
+        let mut tr = ClaudeStreamTranslator::new("sess-1");
+        tr.begin_prompt(42);
+        messages.iter().flat_map(|message| tr.handle_message(message)).collect()
+    }
+
+    fn limit_of(events: &[PeerEvent]) -> Option<Value> {
+        events.iter().find_map(|event| match event {
+            PeerEvent::Notification { method, params } if method == "_session/usage_limit" => {
+                Some(params["resetsAt"].clone())
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_used_up_claude_window_ends_the_turn_as_a_usage_limit_with_its_reset() {
+        let info = |status: &str, extra: Value| {
+            let mut info =
+                json!({"status": status, "rateLimitType": "five_hour", "resetsAt": 4_000_000_000_i64});
+            for (key, value) in extra.as_object().expect("object") {
+                info[key] = value.clone();
+            }
+            json!({"type": "rate_limit_event", "rate_limit_info": info})
+        };
+        let refusal = json!({"type": "assistant", "error": "rate_limit", "message": {"content": [
+            {"type": "text", "text": "You've hit your limit"}
+        ]}});
+        let failed = json!({"type": "result", "subtype": "success", "is_error": true, "result": "You've hit your limit"});
+
+        let events = claude_turn(&[info("rejected", json!({})), refusal.clone(), failed.clone()]);
+        assert_eq!(limit_of(&events), Some(json!(4_000_000_000_i64)));
+        assert_eq!(events.len(), 2, "the refusal is the error, not a reply as well: {events:?}");
+        assert!(
+            matches!(&events[1], PeerEvent::Response { id: 42, result: Err(error) } if error.message == "You've hit your limit")
+        );
+
+        // Paid usage goes on past the window, and an API that is briefly busy names none.
+        for allowed in [
+            info("allowed_warning", json!({})),
+            info("rejected", json!({"isUsingOverage": true})),
+            json!({"type": "rate_limit_event", "rate_limit_info": {"status": "rejected"}}),
+        ] {
+            assert_eq!(limit_of(&claude_turn(&[allowed, failed.clone()])), None);
+        }
+        // A turn that finished all the same was not stopped by it.
+        let done = json!({"type": "result", "subtype": "success", "is_error": false, "result": "Done"});
+        assert_eq!(limit_of(&claude_turn(&[info("rejected", json!({})), done])), None);
     }
 }

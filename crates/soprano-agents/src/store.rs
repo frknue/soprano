@@ -23,6 +23,7 @@ use soprano_types::AgentConversation;
 use crate::agy::AgyTranscriptDecoder;
 use crate::claude::ClaudeTranscriptDecoder;
 use crate::codex::CodexRolloutDecoder;
+use crate::codex_segments;
 use crate::hermes::HermesTranscriptReader;
 use crate::omp::OmpSessionDecoder;
 use crate::opencode_reader::OpenCodeTranscriptReader;
@@ -559,6 +560,8 @@ pub struct TranscriptFollower {
     decoder: Box<dyn AgentTranscriptDecoding>,
     entries: Vec<AgentTranscriptEntry>,
     minimum_prompts: usize,
+    /// When a Codex thread was last checked for the file it goes on in after going back.
+    last_segment_check: Option<Instant>,
 }
 
 impl TranscriptFollower {
@@ -573,6 +576,8 @@ impl TranscriptFollower {
     pub const ENTRY_LIMIT: usize = 4_000;
     /// Time between searches for a transcript that has not been found.
     pub const LOOKUP_INTERVAL: Duration = Duration::from_secs(5);
+    /// Time between checks for the file a Codex thread goes on in.
+    const SEGMENT_INTERVAL: Duration = Duration::from_secs(2);
 
     pub fn new(
         source: AgentTranscriptSource,
@@ -591,6 +596,7 @@ impl TranscriptFollower {
             decoder: make_decoder(),
             entries: Vec::new(),
             minimum_prompts: Self::MINIMUM_PROMPTS,
+            last_segment_check: None,
         }
     }
 
@@ -621,24 +627,78 @@ impl TranscriptFollower {
         self.path.clone()
     }
 
-    fn load_tail(&mut self, file: &mut File, size: u64) {
+    /// Moves to the file a Codex thread went on in after it was taken back to an earlier
+    /// message, and reads it from the start.
+    fn follow_segment(&mut self) {
+        if self.source.format != AgentTranscriptFormat::Codex
+            || self.last_segment_check.is_some_and(|last| last.elapsed() < Self::SEGMENT_INTERVAL)
+        {
+            return;
+        }
+        let Some(path) = &self.path else { return };
+        // A path the agent's hooks reported can be older than the thread's last file, which may
+        // lie in any day's folder; once that is settled, a new one appears in today's.
+        let newer = match self.last_segment_check {
+            Some(_) => codex_segments::newer(path, &self.source.conversation_id),
+            None => AgentTranscriptLocator::transcript_path(
+                self.source.format,
+                &self.source.conversation_id,
+                &self.home,
+            )
+            .filter(|found| found.file_name() > path.file_name()),
+        };
+        self.last_segment_check = Some(Instant::now());
+        if let Some(newer) = newer {
+            self.path = Some(newer);
+            self.reset();
+        }
+    }
+
+    fn load_tail(&mut self, path: &Path, file: &mut File, size: u64) {
+        let bases = match self.source.format {
+            AgentTranscriptFormat::Codex => codex_segments::bases(path),
+            _ => Vec::new(),
+        };
         let mut window = Self::INITIAL_WINDOW;
         loop {
             self.reset();
-            let start = size.saturating_sub(window);
-            if start > 0 {
-                self.read_header(file, start);
+            // The window's part of the earlier files, from the newest back.
+            let mut left = window.saturating_sub(size);
+            let mut parts: Vec<(File, u64, u64)> = Vec::new();
+            for (base, end) in bases.iter().rev() {
+                if left == 0 {
+                    break;
+                }
+                let Ok(base) = File::open(base) else { break };
+                let start = end.saturating_sub(left);
+                left = left.saturating_sub(*end);
+                parts.push((base, start, *end));
             }
-            let data = read_range(file, start, size);
-            self.consume(&data, start > 0);
+            let reaches_start =
+                parts.len() == bases.len() && parts.last().is_none_or(|(_, start, _)| *start == 0);
+            for (mut base, start, end) in parts.into_iter().rev() {
+                self.read_part(&mut base, start, end);
+                self.remainder.clear();
+            }
+            let start = size.saturating_sub(window);
+            self.read_part(file, start, size);
+            let complete = start == 0 && reaches_start;
             self.offset = size;
             let prompts: usize =
                 self.entries.iter().map(|e| e.items.iter().filter(|i| i.is_prompt()).count()).sum();
-            if start == 0 || prompts >= self.minimum_prompts || window >= Self::MAXIMUM_WINDOW {
+            if complete || prompts >= self.minimum_prompts || window >= Self::MAXIMUM_WINDOW {
                 return;
             }
             window *= 4;
         }
+    }
+
+    fn read_part(&mut self, file: &mut File, start: u64, end: u64) {
+        if start > 0 {
+            self.read_header(file, start);
+        }
+        let data = read_range(file, start, end);
+        self.consume(&data, start > 0);
     }
 
     /// A tail skips the file's first line, which in omp and Codex files is the session header
@@ -720,7 +780,9 @@ impl AgentTranscriptReader for TranscriptFollower {
     /// The timeline after reading what the file gained, or `None` when the file is missing or
     /// nothing visible changed.
     fn read_appended(&mut self) -> Option<AgentTimeline> {
-        let path = self.resolved_path()?;
+        self.resolved_path()?;
+        self.follow_segment();
+        let path = self.path.clone()?;
         let mut file = File::open(&path).ok()?;
         let size = file.seek(SeekFrom::End(0)).ok()?;
 
@@ -733,7 +795,7 @@ impl AgentTranscriptReader for TranscriptFollower {
         }
 
         let changed = if self.offset == 0 {
-            self.load_tail(&mut file, size);
+            self.load_tail(&path, &mut file, size);
             true
         } else {
             let data = read_range(&mut file, self.offset, size);
@@ -785,9 +847,9 @@ impl AgentTranscriptLocator {
             }
             AgentTranscriptFormat::Codex => {
                 // ~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<thread id>.jsonl
-                let suffix = format!("-{conversation_id}.jsonl");
+                // (and `…<thread id>_<segment id>.jsonl` once it was taken back)
                 newest_file(&home.join(".codex/sessions"), &|name| {
-                    name.starts_with("rollout-") && name.ends_with(&suffix)
+                    codex_segments::is_segment(name, conversation_id)
                 })
             }
             AgentTranscriptFormat::Omp => {
@@ -816,7 +878,7 @@ impl AgentTranscriptLocator {
     }
 }
 
-fn newest_file(root: &Path, matches: &dyn Fn(&str) -> bool) -> Option<PathBuf> {
+pub(crate) fn newest_file(root: &Path, matches: &dyn Fn(&str) -> bool) -> Option<PathBuf> {
     let mut newest: Option<(PathBuf, SystemTime)> = None;
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
