@@ -23,6 +23,7 @@ use soprano_ui::SopranoAssets;
 
 use crate::content::{ContentHost, PtyTerminals, terminal_theme};
 use crate::main_view::{MainView, Startup, theme_appearance};
+use crate::quit_guard::{QuitGuard, QuitSource};
 use crate::services::Services;
 use crate::shell::{Command, Shell};
 use crate::workspace::WorkspaceHandle;
@@ -61,10 +62,15 @@ pub fn run() {
         cx.bind_keys(editor_keys);
         cx.bind_keys(diff_keys);
         cx.bind_keys(reader_keys);
-        // Quit asks about unsaved editor changes first (the main view knows them).
+        // ⌘Q has to be pressed twice or held; then Quit asks about unsaved editor changes (the
+        // main view knows them).
         let main_window: Rc<RefCell<Option<gpui::WindowHandle<Root>>>> = Rc::default();
         let quit_window = main_window.clone();
+        let quit_guard = QuitGuard::install(cx);
         cx.on_action(move |_: &menus::Quit, cx| {
+            if !quit_guard.update(cx, |guard, cx| guard.allows(QuitSource::current(), cx)) {
+                return;
+            }
             let Some(window) = *quit_window.borrow() else { return cx.quit() };
             let asked = window.update(cx, |root, window, cx| {
                 if let Ok(view) = root.view().clone().downcast::<MainView>() {

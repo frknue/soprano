@@ -1,5 +1,5 @@
 //! What floats over a view at a point: the small pill offered beside a selection ("Quote",
-//! "Comment").
+//! "Comment"), and the hint that says what a key press does next.
 
 use gpui::{
     Div, ElementId, FontWeight, InteractiveElement, IntoElement, ParentElement, Pixels, Point, SharedString,
@@ -9,6 +9,7 @@ use gpui::{
 use crate::fonts::UI_FONT_FAMILY;
 use crate::fonts::size;
 use crate::icons::{IconName, icon};
+use crate::keycaps::Keycaps;
 use crate::theme::SopranoTheme;
 
 /// Draws `content` over everything else with its top left at `position` (window coordinates),
@@ -56,5 +57,32 @@ pub fn floating_pill(
         .text_color(theme.foreground)
         .whitespace_nowrap()
         .child(icon(glyph).size(13.0 * scale).color(theme.muted))
+        .child(label.into())
+}
+
+/// A passing hint about a key that was just pressed ("⌘Q  Press again or hold to quit"), in the
+/// overlay frame. It takes no presses: what is beneath stays usable.
+pub fn key_hint(
+    caps: impl IntoIterator<Item = impl Into<SharedString>>,
+    label: impl Into<SharedString>,
+    theme: &SopranoTheme,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(theme.z(10.0))
+        .h(theme.z(40.0))
+        .px(theme.z(14.0))
+        .rounded(theme.z(8.0))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.popover)
+        .shadow_lg()
+        .font_family(UI_FONT_FAMILY)
+        .text_size(theme.z(size::PANEL_TITLE))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme.foreground)
+        .whitespace_nowrap()
+        .child(Keycaps::new(caps))
         .child(label.into())
 }

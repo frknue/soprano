@@ -47,7 +47,11 @@ impl Drop for AgentsWindow {
 impl Render for AgentsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         cx.soprano_theme().apply_to_window(window);
-        div().size_full().child(self.dashboard.clone())
+        div()
+            .size_full()
+            .relative()
+            .child(self.dashboard.clone())
+            .children(crate::quit_guard::QuitGuard::hint(cx))
     }
 }
 

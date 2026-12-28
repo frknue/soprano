@@ -21,6 +21,7 @@
 //! - [`crash_log`]: every panic's cause, written to `panic.log` in the data folder.
 //! - [`agents_window`]: the Agent Dashboard's own OS window, its frame, and the folders it
 //!   offers a new thread.
+//! - [`quit_guard`]: ⌘Q quits when pressed twice or held; its hint shows in every window.
 //! - [`statistics`]: the statistics board's host: omp's usage history and the workspace's
 //!   folders.
 //! - [`subagents`]: the app-wide subagent monitor, following every agent tab's conversation
@@ -45,6 +46,7 @@ mod menus;
 mod mobile;
 mod orchestrator;
 mod palette;
+mod quit_guard;
 mod services;
 mod shell;
 mod sizing;

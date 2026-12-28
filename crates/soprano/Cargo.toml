@@ -54,7 +54,7 @@ chrono = { version = "0.4.42", default-features = false, features = ["std", "clo
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSWindow", "NSView", "NSResponder", "NSButton", "NSControl"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSWindow", "NSView", "NSResponder", "NSButton", "NSControl"] }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

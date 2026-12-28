@@ -357,6 +357,7 @@ there; bind one in `settings.json`).
 | `⇧⌘F` | Search and switch to a logical window (`⌘F` stays with the focused pane) |
 | `⇧⌘P` | Search configured projects or choose a directory |
 | `⌘,` | Settings |
+| `⌘Q` (macOS) | Quit: press it twice, or hold it for a second. **Soprano ▸ Quit Soprano** quits at once |
 | `⌘E` | Toggle sidebar |
 | `⌘L` | Toggle the right sidebar (in a browser pane, `⌘L` focuses its address bar) |
 | `⇧⌘E` | Show and focus the file explorer; press again while it has focus to hide it |

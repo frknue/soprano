@@ -3289,6 +3289,7 @@ impl Render for MainView {
             .when_some(popup, |root, popup| root.child(popup))
             .when_some(self.dialog.clone(), |root, dialog| root.child(dialog))
             .child(self.toasts.clone())
+            .children(crate::quit_guard::QuitGuard::hint(cx))
     }
 }
 
