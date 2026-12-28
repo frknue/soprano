@@ -12,7 +12,6 @@ use gpui::{
     InteractiveElement, IntoElement, ParentElement, Pixels, RenderOnce, SharedString,
     StatefulInteractiveElement, Styled, StyledText, Window, div, prelude::FluentBuilder, px,
 };
-use soprano_git::changes::GitDiffToken;
 use soprano_text::diff::{
     BAR_WIDTH, CODE_INSET, CODE_TRAILING, DiffFold, DiffLineKind, DiffSide, FOLD_HEIGHT, LINE_HEIGHT,
     StyledLine,
@@ -468,24 +467,12 @@ impl HunkDiff {
 /// The width of an unwrapped hunk diff, in designed pixels: the number column, the code
 /// inset, the longest line's columns (at most 2000) and the trailing space.
 pub fn hunk_document_width(diff: &InlineDiff, number_width: f32, column_width: f32) -> f32 {
-    let columns = diff
-        .lines
-        .iter()
-        .map(|line| match line {
-            InlineDiffLine::Line { line, .. } => line.columns(),
-            InlineDiffLine::Separator(text) => soprano_text::diff::columns(text),
-        })
-        .max()
-        .unwrap_or(0)
-        .min(soprano_text::diff::MAXIMUM_DRAWN_LENGTH);
+    let columns = diff.max_columns.min(soprano_text::diff::MAXIMUM_DRAWN_LENGTH);
     number_width + CODE_INSET + (columns as f32 * column_width).ceil() + CODE_TRAILING
 }
 
 /// What a hunk line row shows.
 pub fn hunk_side(diff: &InlineDiff, line: &HunkLine, numbered: bool) -> DiffSide {
-    let tokens: Option<Vec<GitDiffToken<soprano_text::SyntaxTokenKind>>> = diff.tokens(line).map(|tokens| {
-        tokens.iter().map(|token| GitDiffToken { range: token.range.clone(), kind: token.kind }).collect()
-    });
     let number = if !numbered {
         None
     } else if line.kind == DiffLineKind::Removed {
@@ -496,8 +483,14 @@ pub fn hunk_side(diff: &InlineDiff, line: &HunkLine, numbered: bool) -> DiffSide
     DiffSide {
         kind: line.kind,
         number,
-        text: StyledLine::build(line.display_text(), tokens.as_deref(), None),
+        text: StyledLine::build_syntax(line.display_text(), diff.tokens(line), None),
     }
+}
+
+#[derive(Clone, Default)]
+struct CachedHunkSides {
+    key: (usize, bool, usize),
+    sides: Vec<Option<DiffSide>>,
 }
 
 impl RenderOnce for HunkDiff {
@@ -516,6 +509,33 @@ impl RenderOnce for HunkDiff {
         let width = (!self.wrap).then(|| {
             hunk_document_width(&self.diff, layout.number_width, digit_width(DIFF_FONT_SIZE, window)) * zoom
         });
+        let cache_key = (Arc::as_ptr(&self.diff) as usize, self.diff.is_highlighted(), self.diff.lines.len());
+        let cached = window.use_keyed_state(ElementId::from((self.id.clone(), "hunk-sides")), cx, |_, _| {
+            CachedHunkSides::default()
+        });
+        let sides: Vec<Option<DiffSide>> = {
+            let needs_build = cached.read(cx).key != cache_key;
+            if needs_build {
+                let built: Vec<Option<DiffSide>> = self
+                    .diff
+                    .lines
+                    .iter()
+                    .map(|line| match line {
+                        InlineDiffLine::Line { line, numbered } => {
+                            Some(hunk_side(&self.diff, line, *numbered))
+                        }
+                        InlineDiffLine::Separator(_) => None,
+                    })
+                    .collect();
+                cached.update(cx, |state, _| {
+                    state.key = cache_key;
+                    state.sides = built.clone();
+                });
+                built
+            } else {
+                cached.read(cx).sides.clone()
+            }
+        };
         let mut column = div()
             .id(self.id.clone())
             .map(|column| match width {
@@ -542,12 +562,12 @@ impl RenderOnce for HunkDiff {
                     .overflow_hidden()
                     .child(text.clone())
                     .into_any_element(),
-                InlineDiffLine::Line { line, numbered } => {
-                    let side_view = hunk_side(&self.diff, line, *numbered);
+                InlineDiffLine::Line { .. } => {
+                    let side_view = sides.get(index).and_then(Option::as_ref);
                     div()
                         .w_full()
                         .flex()
-                        .child(side(id, Some(&side_view), layout, false, &colors, zoom))
+                        .child(side(id, side_view, layout, false, &colors, zoom))
                         .into_any_element()
                 }
             });

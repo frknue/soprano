@@ -55,6 +55,7 @@ pub struct RightSidebar {
     /// The focused pane runs on this remote machine: the panels, which read this computer's
     /// disk, give way to a note.
     remote_machine: Option<String>,
+    last_working_directory: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -94,6 +95,7 @@ impl RightSidebar {
             resizing: None,
             resize_highlighted: false,
             remote_machine: None,
+            last_working_directory: None,
             _subscriptions: subscriptions,
         };
         sidebar.update_activity(cx);
@@ -158,10 +160,18 @@ impl RightSidebar {
     }
 
     /// The focused pane's working directory, for all panels (`None` keeps the roots).
+    /// Resolves `ExplorerRoot` once and shares it between Files and Changes to avoid duplicate
+    /// upward `.git` filesystem walks.
     pub fn set_working_directory(&mut self, cwd: Option<&str>, cx: &mut Context<Self>) {
-        self.files.update(cx, |files, cx| files.set_working_directory(cwd, cx));
-        self.changes.update(cx, |changes, cx| changes.set_working_directory(cwd, cx));
-        self.history.update(cx, |history, cx| history.set_working_directory(cwd, cx));
+        let Some(cwd) = cwd else { return };
+        if self.last_working_directory.as_deref() == Some(cwd) {
+            return;
+        }
+        self.last_working_directory = Some(cwd.to_owned());
+        let root = soprano_files::explorer_root(cwd);
+        self.files.update(cx, |files, cx| files.set_working_directory_with_root(cwd, root.clone(), cx));
+        self.changes.update(cx, |changes, cx| changes.set_working_directory_with_root(cwd, root, cx));
+        self.history.update(cx, |history, cx| history.set_working_directory(Some(cwd), cx));
     }
 
     /// The remote machine the focused pane runs on (`None`: this computer).

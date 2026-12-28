@@ -4,6 +4,7 @@
 //! with it too.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,12 +12,14 @@ use std::time::Duration;
 use gpui::FollowMode;
 use gpui::{
     App, ClickEvent, ClipboardItem, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState, ParentElement, Pixels,
-    Render, ScrollHandle, SharedString, Styled, Subscription, Task, Window, canvas, div, list, prelude::*,
-    px,
+    FontWeight, IntoElement, KeyDownEvent, ListAlignment, ListOffset, ListState, MouseDownEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString, Styled, Subscription,
+    Task, Window, canvas, div, list, prelude::*, px,
 };
+use gpui_base::TextSelection;
 use gpui_component::scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode};
 use soprano_agents::ChatThread;
+use soprano_chat::RewindSupport;
 use soprano_text::hunks::InlineDiff;
 use soprano_ui::fonts::UI_FONT_FAMILY;
 use soprano_ui::menu::{ContextMenu, MenuItem};
@@ -62,6 +65,10 @@ pub fn lane_width_for(width: f32, full_width: bool) -> f32 {
 pub enum TimelineEvent {
     /// The timeline started (`true`) or stopped following its newest row.
     FollowingChanged(bool),
+    /// The person quoted this text of the conversation.
+    QuoteRequested(String),
+    /// The person wants to edit this queued message.
+    EditQueuedRequested(String),
 }
 
 /// The parsed diff of a file row and the text it came from (`InlineDiff.of`'s cache).
@@ -75,7 +82,7 @@ pub struct TimelineView {
     source: Rc<dyn TimelineSource>,
     agent_name: String,
     pub(crate) expansion: TimelineExpansion,
-    pub(crate) rows: Vec<TimelineRow>,
+    pub(crate) rows: Vec<Arc<TimelineRow>>,
     live_prefix: Option<crate::rows::LivePrefix>,
     pub(crate) list: ListState,
     focus_handle: FocusHandle,
@@ -91,7 +98,16 @@ pub struct TimelineView {
     pub(crate) copied: Option<String>,
     copy_reset: Option<Task<()>>,
     pub(crate) menu: Option<(Entity<ContextMenu>, Subscription)>,
+    /// The host has a composer that takes quotes and messages to edit.
+    has_composer: bool,
+    /// A press in the timeline may be selecting text.
+    selecting: bool,
+    /// The selected text and where its "Quote" pill shows.
+    quote_offer: Option<(String, Point<Pixels>)>,
     diffs: HashMap<String, CachedDiff>,
+    /// Cached `path.is_file()` checks for message attachments so `render_message_attachments`
+    /// never repeats synchronous `stat()` syscalls on every frame.
+    attachment_exists: HashMap<PathBuf, bool>,
     /// Scroll positions of open diff bodies, by row id (a running write keeps its end in view).
     pub(crate) diff_scrolls: HashMap<String, ScrollHandle>,
     /// The list's size in window pixels, recorded in the frame's layout just before the list
@@ -133,7 +149,10 @@ impl TimelineView {
         list.set_scroll_handler(move |event, _, cx| {
             let following = event.is_following_tail;
             if let Some(view) = entity.upgrade() {
-                view.update(cx, |view, cx| view.set_following(following, cx));
+                view.update(cx, |view, cx| {
+                    view.withdraw_quote(cx);
+                    view.set_following(following, cx)
+                });
             }
         });
         let mut view = Self {
@@ -152,7 +171,11 @@ impl TimelineView {
             copied: None,
             copy_reset: None,
             menu: None,
+            has_composer: false,
+            selecting: false,
+            quote_offer: None,
             diffs: HashMap::new(),
+            attachment_exists: HashMap::new(),
             diff_scrolls: HashMap::new(),
             viewport: gpui::Size::default(),
             find_query: String::new(),
@@ -175,9 +198,29 @@ impl TimelineView {
         self.reload(false, cx);
     }
 
+    /// The host has a composer next to this timeline: selected text can be quoted into it, and
+    /// messages come back to it to be edited ([`TimelineEvent`]).
+    pub fn set_has_composer(&mut self, has_composer: bool) {
+        self.has_composer = has_composer;
+    }
+
     /// The rows on screen, in order.
-    pub fn rows(&self) -> &[TimelineRow] {
+    pub fn rows(&self) -> &[Arc<TimelineRow>] {
         &self.rows
+    }
+
+    /// Cached `path.is_file()` check for message attachments so rendering avoids repeated
+    /// synchronous `stat()` syscalls per frame.
+    pub(crate) fn attachment_exists(&mut self, path: &Path) -> bool {
+        if let Some(&exists) = self.attachment_exists.get(path) {
+            return exists;
+        }
+        if self.attachment_exists.len() >= 1024 {
+            self.attachment_exists.clear();
+        }
+        let exists = path.is_file();
+        self.attachment_exists.insert(path.to_path_buf(), exists);
+        exists
     }
 
     pub fn expansion(&self) -> &TimelineExpansion {
@@ -210,17 +253,44 @@ impl TimelineView {
 
     /// The chat pump can reuse earlier turns. Explicit changes to expansion,
     /// handoffs and searches go through a full reload and invalidate this prefix.
-    pub(crate) fn refresh_session(&mut self, source: &crate::source::SessionSource, cx: &mut Context<Self>) {
+    /// Returns `true` when rows or running state actually changed.
+    pub(crate) fn refresh_session(
+        &mut self,
+        source: &crate::source::SessionSource,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.find_query.is_empty()
             && let Some((start, rows, running)) = source.updated_rows(&mut self.live_prefix, &self.expansion)
         {
-            self.set_rows(start, rows);
+            let rows_changed = self.set_rows(start, rows);
+            let running_changed = running != self.running;
             self.running = running;
+            if rows_changed || running_changed {
+                self.scrolled(cx);
+                cx.notify();
+                return true;
+            }
+            return false;
+        }
+        let current_match_id = self.current_find_row_id();
+        let thread = self.source.thread();
+        let empty = self.source.empty_timeline_text(&self.agent_name);
+        let dividers = self.source.dividers();
+        let rows = timeline_rows_with_dividers(&thread, &empty, &self.expansion, &dividers);
+        self.live_prefix = None;
+        let rows_changed = self.set_rows(0, rows);
+        let running = thread.is_running();
+        let running_changed = running != self.running;
+        self.running = running;
+        if !self.find_query.is_empty() {
+            self.recompute_find_matches(&thread, current_match_id.as_deref());
+        }
+        if rows_changed || running_changed {
             self.scrolled(cx);
             cx.notify();
-        } else {
-            self.reload(false, cx);
+            return true;
         }
+        false
     }
 
     /// Re-reads the source. `scroll_to_end` follows the newest row again.
@@ -305,7 +375,8 @@ impl TimelineView {
     }
 
     fn recompute_find_matches(&mut self, thread: &ChatThread, preserve_row_id: Option<&str>) {
-        self.find_hits = find_hits(thread, &self.expansion, &self.rows, &self.find_query);
+        let plain: Vec<TimelineRow> = self.rows.iter().map(|r| (**r).clone()).collect();
+        self.find_hits = find_hits(thread, &self.expansion, &plain, &self.find_query);
         self.find_current = if self.find_hits.is_empty() {
             None
         } else {
@@ -363,21 +434,31 @@ impl TimelineView {
     /// is re-measured in place, which keeps the list's scroll anchor: splicing it would reset an
     /// anchor inside it to the row's top, so reading a streaming answer scrolled up would snap to
     /// its first line on every chunk. Only rows that came or went are spliced.
-    fn set_rows(&mut self, start: usize, rows: Vec<TimelineRow>) {
+    fn set_rows(&mut self, start: usize, rows: Vec<TimelineRow>) -> bool {
+        let mut spacing_changed = false;
         if start > 0 {
             let previous = &mut self.rows[start - 1];
             let spacing = crate::rows::spacing_after(previous, rows.first());
             if spacing != previous.bottom_spacing {
-                previous.bottom_spacing = spacing;
+                Arc::make_mut(previous).bottom_spacing = spacing;
                 self.list.remeasure_items(start - 1..start);
+                spacing_changed = true;
             }
         }
         let old = &self.rows[start..];
-        let prefix = old.iter().zip(&rows).take_while(|(a, b)| a == b).count();
+        let prefix = old.iter().zip(&rows).take_while(|(a, b)| a.as_ref() == *b).count();
         let max_suffix = old.len().min(rows.len()) - prefix;
-        let suffix =
-            old.iter().rev().zip(rows.iter().rev()).take(max_suffix).take_while(|(a, b)| a == b).count();
+        let suffix = old
+            .iter()
+            .rev()
+            .zip(rows.iter().rev())
+            .take(max_suffix)
+            .take_while(|(a, b)| a.as_ref() == *b)
+            .count();
         let (old_end, new_end) = (old.len() - suffix, rows.len() - suffix);
+        if old_end == prefix && new_end == prefix {
+            return spacing_changed;
+        }
         let (old_changed, new_changed) = (&old[prefix..old_end], &rows[prefix..new_end]);
         let same_head = old_changed.iter().zip(new_changed).take_while(|(a, b)| a.id == b.id).count();
         let max_tail = old_changed.len().min(new_changed.len()) - same_head;
@@ -406,8 +487,12 @@ impl TimelineView {
             self.list.remeasure_items(start..start + same_tail);
         }
         let removed = old_end - same_tail > prefix + same_head;
+        // Preserve unchanged suffix `Arc<TimelineRow>` handles instead of reallocating them.
+        let preserved_suffix: Vec<Arc<TimelineRow>> =
+            if suffix > 0 { self.rows[self.rows.len() - suffix..].to_vec() } else { Vec::new() };
         self.rows.truncate(start + prefix);
-        self.rows.extend(rows.into_iter().skip(prefix));
+        self.rows.extend(rows.into_iter().skip(prefix).take(new_end - prefix).map(Arc::new));
+        self.rows.extend(preserved_suffix);
         if let Some((id, offset_in_item)) = saved_top
             && let Some(item_ix) = self.rows.iter().position(|row| row.id == id)
         {
@@ -417,6 +502,7 @@ impl TimelineView {
             let live: std::collections::HashSet<&str> = self.rows.iter().map(|r| r.id.as_str()).collect();
             self.diff_scrolls.retain(|key, _| key.split('|').next().is_some_and(|id| live.contains(id)));
         }
+        true
     }
 
     /// Whether the timeline sticks to its newest row as rows arrive.
@@ -665,6 +751,119 @@ impl TimelineView {
         self.reload(false, cx);
     }
 
+    pub(crate) fn can_edit_queued(&self) -> bool {
+        self.has_composer && self.source.can_edit_queued()
+    }
+
+    pub(crate) fn editing_queued(&self) -> Option<String> {
+        self.source.editing_queued()
+    }
+
+    /// What going back to before `turn_id`'s message can undo; `None` while it is not offered.
+    pub(crate) fn rewind_support(&self, turn_id: &str) -> Option<RewindSupport> {
+        self.source.rewind_support(turn_id).filter(|_| self.has_composer)
+    }
+
+    pub(crate) fn rewind_to(&mut self, turn_id: &str, restore_files: bool, cx: &mut Context<Self>) {
+        self.source.rewind_to(turn_id, restore_files);
+        self.reload(true, cx);
+    }
+
+    /// The menu of "Edit from here": it says what goes, and with an agent that can, offers to
+    /// put the files back too.
+    pub(crate) fn show_rewind_menu(
+        &mut self,
+        position: Point<Pixels>,
+        turn_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(support) = self.rewind_support(turn_id) else { return };
+        let item = |label: &str, restore_files: bool| {
+            let (entity, turn_id) = (cx.weak_entity(), turn_id.to_owned());
+            MenuItem::new(label.to_owned()).on_select(move |_, cx| {
+                entity.update(cx, |view, cx| view.rewind_to(&turn_id, restore_files, cx)).ok();
+            })
+        };
+        let mut items = vec![
+            MenuItem::header("Removes this message and all after it"),
+            item(if support.files { "Edit and keep the files" } else { "Edit from here" }, false),
+        ];
+        if support.files {
+            items.push(item("Edit and restore the files", true));
+        }
+        self.open_menu(position, items, Some(270.0), window, cx);
+    }
+
+    fn open_menu(
+        &mut self,
+        position: Point<Pixels>,
+        items: Vec<MenuItem>,
+        width: Option<f32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let menu = ContextMenu::new(position, items, window, cx);
+        if let Some(width) = width {
+            menu.update(cx, |menu, _| menu.set_width(width));
+        }
+        let subscription = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
+            this.menu = None;
+            cx.notify();
+        });
+        self.menu = Some((menu, subscription));
+        cx.notify();
+    }
+
+    // MARK: Quoting
+
+    /// The button came up after a press in the timeline: text it selected can be quoted.
+    fn pointer_up(&mut self, pointer: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.selecting) || !self.has_composer {
+            return;
+        }
+        // The selection has its end only once every listener saw the event.
+        cx.defer_in(window, move |this, window, cx| {
+            let text = TextSelection::selected_text(window, cx).trim().to_owned();
+            if text.is_empty() {
+                return;
+            }
+            let t = cx.soprano_theme();
+            this.quote_offer = Some((text, soprano_ui::beside_pointer(pointer, t.chat_zoom_factor(), t)));
+            cx.notify();
+        });
+    }
+
+    fn withdraw_quote(&mut self, cx: &mut Context<Self>) {
+        if self.quote_offer.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The "Quote" pill beside the selected text.
+    fn render_quote_offer(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let (_, position) = self.quote_offer.as_ref()?;
+        let t = cx.soprano_theme();
+        let pill = soprano_ui::floating_pill(
+            "timeline-quote",
+            IconName::TextQuote,
+            "Quote",
+            t.chat_zoom_factor(),
+            t,
+        )
+        .debug_selector(|| "timeline-quote".into())
+        .cursor_pointer()
+        .tooltip(soprano_ui::tooltip("Quote the selected text in your message"))
+        .on_mouse_down_out(cx.listener(|this, _, _, cx| this.withdraw_quote(cx)))
+        .on_click(cx.listener(|this, _, window, cx| {
+            let Some((text, _)) = this.quote_offer.take() else { return };
+            TextSelection::clear(window, cx);
+            cx.emit(TimelineEvent::QuoteRequested(text));
+            cx.notify();
+        }));
+        Some(soprano_ui::floating(*position, pill))
+    }
+
     /// Copies `text` and shows the row's Copy button as a check for a moment.
     pub(crate) fn copy(&mut self, row_id: &str, text: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -700,13 +899,7 @@ impl TimelineView {
                 })
             })
             .collect();
-        let menu = ContextMenu::new(event.position(), items, window, cx);
-        let subscription = cx.subscribe(&menu, |this, _, _: &DismissEvent, cx| {
-            this.menu = None;
-            cx.notify();
-        });
-        self.menu = Some((menu, subscription));
-        cx.notify();
+        self.open_menu(event.position(), items, None, window, cx);
     }
 
     /// The parsed diff of file row `id`, parsed once per text and colored once open.
@@ -886,6 +1079,19 @@ impl Render for TimelineView {
             .key_context("ChatTimeline")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::key_down))
+            .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, _, _| {
+                this.selecting = event.button == gpui::MouseButton::Left;
+            }))
+            // Wherever the drag ends, also past the timeline's edges.
+            .capture_any_mouse_up(cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                this.pointer_up(event.position, window, cx)
+            }))
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, window, cx| {
+                    this.pointer_up(event.position, window, cx)
+                }),
+            )
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -928,6 +1134,7 @@ impl Render for TimelineView {
             )
             .when(shows_pill, |view| view.child(self.render_pill(cx)))
             .when_some(self.menu.as_ref().map(|(menu, _)| menu.clone()), |view, menu| view.child(menu))
+            .children(self.render_quote_offer(cx))
     }
 }
 

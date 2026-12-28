@@ -8,6 +8,7 @@ use gpui::{
     AnyElement, Context, FontWeight, Hsla, IntoElement, ObjectFit, ParentElement, PathBuilder, SharedString,
     Styled, Window, canvas, div, img, point, prelude::*, px,
 };
+use gpui_component::input::{Escape, Input};
 use soprano_agents::ApprovalOptions;
 use soprano_chat::{AgentChatPlanEntry, ChatInteraction, ChatPhase, PlanEntryStatus};
 use soprano_ui::button::{ButtonSize, IconButtonSize};
@@ -23,7 +24,9 @@ use crate::composer_logic::{
     ComposerPrimaryAction, ContextLevel, MODE_CATEGORY, MODEL_CATEGORY, THINKING_CATEGORY,
     current_value_entry, option_of, option_title, slash_empty_text,
 };
+use crate::format;
 use crate::mentions::{is_bypass_permission_mode, split_mention_path};
+use crate::notes::NoteSubject;
 use crate::popovers::PopoverKind;
 use crate::widgets::text_size;
 use crate::work_log::timeline_icon;
@@ -450,6 +453,237 @@ impl ComposerView {
                                 })
                         })),
                 )
+                .into_any_element(),
+        )
+    }
+
+    // MARK: Usage limit
+
+    /// The agent's account ran out: when that ends, and going on then or now.
+    pub(crate) fn render_usage_limit(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let limit = self.session.borrow().usage_limit()?.clone();
+        let t = cx.soprano_theme().clone();
+        let zoom = t.chat_zoom_factor();
+        let waits = limit.resets_at.filter(|at| *at > chrono::Utc::now());
+        let detail = match (waits, limit.resets_at) {
+            (Some(at), _) if limit.resumes => format!("Resumes {}", format::upcoming(at)),
+            (Some(at), _) => format!("Resets {}", format::upcoming(at)),
+            (None, Some(_)) => "It has reset".to_owned(),
+            (None, None) => "Reset time unknown".to_owned(),
+        };
+        let tip = format::tooltip(limit.resets_at);
+        let resumes = limit.resumes;
+        Some(
+            div()
+                .id("composer-usage-limit")
+                .debug_selector(|| "composer-usage-limit".into())
+                .pl(t.cz(16.0))
+                .pr(t.cz(12.0))
+                .pt(t.cz(12.0))
+                .pb(t.cz(2.0))
+                .min_h(t.cz(38.0))
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(t.cz(8.0))
+                .child(icon(IconName::ClockFading).size(13.0 * zoom).color(t.approval))
+                .child(text("Usage limit reached", text_size::ROW, FontWeight::MEDIUM, t.foreground, &t))
+                .child(
+                    div()
+                        .id("composer-usage-limit-reset")
+                        .when_some(tip, |detail, tip| detail.tooltip(soprano_ui::tooltip(tip)))
+                        .child(text(detail, text_size::SMALL, FontWeight::NORMAL, t.muted, &t)),
+                )
+                .child(
+                    div()
+                        .ml_auto()
+                        .flex()
+                        .items_center()
+                        .gap(t.cz(6.0))
+                        .when(waits.is_some(), |buttons| {
+                            buttons.child(
+                                Button::new(
+                                    "composer-limit-resume-at-reset",
+                                    if resumes { "Cancel auto-resume" } else { "Resume at reset" },
+                                )
+                                .size(ButtonSize::Xs)
+                                .scale(zoom)
+                                .tooltip(if resumes {
+                                    "Wait for you after the reset"
+                                } else {
+                                    "Go on by itself once the limit has reset, while Soprano is open"
+                                })
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.set_resume_at_reset(!resumes, cx)),
+                                ),
+                            )
+                        })
+                        .child(
+                            Button::new("composer-limit-resume-now", "Resume now")
+                                .size(ButtonSize::Xs)
+                                .scale(zoom)
+                                .map(|button| if waits.is_some() { button.ghost() } else { button.primary() })
+                                .on_click(cx.listener(|this, _, _, cx| this.resume_after_limit(cx))),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    // MARK: Editing a queued message
+
+    /// Says that the editor holds a queued message, whose edit Return saves.
+    pub(crate) fn render_queued_edit(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.is_editing_queued() || self.question_request_id.is_some() {
+            return None;
+        }
+        let t = cx.soprano_theme().clone();
+        let zoom = t.chat_zoom_factor();
+        Some(
+            div()
+                .id("composer-queued-edit")
+                .debug_selector(|| "composer-queued-edit".into())
+                .pl(t.cz(16.0))
+                .pr(t.cz(12.0))
+                .pt(t.cz(10.0))
+                .flex()
+                .items_center()
+                .gap(t.cz(8.0))
+                .child(icon(IconName::SquarePen).size(13.0 * zoom).color(t.accent))
+                .child(div().flex_1().min_w_0().truncate().child(text(
+                    "Editing queued message",
+                    text_size::ROW,
+                    FontWeight::MEDIUM,
+                    t.foreground,
+                    &t,
+                )))
+                .child(
+                    Button::new("composer-queued-edit-cancel", "Cancel")
+                        .ghost()
+                        .size(ButtonSize::Xs)
+                        .scale(zoom)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.cancel_queued_edit(window, cx);
+                            this.focus_editor(window, cx);
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    // MARK: Quotes and comments
+
+    /// The quotes and commented lines, a card each: what it refers to, the comment on it (a
+    /// click edits it) and ✕.
+    pub(crate) fn render_notes(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.question_request_id.is_some() || self.notes.is_empty() {
+            return None;
+        }
+        let t = cx.soprano_theme().clone();
+        let zoom = t.chat_zoom_factor();
+        let open = self.note_editor.as_ref().map(|editor| (editor.index, editor.input.clone()));
+        let cards = self.notes.iter().enumerate().map(|(index, note)| {
+            let input = open.as_ref().filter(|(at, _)| *at == index).map(|(_, input)| input.clone());
+            let (glyph, is_quote) = match note.subject {
+                NoteSubject::Quote(_) => (IconName::TextQuote, true),
+                NoteSubject::Lines(_) => (IconName::MessageSquare, false),
+            };
+            let comment = note.comment.trim().to_owned();
+            div()
+                .id(("composer-note", index))
+                .debug_selector(move || format!("composer-note-{index}"))
+                .w_full()
+                .flex_none()
+                .pl(t.cz(10.0))
+                .pr(t.cz(6.0))
+                .py(t.cz(5.0))
+                .rounded(t.cz(8.0))
+                .bg(t.hover)
+                .flex()
+                .items_start()
+                .gap(t.cz(8.0))
+                .font_family(UI_FONT_FAMILY)
+                .child(
+                    div()
+                        .h(t.cz(20.0))
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .child(icon(glyph).size(13.0 * zoom).color(t.muted)),
+                )
+                .child(
+                    div()
+                        .id(("composer-note-text", index))
+                        .flex_1()
+                        .min_w_0()
+                        .when(input.is_none(), |texts| {
+                            texts.cursor_pointer().on_click(
+                                cx.listener(move |this, _, window, cx| this.open_note(index, window, cx)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id(("composer-note-subject", index))
+                                .text_size(t.cz(text_size::SMALL))
+                                .line_height(t.cz(20.0))
+                                .text_color(t.muted)
+                                .when(is_quote, |subject| subject.italic())
+                                .truncate()
+                                .tooltip(soprano_ui::tooltip(note.subject_text()))
+                                .child(note.title()),
+                        )
+                        .when(input.is_none() && !comment.is_empty(), |texts| {
+                            texts.child(
+                                div()
+                                    .text_size(t.cz(text_size::ROW))
+                                    .line_height(t.cz(20.0))
+                                    .text_color(t.foreground)
+                                    .line_clamp(3)
+                                    .child(comment),
+                            )
+                        })
+                        .when_some(input, |texts, input| {
+                            texts.child(
+                                div()
+                                    .debug_selector(|| "composer-note-input".into())
+                                    .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                                        cx.stop_propagation();
+                                        this.close_note(window, cx);
+                                    }))
+                                    .child(
+                                        Input::new(&input)
+                                            .appearance(false)
+                                            .cleanable(false)
+                                            .px(px(0.0))
+                                            .py(px(0.0))
+                                            .h(t.cz(22.0))
+                                            .text_size(t.cz(text_size::ROW)),
+                                    ),
+                            )
+                        }),
+                )
+                .child(
+                    IconButton::new(("composer-note-remove", index), IconName::X)
+                        .size(IconButtonSize::Pane)
+                        .scale(zoom)
+                        .tooltip("Remove")
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.remove_note(index, window, cx)),
+                        ),
+                )
+        });
+        Some(
+            div()
+                .id("composer-notes")
+                .debug_selector(|| "composer-notes".into())
+                .mx(t.cz(12.0))
+                .mt(t.cz(12.0))
+                .max_h(t.cz(190.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(t.cz(6.0))
+                .children(cards)
                 .into_any_element(),
         )
     }
@@ -1029,10 +1263,11 @@ impl ComposerView {
     /// The `@` file-mention menu: floats above the composer; the editor keeps the keyboard and
     /// forwards ↑/↓, Return, Tab and Escape.
     pub(crate) fn render_mention_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let menu = self.mention.clone()?;
+        let cached = self.mention.as_ref()?;
+        let menu = cached.menu.clone();
+        let matches = cached.matches.clone();
         let t = cx.soprano_theme().clone();
         let zoom = t.chat_zoom_factor();
-        let matches = self.shown_mentions();
         let empty = mention_empty_text(&menu.token.query, self.indexing_files());
         Some(
             div()

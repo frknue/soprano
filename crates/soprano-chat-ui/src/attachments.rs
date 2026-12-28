@@ -116,6 +116,13 @@ pub fn message_text(draft: &str, attachments: &[Attachment]) -> Option<String> {
 /// back out of a user message so the timeline can show image thumbnails and file chips instead
 /// of raw paths. Returns `(body, attachments)`.
 pub fn split_message_attachments(text: &str) -> (String, Vec<Attachment>) {
+    // Fast path: attachment paths must contain a path separator on the last non-empty line.
+    let trimmed_end = text.trim_end_matches(['\r', '\n', ' ', '\t']);
+    let last_line = trimmed_end.rsplit('\n').next().unwrap_or("");
+    if !last_line.contains('/') && !last_line.contains('\\') {
+        return (text.to_owned(), Vec::new());
+    }
+
     let lines: Vec<&str> = text.lines().collect();
     let mut end = lines.len();
     while end > 0 && lines[end - 1].trim().is_empty() {

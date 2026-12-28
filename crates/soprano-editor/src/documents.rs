@@ -224,11 +224,24 @@ impl<T: Clone + Eq + Hash + 'static> EditorDocuments<T> {
         let watcher = Some(crate::watch_file(path, Duration::from_millis(WATCH_DEBOUNCE_MS), sender));
         let task = cx.spawn(async move |this, cx| {
             while receiver.recv().await.is_ok() {
-                let alive = this.update(cx, |this, cx| {
-                    this.update(id, cx, EditorDocument::disk_did_change);
-                });
-                if alive.is_err() {
+                let Ok(Some((path, signature))) = this.update(cx, |this, _| {
+                    this.store
+                        .get(id)
+                        .map(|document| (document.path().to_path_buf(), document.disk_signature()))
+                }) else {
                     break;
+                };
+                let snapshot = cx
+                    .background_executor()
+                    .spawn(async move { soprano_text::editor::check_disk_snapshot(&path, signature) })
+                    .await;
+                if let Some(snapshot) = snapshot {
+                    let alive = this.update(cx, |this, cx| {
+                        this.update(id, cx, |document| document.apply_disk_snapshot(snapshot));
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
                 }
             }
         });

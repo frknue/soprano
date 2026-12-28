@@ -302,6 +302,55 @@ async fn the_scroll_bar_drags_and_pages_like_a_scroller(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+async fn dragged_lines_offer_a_comment_and_a_double_clicked_word_does_not(cx: &mut TestAppContext) {
+    setup(cx);
+    let (_root, path) = file("main.rs", "one\ntwo\nthree\nfour\n");
+    let documents = cx.new(|_| EditorDocuments::<&'static str>::new());
+    let (view, _, mut window_cx) = open(cx, &documents, "tab", &path);
+    let cx = &mut window_cx;
+    let bounds = laid_out(&view, cx);
+    let offered = |cx: &mut VisualTestContext| view.update(cx, |view, _| view.commenter.is_offered());
+    view.update(cx, |view, cx| view.set_comment_target(Some("Codex".into()), cx));
+
+    let from = gpui::point(bounds.left() + gpui::px(80.0), bounds.top() + gpui::px(35.0));
+    let to = gpui::point(from.x, from.y + gpui::px(20.0));
+    cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
+    cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    assert!(offered(cx));
+    let lines = view.read_with(cx, |view, cx| view.lines_to_comment(cx)).expect("lines");
+    assert_eq!((lines.lines.clone(), lines.code.as_str(), lines.is_diff), (2..=3, "two\nthree", false));
+
+    // A key goes on without it.
+    cx.simulate_keystrokes("right");
+    assert!(!offered(cx));
+    for count in 1..=2 {
+        let event = gpui::MouseDownEvent {
+            position: from,
+            button: MouseButton::Left,
+            click_count: count,
+            ..Default::default()
+        };
+        cx.simulate_event(event);
+        cx.simulate_event(gpui::MouseUpEvent {
+            position: from,
+            button: MouseButton::Left,
+            click_count: count,
+            ..Default::default()
+        });
+    }
+    cx.run_until_parked();
+    assert!(!view.read_with(cx, |view, _| view.selected_range().is_empty()));
+    assert!(!offered(cx));
+
+    // Whole lines, up to and including their line break, do not reach into the next one.
+    view.update(cx, |view, cx| view.select(4..8, cx));
+    let lines = view.read_with(cx, |view, cx| view.lines_to_comment(cx)).expect("a line");
+    assert_eq!(lines.lines, 2..=2);
+}
+
+#[gpui::test]
 async fn a_drag_selection_past_the_bottom_keeps_scrolling(cx: &mut TestAppContext) {
     setup(cx);
     let (_root, path) = long_file(400);

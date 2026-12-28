@@ -7,10 +7,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use gpui::{App, Context, EventEmitter, Task};
+use gpui::{App, AppContext as _, Context, EventEmitter, Task};
 use serde_json::{Value, json};
 use soprano_agents::activity::{ActivityTone, AgentTimelineActivity, glyph};
 use soprano_agents::timeline::{Date, ToolCallState, first_line};
@@ -21,6 +21,22 @@ use soprano_chat_ui::source::{SessionSource, SharedSession};
 use soprano_git::worktree::{WorktreeInfo, branch_name, create_worktree};
 use soprano_ipc::Response;
 use soprano_types::{AgentCatalog, AgentStatus, SubagentState};
+
+/// Maximum number of finished (done/failed/stopped) orchestrated tasks retained in memory.
+/// Oldest finished tasks are evicted once this cap is exceeded so `SharedSession` / `ChatThread`
+/// memory stays bounded. Running tasks are never evicted.
+pub const MAX_FINISHED_TASKS: usize = 64;
+
+/// Minimum interval between non-urgent metadata notifications from [`Orchestrator`] so rapid
+/// token streaming does not cascade 60 Hz chrome redraws.
+const SNAPSHOT_NOTIFY_THROTTLE: Duration = Duration::from_millis(250);
+
+/// Result of handling an IPC orchestrator request: synchronous for reads/control actions,
+/// async for `delegate_task` so git worktree creation runs off the UI thread.
+pub enum OrchestratorIpcReply {
+    Ready(Response),
+    Pending(Task<Response>),
+}
 
 /// Workspace isolation mode for a delegated subagent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -101,6 +117,15 @@ struct OrchestratedTask {
     has_seen_working: bool,
     notify_parent_on_complete: bool,
     completion_emitted: bool,
+    /// Cached snapshot rebuilt only when the task's metadata changes, so `SubagentFeed::by_tab`
+    /// never recomputes `thread_steps` over every retained task on every render.
+    cached_snapshot: SubagentSnapshot,
+    /// Last time `cx.notify()` was emitted for this task's metadata updates.
+    last_notified: Instant,
+    /// Set when snapshot-visible metadata changed within the throttle window.
+    pending_notify: bool,
+    /// One-shot trailing timer flushing `pending_notify` once the throttle window elapses.
+    trailing_notify: Option<Task<()>>,
     _pump: Task<()>,
 }
 
@@ -135,39 +160,85 @@ impl Orchestrator {
         soprano_launch::ChatLaunch::supports(canonical).then(|| canonical.to_owned())
     }
 
-    /// Spawns a live orchestrated child [`AgentChatSession`] and returns its task id.
+    /// Spawns a live orchestrated child [`AgentChatSession`] and returns a task resolving to its
+    /// task id. Git worktree creation (and branch lookup) runs on `cx.background_spawn` so large
+    /// repositories never stall the GPUI UI thread.
     pub fn delegate(
         &mut self,
         request: DelegateRequest,
         launch: AgentChatLaunch,
         opening_options: Vec<(String, String)>,
         cx: &mut Context<Self>,
-    ) -> Result<String, String> {
+    ) -> Task<Result<String, String>> {
         let task_prompt = request.task.trim().to_owned();
         if task_prompt.is_empty() {
-            return Err("delegate_task requires a non-empty 'task' prompt.".into());
+            return Task::ready(Err("delegate_task requires a non-empty 'task' prompt.".into()));
         }
 
         let task_id = format!("orch-{}", self.next_id);
         self.next_id += 1;
 
         let base_cwd = PathBuf::from(launch.working_directory());
-        let (effective_cwd, branch, worktree) = match request.isolation {
-            IsolationMode::Shared => {
-                let b = branch_name(&base_cwd);
-                (base_cwd, b, None)
-            }
-            IsolationMode::Worktree => {
-                let info =
-                    create_worktree(&base_cwd, &self.worktrees_base, &task_id, request.title.as_deref())?;
-                let path = info.path.clone();
-                let b = Some(info.branch.clone());
-                (path, b, Some(info))
-            }
-        };
+        let worktrees_base = self.worktrees_base.clone();
+        let isolation = request.isolation;
+        let title_for_wt = request.title.clone();
+        let task_id_for_wt = task_id.clone();
 
-        let mut effective_launch = launch;
-        effective_launch.spec.cwd = effective_cwd.clone();
+        cx.spawn(async move |this, cx| {
+            let (effective_cwd, branch, worktree) = match isolation {
+                IsolationMode::Shared => {
+                    let cwd_bg = base_cwd.clone();
+                    let b = cx.background_spawn(async move { branch_name(&cwd_bg) }).await;
+                    (base_cwd, b, None)
+                }
+                IsolationMode::Worktree => {
+                    let cwd_bg = base_cwd.clone();
+                    let info = cx
+                        .background_spawn(async move {
+                            create_worktree(
+                                &cwd_bg,
+                                &worktrees_base,
+                                &task_id_for_wt,
+                                title_for_wt.as_deref(),
+                            )
+                        })
+                        .await?;
+                    let path = info.path.clone();
+                    let b = Some(info.branch.clone());
+                    (path, b, Some(info))
+                }
+            };
+            this.update(cx, |orch, cx| {
+                orch.finish_delegate(
+                    task_id,
+                    task_prompt,
+                    request,
+                    launch,
+                    opening_options,
+                    effective_cwd,
+                    branch,
+                    worktree,
+                    cx,
+                )
+            })
+            .map_err(|_| "Orchestrator is no longer available.".to_owned())?
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_delegate(
+        &mut self,
+        task_id: String,
+        task_prompt: String,
+        request: DelegateRequest,
+        mut launch: AgentChatLaunch,
+        opening_options: Vec<(String, String)>,
+        effective_cwd: PathBuf,
+        branch: Option<String>,
+        worktree: Option<WorktreeInfo>,
+        cx: &mut Context<Self>,
+    ) -> Result<String, String> {
+        launch.spec.cwd = effective_cwd.clone();
 
         let title = request
             .title
@@ -185,7 +256,7 @@ impl Orchestrator {
                 }
             });
 
-        let mut session = AgentChatSession::new(effective_launch);
+        let mut session = AgentChatSession::new(launch);
         if !opening_options.is_empty() {
             session.set_opening_options(opening_options);
         }
@@ -230,7 +301,8 @@ impl Orchestrator {
             }
         });
 
-        let task = OrchestratedTask {
+        let started_at = Utc::now();
+        let mut task = OrchestratedTask {
             id: task_id.clone(),
             parent_pane_id: request.parent_pane_id,
             parent_tab_id: request.parent_tab_id,
@@ -245,7 +317,7 @@ impl Orchestrator {
             branch,
             worktree,
             state: SubagentState::Running,
-            started_at: Utc::now(),
+            started_at,
             finished_at: None,
             session: shared,
             source,
@@ -254,13 +326,77 @@ impl Orchestrator {
             has_seen_working: false,
             notify_parent_on_complete: request.notify_parent_on_complete,
             completion_emitted: false,
+            cached_snapshot: SubagentSnapshot {
+                id: String::new(),
+                name: String::new(),
+                agent_type: None,
+                task: None,
+                state: SubagentState::Running,
+                started_at: Some(started_at),
+                finished_at: None,
+                activity: None,
+                steps: Vec::new(),
+                steps_recorded: true,
+                has_transcript: true,
+                profile_id: None,
+                model: None,
+                branch: None,
+                worktree_path: None,
+                is_orchestrated: true,
+                summary: None,
+                error: None,
+                context_usage: None,
+            },
+            last_notified: Instant::now(),
+            pending_notify: false,
+            trailing_notify: None,
             _pump: pump,
         };
+        task.cached_snapshot = compute_task_snapshot(&task);
 
         self.tasks.insert(task_id.clone(), task);
         self.order.push(task_id.clone());
+        self.prune_finished_tasks();
         cx.notify();
         Ok(task_id)
+    }
+
+    fn flush_pending_notify(&mut self, task_id: &str, cx: &mut Context<Self>) {
+        let Some(task) = self.tasks.get_mut(task_id) else {
+            return;
+        };
+        task.trailing_notify = None;
+        if task.pending_notify {
+            task.pending_notify = false;
+            task.last_notified = Instant::now();
+            cx.notify();
+        }
+    }
+
+    /// Evicts the oldest finished (done/failed/stopped) tasks once finished count exceeds
+    /// [`MAX_FINISHED_TASKS`]. Running tasks are never evicted.
+    fn prune_finished_tasks(&mut self) {
+        let finished_count = self.tasks.values().filter(|t| !t.state.is_running()).count();
+        if finished_count <= MAX_FINISHED_TASKS {
+            return;
+        }
+        let excess = finished_count - MAX_FINISHED_TASKS;
+        let mut finished: Vec<(Option<Date>, usize, String)> = self
+            .order
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, id)| {
+                let task = self.tasks.get(id)?;
+                (!task.state.is_running()).then(|| (task.finished_at, idx, id.clone()))
+            })
+            .collect();
+        finished.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let evict: std::collections::HashSet<String> =
+            finished.into_iter().take(excess).map(|(_, _, id)| id).collect();
+        for id in &evict {
+            self.tasks.remove(id);
+        }
+        self.order.retain(|id| !evict.contains(id));
     }
 
     fn pump_task(
@@ -284,6 +420,8 @@ impl Orchestrator {
             let reply = last_assistant_reply(thread);
             (session.phase().clone(), reply, !thread.turns.is_empty())
         };
+
+        let was_running = task.state.is_running();
 
         for event in &events {
             if let AgentChatEvent::Status { status, message, .. } = event {
@@ -339,6 +477,17 @@ impl Orchestrator {
             task.summary = Some(reply);
         }
 
+        let next_snapshot = compute_task_snapshot(task);
+        let urgent = next_snapshot.state != task.cached_snapshot.state
+            || next_snapshot.finished_at != task.cached_snapshot.finished_at
+            || next_snapshot.error != task.cached_snapshot.error;
+        let metadata_changed = urgent || next_snapshot != task.cached_snapshot;
+        if metadata_changed {
+            task.cached_snapshot = next_snapshot;
+        }
+
+        let just_finished = was_running && !task.state.is_running();
+
         if !task.state.is_running() && task.notify_parent_on_complete && !task.completion_emitted {
             task.completion_emitted = true;
             let duration_secs = task
@@ -359,7 +508,41 @@ impl Orchestrator {
             });
         }
 
-        cx.notify();
+        let now = Instant::now();
+        let should_notify = if urgent {
+            task.last_notified = now;
+            task.pending_notify = false;
+            task.trailing_notify = None;
+            true
+        } else if metadata_changed {
+            let elapsed = now.duration_since(task.last_notified);
+            if elapsed >= SNAPSHOT_NOTIFY_THROTTLE {
+                task.last_notified = now;
+                task.pending_notify = false;
+                task.trailing_notify = None;
+                true
+            } else {
+                task.pending_notify = true;
+                if task.trailing_notify.is_none() {
+                    let wait = SNAPSHOT_NOTIFY_THROTTLE.saturating_sub(elapsed);
+                    let id = task.id.clone();
+                    task.trailing_notify = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(wait).await;
+                        let _ = this.update(cx, |orch, cx| orch.flush_pending_notify(&id, cx));
+                    }));
+                }
+                false
+            }
+        } else {
+            false
+        };
+
+        if just_finished {
+            self.prune_finished_tasks();
+        }
+        if should_notify {
+            cx.notify();
+        }
         true
     }
 
@@ -392,6 +575,10 @@ impl Orchestrator {
         task.has_seen_working = false;
         task.notify_parent_on_complete = notify_parent;
         task.completion_emitted = false;
+        task.cached_snapshot = compute_task_snapshot(task);
+        task.last_notified = Instant::now();
+        task.pending_notify = false;
+        task.trailing_notify = None;
         cx.notify();
         Ok(())
     }
@@ -407,6 +594,11 @@ impl Orchestrator {
         task.state = SubagentState::Stopped;
         task.finished_at.get_or_insert_with(Utc::now);
         task.completion_emitted = true;
+        task.cached_snapshot = compute_task_snapshot(task);
+        task.last_notified = Instant::now();
+        task.pending_notify = false;
+        task.trailing_notify = None;
+        self.prune_finished_tasks();
         cx.notify();
         Ok(())
     }
@@ -428,7 +620,7 @@ impl Orchestrator {
             .iter()
             .filter_map(|id| self.tasks.get(id))
             .filter(|task| task.parent_tab_id == parent_tab_id)
-            .map(task_snapshot)
+            .map(|task| task.cached_snapshot.clone())
             .collect();
         SubagentSnapshot::sort(&mut snapshots);
         snapshots
@@ -439,7 +631,7 @@ impl Orchestrator {
         let mut map: HashMap<String, Vec<SubagentSnapshot>> = HashMap::new();
         for id in &self.order {
             let Some(task) = self.tasks.get(id) else { continue };
-            map.entry(task.parent_tab_id.clone()).or_default().push(task_snapshot(task));
+            map.entry(task.parent_tab_id.clone()).or_default().push(task.cached_snapshot.clone());
         }
         for list in map.values_mut() {
             SubagentSnapshot::sort(list);
@@ -628,20 +820,26 @@ impl Orchestrator {
         available_agents: &[AvailableChatAgent],
         make_launch: impl FnOnce(&soprano_types::AgentProfile, Option<&str>, &App) -> Option<AgentChatLaunch>,
         cx: &mut Context<Self>,
-    ) -> Response {
+    ) -> OrchestratorIpcReply {
         let args: Value = match serde_json::from_str(arguments_json) {
             Ok(v) => v,
-            Err(error) => return Response::failure(format!("Invalid JSON arguments: {error}")),
+            Err(error) => {
+                return OrchestratorIpcReply::Ready(Response::failure(format!(
+                    "Invalid JSON arguments: {error}"
+                )));
+            }
         };
         match action {
             "orchestrator_capabilities" => {
                 let search = args.get("search").and_then(Value::as_str);
                 let payload = Self::capabilities_json(available_agents, search, parent_cwd.as_deref());
-                Response::success(payload.to_string())
+                OrchestratorIpcReply::Ready(Response::success(payload.to_string()))
             }
             "delegate_task" => {
                 let Some(task) = args.get("task").and_then(Value::as_str).map(str::to_owned) else {
-                    return Response::failure("delegate_task requires a 'task' string.");
+                    return OrchestratorIpcReply::Ready(Response::failure(
+                        "delegate_task requires a 'task' string.",
+                    ));
                 };
                 let title = args.get("title").and_then(Value::as_str).map(str::to_owned);
                 let role = args.get("role").and_then(Value::as_str).map(str::to_owned);
@@ -649,7 +847,7 @@ impl Orchestrator {
                 let thinking = args.get("thinking").and_then(Value::as_str).map(str::to_owned);
                 let isolation = match IsolationMode::parse(args.get("isolation").and_then(Value::as_str)) {
                     Ok(mode) => mode,
-                    Err(err) => return Response::failure(err),
+                    Err(err) => return OrchestratorIpcReply::Ready(Response::failure(err)),
                 };
                 let requested_provider = args
                     .get("provider")
@@ -657,15 +855,19 @@ impl Orchestrator {
                     .or(parent_profile_id.as_deref())
                     .unwrap_or("claude-code");
                 let Some(profile_id) = Self::resolve_profile_id(requested_provider) else {
-                    return Response::failure(format!(
+                    return OrchestratorIpcReply::Ready(Response::failure(format!(
                         "Unsupported provider {requested_provider:?}. Supported: claude-code, codex, agy, omp, opencode, hermes."
-                    ));
+                    )));
                 };
                 let Some(profile) = AgentCatalog::shared().profile(&profile_id) else {
-                    return Response::failure(format!("Unknown agent profile {profile_id:?}."));
+                    return OrchestratorIpcReply::Ready(Response::failure(format!(
+                        "Unknown agent profile {profile_id:?}."
+                    )));
                 };
                 let Some(launch) = make_launch(&profile, parent_cwd.as_deref(), cx) else {
-                    return Response::failure(format!("Could not prepare chat launch for {profile_id}."));
+                    return OrchestratorIpcReply::Ready(Response::failure(format!(
+                        "Could not prepare chat launch for {profile_id}."
+                    )));
                 };
                 let opening_options = Self::resolve_opening_options(
                     available_agents,
@@ -687,56 +889,71 @@ impl Orchestrator {
                     // For `mode: "wait"`, the MCP helper receives the result directly.
                     notify_parent_on_complete: !is_wait,
                 };
-                match self.delegate(request, launch, opening_options, cx) {
-                    Ok(task_id) => match self.task_status_json(&task_id) {
-                        Ok(payload) => Response::success(payload.to_string()),
+                let delegate_task = self.delegate(request, launch, opening_options, cx);
+                OrchestratorIpcReply::Pending(cx.spawn(async move |this, cx| {
+                    match delegate_task.await {
+                        Ok(task_id) => this
+                            .read_with(cx, |orch, _| match orch.task_status_json(&task_id) {
+                                Ok(payload) => Response::success(payload.to_string()),
+                                Err(err) => Response::failure(err),
+                            })
+                            .unwrap_or_else(|_| Response::failure("Orchestrator is no longer available.")),
                         Err(err) => Response::failure(err),
-                    },
-                    Err(err) => Response::failure(err),
-                }
+                    }
+                }))
             }
             "task_status" => {
                 let Some(task_id) = args.get("taskId").and_then(Value::as_str) else {
-                    return Response::failure("task_status requires a 'taskId' string.");
+                    return OrchestratorIpcReply::Ready(Response::failure(
+                        "task_status requires a 'taskId' string.",
+                    ));
                 };
-                match self.task_status_json(task_id) {
+                OrchestratorIpcReply::Ready(match self.task_status_json(task_id) {
                     Ok(payload) => Response::success(payload.to_string()),
                     Err(err) => Response::failure(err),
-                }
+                })
             }
             "task_list" => {
                 let payload = self.task_list_json(parent_tab_id.as_deref());
-                Response::success(payload.to_string())
+                OrchestratorIpcReply::Ready(Response::success(payload.to_string()))
             }
             "task_send" => {
                 let Some(task_id) = args.get("taskId").and_then(Value::as_str) else {
-                    return Response::failure("task_send requires a 'taskId' string.");
+                    return OrchestratorIpcReply::Ready(Response::failure(
+                        "task_send requires a 'taskId' string.",
+                    ));
                 };
                 let Some(message) = args.get("message").and_then(Value::as_str) else {
-                    return Response::failure("task_send requires a 'message' string.");
+                    return OrchestratorIpcReply::Ready(Response::failure(
+                        "task_send requires a 'message' string.",
+                    ));
                 };
                 let is_wait = args.get("mode").and_then(Value::as_str) == Some("wait");
-                match self.send_follow_up(task_id, message, !is_wait, cx) {
+                OrchestratorIpcReply::Ready(match self.send_follow_up(task_id, message, !is_wait, cx) {
                     Ok(()) => match self.task_status_json(task_id) {
                         Ok(payload) => Response::success(payload.to_string()),
                         Err(err) => Response::failure(err),
                     },
                     Err(err) => Response::failure(err),
-                }
+                })
             }
             "task_cancel" => {
                 let Some(task_id) = args.get("taskId").and_then(Value::as_str) else {
-                    return Response::failure("task_cancel requires a 'taskId' string.");
+                    return OrchestratorIpcReply::Ready(Response::failure(
+                        "task_cancel requires a 'taskId' string.",
+                    ));
                 };
-                match self.cancel(task_id, cx) {
+                OrchestratorIpcReply::Ready(match self.cancel(task_id, cx) {
                     Ok(()) => match self.task_status_json(task_id) {
                         Ok(payload) => Response::success(payload.to_string()),
                         Err(err) => Response::failure(err),
                     },
                     Err(err) => Response::failure(err),
-                }
+                })
             }
-            other => Response::failure(format!("Unknown orchestrator action {other:?}.")),
+            other => OrchestratorIpcReply::Ready(Response::failure(format!(
+                "Unknown orchestrator action {other:?}."
+            ))),
         }
     }
 }
@@ -752,7 +969,7 @@ fn task_model_display(task: &OrchestratedTask) -> Option<String> {
     task.requested_model.clone().or_else(|| Some(task.agent_name.clone()))
 }
 
-fn task_snapshot(task: &OrchestratedTask) -> SubagentSnapshot {
+fn compute_task_snapshot(task: &OrchestratedTask) -> SubagentSnapshot {
     let (steps, current_activity, context_usage) = {
         let session = task.session.borrow();
         let thread = session.builder().thread();
@@ -792,7 +1009,7 @@ fn task_to_json(task: &OrchestratedTask, include_full_summary: bool) -> Value {
     };
     let end = task.finished_at.unwrap_or_else(Utc::now);
     let duration_secs = end.signed_duration_since(task.started_at).num_seconds().max(0) as u64;
-    let snapshot = task_snapshot(task);
+    let snapshot = &task.cached_snapshot;
     let mut obj = json!({
         "taskId": task.id,
         "title": task.title,
@@ -827,7 +1044,7 @@ fn task_to_json(task: &OrchestratedTask, include_full_summary: bool) -> Value {
                 .collect(),
         );
     } else {
-        obj["summaryPreview"] = snapshot.summary.map(Value::String).unwrap_or(Value::Null);
+        obj["summaryPreview"] = snapshot.summary.clone().map(Value::String).unwrap_or(Value::Null);
     }
     obj
 }
@@ -1039,5 +1256,111 @@ mod tests {
         assert!(msg.contains("orch-3"));
         assert!(msg.contains("2m"));
         assert!(msg.contains("PASS WITH NOTES"));
+    }
+
+    #[gpui::test]
+    fn prune_finished_tasks_evicts_oldest_finished_beyond_cap_and_keeps_running(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let orch = cx.new(|_| Orchestrator::new(std::env::temp_dir().join("soprano-orch-prune-test")));
+        orch.update(cx, |orch, cx| {
+            let base_time = Utc::now();
+            let make_task =
+                |id: String, state: SubagentState, offset_secs: i64, cx: &mut Context<Orchestrator>| {
+                    let profile = AgentCatalog::shared().profile("claude-code").expect("profile");
+                    let launch = AgentChatLaunch::new(
+                        &profile,
+                        soprano_chat::LaunchSpec {
+                            argv: vec!["true".into()],
+                            cwd: std::env::temp_dir(),
+                            env: Vec::new(),
+                        },
+                    )
+                    .expect("launch");
+                    let session: SharedSession = Rc::new(RefCell::new(AgentChatSession::new(launch)));
+                    let source = Rc::new(SessionSource::new(session.clone()));
+                    let started_at = base_time + chrono::Duration::seconds(offset_secs);
+                    let finished_at =
+                        (!state.is_running()).then_some(started_at + chrono::Duration::seconds(1));
+                    let mut task = OrchestratedTask {
+                        id: id.clone(),
+                        parent_pane_id: None,
+                        parent_tab_id: "tab-1".into(),
+                        title: id.clone(),
+                        role: None,
+                        task_prompt: "prompt".into(),
+                        profile_id: "claude-code".into(),
+                        agent_name: "Claude Code".into(),
+                        requested_model: None,
+                        requested_thinking: None,
+                        cwd: std::env::temp_dir(),
+                        branch: None,
+                        worktree: None,
+                        state,
+                        started_at,
+                        finished_at,
+                        session,
+                        source,
+                        summary: None,
+                        error: None,
+                        has_seen_working: true,
+                        notify_parent_on_complete: false,
+                        completion_emitted: true,
+                        cached_snapshot: SubagentSnapshot {
+                            id,
+                            name: String::new(),
+                            agent_type: None,
+                            task: None,
+                            state,
+                            started_at: Some(started_at),
+                            finished_at,
+                            activity: None,
+                            steps: Vec::new(),
+                            steps_recorded: true,
+                            has_transcript: true,
+                            profile_id: Some("claude-code".into()),
+                            model: None,
+                            branch: None,
+                            worktree_path: None,
+                            is_orchestrated: true,
+                            summary: None,
+                            error: None,
+                            context_usage: None,
+                        },
+                        last_notified: Instant::now(),
+                        pending_notify: false,
+                        trailing_notify: None,
+                        _pump: cx.spawn(async move |_, _| {}),
+                    };
+                    task.cached_snapshot = compute_task_snapshot(&task);
+                    task
+                };
+
+            // Add 2 running tasks + (MAX_FINISHED_TASKS + 5) finished tasks.
+            for i in 0..2 {
+                let id = format!("run-{i}");
+                let task = make_task(id.clone(), SubagentState::Running, i as i64, cx);
+                orch.tasks.insert(id.clone(), task);
+                orch.order.push(id);
+            }
+            for i in 0..(MAX_FINISHED_TASKS + 5) {
+                let id = format!("done-{i}");
+                let task = make_task(id.clone(), SubagentState::Done, (10 + i) as i64, cx);
+                orch.tasks.insert(id.clone(), task);
+                orch.order.push(id);
+            }
+            orch.prune_finished_tasks();
+
+            assert_eq!(orch.tasks.len(), MAX_FINISHED_TASKS + 2);
+            assert_eq!(orch.order.len(), MAX_FINISHED_TASKS + 2);
+            assert!(orch.tasks.contains_key("run-0"));
+            assert!(orch.tasks.contains_key("run-1"));
+            for i in 0..5 {
+                assert!(!orch.tasks.contains_key(&format!("done-{i}")), "oldest done-{i} should be evicted");
+            }
+            for i in 5..(MAX_FINISHED_TASKS + 5) {
+                assert!(orch.tasks.contains_key(&format!("done-{i}")), "newer done-{i} should be retained");
+            }
+        });
     }
 }

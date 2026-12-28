@@ -10,7 +10,7 @@ use rusqlite::{Connection, OpenFlags, Row as SqlRow};
 use crate::json::parse_object;
 use crate::opencode::{OpenCodeMessageDecoder, PartRow};
 use crate::store::{AgentTranscriptReader, AgentTranscriptSource, TranscriptFollower};
-use crate::timeline::{AgentTimeline, AgentTranscriptEntry};
+use crate::timeline::{AgentTimeline, AgentTranscriptEntry, IncrementalTimeline};
 
 /// Which generation of OpenCode's tables holds the session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +82,7 @@ pub struct OpenCodeTranscriptReader {
     newest: Option<Position>,
     /// Messages from here on were rewound and stay hidden.
     revert_boundary: Option<Position>,
+    timeline: IncrementalTimeline,
     last_timeline: Option<AgentTimeline>,
 }
 
@@ -121,6 +122,7 @@ impl OpenCodeTranscriptReader {
             lower_bound: None,
             newest: None,
             revert_boundary: None,
+            timeline: IncrementalTimeline::new(AgentTimeline::ITEM_LIMIT),
             last_timeline: None,
         }
     }
@@ -139,32 +141,38 @@ impl OpenCodeTranscriptReader {
                 && current.message_count >= previous.message_count
                 && current.part_count >= previous.part_count
         });
-        let loaded = match previous {
-            Some(previous)
-                if incremental && self.read_changes(database, &previous, current.message_count) =>
-            {
-                true
+        let appended_cleanly = match previous {
+            Some(previous) if incremental => {
+                match self.read_changes(database, &previous, current.message_count) {
+                    Some(clean) => Some(clean),
+                    None => self.load_newest(database).then_some(false),
+                }
             }
-            _ => self.load_newest(database),
+            _ => self.load_newest(database).then_some(false),
         };
-        if !loaded {
+        let Some(appended_cleanly) = appended_cleanly else {
             self.signature = None;
             return Outcome::Unchanged;
-        }
-        self.revert_boundary =
+        };
+        let new_revert_boundary =
             current.revert.as_deref().and_then(|revert| self.position_of_revert(database, revert));
+        let revert_changed = new_revert_boundary != self.revert_boundary;
+        self.revert_boundary = new_revert_boundary;
 
-        let mut visible: Vec<&Message> = self
-            .messages
-            .values()
-            .filter(|m| self.revert_boundary.as_ref().is_none_or(|boundary| m.position < *boundary))
-            .collect();
-        visible.sort_by(|a, b| a.position.cmp(&b.position));
-        let entries: Vec<AgentTranscriptEntry> = visible.into_iter().map(|m| m.entry.clone()).collect();
-        let timeline = AgentTimeline::from_entries(&entries);
-        if self.last_timeline.as_ref() == Some(&timeline) {
+        if !appended_cleanly || revert_changed || self.revert_boundary.is_some() {
+            let mut visible: Vec<&Message> = self
+                .messages
+                .values()
+                .filter(|m| self.revert_boundary.as_ref().is_none_or(|boundary| m.position < *boundary))
+                .collect();
+            visible.sort_by(|a, b| a.position.cmp(&b.position));
+            let refs: Vec<&AgentTranscriptEntry> = visible.into_iter().map(|m| &m.entry).collect();
+            self.timeline.rebuild_refs(&refs);
+        }
+        if self.last_timeline.as_ref() == Some(self.timeline.timeline()) {
             return Outcome::Unchanged;
         }
+        let timeline = self.timeline.snapshot();
         self.last_timeline = Some(timeline.clone());
         Outcome::Changed(timeline)
     }
@@ -247,6 +255,7 @@ impl OpenCodeTranscriptReader {
         self.lower_bound = None;
         self.newest = None;
         self.revert_boundary = None;
+        self.timeline.clear();
         self.last_timeline = None;
     }
 
@@ -333,9 +342,16 @@ impl OpenCodeTranscriptReader {
         }
     }
 
-    /// Re-reads the messages updated since `previous`, and those whose parts were. Returns false
-    /// when rows went missing, which needs a full reload.
-    fn read_changes(&mut self, database: &Connection, previous: &Signature, expected_count: i64) -> bool {
+    /// Re-reads the messages updated since `previous`, and those whose parts were. Returns `None`
+    /// when rows went missing (needs full reload), `Some(true)` when only strictly newer messages
+    /// were linearly appended into `self.timeline`, and `Some(false)` when existing messages were
+    /// rewritten or truncated and `self.timeline` must be rebuilt from `self.messages`.
+    fn read_changes(
+        &mut self,
+        database: &Connection,
+        previous: &Signature,
+        expected_count: i64,
+    ) -> Option<bool> {
         let id = self.source.conversation_id.clone();
         let (changed_sql, parts_sql, message_sql) = match self.tables {
             Tables::Current => (
@@ -350,22 +366,15 @@ impl OpenCodeTranscriptReader {
             ),
         };
 
-        let Some(mut rows) = query(database, changed_sql, &[&id, &previous.messages_updated], row) else {
-            return false;
-        };
+        let mut rows = query(database, changed_sql, &[&id, &previous.messages_updated], row)?;
         let mut changed_ids: HashSet<String> = rows.iter().map(|r| r.id.clone()).collect();
         if self.signature.as_ref().map_or(0, |s| s.part_count) > 0 {
-            let Some(owners) = query(database, parts_sql, &[&id, &previous.parts_updated], |r| text(r, 0))
-            else {
-                return false;
-            };
+            let owners = query(database, parts_sql, &[&id, &previous.parts_updated], |r| text(r, 0))?;
             for message_id in owners.into_iter().flatten() {
                 if !changed_ids.insert(message_id.clone()) {
                     continue;
                 }
-                let Some(owner) = query(database, message_sql, &[&id, &message_id], row) else {
-                    return false;
-                };
+                let owner = query(database, message_sql, &[&id, &message_id], row)?;
                 rows.extend(owner);
             }
         }
@@ -373,13 +382,22 @@ impl OpenCodeTranscriptReader {
         let added: Vec<&Row> =
             rows.iter().filter(|r| self.newest.as_ref().is_none_or(|n| r.position > *n)).collect();
         if previous.message_count + added.len() as i64 != expected_count {
-            return false;
+            return None;
         }
         let newest_added = added.iter().map(|r| r.position.clone()).max();
+        let mut linear_append = self.revert_boundary.is_none() && added.len() == rows.len();
+
+        // Sort strictly appended rows by position so `try_append` applies them in order.
+        if linear_append {
+            rows.sort_by(|a, b| a.position.cmp(&b.position));
+        }
 
         for row in &rows {
             if self.lower_bound.as_ref().is_none_or(|bound| row.position >= *bound) {
                 let entry = self.entry(database, row);
+                if linear_append && !self.timeline.try_append(&entry) {
+                    linear_append = false;
+                }
                 self.messages.insert(row.id.clone(), Message { position: row.position.clone(), entry });
             }
         }
@@ -392,8 +410,9 @@ impl OpenCodeTranscriptReader {
             let first_kept = positions[positions.len() - TranscriptFollower::ENTRY_LIMIT].clone();
             self.messages.retain(|_, m| m.position >= first_kept);
             self.lower_bound = Some(first_kept);
+            linear_append = false;
         }
-        true
+        Some(linear_append)
     }
 
     fn entry(&self, database: &Connection, row: &Row) -> AgentTranscriptEntry {

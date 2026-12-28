@@ -4,7 +4,7 @@
 //! thread started under one account resumes under another. New codex panes
 //! get the chosen account's `CODEX_HOME`; running panes keep theirs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -82,6 +82,13 @@ pub(crate) struct CodexAccountManager {
     queue: Mutex<()>,
 }
 
+/// Auth snapshots already read during [`CodexAccountManager::list_with_credentials`] so usage
+/// resolution reuses them without reading every `auth.json` twice.
+#[derive(Default)]
+pub(crate) struct CodexCredentialsSnapshot {
+    auths: Vec<(String, PathBuf, CodexAuth)>,
+}
+
 pub(crate) const MARKER_FILE: &str = ".soprano-managed-home";
 /// Row id for Codex's `~/.codex` login (never shown as "System default" in the UI).
 pub const CODEX_HOME_ROW_ID: &str = "codex-default";
@@ -121,11 +128,24 @@ impl CodexAccountManager {
 
     // MARK: - Listing
 
+    #[cfg(test)]
     pub fn list(&self) -> AccountList {
+        self.list_with_credentials().0
+    }
+
+    /// Reads `~/.codex/auth.json` and each managed `auth.json` once, returning both the UI
+    /// rows and a credential snapshot for [`Self::resolve_usage_credentials`].
+    pub(crate) fn list_with_credentials(&self) -> (AccountList, CodexCredentialsSnapshot) {
         let mut list = AccountList::new(AccountProvider::Codex);
         let state = self.state();
         let now = Utc::now();
-        let default_auth = CodexAuth::read(&self.paths.codex_default_home());
+        let mut auths = Vec::with_capacity(state.accounts.len() + 1);
+
+        let default_home = self.paths.codex_default_home();
+        let default_auth = CodexAuth::read(&default_home);
+        if let Some(auth) = default_auth.as_ref() {
+            auths.push((CODEX_HOME_ROW_ID.to_owned(), default_home, auth.clone()));
+        }
         let has_default = default_auth
             .as_ref()
             .is_some_and(|auth| !state.accounts.iter().any(|record| record.identity.matches(&auth.identity)));
@@ -141,13 +161,18 @@ impl CodexAccountManager {
             });
         }
         list.accounts.extend(state.accounts.iter().map(|record| {
-            let auth = CodexAuth::read(&self.home(&record.id));
+            let home = self.home(&record.id);
+            let auth = CodexAuth::read(&home);
             let problem = codex_auth_problem(auth.as_ref(), &now);
+            let plan = auth.as_ref().and_then(|auth| auth.plan.clone()).or_else(|| record.plan.clone());
+            if let Some(auth) = auth {
+                auths.push((record.id.clone(), home, auth));
+            }
             AccountRow {
                 id: record.id.clone(),
                 identity: record.identity.clone(),
                 organization_name: record.organization_name.clone(),
-                plan: auth.as_ref().and_then(|auth| auth.plan.clone()).or_else(|| record.plan.clone()),
+                plan,
                 added_at: Some(record.created_at),
                 usage: None,
                 usage_notice: None,
@@ -160,16 +185,29 @@ impl CodexAccountManager {
             _ if has_default => Some(CODEX_HOME_ROW_ID.into()),
             _ => list.accounts.first().map(|row| row.id.clone()),
         };
-        list
+        (list, CodexCredentialsSnapshot { auths })
     }
 
     pub fn usage_credentials(&self) -> UsageCredentialsBatch {
+        let (_, snapshot) = self.list_with_credentials();
+        self.resolve_usage_credentials(snapshot, None)
+    }
+
+    /// Resolves usable access tokens from a snapshot captured by [`Self::list_with_credentials`],
+    /// avoiding duplicate `auth.json` reads and refreshing expired tokens only for `only_row_ids`
+    /// (or all rows when `None`).
+    pub(crate) fn resolve_usage_credentials(
+        &self,
+        snapshot: CodexCredentialsSnapshot,
+        only_row_ids: Option<&HashSet<String>>,
+    ) -> UsageCredentialsBatch {
         let _serial = self.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut homes = vec![(CODEX_HOME_ROW_ID.to_owned(), self.paths.codex_default_home())];
-        homes.extend(self.state().accounts.iter().map(|record| (record.id.clone(), self.home(&record.id))));
+        let wants = |row_id: &str| only_row_ids.is_none_or(|ids| ids.contains(row_id));
         let mut batch = UsageCredentialsBatch::default();
-        for (row_id, home) in homes {
-            let Some(auth) = CodexAuth::read(&home) else { continue };
+        for (row_id, home, auth) in snapshot.auths {
+            if !wants(&row_id) {
+                continue;
+            }
             let now = Utc::now();
             let expired = auth.access_token_expiry.is_some_and(|expiry| expiry <= now);
             let token_result = match auth.access_token.filter(|t| !t.is_empty() && !expired) {

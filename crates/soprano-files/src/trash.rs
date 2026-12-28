@@ -29,7 +29,7 @@ pub enum TrashedItem {
 }
 
 /// Something that can trash items reporting their new location.
-pub trait TrashBin {
+pub trait TrashBin: Send + Sync {
     fn trash(&self, path: &Path) -> Result<TrashedItem, String>;
 }
 

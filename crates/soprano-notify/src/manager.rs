@@ -239,16 +239,25 @@ impl NotificationManager {
     }
 
     /// Call with the changes drained from the workspace: a model change may have brought a
-    /// tab to focus, and that tab's marks and banners go.
+    /// tab to focus, and that tab's marks and banners go. Also prunes closed tabs from
+    /// `hook_reported` so it does not grow unboundedly over long sessions.
     pub fn workspace_did_change(&mut self, workspace: &mut Workspace, changes: &[WorkspaceChange]) {
         if changes.iter().any(|change| matches!(change, WorkspaceChange::Model | WorkspaceChange::Layout)) {
             self.clear_for_focused_target(workspace);
+            if !self.hook_reported.is_empty() {
+                self.hook_reported.retain(|target| workspace.tab(&target.pane_id, &target.tab_id).is_some());
+            }
         }
     }
 
     /// The tab that counts as focused: keyboard focus inside the frontmost app.
     pub fn focused_target(&self) -> Option<TerminalTarget> {
         self.shared.focused_target()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hook_reported_count(&self) -> usize {
+        self.hook_reported.len()
     }
 
     fn is_focused(&self, target: &TerminalTarget) -> bool {
@@ -553,6 +562,9 @@ impl NotificationManager {
     pub fn tick(&mut self, now: Instant, workspace: &mut Workspace) {
         self.recent_events.retain(|_, (_, at)| now.saturating_duration_since(*at) < DUPLICATE_WINDOW);
         self.recent_notifications.retain(|_, (_, at)| now.saturating_duration_since(*at) < DUPLICATE_WINDOW);
+        if !self.hook_reported.is_empty() {
+            self.hook_reported.retain(|target| workspace.tab(&target.pane_id, &target.tab_id).is_some());
+        }
         let monitored: Vec<TerminalTarget> = workspace
             .panes()
             .values()

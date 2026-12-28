@@ -2,12 +2,17 @@
 //! root immediately, including any queued batches.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc::unbounded;
 use gpui::{Context, Task};
 use soprano_files::watcher::POLL_INTERVAL;
 use soprano_files::{BackgroundWatch, FileSystemWatcher};
+
+/// If `watch_tree` finishes registration within this window after the panel just started its
+/// own initial load, suppress the synthetic empty rescan so startup doesn't double-reload.
+const INITIAL_RESCAN_SUPPRESS_WINDOW: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub(super) struct PanelWatcher {
@@ -22,6 +27,7 @@ impl PanelWatcher {
         cx: &mut Context<T>,
         handle: fn(&mut T, &[PathBuf], bool, &mut Context<T>),
     ) {
+        let started_at = Instant::now();
         let (sender, mut receiver) = unbounded::<(Vec<PathBuf>, bool)>();
         self.watch.watch_tree(paths, move |paths, rescan| {
             let _ = sender.unbounded_send((paths, rescan));
@@ -37,8 +43,15 @@ impl PanelWatcher {
             }
         }));
         self.delivery = Some(cx.spawn(async move |this, cx| {
+            let mut first = true;
             while let Some((paths, rescan)) = receiver.next().await {
                 pending.take();
+                if first {
+                    first = false;
+                    if paths.is_empty() && rescan && started_at.elapsed() < INITIAL_RESCAN_SUPPRESS_WINDOW {
+                        continue;
+                    }
+                }
                 if this.update(cx, |this, cx| handle(this, &paths, rescan, cx)).is_err() {
                     break;
                 }

@@ -15,6 +15,7 @@ use gpui::{
     MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollStrategy, SharedString, Styled,
     Subscription, Task, UniformListScrollHandle, Window, div, prelude::*, uniform_list,
 };
+use soprano_files::ExplorerRoot;
 use soprano_files::root::{external_git_directory, real_path, relative_path_in_roots};
 use soprano_git::branch::repository_root;
 use soprano_git::{GitChange, GitChangeArea, GitChangeList, GitFileStatus, GitStatusSnapshot};
@@ -73,6 +74,11 @@ pub struct ChangesPanel {
     /// `None` until the first read for the current root finishes; false when git failed.
     last_read_succeeded: Option<bool>,
     change_list: GitChangeList,
+    /// Cached summary stats recomputed in `show()` so `render()` avoids building a `HashSet`
+    /// every frame.
+    unique_files: usize,
+    total_added: usize,
+    total_deleted: usize,
     generation: u64,
     gate: RefreshGate,
     timer: Option<Task<()>>,
@@ -110,6 +116,9 @@ impl ChangesPanel {
             ignored: GitStatusSnapshot::empty(),
             last_read_succeeded: None,
             change_list: GitChangeList::empty(),
+            unique_files: 0,
+            total_added: 0,
+            total_deleted: 0,
             generation: 0,
             gate: RefreshGate::default(),
             timer: None,
@@ -186,12 +195,39 @@ impl ChangesPanel {
         if self.last_working_directory.as_deref() == Some(cwd) {
             return;
         }
-        self.last_working_directory = Some(cwd.to_owned());
         let expanded = soprano_platform::paths::expand_tilde(cwd);
+        let target =
+            repository_root(&expanded.to_string_lossy()).map_or(Target::NotRepository, Target::Repository);
+        self.apply_working_directory(cwd, expanded, target, cx);
+    }
+
+    /// Sets the working directory using a pre-resolved [`ExplorerRoot`] shared by
+    /// `RightSidebar`, avoiding a duplicate upward `.git` walk.
+    pub(crate) fn set_working_directory_with_root(
+        &mut self,
+        cwd: &str,
+        root: ExplorerRoot,
+        cx: &mut Context<Self>,
+    ) {
+        if self.last_working_directory.as_deref() == Some(cwd) {
+            return;
+        }
+        let expanded = soprano_platform::paths::expand_tilde(cwd);
+        let target =
+            if root.is_git_repository { Target::Repository(root.path) } else { Target::NotRepository };
+        self.apply_working_directory(cwd, expanded, target, cx);
+    }
+
+    fn apply_working_directory(
+        &mut self,
+        cwd: &str,
+        expanded: PathBuf,
+        target: Target,
+        cx: &mut Context<Self>,
+    ) {
+        self.last_working_directory = Some(cwd.to_owned());
         self.real_working_directory = real_path(&expanded);
-        self.working_directory = Some(expanded.clone());
-        let expanded = expanded.to_string_lossy().into_owned();
-        let target = repository_root(&expanded).map_or(Target::NotRepository, Target::Repository);
+        self.working_directory = Some(expanded);
         self.target = Some(target.clone());
         if self.is_active && Some(&target) != self.shown_target.as_ref() {
             self.apply(target, cx);
@@ -319,9 +355,7 @@ impl ChangesPanel {
         cx.spawn(async move |this, cx| {
             let (list, ignored) = cx
                 .background_executor()
-                .spawn(async move {
-                    (soprano_git::reader::changes(&root), soprano_git::reader::ignored_paths(&root))
-                })
+                .spawn(async move { soprano_git::reader::changes_with_ignored(&root) })
                 .await;
             this.update(cx, |this, cx| this.finish_refresh(list, ignored, generation, cx)).ok();
         })
@@ -356,6 +390,11 @@ impl ChangesPanel {
         if !changed {
             return;
         }
+        let unique: HashSet<&str> =
+            self.change_list.changes.iter().map(|change| change.path.as_str()).collect();
+        self.unique_files = unique.len();
+        self.total_added = self.change_list.changes.iter().filter_map(|change| change.lines_added).sum();
+        self.total_deleted = self.change_list.changes.iter().filter_map(|change| change.lines_deleted).sum();
         if !keeping_state {
             self.selected = None;
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -708,10 +747,9 @@ impl ChangesPanel {
 impl Render for ChangesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.soprano_theme().clone();
-        let files: HashSet<&str> =
-            self.change_list.changes.iter().map(|change| change.path.as_str()).collect();
-        let added: usize = self.change_list.changes.iter().filter_map(|change| change.lines_added).sum();
-        let deleted: usize = self.change_list.changes.iter().filter_map(|change| change.lines_deleted).sum();
+        let unique_files = self.unique_files;
+        let added = self.total_added;
+        let deleted = self.total_deleted;
         let has_root = self.root.is_some();
         let root_name = self.root.as_ref().map(|root| {
             let name = root.file_name().map(|name| name.to_string_lossy().into_owned());
@@ -734,10 +772,10 @@ impl Render for ChangesPanel {
                         .border_color(t.border)
                         .text_size(t.z(10.))
                         .text_color(t.muted)
-                        .child(if files.len() == 1 {
+                        .child(if unique_files == 1 {
                             "1 file".to_owned()
                         } else {
-                            format!("{} files", files.len())
+                            format!("{unique_files} files")
                         }),
                 )
             })

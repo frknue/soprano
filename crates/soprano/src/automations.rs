@@ -7,7 +7,7 @@
 //! host's workspace-reading methods: starting a terminal is recorded and done right after the
 //! lease ends ([`drive`] returns, the content host builds or restarts the view).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{App, AppContext, Entity, Window};
@@ -34,8 +34,21 @@ struct AppHost<'a> {
     cx: &'a mut App,
     content: &'a Entity<ContentHost>,
     notifications: &'a Rc<RefCell<NotificationManager>>,
-    display_is_awake: bool,
+    /// Computed lazily on demand so CoreGraphics is never queried when no automation is
+    /// starting or retrying a terminal.
+    display_is_awake: Cell<Option<bool>>,
     starts: Vec<TerminalTarget>,
+}
+
+impl AppHost<'_> {
+    fn check_display_awake(&self) -> bool {
+        if let Some(awake) = self.display_is_awake.get() {
+            return awake;
+        }
+        let awake = crate::power::display_is_awake();
+        self.display_is_awake.set(Some(awake));
+        awake
+    }
 }
 
 impl AutomationHost for AppHost<'_> {
@@ -48,7 +61,7 @@ impl AutomationHost for AppHost<'_> {
     }
 
     fn start_terminal(&mut self, target: &TerminalTarget) -> bool {
-        if !self.display_is_awake {
+        if !self.check_display_awake() {
             return false;
         }
         self.starts.push(target.clone());
@@ -77,7 +90,7 @@ impl AutomationHost for AppHost<'_> {
     }
 
     fn display_is_awake(&self) -> bool {
-        self.display_is_awake
+        self.check_display_awake()
     }
 
     fn notify(&mut self, title: &str, body: &str, run_id: &str) {
@@ -85,8 +98,8 @@ impl AutomationHost for AppHost<'_> {
     }
 }
 
-/// Runs `f` on the controller with the app's host, notifies the controller entity (the page
-/// re-renders), then starts the terminals the call asked for.
+/// Runs `f` on the controller with the app's host, notifies the controller entity when its
+/// state actually changed, then starts the terminals the call asked for.
 pub fn drive<R>(
     context: &AutomationContext,
     window: &mut Window,
@@ -94,14 +107,23 @@ pub fn drive<R>(
     f: impl FnOnce(&mut AutomationController, &mut dyn AutomationHost) -> R,
 ) -> R {
     let AutomationContext { controller, workspace, content, notifications } = context;
-    let display_is_awake = crate::power::display_is_awake();
     let (result, starts) = workspace.update_with(cx, |ws, cx| {
         controller.update(cx, |controller, cx| {
-            let mut host =
-                AppHost { workspace: ws, cx, content, notifications, display_is_awake, starts: Vec::new() };
+            let before = (controller.revision(), controller.is_waiting_for_display());
+            let mut host = AppHost {
+                workspace: ws,
+                cx,
+                content,
+                notifications,
+                display_is_awake: Cell::new(None),
+                starts: Vec::new(),
+            };
             let result = f(controller, &mut host);
             let starts = std::mem::take(&mut host.starts);
-            cx.notify();
+            let after = (controller.revision(), controller.is_waiting_for_display());
+            if after != before || !starts.is_empty() {
+                cx.notify();
+            }
             (result, starts)
         })
     });
@@ -130,10 +152,15 @@ pub fn create_controller(
     let store = soprano_automations::AutomationStore::new(Some(
         soprano_automations::AutomationStore::default_file(identity),
     ));
-    let display_is_awake = crate::power::display_is_awake();
     workspace.update_with(cx, |ws, cx| {
-        let mut host =
-            AppHost { workspace: ws, cx, content, notifications, display_is_awake, starts: Vec::new() };
+        let mut host = AppHost {
+            workspace: ws,
+            cx,
+            content,
+            notifications,
+            display_is_awake: Cell::new(None),
+            starts: Vec::new(),
+        };
         let controller = AutomationController::new(store, config, environment, &mut host);
         host.cx.new(|_| controller)
     })

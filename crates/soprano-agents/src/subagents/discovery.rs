@@ -14,8 +14,8 @@ use soprano_types::SubagentState;
 
 use crate::agy::AgyTranscriptDecoder;
 use crate::hermes::{
-    HermesTranscriptReader, column_or, load_lineage, load_sessions_where, open_read_only, placeholders, real,
-    table_columns, text,
+    HermesTranscriptReader, column_or, load_lineage_with_columns, load_sessions_where_with_columns,
+    open_read_only, placeholders, real, table_columns, text,
 };
 use crate::json::{Object, bool_true, obj_at, objects, parse_object, str_at};
 use crate::opencode_reader::opencode_database_candidates;
@@ -110,6 +110,25 @@ impl Discovery {
     }
 }
 
+/// Persistent read-only SQLite connection paired with cached `PRAGMA table_info(...)` column
+/// sets so 2-second subagent polls avoid reopening databases and re-querying table schemas.
+struct CachedDb {
+    path: PathBuf,
+    connection: Connection,
+    columns: HashMap<&'static str, HashSet<String>>,
+}
+
+impl CachedDb {
+    fn open(path: &Path) -> Option<Self> {
+        let connection = open_read_only(path)?;
+        Some(Self { path: path.to_path_buf(), connection, columns: HashMap::new() })
+    }
+
+    fn table_columns(&mut self, table: &'static str) -> &HashSet<String> {
+        self.columns.entry(table).or_insert_with(|| table_columns(&self.connection, table))
+    }
+}
+
 /// What discovery keeps between polls for one parent.
 #[derive(Default)]
 struct ParentCache {
@@ -118,6 +137,8 @@ struct ParentCache {
     /// The parent's transcript (JSON Lines CLIs) or database (OpenCode, Hermes), once found.
     location: Option<PathBuf>,
     last_lookup: Option<Instant>,
+    /// Persistent read-only SQLite connection + cached table schemas (Codex, OpenCode, Hermes).
+    db: Option<CachedDb>,
     /// OpenCode: the parent is a 1.x `session` row rather than a 2.x `session_v2` one.
     legacy_opencode: bool,
     /// First records of subagent transcripts, by path.
@@ -165,6 +186,16 @@ impl ParentCache {
     /// Searches for the database again on a later poll.
     fn lose_location(&mut self) {
         self.location = None;
+        self.db = None;
+    }
+
+    /// Reuses an existing read-only connection for `path` (and its cached `PRAGMA table_info`
+    /// sets), opening it only when first needed or when `path` changed.
+    fn database(&mut self, path: &Path) -> Option<&mut CachedDb> {
+        if self.db.as_ref().is_none_or(|db| db.path != path) {
+            self.db = CachedDb::open(path);
+        }
+        self.db.as_mut()
     }
 
     /// The first records of `path`, read until they are complete and kept from then on.
@@ -518,10 +549,19 @@ fn codex(
     home: &Path,
     now: Date,
 ) -> Option<Vec<Discovered>> {
-    let Some(path) = codex_state_database(home) else { return Some(Vec::new()) };
-    let database = open_read_only(&path)?;
-    let children = codex_children(&database, &parent.conversation_id)?;
-    drop(database);
+    let Some(path) = codex_state_database(home) else {
+        cache.db = None;
+        return Some(Vec::new());
+    };
+    let children = {
+        let db = cache.database(&path)?;
+        let columns = db.table_columns("threads").clone();
+        codex_children(&db.connection, &columns, &parent.conversation_id)
+    };
+    let Some(children) = children else {
+        cache.db = None;
+        return None;
+    };
     Some(children.into_iter().map(|child| codex_child(cache, child, now)).collect())
 }
 
@@ -540,8 +580,11 @@ fn codex_state_database(home: &Path) -> Option<PathBuf> {
         .map(|(_, path)| path)
 }
 
-fn codex_children(database: &Connection, parent_id: &str) -> Option<Vec<CodexChild>> {
-    let columns = table_columns(database, "threads");
+fn codex_children(
+    database: &Connection,
+    columns: &HashSet<String>,
+    parent_id: &str,
+) -> Option<Vec<CodexChild>> {
     let column = |name: &str| if columns.contains(name) { format!("t.{name}") } else { "NULL".to_owned() };
     let milliseconds = |name: &str| match (columns.contains(&format!("{name}_ms")), columns.contains(name)) {
         (true, true) => format!("coalesce(t.{name}_ms, t.{name} * 1000)"),
@@ -691,66 +734,69 @@ fn opencode(
     });
     cache.legacy_opencode = legacy;
     let Some(path) = located else { return Some(Vec::new()) };
-    let Some(database) = open_read_only(&path) else {
-        cache.lose_location();
-        return None;
-    };
     let table = if legacy { "session" } else { "session_v2" };
-    let columns = table_columns(&database, table);
-    let pick = |name: &'static str| column_or(&columns, name, "NULL");
-    // Table names are fixed literals, never input.
-    let sql = format!(
-        "SELECT id, {}, {}, {}, {}, {}, {}, {} FROM {table} WHERE parent_id = ?",
-        pick("title"),
-        pick("agent"),
-        pick("time_created"),
-        pick("time_updated"),
-        pick("time_busy"),
-        pick("time_idle"),
-        pick("idle_outcome"),
-    );
-    let tracks_busy = columns.contains("time_busy");
     let database_path = path.to_string_lossy().into_owned();
-    let mut statement = database.prepare(&sql).ok()?;
-    let rows = statement.query_map([id], |row| {
-        let id = text(row, 0).unwrap_or_default();
-        let updated = real(row, 4).and_then(date_from_millis);
-        let (busy, idle) = (real(row, 5), real(row, 6));
-        let (state, finished_at) = if tracks_busy {
-            if busy.is_some_and(|busy| idle.is_none_or(|idle| busy > idle)) {
-                running_unless_stale(updated.max(busy.and_then(date_from_millis)), now)
+    let result = (|| -> Option<Vec<Discovered>> {
+        let db = cache.database(&path)?;
+        let columns = db.table_columns(table).clone();
+        let pick = |name: &'static str| column_or(&columns, name, "NULL");
+        // Table names are fixed literals, never input.
+        let sql = format!(
+            "SELECT id, {}, {}, {}, {}, {}, {}, {} FROM {table} WHERE parent_id = ?",
+            pick("title"),
+            pick("agent"),
+            pick("time_created"),
+            pick("time_updated"),
+            pick("time_busy"),
+            pick("time_idle"),
+            pick("idle_outcome"),
+        );
+        let tracks_busy = columns.contains("time_busy");
+        let mut statement = db.connection.prepare(&sql).ok()?;
+        let rows = statement.query_map([id], |row| {
+            let id = text(row, 0).unwrap_or_default();
+            let updated = real(row, 4).and_then(date_from_millis);
+            let (busy, idle) = (real(row, 5), real(row, 6));
+            let (state, finished_at) = if tracks_busy {
+                if busy.is_some_and(|busy| idle.is_none_or(|idle| busy > idle)) {
+                    running_unless_stale(updated.max(busy.and_then(date_from_millis)), now)
+                } else {
+                    let state = match text(row, 7).as_deref() {
+                        Some("failed") => SubagentState::Failed,
+                        Some("interrupted") => SubagentState::Stopped,
+                        _ => SubagentState::Done,
+                    };
+                    (state, idle.and_then(date_from_millis).or(updated))
+                }
+            } else if updated.is_some_and(|updated| within(updated, now, LEGACY_OPENCODE_ACTIVE)) {
+                (SubagentState::Running, None)
             } else {
-                let state = match text(row, 7).as_deref() {
-                    Some("failed") => SubagentState::Failed,
-                    Some("interrupted") => SubagentState::Stopped,
-                    _ => SubagentState::Done,
-                };
-                (state, idle.and_then(date_from_millis).or(updated))
-            }
-        } else if updated.is_some_and(|updated| within(updated, now, LEGACY_OPENCODE_ACTIVE)) {
-            (SubagentState::Running, None)
-        } else {
-            (SubagentState::Done, updated)
-        };
-        let title = text(row, 1).map(|title| first_line(&title)).filter(|title| !title.is_empty());
-        Ok(Discovered {
-            name: title.unwrap_or_else(|| id.clone()),
-            agent_type: non_empty(text(row, 2).as_deref()),
-            task: None,
-            state,
-            started_at: real(row, 3).and_then(date_from_millis),
-            finished_at,
-            outcome: None,
-            source: Some(AgentTranscriptSource {
-                format: AgentTranscriptFormat::OpenCode,
-                conversation_id: id.clone(),
-                path: Some(database_path.clone()),
-            }),
-            id,
-        })
-    });
-    let rows = rows.ok()?.collect::<Result<Vec<_>, _>>().ok()?;
-    Some(rows.into_iter().filter(|child| !child.id.is_empty()).collect())
+                (SubagentState::Done, updated)
+            };
+            let title = text(row, 1).map(|title| first_line(&title)).filter(|title| !title.is_empty());
+            Ok(Discovered {
+                name: title.unwrap_or_else(|| id.clone()),
+                agent_type: non_empty(text(row, 2).as_deref()),
+                task: None,
+                state,
+                started_at: real(row, 3).and_then(date_from_millis),
+                finished_at,
+                outcome: None,
+                source: Some(AgentTranscriptSource {
+                    format: AgentTranscriptFormat::OpenCode,
+                    conversation_id: id.clone(),
+                    path: Some(database_path.clone()),
+                }),
+                id,
+            })
+        });
+        let rows = rows.ok()?.collect::<Result<Vec<_>, _>>().ok()?;
+        Some(rows.into_iter().filter(|child| !child.id.is_empty()).collect())
+    })();
+    if result.is_none() {
+        cache.lose_location();
+    }
+    result
 }
 
 fn holds(database: &Connection, table: &str, id: &str) -> bool {
@@ -775,23 +821,29 @@ fn hermes(
     else {
         return Some(Vec::new());
     };
-    let Some(database) = open_read_only(&path) else {
+    let database_path = path.to_string_lossy().into_owned();
+    let queried = (|| -> Option<(Vec<crate::hermes::SessionRow>, HashMap<String, f64>)> {
+        let db = cache.database(&path)?;
+        let columns = db.table_columns("sessions").clone();
+        let segments = load_lineage_with_columns(&db.connection, id, &columns)
+            .map(|graph| graph.chain(id))
+            .filter(|chain| !chain.is_empty())
+            .unwrap_or_else(|| vec![id.to_owned()]);
+        let filter = format!("WHERE parent_session_id IN ({})", placeholders(segments.len()));
+        let children: Vec<_> =
+            load_sessions_where_with_columns(&db.connection, &filter, &segments, &columns)?
+                .into_iter()
+                .filter(|row| row.is_subagent())
+                .collect();
+        let running: Vec<String> =
+            children.iter().filter(|row| row.ended_at.is_none()).map(|row| row.id.clone()).collect();
+        let newest_messages = newest_message_times(&db.connection, &running);
+        Some((children, newest_messages))
+    })();
+    let Some((children, newest_messages)) = queried else {
         cache.lose_location();
         return None;
     };
-    let segments = load_lineage(&database, id)
-        .map(|graph| graph.chain(id))
-        .filter(|chain| !chain.is_empty())
-        .unwrap_or_else(|| vec![id.to_owned()]);
-    let filter = format!("WHERE parent_session_id IN ({})", placeholders(segments.len()));
-    let children: Vec<_> = load_sessions_where(&database, &filter, &segments)?
-        .into_iter()
-        .filter(|row| row.is_subagent())
-        .collect();
-    let running: Vec<String> =
-        children.iter().filter(|row| row.ended_at.is_none()).map(|row| row.id.clone()).collect();
-    let newest_messages = newest_message_times(&database, &running);
-    let database_path = path.to_string_lossy().into_owned();
     let seconds = |value: Option<f64>| value.and_then(|s| date_from_millis(s * 1_000.0));
     Some(
         children

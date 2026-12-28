@@ -148,8 +148,6 @@ pub struct Shell {
     pub sidebar_visible: bool,
     /// The width the sidebar has (and reopens at).
     pub sidebar_width: f32,
-    /// The resize handle is hovered or dragged: the sidebar edge shows it.
-    pub sidebar_resize_highlighted: bool,
     pub keybinding_mode: KeybindingState,
     /// Control is held: agent jump numbers show in the sidebar's Agents section.
     pub control_held: bool,
@@ -225,7 +223,6 @@ impl Shell {
             keybindings,
             sidebar_visible,
             sidebar_width,
-            sidebar_resize_highlighted: false,
             keybinding_mode: KeybindingState::Normal,
             control_held: false,
             page: None,

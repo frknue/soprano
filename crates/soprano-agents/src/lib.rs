@@ -9,6 +9,7 @@ pub mod agy;
 pub mod chat_turns;
 pub mod claude;
 pub mod codex;
+mod codex_segments;
 pub mod dashboard;
 pub mod hermes;
 pub mod history;

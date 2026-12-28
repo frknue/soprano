@@ -75,17 +75,26 @@ pub(crate) fn token_highlights(
     tokens: &[SyntaxToken],
     color: impl Fn(soprano_text::SyntaxTokenKind) -> HighlightStyle,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
-    let mut sorted: Vec<&SyntaxToken> = tokens.iter().collect();
-    sorted.sort_by_key(|token| token.range.start);
-    let mut result: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    let mut result: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(tokens.len());
     let mut end = 0;
-    for token in sorted {
+    let mut push_token = |token: &SyntaxToken| {
         let range = token.range.start.max(end)..token.range.end.min(text.len());
         if range.is_empty() || !text.is_char_boundary(range.start) || !text.is_char_boundary(range.end) {
-            continue;
+            return;
         }
         end = range.end;
         result.push((range, color(token.kind)));
+    };
+    if tokens.windows(2).all(|pair| pair[0].range.start <= pair[1].range.start) {
+        for token in tokens {
+            push_token(token);
+        }
+    } else {
+        let mut sorted: Vec<&SyntaxToken> = tokens.iter().collect();
+        sorted.sort_by_key(|token| token.range.start);
+        for token in sorted {
+            push_token(token);
+        }
     }
     result
 }

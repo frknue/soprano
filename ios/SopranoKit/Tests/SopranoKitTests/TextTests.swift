@@ -136,3 +136,16 @@ import Testing
         #expect(text.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true })
     }
 }
+
+@Suite struct SyntaxHighlighting {
+    @Test func languagesInferFromFilePathsAndTokenizeKeywordsStringsAndComments() {
+        #expect(SyntaxHighlight.language(forPath: "src/main.rs") == "rust")
+        #expect(SyntaxHighlight.language(forPath: "ios/App.swift") == "swift")
+        #expect(SyntaxHighlight.language(forPath: "web/index.tsx") == "tsx")
+
+        let tokens = SyntaxHighlight.tokenize("let name = \"Soprano\" // hi", language: "swift")
+        #expect(tokens.contains(SyntaxToken("let", .keyword)))
+        #expect(tokens.contains(SyntaxToken("\"Soprano\"", .string)))
+        #expect(tokens.contains(SyntaxToken("// hi", .comment)))
+    }
+}

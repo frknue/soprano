@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use chrono::{DateTime, Local, TimeZone};
 use serde_json::Value;
@@ -13,6 +13,10 @@ use crate::json::{bool_true, number_int, obj_at, objects_at, parse_object, str_a
 use crate::timeline::date_from_value;
 
 use super::agy::bucket_start;
+use super::cache::{
+    CachedFileGroups, CachedUsageGroup, MergedGroupKey, UsageFileCache, can_use_cached_for_since,
+    contains_bytes, default_usage_cache_path, file_stamp, finish_merged, merge_cached_groups, tz_cache_key,
+};
 use super::folder_name;
 use super::pricing::PricingCatalog;
 use super::statistics::{
@@ -32,13 +36,14 @@ pub struct ClaudeCodeUsageStatistics {
     home: PathBuf,
     temporary_directory: PathBuf,
     claude_config_dir: Option<PathBuf>,
+    cache_path: Option<PathBuf>,
 }
 
 impl ClaudeCodeUsageStatistics {
     pub fn new(home: PathBuf, temporary_directory: PathBuf) -> Self {
         let claude_config_dir =
             std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
-        Self { home, temporary_directory, claude_config_dir }
+        Self { home, temporary_directory, claude_config_dir, cache_path: default_usage_cache_path() }
     }
 
     pub fn with_config_dir(
@@ -46,7 +51,12 @@ impl ClaudeCodeUsageStatistics {
         temporary_directory: PathBuf,
         claude_config_dir: Option<PathBuf>,
     ) -> Self {
-        Self { home, temporary_directory, claude_config_dir }
+        Self { home, temporary_directory, claude_config_dir, cache_path: default_usage_cache_path() }
+    }
+
+    pub fn with_cache_path(mut self, cache_path: Option<PathBuf>) -> Self {
+        self.cache_path = cache_path;
+        self
     }
 }
 
@@ -61,7 +71,7 @@ impl UsageStatisticsService for ClaudeCodeUsageStatistics {
         granularity: UsageGranularity,
     ) -> Result<Vec<UsageGroup>, UsageStatisticsError> {
         let catalog = PricingCatalog::from_home(&self.home);
-        Ok(read_claude_groups(
+        Ok(read_claude_groups_cached(
             &self.home,
             &self.temporary_directory,
             self.claude_config_dir.as_deref(),
@@ -69,6 +79,7 @@ impl UsageStatisticsService for ClaudeCodeUsageStatistics {
             granularity,
             &Local,
             &catalog,
+            self.cache_path.as_deref(),
         ))
     }
 }
@@ -96,6 +107,7 @@ struct UsageEntry {
     cache_write_1h_tokens: u64,
 }
 
+#[cfg(test)]
 fn read_claude_groups<Tz: TimeZone>(
     home: &Path,
     temporary_directory: &Path,
@@ -105,27 +117,81 @@ fn read_claude_groups<Tz: TimeZone>(
     tz: &Tz,
     catalog: &PricingCatalog,
 ) -> Vec<UsageGroup> {
-    let mut merged: HashMap<GroupKey, UsageTotals> = HashMap::new();
-    for path in discover_claude_transcript_paths(home, claude_config_dir) {
+    read_claude_groups_cached(
+        home,
+        temporary_directory,
+        claude_config_dir,
+        since,
+        granularity,
+        tz,
+        catalog,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_claude_groups_cached<Tz: TimeZone>(
+    home: &Path,
+    temporary_directory: &Path,
+    claude_config_dir: Option<&Path>,
+    since: Option<UsageDate>,
+    granularity: UsageGranularity,
+    tz: &Tz,
+    catalog: &PricingCatalog,
+    cache_path: Option<&Path>,
+) -> Vec<UsageGroup> {
+    let paths = discover_claude_transcript_paths(home, claude_config_dir);
+    let active_paths: HashSet<PathBuf> = paths.iter().cloned().collect();
+    let mut cache = UsageFileCache::load(cache_path, AGENT, tz_cache_key(tz, home, temporary_directory));
+    let mut merged: HashMap<MergedGroupKey, UsageTotals> = HashMap::new();
+    let skip_margin = chrono::Duration::from_std(MTIME_SKIP_MARGIN).unwrap_or_default();
+
+    for path in paths {
+        let Some((size, modified_ms)) = file_stamp(&path) else { continue };
         if let Some(cutoff) = since
-            && let Some(modified) = file_modified_at(&path)
-            && modified + chrono::Duration::from_std(MTIME_SKIP_MARGIN).unwrap_or_default() < cutoff
+            && let Some(modified) = DateTime::from_timestamp_millis(modified_ms)
+            && modified + skip_margin < cutoff
         {
             continue;
         }
-        collect_transcript(&path, home, temporary_directory, since, granularity, tz, catalog, &mut merged);
+        if let Some(cached) = cache.get(&path, size, modified_ms) {
+            if can_use_cached_for_since(cached, since, tz) {
+                merge_cached_groups(cached, since, granularity, tz, &mut merged);
+                continue;
+            }
+            // Boundary file straddling a mid-hour `since` cutoff: parse exact slice without evicting cache.
+            collect_transcript_filtered(
+                &path,
+                home,
+                temporary_directory,
+                since,
+                granularity,
+                tz,
+                catalog,
+                &mut merged,
+            );
+            continue;
+        }
+        let parsed = parse_claude_file_hourly(&path, home, temporary_directory, tz, catalog);
+        let can_use = can_use_cached_for_since(&parsed, since, tz);
+        if can_use {
+            merge_cached_groups(&parsed, since, granularity, tz, &mut merged);
+        } else {
+            collect_transcript_filtered(
+                &path,
+                home,
+                temporary_directory,
+                since,
+                granularity,
+                tz,
+                catalog,
+                &mut merged,
+            );
+        }
+        cache.insert(path, size, modified_ms, parsed);
     }
-    merged
-        .into_iter()
-        .map(|(key, totals)| UsageGroup {
-            start: key.start,
-            provider: PROVIDER.to_owned(),
-            model: key.model,
-            agent: AGENT.to_owned(),
-            folder: key.folder,
-            totals,
-        })
-        .collect()
+    cache.save(&active_paths);
+    finish_merged(merged)
 }
 
 /// Discovers every `.jsonl` transcript under `<home>/.claude/projects` (and `CLAUDE_CONFIG_DIR`),
@@ -163,8 +229,58 @@ fn discover_claude_transcript_paths(home: &Path, claude_config_dir: Option<&Path
     paths
 }
 
+fn parse_claude_file_hourly<Tz: TimeZone>(
+    path: &Path,
+    home: &Path,
+    temporary_directory: &Path,
+    tz: &Tz,
+    catalog: &PricingCatalog,
+) -> CachedFileGroups {
+    let (messages, folder) = parse_claude_messages(path, home, temporary_directory);
+    if messages.is_empty() {
+        return CachedFileGroups::default();
+    }
+    let mut min_ts_ms: Option<i64> = None;
+    let mut max_ts_ms: Option<i64> = None;
+    let mut by_key: HashMap<GroupKey, UsageTotals> = HashMap::new();
+    for message in messages {
+        let ts_ms = message.timestamp.timestamp_millis();
+        min_ts_ms = Some(min_ts_ms.map_or(ts_ms, |m| m.min(ts_ms)));
+        max_ts_ms = Some(max_ts_ms.map_or(ts_ms, |m| m.max(ts_ms)));
+        let start = bucket_start(message.timestamp, UsageGranularity::Hour, tz);
+        for entry in message.entries {
+            let model = if entry.model.is_empty() { message.model.clone() } else { entry.model };
+            let totals = catalog.build_request_totals(
+                &model,
+                message.failed,
+                entry.input_tokens,
+                entry.output_tokens,
+                entry.cache_read_tokens,
+                entry.cache_write_5m_tokens,
+                entry.cache_write_1h_tokens,
+            );
+            let key = GroupKey { start, model, folder: folder.clone() };
+            by_key.entry(key).or_default().add(&totals);
+        }
+    }
+    let groups = by_key
+        .into_iter()
+        .map(|(key, totals)| {
+            CachedUsageGroup::from_group(&UsageGroup {
+                start: key.start,
+                provider: PROVIDER.to_owned(),
+                model: key.model,
+                agent: AGENT.to_owned(),
+                folder: key.folder,
+                totals,
+            })
+        })
+        .collect();
+    CachedFileGroups { min_ts_ms, max_ts_ms, groups }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn collect_transcript<Tz: TimeZone>(
+fn collect_transcript_filtered<Tz: TimeZone>(
     path: &Path,
     home: &Path,
     temporary_directory: &Path,
@@ -172,8 +288,36 @@ fn collect_transcript<Tz: TimeZone>(
     granularity: UsageGranularity,
     tz: &Tz,
     catalog: &PricingCatalog,
-    merged: &mut HashMap<GroupKey, UsageTotals>,
+    merged: &mut HashMap<MergedGroupKey, UsageTotals>,
 ) {
+    let (messages, folder) = parse_claude_messages(path, home, temporary_directory);
+    for message in messages {
+        if since.is_some_and(|cutoff| message.timestamp < cutoff) {
+            continue;
+        }
+        let start = bucket_start(message.timestamp, granularity, tz);
+        for entry in message.entries {
+            let model = if entry.model.is_empty() { message.model.clone() } else { entry.model };
+            let totals = catalog.build_request_totals(
+                &model,
+                message.failed,
+                entry.input_tokens,
+                entry.output_tokens,
+                entry.cache_read_tokens,
+                entry.cache_write_5m_tokens,
+                entry.cache_write_1h_tokens,
+            );
+            let key = (start, PROVIDER.to_owned(), model, AGENT.to_owned(), folder.clone());
+            merged.entry(key).or_default().add(&totals);
+        }
+    }
+}
+
+fn parse_claude_messages(
+    path: &Path,
+    home: &Path,
+    temporary_directory: &Path,
+) -> (Vec<MessageUsage>, String) {
     let mut cwd: Option<String> = None;
     // Deduplicate streaming rows by message id while keeping deterministic order.
     let mut by_id: HashMap<String, usize> = HashMap::new();
@@ -226,33 +370,9 @@ fn collect_transcript<Tz: TimeZone>(
         }
     });
 
-    if messages.is_empty() {
-        return;
-    }
-
     let cwd_path = cwd.map(PathBuf::from).unwrap_or_else(|| home.to_path_buf());
     let folder = folder_name::encode(&cwd_path, home, temporary_directory);
-
-    for message in messages {
-        if since.is_some_and(|cutoff| message.timestamp < cutoff) {
-            continue;
-        }
-        let start = bucket_start(message.timestamp, granularity, tz);
-        for entry in message.entries {
-            let model = if entry.model.is_empty() { message.model.clone() } else { entry.model };
-            let totals = catalog.build_request_totals(
-                &model,
-                message.failed,
-                entry.input_tokens,
-                entry.output_tokens,
-                entry.cache_read_tokens,
-                entry.cache_write_5m_tokens,
-                entry.cache_write_1h_tokens,
-            );
-            let key = GroupKey { start, model, folder: folder.clone() };
-            merged.entry(key).or_default().add(&totals);
-        }
-    }
+    (messages, folder)
 }
 
 fn extract_usage_entries(usage: &crate::json::Object, default_model: &str) -> Vec<UsageEntry> {
@@ -309,18 +429,8 @@ fn parse_single_usage(obj: &crate::json::Object, model: String) -> Option<UsageE
     })
 }
 
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
-
 fn token_count(value: Option<&Value>) -> u64 {
     number_int(value).and_then(|n| u64::try_from(n).ok()).unwrap_or(0)
-}
-
-fn file_modified_at(path: &Path) -> Option<UsageDate> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    let millis = modified.duration_since(UNIX_EPOCH).ok()?.as_millis();
-    DateTime::from_timestamp_millis(i64::try_from(millis).ok()?)
 }
 
 #[cfg(test)]
@@ -391,5 +501,94 @@ mod tests {
         assert_eq!(fable.totals.output_tokens, 10_000);
         // 100k*$8 + 10k*$40 = 0.8 + 0.4 = 1.2
         assert!((fable.totals.cost() - 1.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn claude_usage_persisted_cache_hits_rolls_up_to_daily_and_invalidates_on_change() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let temp = root.path().join("tmp");
+        let cache_db = root.path().join("usage-cache.db");
+        let project = home.join("git/soprano");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&temp).unwrap();
+
+        let session_dir = home.join(".claude/projects/-Users-demo-git-soprano");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let transcript_path = session_dir.join("sess-cache.jsonl");
+        let line1 = format!(
+            "{{\"type\":\"assistant\",\"timestamp\":\"2026-12-10T10:15:00Z\",\"cwd\":\"{cwd}\",\"message\":{{\"id\":\"m1\",\"model\":\"claude-opus-5-5\",\"usage\":{{\"input_tokens\":1000,\"output_tokens\":200}}}}}}\n",
+            cwd = project.display()
+        );
+        let line2 = format!(
+            "{{\"type\":\"assistant\",\"timestamp\":\"2026-12-10T11:20:00Z\",\"cwd\":\"{cwd}\",\"message\":{{\"id\":\"m2\",\"model\":\"claude-opus-5-5\",\"usage\":{{\"input_tokens\":2000,\"output_tokens\":300}}}}}}\n",
+            cwd = project.display()
+        );
+        std::fs::write(&transcript_path, format!("{line1}{line2}")).unwrap();
+
+        let catalog = PricingCatalog::builtin();
+        // Cold pass populates hourly cache on disk.
+        let hourly = read_claude_groups_cached(
+            &home,
+            &temp,
+            None,
+            None,
+            UsageGranularity::Hour,
+            &zone(),
+            &catalog,
+            Some(&cache_db),
+        );
+        assert_eq!(hourly.len(), 2);
+        assert!(cache_db.is_file());
+
+        // Warm pass with Day granularity rolls up cached hourly buckets into 1 daily group.
+        let daily = read_claude_groups_cached(
+            &home,
+            &temp,
+            None,
+            None,
+            UsageGranularity::Day,
+            &zone(),
+            &catalog,
+            Some(&cache_db),
+        );
+        assert_eq!(daily.len(), 1);
+        assert_eq!(daily[0].totals.requests, 2);
+        assert_eq!(daily[0].totals.input_tokens, 3_000);
+        assert_eq!(daily[0].totals.output_tokens, 500);
+
+        // Appending a third message changes file size/mtime and invalidates the cached file.
+        let line3 = format!(
+            "{{\"type\":\"assistant\",\"timestamp\":\"2026-12-10T12:05:00Z\",\"cwd\":\"{cwd}\",\"message\":{{\"id\":\"m3\",\"model\":\"claude-opus-5-5\",\"usage\":{{\"input_tokens\":500,\"output_tokens\":100}}}}}}\n",
+            cwd = project.display()
+        );
+        std::fs::write(&transcript_path, format!("{line1}{line2}{line3}")).unwrap();
+        let updated = read_claude_groups_cached(
+            &home,
+            &temp,
+            None,
+            None,
+            UsageGranularity::Day,
+            &zone(),
+            &catalog,
+            Some(&cache_db),
+        );
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].totals.requests, 3);
+        assert_eq!(updated[0].totals.input_tokens, 3_500);
+
+        // Removing the file clears its cache row and yields empty groups.
+        std::fs::remove_file(&transcript_path).unwrap();
+        let empty = read_claude_groups_cached(
+            &home,
+            &temp,
+            None,
+            None,
+            UsageGranularity::Day,
+            &zone(),
+            &catalog,
+            Some(&cache_db),
+        );
+        assert!(empty.is_empty());
     }
 }

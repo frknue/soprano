@@ -38,7 +38,14 @@ targets:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         NSCameraUsageDescription: Soprano scans the pairing QR code shown in Settings ▸ Mobile on your computer.
+        NSMicrophoneUsageDescription: Soprano uses the microphone for voice dictation into agent prompts.
+        NSSpeechRecognitionUsageDescription: Soprano transcribes your voice directly into agent messages.
         # Soprano is reached over Tailscale HTTPS; plain HTTP only for a server on this device or
         # the local network (the mobile demo server on 127.0.0.1).
         NSAppTransportSecurity:
@@ -53,8 +60,8 @@ targets:
         PRODUCT_NAME: Soprano
         DEVELOPMENT_TEAM: $(SOPRANO_DEVELOPMENT_TEAM)
         CODE_SIGN_STYLE: Automatic
-        # iPhone only until an iPad layout exists; iPads run it in iPhone compatibility mode.
-        TARGETED_DEVICE_FAMILY: "1"
+        # iPhone and iPad (NavigationSplitView on iPad, NavigationStack on iPhone).
+        TARGETED_DEVICE_FAMILY: "1,2"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         GENERATE_INFOPLIST_FILE: NO

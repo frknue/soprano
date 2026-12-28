@@ -117,6 +117,26 @@ func decodeThread(_ name: String) throws -> (rev: String, detail: ThreadDetail) 
             return
         }
         #expect(inbox.threads.count == 5)
+        #expect(inbox.accounts.first?.providerID == "claude")
+        #expect(inbox.accounts.first?.accounts.first?.windows.first?.usedPercent == 42)
+        #expect(inbox.automations.first?.id == "nightly-audit")
+    }
+
+    @Test func gitFilesPreviewAndTerminalPayloadsDecode() throws {
+        let gitJSON = #"{"repo_root":"/repo","branch":"main","ahead":2,"behind":0,"changes":[{"path":"a.swift","area":"unstaged","status":"M","added":3,"deleted":1}],"branches":["main","feat/x"],"worktrees":[]}"#
+        let status = try JSONDecoder().decode(GitStatus.self, from: Data(gitJSON.utf8))
+        #expect(status.branch == "main" && status.ahead == 2 && status.changes.first?.path == "a.swift")
+
+        let portsJSON = #"{"ports":[{"port":5173,"process":"vite"}]}"#
+        let ports = try JSONDecoder().decode(PreviewPortsResponse.self, from: Data(portsJSON.utf8))
+        #expect(ports.ports.first?.port == 5173 && ports.ports.first?.process == "vite")
+
+        let termOut = try JSONDecoder().decode(TerminalServerEvent.self, from: Data(#"{"type":"output","data":"ok\n"}"#.utf8))
+        guard case .output(let data) = termOut else {
+            Issue.record("expected terminal output")
+            return
+        }
+        #expect(data == "ok\n")
     }
 
     @Test func theWatchMessageNamesTheThreadOrNull() throws {

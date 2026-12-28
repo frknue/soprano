@@ -5,20 +5,24 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{App, Entity, Hsla, Rgba, Window};
+use soprano_accounts::AccountProvider;
+use soprano_accounts::models::seconds_since_epoch;
 use soprano_agents::{
     AgentDashboardSection, AgentTimeline, AgentTranscriptSource, AgentTranscriptStore, ApprovalKind,
     ChatThread, DashboardEntryStatus,
 };
+use soprano_automations::AutomationStore;
 use soprano_chat::ChatInteraction;
 use soprano_mobile::{
-    DEFAULT_TURN_LIMIT, MobileAction, MobileActionResponse, MobileAgentProfile, MobileApproval,
-    MobileApprovalOption, MobileCommand, MobileConfigOption, MobileConfigOptionValue, MobileProject,
-    MobileSnapshot, MobileTheme, MobileThreadDetail, MobileThreadSummary, MobileTurn, MobileTurnItem,
+    DEFAULT_TURN_LIMIT, MobileAccount, MobileAccountGroup, MobileAction, MobileActionResponse,
+    MobileAgentProfile, MobileApproval, MobileApprovalOption, MobileAutomation, MobileCommand,
+    MobileConfigOption, MobileConfigOptionValue, MobileProject, MobileSnapshot, MobileSubagent, MobileTheme,
+    MobileThreadDetail, MobileThreadSummary, MobileTurn, MobileTurnItem, MobileUsageWindow,
     items_from_turn_items, turns_from_chat_thread, user_input_from_request,
 };
-use soprano_model::{AgentDashboardEntry, Workspace};
+use soprano_model::{AgentDashboardEntry, CloseRequest, Workspace};
 use soprano_platform::AppIdentity;
-use soprano_types::{AgentCatalog, AgentStatus, AgentWaitingReason, TerminalTarget};
+use soprano_types::{AgentCatalog, AgentStatus, AgentWaitingReason, SubagentState, TerminalTarget};
 use soprano_ui::{SopranoTheme, StatusClock};
 
 use crate::agents_window;
@@ -114,7 +118,14 @@ pub fn build_snapshot(
     let threads = raw_entries.into_iter().map(|(_, s)| s).collect();
 
     let roots = services.config.settings().project_directories;
-    let projects = agents_window::project_choices(workspace, &roots)
+    let listed_projects = match crate::palette::projects_cached_nonblocking(&roots) {
+        Some(cached) => cached,
+        None => {
+            crate::palette::spawn_projects_refresh(roots);
+            Vec::new()
+        }
+    };
+    let projects = agents_window::project_choices_with_projects(workspace, &listed_projects)
         .into_iter()
         .map(|choice| MobileProject {
             name: choice.name,
@@ -127,15 +138,111 @@ pub fn build_snapshot(
         .all()
         .into_iter()
         .filter(|profile| profile.id != "terminal")
-        .map(|profile| MobileAgentProfile { id: profile.id, name: profile.name })
+        .map(|profile| {
+            let default_options = content
+                .cached_chat_options(&profile.id, cx)
+                .into_iter()
+                .map(|opt| MobileConfigOption {
+                    id: opt.id,
+                    name: opt.name,
+                    current_value: opt.current_value,
+                    values: opt
+                        .values
+                        .into_iter()
+                        .map(|v| MobileConfigOptionValue { value: v.value, name: v.name })
+                        .collect(),
+                })
+                .collect();
+            MobileAgentProfile { id: profile.id, name: profile.name, default_options }
+        })
+        .collect();
+
+    let accounts_snap = services.accounts.snapshot();
+    let accounts = AccountProvider::ALL
+        .into_iter()
+        .filter_map(|provider| {
+            let list = accounts_snap.list(provider);
+            if list.accounts.is_empty() {
+                return None;
+            }
+            Some(MobileAccountGroup {
+                provider_id: provider.raw_value().to_owned(),
+                provider_name: provider.display_name().to_owned(),
+                active_account_id: list.selected_account_id,
+                accounts: list
+                    .accounts
+                    .into_iter()
+                    .map(|row| {
+                        let windows = row
+                            .usage
+                            .map(|usage| {
+                                usage
+                                    .windows
+                                    .into_iter()
+                                    .map(|w| MobileUsageWindow {
+                                        label: w.label,
+                                        used_percent: (w.used_fraction * 100.0).round() as i64,
+                                        resets_at_ms: w
+                                            .resets_at
+                                            .as_ref()
+                                            .map(|ts| (seconds_since_epoch(ts) * 1000.0).round() as i64),
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        MobileAccount {
+                            id: row.id,
+                            email: row.identity.email,
+                            plan: row.plan,
+                            problem: row.problem,
+                            usage_notice: row.usage_notice,
+                            windows,
+                        }
+                    })
+                    .collect(),
+            })
+        })
+        .collect();
+
+    let identity = AppIdentity::current();
+    let automation_store = AutomationStore::new(Some(AutomationStore::default_file(&identity)));
+    let automations = services
+        .config
+        .resolved()
+        .automations
+        .into_iter()
+        .map(|auto| {
+            let runs = automation_store.runs(&auto.id);
+            let last = automation_store.last_run(&auto.id);
+            let project = std::path::Path::new(&auto.folder)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| auto.folder.clone());
+            MobileAutomation {
+                id: auto.id.clone(),
+                name: auto.name.clone(),
+                enabled: auto.enabled,
+                schedule: auto.cadence().summary(),
+                agent_id: auto.agent_id.clone(),
+                project,
+                last_status: last.map(|r| r.status.label().to_owned()),
+                last_run_ms: last.map(|r| r.started_at.timestamp_millis()),
+                last_output: last.and_then(|r| {
+                    r.output.as_deref().or(r.message.as_deref()).map(|text| text.chars().take(600).collect())
+                }),
+                run_count: runs.len(),
+            }
+        })
         .collect();
 
     MobileSnapshot {
-        host_name: AppIdentity::current().name,
+        host_name: identity.name,
         theme: mobile_theme(theme),
         threads,
         projects,
         agents,
+        accounts,
+        automations,
     }
 }
 
@@ -259,6 +366,39 @@ impl MobileBridge {
             pending_approval: None,
             pending_input: None,
             queued_prompts: Vec::new(),
+            subagents: content
+                .subagents_for(&target, cx)
+                .into_iter()
+                .map(|sub| MobileSubagent {
+                    id: sub.id,
+                    name: sub.name,
+                    agent_type: sub.agent_type,
+                    task: sub.task,
+                    state: match sub.state {
+                        SubagentState::Running => "running",
+                        SubagentState::Done => "completed",
+                        SubagentState::Failed => "failed",
+                        SubagentState::Stopped => "stopped",
+                    }
+                    .to_owned(),
+                    activity: sub.activity.map(|a| match a.detail.as_deref() {
+                        Some(detail) if !detail.is_empty() => format!("{} — {detail}", a.title),
+                        _ => a.title,
+                    }),
+                    steps: sub
+                        .steps
+                        .into_iter()
+                        .map(|s| match s.detail.as_deref() {
+                            Some(detail) if !detail.is_empty() => format!("{} — {detail}", s.title),
+                            _ => s.title,
+                        })
+                        .collect(),
+                    model: sub.model,
+                    branch: sub.branch,
+                    started_at_ms: sub.started_at.map(|d| d.timestamp_millis()),
+                    finished_at_ms: sub.finished_at.map(|d| d.timestamp_millis()),
+                })
+                .collect(),
         };
 
         if let Some(PaneContent::Chat(chat_view)) = content.content(&target) {
@@ -489,11 +629,77 @@ pub fn handle_command(
             }
             None => MobileActionResponse::NotFound("Invalid thread id.".into()),
         },
+        MobileAction::Close { thread_id } => match parse_thread_id(&thread_id) {
+            Some(target) => {
+                workspace.update(cx, |ws| ws.force_close(CloseRequest::PaneTab(target)));
+                services.mobile.notify_thread_updated(&thread_id);
+                MobileActionResponse::Ok
+            }
+            None => MobileActionResponse::NotFound("Invalid thread id.".into()),
+        },
+        MobileAction::RemoveQueuedPrompt { thread_id, index } => match parse_thread_id(&thread_id) {
+            Some(target) => {
+                let chat = content.read(cx).content(&target).and_then(PaneContent::chat).cloned();
+                match chat {
+                    Some(chat_view) => {
+                        chat_view.update(cx, |view, cx| {
+                            view.session().borrow_mut().remove_queued_prompt_at(index);
+                            cx.notify();
+                        });
+                        services.mobile.notify_thread_updated(&thread_id);
+                        MobileActionResponse::Ok
+                    }
+                    None => {
+                        MobileActionResponse::Error("Queued prompts are only available on chat tabs.".into())
+                    }
+                }
+            }
+            None => MobileActionResponse::NotFound("Invalid thread id.".into()),
+        },
+        MobileAction::EditQueuedPrompt { thread_id, index, text } => match parse_thread_id(&thread_id) {
+            Some(target) => {
+                let chat = content.read(cx).content(&target).and_then(PaneContent::chat).cloned();
+                match chat {
+                    Some(chat_view) => {
+                        let edited = chat_view.update(cx, |view, cx| {
+                            let ok = view.session().borrow_mut().replace_queued_prompt_at(index, &text);
+                            if ok {
+                                cx.notify();
+                            }
+                            ok
+                        });
+                        if edited {
+                            services.mobile.notify_thread_updated(&thread_id);
+                            MobileActionResponse::Ok
+                        } else {
+                            MobileActionResponse::Error("That queued prompt is no longer waiting.".into())
+                        }
+                    }
+                    None => {
+                        MobileActionResponse::Error("Queued prompts are only available on chat tabs.".into())
+                    }
+                }
+            }
+            None => MobileActionResponse::NotFound("Invalid thread id.".into()),
+        },
         MobileAction::SetOption { thread_id, id, value } => match parse_thread_id(&thread_id) {
             Some(target) => {
                 content.update(cx, |host, cx| host.set_chat_option(&target, &id, &value, window, cx));
                 services.mobile.notify_thread_updated(&thread_id);
                 MobileActionResponse::Ok
+            }
+            None => MobileActionResponse::NotFound("Invalid thread id.".into()),
+        },
+        MobileAction::Handoff { thread_id, profile_id, model } => match parse_thread_id(&thread_id) {
+            Some(target) => {
+                let ok = content
+                    .update(cx, |host, cx| host.handoff_chat_agent(&target, &profile_id, model, window, cx));
+                if ok {
+                    services.mobile.notify_thread_updated(&thread_id);
+                    MobileActionResponse::Ok
+                } else {
+                    MobileActionResponse::Error("Handoff is only available on chat tabs.".into())
+                }
             }
             None => MobileActionResponse::NotFound("Invalid thread id.".into()),
         },
@@ -518,6 +724,37 @@ pub fn handle_command(
                 None => MobileActionResponse::Error(
                     "Could not open a new thread for that project and agent.".into(),
                 ),
+            }
+        }
+        MobileAction::RefreshAccounts => {
+            services.accounts.refresh(true);
+            MobileActionResponse::Ok
+        }
+        MobileAction::SelectAccount { provider, account_id } => {
+            let parsed = match provider.as_str() {
+                "claude" => Some(AccountProvider::Claude),
+                "codex" => Some(AccountProvider::Codex),
+                "antigravity" => Some(AccountProvider::Antigravity),
+                _ => None,
+            };
+            match parsed {
+                Some(prov) => {
+                    services.accounts.select(prov, &account_id);
+                    MobileActionResponse::Ok
+                }
+                None => MobileActionResponse::Error(format!("Unknown provider: {provider}")),
+            }
+        }
+        MobileAction::ToggleAutomation { id, enabled } => {
+            let ok = if enabled {
+                services.config.remove(&["automations", &id, "enabled"])
+            } else {
+                services.config.write(false, &["automations", &id, "enabled"])
+            };
+            if ok {
+                MobileActionResponse::Ok
+            } else {
+                MobileActionResponse::Error("Could not update automation setting.".into())
             }
         }
     };
@@ -620,6 +857,7 @@ fn summarize_entry(
         can_stop: entry.owns_tab && entry.status != AgentStatus::Stopped,
         can_restart: entry.owns_tab && entry.status != AgentStatus::Starting,
         branch,
+        cwd: entry.cwd,
         since_ms,
     }
 }

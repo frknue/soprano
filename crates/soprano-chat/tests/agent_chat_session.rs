@@ -30,6 +30,8 @@ struct FakeState {
     new_error: Option<JsonRpcError>,
     /// Leaves `session/load` unanswered, like an agent still replaying a long conversation.
     holds_load: bool,
+    /// What `_session/rewind` answers; the agent offers going back only when set.
+    rewind: Option<Value>,
     prompts: Vec<u64>,
     next_id: u64,
     next_request_id: u64,
@@ -76,6 +78,14 @@ impl FakeAgent {
     fn end_turn(&self, stop_reason: &str) {
         let id = self.state().prompts.remove(0);
         self.sink().send(PeerEvent::Response { id, result: Ok(json!({"stopReason": stop_reason})) });
+    }
+
+    /// The account ran out: says when it resets, then fails the turn.
+    fn hit_limit(&self, resets_at: Option<i64>) {
+        self.notify("_session/usage_limit", json!({"resetsAt": resets_at}));
+        let id = self.state().prompts.remove(0);
+        let error = JsonRpcError::new(JsonRpcError::INTERNAL_ERROR, "You've hit your limit");
+        self.sink().send(PeerEvent::Response { id, result: Err(error) });
     }
 
     fn send(&self, update: Value) {
@@ -133,8 +143,13 @@ impl JsonRpcPeer for FakeAgent {
         state.requests.push((method.into(), params));
         let result = match method {
             "initialize" => Some(Ok(json!({
-                "protocolVersion": 1, "agentCapabilities": {"loadSession": true}, "_meta": {"steering": {"supported": true}}
+                "protocolVersion": 1, "agentCapabilities": {"loadSession": true},
+                "_meta": {
+                    "steering": {"supported": true},
+                    "rewind": {"supported": state.rewind.is_some(), "files": true},
+                }
             }))),
+            "_session/rewind" => state.rewind.clone().map(Ok),
             "session/new" => {
                 Some(state.new_error.clone().map_or_else(
                     || Ok(json!({"sessionId": "new-session", "configOptions": settings()})),
@@ -1555,4 +1570,201 @@ fn a_model_chosen_while_the_conversation_reopens_wins_over_the_kept_one() {
     settle(&mut session);
     assert_eq!(agent.methods(), vec!["initialize", "session/load"], "it is on that model already");
     assert_eq!(kept(&events), Some(model_is("a/one")));
+}
+
+/// A chat whose agent can go back, after one finished turn per text. Each prompt's id is its
+/// text.
+fn after_turns(texts: &[&str], rewind: Value) -> (AgentChatSession, FakeAgent) {
+    let (mut session, agent, _) = make_session();
+    agent.state().rewind = Some(rewind);
+    session.start(None);
+    settle(&mut session);
+    for text in texts {
+        assert!(session.send(text));
+        agent.notify("_session/prompt_id", json!({"promptId": text}));
+        agent.end_turn("end_turn");
+        settle(&mut session);
+    }
+    (session, agent)
+}
+
+fn turn_texts(session: &AgentChatSession) -> Vec<String> {
+    session.thread().turns.iter().map(|turn| turn.user_message.text.clone()).collect()
+}
+
+#[test]
+fn going_back_drops_the_message_and_what_followed_and_hands_the_message_over() {
+    let (mut session, agent) =
+        after_turns(&["one", "two", "three"], json!({"rewoundTo": "two", "filesRestored": true}));
+    let target = session.thread().turns[1].id.clone();
+    assert!(session.can_rewind_to(&target));
+
+    assert!(session.rewind_to(&target, true));
+    assert!(!session.can_rewind_to(&target), "one at a time");
+    settle(&mut session);
+
+    assert_eq!(turn_texts(&session), ["one"]);
+    assert_eq!(session.take_rewound_prompt().as_deref(), Some("two"));
+    assert_eq!(session.take_rewound_prompt(), None);
+    let (_, params) = agent.requests().into_iter().find(|r| r.0 == "_session/rewind").expect("asked");
+    assert_eq!(params["promptIds"], json!(["three", "two"]), "newest first, the target last");
+    assert_eq!(params["restoreFiles"], json!(true));
+
+    // The next message starts a turn as usual.
+    assert!(session.send("two, reworded"));
+    assert_eq!(turn_texts(&session), ["one", "two, reworded"]);
+}
+
+#[test]
+fn going_back_only_part_of_the_way_shows_what_the_agent_still_knows_and_says_so() {
+    let (mut session, _agent) =
+        after_turns(&["one", "two", "three"], json!({"rewoundTo": "three", "error": "it was cleared"}));
+    let target = session.thread().turns[0].id.clone();
+    assert!(session.rewind_to(&target, false));
+    settle(&mut session);
+
+    assert_eq!(turn_texts(&session), ["one", "two"]);
+    assert_eq!(session.take_rewound_prompt(), None, "the message is still in the chat");
+    let thread = session.thread();
+    let last = thread.turns[1].items.last().map(|item| item.kind.clone());
+    assert!(
+        matches!(&last, Some(TurnItemKind::Error { message }) if message.contains("part of the way") && message.contains("it was cleared")),
+        "{last:?}"
+    );
+}
+
+#[test]
+fn an_agent_that_cannot_go_back_offers_no_message_to_go_back_to() {
+    let (mut session, agent, _) = started();
+    assert!(session.send("one"));
+    agent.notify("_session/prompt_id", json!({"promptId": "one"}));
+    agent.end_turn("end_turn");
+    settle(&mut session);
+    let turn = session.thread().turns[0].id.clone();
+    assert_eq!(session.rewind_support(), None);
+    assert!(!session.can_rewind_to(&turn));
+    assert!(!session.rewind_to(&turn, false));
+}
+
+#[test]
+fn going_back_past_a_handoff_sends_its_context_again() {
+    let (mut session, agent, _) = make_session();
+    agent.state().rewind = Some(json!({"rewoundTo": "one"}));
+    session.set_handoff_context(Some("Earlier: the plan".into()));
+    session.start(None);
+    settle(&mut session);
+    assert!(session.send("one"));
+    agent.notify("_session/prompt_id", json!({"promptId": "one"}));
+    agent.end_turn("end_turn");
+    settle(&mut session);
+    let turn = session.thread().turns[0].id.clone();
+    assert!(session.rewind_to(&turn, false));
+    settle(&mut session);
+    assert!(session.send("one, reworded"));
+    assert_eq!(
+        agent.sent_prompts(),
+        [json!("Earlier: the plan\n\none"), json!("Earlier: the plan\n\none, reworded")]
+    );
+}
+
+#[test]
+fn a_usage_limit_holds_the_queue_until_the_person_resumes() {
+    let (mut session, agent, _) = started();
+    assert!(session.send("one"));
+    assert!(session.send("queued"));
+    agent.hit_limit(Some(4_000_000_000));
+    settle(&mut session);
+
+    assert_eq!(session.phase(), &ChatPhase::Ready);
+    assert_eq!(session.queued_prompts(), ["queued"], "it would only be refused too");
+    let limit = session.usage_limit().cloned().expect("limited");
+    assert_eq!(limit.resets_at.map(|at| at.timestamp()), Some(4_000_000_000));
+    assert!(!limit.resumes, "only when asked");
+
+    assert!(session.resume_after_limit());
+    assert_eq!(session.usage_limit(), None);
+    agent.end_turn("end_turn");
+    settle(&mut session);
+    assert_eq!(agent.sent_prompts(), [json!("one"), json!("Continue where you left off."), json!("queued")]);
+}
+
+#[test]
+fn a_turn_told_to_resume_at_the_reset_goes_on_then_and_waits_again_when_refused() {
+    let (mut session, agent, _) = started();
+    let reset = soprano_agents::Date::from_timestamp(4_000_000_000, 0).expect("date");
+    assert!(session.send("one"));
+    agent.hit_limit(Some(reset.timestamp()));
+    settle(&mut session);
+
+    let later = reset + chrono::TimeDelta::minutes(1);
+    assert!(!session.resume_if_reset(later), "not asked for");
+    session.set_resume_at_reset(true);
+    assert!(!session.resume_if_reset(reset - chrono::TimeDelta::minutes(1)));
+    assert!(session.resume_if_reset(later));
+    assert_eq!(agent.sent_prompts().len(), 2);
+
+    // Refused again with a later reset: still wanted. Refused without one: up to the person.
+    agent.hit_limit(Some(reset.timestamp() + 3_600));
+    settle(&mut session);
+    assert!(session.usage_limit().expect("limited").resumes);
+    assert!(session.resume_if_reset(later + chrono::TimeDelta::hours(1)));
+    agent.hit_limit(None);
+    settle(&mut session);
+    assert!(!session.usage_limit().expect("limited").resumes);
+}
+
+#[test]
+fn an_ordinary_failure_is_no_usage_limit_and_the_queue_goes_on() {
+    let (mut session, agent, _) = started();
+    assert!(session.send("one"));
+    assert!(session.send("queued"));
+    let id = agent.state().prompts.remove(0);
+    let error = JsonRpcError::new(JsonRpcError::INTERNAL_ERROR, "Overloaded");
+    agent.sink().send(PeerEvent::Response { id, result: Err(error) });
+    settle(&mut session);
+    assert_eq!(session.usage_limit(), None);
+    assert_eq!(agent.sent_prompts(), [json!("one"), json!("queued")]);
+}
+
+#[test]
+fn an_edited_queued_message_keeps_its_place_and_the_queue_waits_for_the_edit() {
+    let (mut session, agent, _) = started();
+    for text in ["one", "two", "three"] {
+        assert!(session.send(text));
+    }
+    let id = session.queued_messages()[0].id.clone();
+    assert_eq!(session.edit_queued_prompt(&id).as_deref(), Some("two"));
+
+    agent.end_turn("end_turn");
+    settle(&mut session);
+    assert_eq!(session.phase(), &ChatPhase::Ready, "two is being edited, three comes after it");
+
+    session.finish_queued_edit("two, reworded");
+    assert_eq!(agent.sent_prompts(), [json!("one"), json!("two, reworded")]);
+    assert_eq!(session.queued_prompts(), ["three"]);
+}
+
+#[test]
+fn a_cancelled_or_emptied_queue_edit_leaves_or_removes_the_message() {
+    let (mut session, agent, _) = started();
+    for text in ["one", "two", "three"] {
+        assert!(session.send(text));
+    }
+    let id = session.queued_messages()[0].id.clone();
+    session.edit_queued_prompt(&id);
+    session.cancel_queued_edit();
+    assert_eq!(session.queued_prompts(), ["two", "three"]);
+    session.edit_queued_prompt(&id);
+    session.finish_queued_edit("  ");
+    assert_eq!(session.queued_prompts(), ["three"]);
+
+    // After a stop the queue stays held, also once an edit ends.
+    let id = session.queued_messages()[0].id.clone();
+    session.edit_queued_prompt(&id);
+    session.cancel();
+    agent.end_turn("cancelled");
+    settle(&mut session);
+    session.finish_queued_edit("three, reworded");
+    assert_eq!(session.queued_prompts(), ["three, reworded"]);
+    assert_eq!(agent.sent_prompts(), [json!("one")]);
 }

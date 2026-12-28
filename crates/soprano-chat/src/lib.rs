@@ -18,7 +18,8 @@ pub use rpc::{JsonRpcConnection, JsonRpcError, JsonRpcPeer, LineSplitter, PeerEv
 pub use session::{
     AgentChatCommand, AgentChatConfigOption, AgentChatEvent, AgentChatLaunch, AgentChatPermission,
     AgentChatPlanEntry, AgentChatQuestion, AgentChatSession, ChatInteraction, ChatPhase, ChatProtocol,
-    ConfigOptionValue, LaunchSpec, PlanEntryStatus, QuestionChoice, QuestionField, build_handoff_context,
+    ChatUsageLimit, ConfigOptionValue, LaunchSpec, PlanEntryStatus, QuestionChoice, QuestionField,
+    RewindSupport, build_handoff_context,
 };
 pub use soprano_agents::chat_turns::*;
 pub use soprano_agents::{JsonValue, JsonValueExt, omp_edit_changes};

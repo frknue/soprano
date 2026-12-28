@@ -13,7 +13,29 @@ enum Route: Hashable {
 @Observable
 final class Router {
     var path: [Route] = []
+    /// Selected thread on regular-width layouts (iPad split view).
+    var selectedThreadID: String?
     var showsSettings = false
+    var showsCommandPalette = false
+    var showsNewThreadSheet = false
+
+    func openThread(_ id: String, isRegularWidth: Bool = false) {
+        if isRegularWidth {
+            selectedThreadID = id
+            showsNewThreadSheet = false
+        } else {
+            selectedThreadID = id
+            path = [.thread(id)]
+        }
+    }
+
+    func openNewThread(isRegularWidth: Bool = false) {
+        if isRegularWidth {
+            showsNewThreadSheet = true
+        } else {
+            path.append(.newThread)
+        }
+    }
 
     func handle(_ url: URL, model: AppModel, toasts: Toasts) {
         guard url.scheme == "soprano" else { return }
@@ -28,6 +50,7 @@ final class Router {
                 do {
                     try await model.pair(link, deviceName: Device.name)
                     path = []
+                    selectedThreadID = nil
                     toasts.show("Paired with Soprano")
                 } catch {
                     toasts.show(error.localizedDescription, isError: true)
@@ -35,10 +58,13 @@ final class Router {
             }
         case "thread":
             if let id = query.first(where: { $0.name == "id" })?.value, model.session != nil {
+                selectedThreadID = id
                 path = [.thread(id)]
             }
         case "new":
-            if model.session != nil { path = [.newThread] }
+            if model.session != nil {
+                path = [.newThread]
+            }
         default:
             break
         }
@@ -46,7 +72,7 @@ final class Router {
 }
 
 enum Device {
-    /// How this phone is listed in Settings ▸ Mobile on the computer.
+    /// How this device is listed in Settings ▸ Mobile on the computer.
     @MainActor static var name: String { "\(UIDevice.current.model) (Soprano app)" }
 }
 

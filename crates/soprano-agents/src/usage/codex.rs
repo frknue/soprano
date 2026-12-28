@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use chrono::{DateTime, Local, TimeZone};
 use serde_json::Value;
@@ -13,6 +13,10 @@ use crate::json::{number_int, obj_at, parse_object, str_at};
 use crate::timeline::date_from_value;
 
 use super::agy::bucket_start;
+use super::cache::{
+    CachedFileGroups, CachedUsageGroup, MergedGroupKey, UsageFileCache, can_use_cached_for_since,
+    contains_bytes, default_usage_cache_path, file_stamp, finish_merged, merge_cached_groups, tz_cache_key,
+};
 use super::folder_name;
 use super::pricing::PricingCatalog;
 use super::statistics::{
@@ -33,16 +37,22 @@ pub struct CodexUsageStatistics {
     home: PathBuf,
     temporary_directory: PathBuf,
     codex_home: Option<PathBuf>,
+    cache_path: Option<PathBuf>,
 }
 
 impl CodexUsageStatistics {
     pub fn new(home: PathBuf, temporary_directory: PathBuf) -> Self {
         let codex_home = std::env::var("CODEX_HOME").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
-        Self { home, temporary_directory, codex_home }
+        Self { home, temporary_directory, codex_home, cache_path: default_usage_cache_path() }
     }
 
     pub fn with_codex_home(home: PathBuf, temporary_directory: PathBuf, codex_home: Option<PathBuf>) -> Self {
-        Self { home, temporary_directory, codex_home }
+        Self { home, temporary_directory, codex_home, cache_path: default_usage_cache_path() }
+    }
+
+    pub fn with_cache_path(mut self, cache_path: Option<PathBuf>) -> Self {
+        self.cache_path = cache_path;
+        self
     }
 }
 
@@ -57,7 +67,7 @@ impl UsageStatisticsService for CodexUsageStatistics {
         granularity: UsageGranularity,
     ) -> Result<Vec<UsageGroup>, UsageStatisticsError> {
         let catalog = PricingCatalog::from_home(&self.home);
-        Ok(read_codex_groups(
+        Ok(read_codex_groups_cached(
             &self.home,
             &self.temporary_directory,
             self.codex_home.as_deref(),
@@ -65,6 +75,7 @@ impl UsageStatisticsService for CodexUsageStatistics {
             granularity,
             &Local,
             &catalog,
+            self.cache_path.as_deref(),
         ))
     }
 }
@@ -91,6 +102,7 @@ impl TokenSnapshot {
     }
 }
 
+#[cfg(test)]
 fn read_codex_groups<Tz: TimeZone>(
     home: &Path,
     temporary_directory: &Path,
@@ -100,27 +112,70 @@ fn read_codex_groups<Tz: TimeZone>(
     tz: &Tz,
     catalog: &PricingCatalog,
 ) -> Vec<UsageGroup> {
-    let mut merged: HashMap<GroupKey, UsageTotals> = HashMap::new();
-    for path in discover_codex_transcript_paths(home, codex_home) {
+    read_codex_groups_cached(home, temporary_directory, codex_home, since, granularity, tz, catalog, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_codex_groups_cached<Tz: TimeZone>(
+    home: &Path,
+    temporary_directory: &Path,
+    codex_home: Option<&Path>,
+    since: Option<UsageDate>,
+    granularity: UsageGranularity,
+    tz: &Tz,
+    catalog: &PricingCatalog,
+    cache_path: Option<&Path>,
+) -> Vec<UsageGroup> {
+    let paths = discover_codex_transcript_paths(home, codex_home);
+    let active_paths: HashSet<PathBuf> = paths.iter().cloned().collect();
+    let mut cache = UsageFileCache::load(cache_path, AGENT, tz_cache_key(tz, home, temporary_directory));
+    let mut merged: HashMap<MergedGroupKey, UsageTotals> = HashMap::new();
+    let skip_margin = chrono::Duration::from_std(MTIME_SKIP_MARGIN).unwrap_or_default();
+
+    for path in paths {
+        let Some((size, modified_ms)) = file_stamp(&path) else { continue };
         if let Some(cutoff) = since
-            && let Some(modified) = file_modified_at(&path)
-            && modified + chrono::Duration::from_std(MTIME_SKIP_MARGIN).unwrap_or_default() < cutoff
+            && let Some(modified) = DateTime::from_timestamp_millis(modified_ms)
+            && modified + skip_margin < cutoff
         {
             continue;
         }
-        collect_transcript(&path, home, temporary_directory, since, granularity, tz, catalog, &mut merged);
+        if let Some(cached) = cache.get(&path, size, modified_ms) {
+            if can_use_cached_for_since(cached, since, tz) {
+                merge_cached_groups(cached, since, granularity, tz, &mut merged);
+                continue;
+            }
+            collect_transcript_filtered(
+                &path,
+                home,
+                temporary_directory,
+                since,
+                granularity,
+                tz,
+                catalog,
+                &mut merged,
+            );
+            continue;
+        }
+        let parsed = parse_codex_file_hourly(&path, home, temporary_directory, tz, catalog);
+        if can_use_cached_for_since(&parsed, since, tz) {
+            merge_cached_groups(&parsed, since, granularity, tz, &mut merged);
+        } else {
+            collect_transcript_filtered(
+                &path,
+                home,
+                temporary_directory,
+                since,
+                granularity,
+                tz,
+                catalog,
+                &mut merged,
+            );
+        }
+        cache.insert(path, size, modified_ms, parsed);
     }
-    merged
-        .into_iter()
-        .map(|(key, totals)| UsageGroup {
-            start: key.start,
-            provider: key.provider,
-            model: key.model,
-            agent: AGENT.to_owned(),
-            folder: key.folder,
-            totals,
-        })
-        .collect()
+    cache.save(&active_paths);
+    finish_merged(merged)
 }
 
 fn discover_codex_transcript_paths(home: &Path, codex_home: Option<&Path>) -> Vec<PathBuf> {
@@ -161,8 +216,46 @@ fn discover_codex_transcript_paths(home: &Path, codex_home: Option<&Path>) -> Ve
     paths
 }
 
+fn parse_codex_file_hourly<Tz: TimeZone>(
+    path: &Path,
+    home: &Path,
+    temporary_directory: &Path,
+    tz: &Tz,
+    catalog: &PricingCatalog,
+) -> CachedFileGroups {
+    let (records, folder) = parse_codex_records(path, home, temporary_directory, None, catalog);
+    if records.is_empty() {
+        return CachedFileGroups::default();
+    }
+    let mut min_ts_ms: Option<i64> = None;
+    let mut max_ts_ms: Option<i64> = None;
+    let mut by_key: HashMap<GroupKey, UsageTotals> = HashMap::new();
+    for (timestamp, provider, model, totals) in records {
+        let ts_ms = timestamp.timestamp_millis();
+        min_ts_ms = Some(min_ts_ms.map_or(ts_ms, |m| m.min(ts_ms)));
+        max_ts_ms = Some(max_ts_ms.map_or(ts_ms, |m| m.max(ts_ms)));
+        let start = bucket_start(timestamp, UsageGranularity::Hour, tz);
+        let key = GroupKey { start, provider, model, folder: folder.clone() };
+        by_key.entry(key).or_default().add(&totals);
+    }
+    let groups = by_key
+        .into_iter()
+        .map(|(key, totals)| {
+            CachedUsageGroup::from_group(&UsageGroup {
+                start: key.start,
+                provider: key.provider,
+                model: key.model,
+                agent: AGENT.to_owned(),
+                folder: key.folder,
+                totals,
+            })
+        })
+        .collect();
+    CachedFileGroups { min_ts_ms, max_ts_ms, groups }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn collect_transcript<Tz: TimeZone>(
+fn collect_transcript_filtered<Tz: TimeZone>(
     path: &Path,
     home: &Path,
     temporary_directory: &Path,
@@ -170,8 +263,23 @@ fn collect_transcript<Tz: TimeZone>(
     granularity: UsageGranularity,
     tz: &Tz,
     catalog: &PricingCatalog,
-    merged: &mut HashMap<GroupKey, UsageTotals>,
+    merged: &mut HashMap<MergedGroupKey, UsageTotals>,
 ) {
+    let (records, folder) = parse_codex_records(path, home, temporary_directory, since, catalog);
+    for (timestamp, provider, model, totals) in records {
+        let start = bucket_start(timestamp, granularity, tz);
+        let key = (start, provider, model, AGENT.to_owned(), folder.clone());
+        merged.entry(key).or_default().add(&totals);
+    }
+}
+
+fn parse_codex_records(
+    path: &Path,
+    home: &Path,
+    temporary_directory: &Path,
+    since: Option<UsageDate>,
+    catalog: &PricingCatalog,
+) -> (Vec<(UsageDate, String, String, UsageTotals)>, String) {
     let mut cwd: Option<String> = None;
     let mut provider = DEFAULT_PROVIDER.to_owned();
     let mut current_model = AGENT.to_owned();
@@ -269,18 +377,9 @@ fn collect_transcript<Tz: TimeZone>(
         }
     });
 
-    if records.is_empty() {
-        return;
-    }
-
     let cwd_path = cwd.map(PathBuf::from).unwrap_or_else(|| home.to_path_buf());
     let folder = folder_name::encode(&cwd_path, home, temporary_directory);
-
-    for (timestamp, provider, model, totals) in records {
-        let start = bucket_start(timestamp, granularity, tz);
-        let key = GroupKey { start, provider, model, folder: folder.clone() };
-        merged.entry(key).or_default().add(&totals);
-    }
+    (records, folder)
 }
 
 fn parse_snapshot(obj: &crate::json::Object, includes_reasoning: bool) -> TokenSnapshot {
@@ -298,18 +397,8 @@ fn normalize_provider(raw: &str) -> String {
     if trimmed.is_empty() { DEFAULT_PROVIDER.to_owned() } else { trimmed.to_owned() }
 }
 
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
-}
-
 fn token_count(value: Option<&Value>) -> u64 {
     number_int(value).and_then(|n| u64::try_from(n).ok()).unwrap_or(0)
-}
-
-fn file_modified_at(path: &Path) -> Option<UsageDate> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
-    let millis = modified.duration_since(UNIX_EPOCH).ok()?.as_millis();
-    DateTime::from_timestamp_millis(i64::try_from(millis).ok()?)
 }
 
 #[cfg(test)]

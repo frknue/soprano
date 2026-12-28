@@ -119,3 +119,26 @@ fn activity_durations_read_as_tenths_seconds_minutes_and_hours() {
     assert_eq!(activity_duration(185.0), "3m 05s");
     assert_eq!(activity_duration(3_720.0), "1h 02m");
 }
+
+#[test]
+fn a_conversation_taken_back_ends_there_until_something_new_is_said() {
+    let moved = |leaf: Option<&str>| AgentTranscriptEntry {
+        moved_leaf: Some(leaf.map(str::to_owned)),
+        ..AgentTranscriptEntry::default()
+    };
+    let ids = |entries: &[AgentTranscriptEntry]| -> Vec<String> {
+        AgentTimeline::from_entries(entries).items.iter().map(|item| item.id.clone()).collect()
+    };
+    let mut entries = vec![
+        entry("p0", None, vec![prompt("p0", "First")]),
+        entry("r0", Some("p0"), vec![reply("r0", "Answer")]),
+        entry("p1", Some("r0"), vec![prompt("p1", "Second")]),
+        entry("r1", Some("p1"), vec![reply("r1", "Another")]),
+        moved(Some("r0")),
+    ];
+    assert_eq!(ids(&entries), ["p0", "r0"]);
+    entries.push(moved(None));
+    assert_eq!(ids(&entries), Vec::<String>::new());
+    entries.push(entry("p2", None, vec![prompt("p2", "Anew")]));
+    assert_eq!(ids(&entries), ["p2"]);
+}

@@ -10,7 +10,12 @@ publish.workspace = true
 soprano-platform = { path = "../soprano-platform" }
 soprano-types = { path = "../soprano-types" }
 soprano-agents = { path = "../soprano-agents" }
+soprano-git = { path = "../soprano-git" }
 axum = { version = "0.8", features = ["ws"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+portable-pty = "0.9"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "macros", "time"] }
 futures = "0.3"
 async-channel = "2"

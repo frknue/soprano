@@ -157,27 +157,64 @@ pub fn overlay_range(
     range: Range<usize>,
     apply: impl Fn(HighlightStyle) -> HighlightStyle,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
-    let mut points: Vec<usize> = vec![range.start, range.end];
-    for (span, _) in highlights {
-        points.push(span.start);
-        points.push(span.end);
+    overlay_ranges(highlights, &[range], apply)
+}
+
+/// Linear-pass merge of sorted, non-overlapping `highlights` and sorted, non-overlapping
+/// overlay `ranges`, applying `apply` wherever an overlay range covers a segment.
+pub fn overlay_ranges(
+    highlights: &[(Range<usize>, HighlightStyle)],
+    ranges: &[Range<usize>],
+    apply: impl Fn(HighlightStyle) -> HighlightStyle,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    if ranges.is_empty() {
+        return highlights.to_vec();
     }
-    points.sort_unstable();
-    points.dedup();
-    let mut result: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-    for pair in points.windows(2) {
-        let segment = pair[0]..pair[1];
-        let base = highlights
-            .iter()
-            .find(|(span, _)| span.start <= segment.start && segment.end <= span.end)
-            .map(|(_, style)| *style);
-        let inside = range.start <= segment.start && segment.end <= range.end;
-        let style = match (base, inside) {
-            (base, true) => apply(base.unwrap_or_default()),
-            (Some(base), false) => base,
-            (None, false) => continue,
+    let mut result = Vec::with_capacity(highlights.len() + ranges.len() * 2);
+    let (mut hi, mut ri) = (0usize, 0usize);
+    let mut pos = 0usize;
+
+    loop {
+        while hi < highlights.len() && highlights[hi].0.end <= pos {
+            hi += 1;
+        }
+        while ri < ranges.len() && ranges[ri].end <= pos {
+            ri += 1;
+        }
+        let h = highlights.get(hi);
+        let r = ranges.get(ri);
+        let next_start = match (h, r) {
+            (Some((hs, _)), Some(rs)) => hs.start.min(rs.start),
+            (Some((hs, _)), None) => hs.start,
+            (None, Some(rs)) => rs.start,
+            (None, None) => break,
         };
-        result.push((segment, style));
+        if pos < next_start {
+            pos = next_start;
+        }
+        let in_h = h.filter(|(hs, _)| hs.start <= pos && pos < hs.end);
+        let in_r = r.filter(|rs| rs.start <= pos && pos < rs.end);
+        let mut next_end = usize::MAX;
+        if let Some((hs, _)) = in_h {
+            next_end = next_end.min(hs.end);
+        } else if let Some((hs, _)) = h {
+            next_end = next_end.min(hs.start);
+        }
+        if let Some(rs) = in_r {
+            next_end = next_end.min(rs.end);
+        } else if let Some(rs) = r {
+            next_end = next_end.min(rs.start);
+        }
+        if next_end == usize::MAX || next_end <= pos {
+            break;
+        }
+        match (in_h, in_r) {
+            (Some((_, style)), Some(_)) => result.push((pos..next_end, apply(*style))),
+            (None, Some(_)) => result.push((pos..next_end, apply(HighlightStyle::default()))),
+            (Some((_, style)), None) => result.push((pos..next_end, *style)),
+            (None, None) => {}
+        }
+        pos = next_end;
     }
     result
 }

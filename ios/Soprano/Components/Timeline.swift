@@ -35,6 +35,7 @@ struct TurnItemView: View {
     let scope: String
     let item: TurnItem
     @Environment(\.palette) private var palette
+    @Environment(ReadAloud.self) private var readAloud
 
     private var key: String { "\(scope):\(item.id)" }
 
@@ -42,7 +43,34 @@ struct TurnItemView: View {
         switch item.content {
         case .assistantMessage(let text, let isFinal):
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                MarkdownView(text, muted: !isFinal)
+                VStack(alignment: .leading, spacing: 6) {
+                    MarkdownView(text, muted: !isFinal)
+                    if isFinal {
+                        HStack(spacing: 12) {
+                            let speaking = readAloud.activeID == key
+                            Button {
+                                readAloud.speak(id: key, markdown: text)
+                            } label: {
+                                Label(
+                                    speaking ? (readAloud.isPaused ? "Resume" : "Pause") : "Read aloud",
+                                    systemImage: speaking ? (readAloud.isPaused ? "play.fill" : "pause.fill") : "speaker.wave.2"
+                                )
+                                .font(.caption)
+                                .foregroundStyle(speaking ? palette.accent : palette.dim)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                UIPasteboard.general.string = text
+                            } label: {
+                                Label("Copy", systemImage: "doc.on.doc")
+                                    .font(.caption)
+                                    .foregroundStyle(palette.dim)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
             }
         case .reasoning(let text):
             let title = WorkTitle(icon: "lightbulb", text: item.isActive ? "Thinking…" : "Thinking")
@@ -332,16 +360,17 @@ struct FileChangeRow: View {
     var body: some View {
         if let diff = change.diff {
             Fold(key: key) { summary } content: {
+                let lang = SyntaxHighlight.language(forPath: change.movePath ?? change.path)
                 if change.isFullContent {
                     DiffView(lines: diff.split(separator: "\n", omittingEmptySubsequences: false).map {
                         DiffLine(kind: .context, text: String($0))
-                    }, plain: true)
+                    }, plain: true, language: lang)
                 } else {
                     let files = Diff.parse(diff, fallbackPath: change.path)
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(Array(files.enumerated()), id: \.offset) { _, file in
                             if files.count > 1 { FoldLabel(file.path).font(.mono) }
-                            DiffView(lines: file.lines)
+                            DiffView(lines: file.lines, language: SyntaxHighlight.language(forPath: file.path))
                         }
                     }
                 }
@@ -402,11 +431,15 @@ struct ErrorBox: View {
 
 struct UserBubble: View {
     enum Style {
-        case sent, steer, queued
+        case sent, steer, queued, offline
     }
 
     let text: String
     var style: Style = .sent
+    var subtitle: String? = nil
+    var onEdit: (() -> Void)? = nil
+    var onRemove: (() -> Void)? = nil
+    var onRetry: (() -> Void)? = nil
     @Environment(\.palette) private var palette
 
     var body: some View {
@@ -416,7 +449,28 @@ struct UserBubble: View {
                 switch style {
                 case .sent: EmptyView()
                 case .steer: Text("Steered").font(.caption).foregroundStyle(palette.dim)
-                case .queued: Label("Queued", systemImage: "clock").font(.caption).foregroundStyle(palette.dim)
+                case .queued:
+                    HStack(spacing: 10) {
+                        Label("Queued", systemImage: "clock").font(.caption).foregroundStyle(palette.dim)
+                        if let onEdit {
+                            Button("Edit", action: onEdit).font(.caption.weight(.medium)).foregroundStyle(palette.accent)
+                        }
+                        if let onRemove {
+                            Button("Remove", action: onRemove).font(.caption.weight(.medium)).foregroundStyle(palette.failed)
+                        }
+                    }
+                case .offline:
+                    HStack(spacing: 10) {
+                        Label(subtitle ?? "Waiting for connection…", systemImage: "wifi.slash")
+                            .font(.caption)
+                            .foregroundStyle(palette.approval)
+                        if let onRetry {
+                            Button("Retry", action: onRetry).font(.caption.weight(.medium)).foregroundStyle(palette.accent)
+                        }
+                        if let onRemove {
+                            Button("Delete", action: onRemove).font(.caption.weight(.medium)).foregroundStyle(palette.failed)
+                        }
+                    }
                 }
                 Text(text)
                     .foregroundStyle(palette.foreground)
@@ -429,12 +483,22 @@ struct UserBubble: View {
                         case .sent: shape.fill(palette.raised)
                         case .steer: shape.fill(palette.raised.opacity(0.6))
                         case .queued: shape.strokeBorder(palette.border, style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
+                        case .offline: shape.strokeBorder(palette.approval.opacity(0.6), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
                         }
                     }
             }
         }
         .contextMenu {
             Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = text }
+            if let onEdit {
+                Button("Edit", systemImage: "pencil", action: onEdit)
+            }
+            if let onRetry {
+                Button("Retry send", systemImage: "arrow.clockwise", action: onRetry)
+            }
+            if let onRemove {
+                Button("Remove", systemImage: "trash", role: .destructive, action: onRemove)
+            }
         }
     }
 }

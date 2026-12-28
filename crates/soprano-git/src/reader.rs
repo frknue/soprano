@@ -66,13 +66,16 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
-/// Decorations for the working tree at `root`: per-path status from
-/// `git status` and ignored paths from `git ls-files`.
+/// Decorations for the working tree at `root`: per-path status and ignored paths from a
+/// single `git status --porcelain=v2 -z --untracked-files=all --ignored=traditional` call.
 pub fn snapshot(root: &Path) -> GitStatusSnapshot {
-    let Some(status) = run(&["status", "--porcelain=v2", "-z", "--untracked-files=all"], root) else {
+    let Some(status) =
+        run(&["status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignored=traditional"], root)
+    else {
         return GitStatusSnapshot::empty();
     };
-    GitStatusSnapshot::new(&GitStatusSnapshot::parse_status(&status), ignored_paths(root))
+    let (entries, ignored) = GitStatusSnapshot::parse_status_and_ignored(&status);
+    GitStatusSnapshot::new(&entries, ignored)
 }
 
 /// Ignored files, and ignored folders as one entry each.
@@ -85,8 +88,25 @@ pub fn ignored_paths(root: &Path) -> HashSet<String> {
 /// The Source Control list for the working tree at `root`, with line
 /// counts, or `None` when git cannot read it.
 pub fn changes(root: &Path) -> Option<GitChangeList> {
-    let status = run(&["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"], root)?;
-    let mut list = GitChangeList::parse_status(&status);
+    changes_inner(root, false).0
+}
+
+/// The Source Control list AND ignored paths from a single `git status` invocation
+/// (`--ignored=traditional`), avoiding a separate `git ls-files --ignored` spawn.
+pub fn changes_with_ignored(root: &Path) -> (Option<GitChangeList>, HashSet<String>) {
+    changes_inner(root, true)
+}
+
+fn changes_inner(root: &Path, include_ignored: bool) -> (Option<GitChangeList>, HashSet<String>) {
+    let args: &[&str] = if include_ignored {
+        &["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all", "--ignored=traditional"]
+    } else {
+        &["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"]
+    };
+    let Some(status) = run(args, root) else {
+        return (None, HashSet::new());
+    };
+    let (mut list, ignored) = GitChangeList::parse_status_and_ignored(&status);
     for area in [GitChangeArea::Unstaged, GitChangeArea::Staged] {
         if !list.changes.iter().any(|change| change.area == area) {
             continue;
@@ -114,7 +134,7 @@ pub fn changes(root: &Path) -> Option<GitChangeList> {
         change.lines_added = Some(lines);
         change.lines_deleted = Some(0);
     }
-    Some(list)
+    (Some(list), ignored)
 }
 
 /// The whole-file diff of `relative_path`: HEAD against the index when
@@ -672,5 +692,32 @@ pub(crate) mod tests {
         assert_eq!(after.current_branch.as_deref(), Some("feat/switch-target"));
         assert_eq!(after.branches[0].name, "feat/switch-target");
         assert!(after.branches[0].is_current);
+    }
+
+    #[test]
+    fn changes_with_ignored_reads_changes_and_ignored_paths_in_one_status_call() {
+        if executable().is_none() {
+            return;
+        }
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        git(&["init", "-q"], root);
+        write("target/\n*.log\n", ".gitignore", root);
+        std::fs::create_dir_all(root.join("target/debug")).expect("mkdir");
+        write("bin", "target/debug/app", root);
+        write("noise", "app.log", root);
+        write("v1\n", "main.rs", root);
+        git(&["add", ".gitignore", "main.rs"], root);
+        commit(root);
+        write("v2\n", "main.rs", root);
+
+        let (list, ignored) = changes_with_ignored(root);
+        let list = list.expect("change list");
+        assert_eq!(list.changes.len(), 1);
+        assert_eq!(list.changes[0].path, "main.rs");
+        let ignored_snapshot = GitStatusSnapshot::new(&[], ignored);
+        assert!(ignored_snapshot.is_ignored("target/debug/app"));
+        assert!(ignored_snapshot.is_ignored("app.log"));
+        assert!(!ignored_snapshot.is_ignored("main.rs"));
     }
 }

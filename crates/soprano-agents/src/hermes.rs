@@ -23,8 +23,8 @@ use crate::json::{Object, number_int, obj_at, parse_object, parse_value, str_at}
 use crate::store::{AgentTranscriptReader, AgentTranscriptSource, TranscriptFollower};
 use crate::timeline::{
     AgentTimeline, AgentTimelineItem, AgentToolCall, AgentToolResult, AgentTranscriptEntry, Date,
-    TimelineItemKind, ToolCallState, char_count, date_from_millis, diff_excerpt, display_path, excerpt,
-    first_line,
+    IncrementalTimeline, TimelineItemKind, ToolCallState, char_count, date_from_millis, diff_excerpt,
+    display_path, excerpt, first_line,
 };
 
 /// How long a read waits while Hermes holds a write lock.
@@ -285,8 +285,14 @@ pub(crate) fn load_sessions(database: &Connection) -> Option<Vec<SessionRow>> {
 /// The segments around `id` its compression chain needs (its compression ancestors, and the
 /// children of every compression-ended segment after it), read row by row rather than the
 /// whole table, since the dashboard reads this every second. `None` when `id` is not here.
-pub(crate) fn load_lineage(database: &Connection, id: &str) -> Option<SessionGraph> {
-    let by_id = |id: &str| load_sessions_where(database, "WHERE id = ?", &[id.to_owned()])?.pop();
+pub(crate) fn load_lineage_with_columns(
+    database: &Connection,
+    id: &str,
+    columns: &HashSet<String>,
+) -> Option<SessionGraph> {
+    let by_id = |id: &str| {
+        load_sessions_where_with_columns(database, "WHERE id = ?", &[id.to_owned()], columns)?.pop()
+    };
     let start = by_id(id)?;
     let mut rows: HashMap<String, SessionRow> = HashMap::new();
     rows.insert(start.id.clone(), start.clone());
@@ -309,8 +315,13 @@ pub(crate) fn load_lineage(database: &Connection, id: &str) -> Option<SessionGra
         if current.end_reason.as_deref() != Some("compression") {
             break;
         }
-        let children = load_sessions_where(database, "WHERE parent_session_id = ?", &[current.id.clone()])
-            .unwrap_or_default();
+        let children = load_sessions_where_with_columns(
+            database,
+            "WHERE parent_session_id = ?",
+            &[current.id.clone()],
+            columns,
+        )
+        .unwrap_or_default();
         let next = children
             .iter()
             .filter(|child| child.continues(&current))
@@ -331,10 +342,19 @@ pub(crate) fn load_sessions_where(
     arguments: &[String],
 ) -> Option<Vec<SessionRow>> {
     let columns = table_columns(database, "sessions");
+    load_sessions_where_with_columns(database, filter, arguments, &columns)
+}
+
+pub(crate) fn load_sessions_where_with_columns(
+    database: &Connection,
+    filter: &str,
+    arguments: &[String],
+    columns: &HashSet<String>,
+) -> Option<Vec<SessionRow>> {
     if !columns.contains("id") {
         return None;
     }
-    let pick = |name: &'static str| column_or(&columns, name, "NULL");
+    let pick = |name: &'static str| column_or(columns, name, "NULL");
     let sql = format!(
         "SELECT id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM sessions {filter}",
         pick("source"),
@@ -408,10 +428,14 @@ impl MessageRow {
 /// The select list for [`MessageRow`], with `NULL`s or defaults for columns this database lacks.
 pub(crate) fn message_columns(database: &Connection) -> Option<String> {
     let columns = table_columns(database, "messages");
+    message_columns_from(&columns)
+}
+
+fn message_columns_from(columns: &HashSet<String>) -> Option<String> {
     if !["id", "session_id", "role"].iter().all(|c| columns.contains(*c)) {
         return None;
     }
-    let pick = |name: &'static str, fallback: &'static str| column_or(&columns, name, fallback);
+    let pick = |name: &'static str, fallback: &'static str| column_or(columns, name, fallback);
     let reasoning = match (columns.contains("reasoning_content"), columns.contains("reasoning")) {
         (true, true) => "coalesce(nullif(reasoning_content, ''), reasoning)",
         (true, false) => "reasoning_content",
@@ -433,10 +457,7 @@ pub(crate) fn message_columns(database: &Connection) -> Option<String> {
     ))
 }
 
-/// The rows a transcript shows: the live ones, and the archived originals of compacted tool
-/// results.
-pub(crate) fn visible_rows_filter(database: &Connection) -> String {
-    let columns = table_columns(database, "messages");
+fn visible_rows_filter_from(columns: &HashSet<String>) -> String {
     match (columns.contains("active"), columns.contains("compacted")) {
         (true, true) => "(active = 1 OR (compacted = 1 AND role = 'tool'))".to_owned(),
         (true, false) => "active = 1".to_owned(),
@@ -445,17 +466,21 @@ pub(crate) fn visible_rows_filter(database: &Connection) -> String {
 }
 
 pub(crate) fn message_row(row: &SqlRow<'_>) -> MessageRow {
+    message_row_at(row, 0)
+}
+
+fn message_row_at(row: &SqlRow<'_>, offset: usize) -> MessageRow {
     MessageRow {
-        id: int(row, 0),
-        role: text(row, 1).unwrap_or_default(),
-        content: text(row, 2),
-        tool_calls: text(row, 3),
-        tool_call_id: text(row, 4).filter(|id| !id.is_empty()),
-        timestamp: real(row, 5),
-        reasoning: text(row, 6).filter(|r| !r.trim().is_empty()),
-        active: int(row, 7) != 0,
-        compressed_summary: int(row, 9) != 0,
-        display_kind: text(row, 10).filter(|k| !k.is_empty()),
+        id: int(row, offset),
+        role: text(row, offset + 1).unwrap_or_default(),
+        content: text(row, offset + 2),
+        tool_calls: text(row, offset + 3),
+        tool_call_id: text(row, offset + 4).filter(|id| !id.is_empty()),
+        timestamp: real(row, offset + 5),
+        reasoning: text(row, offset + 6).filter(|r| !r.trim().is_empty()),
+        active: int(row, offset + 7) != 0,
+        compressed_summary: int(row, offset + 9) != 0,
+        display_kind: text(row, offset + 10).filter(|k| !k.is_empty()),
     }
 }
 
@@ -733,16 +758,35 @@ enum Outcome {
 /// compaction) or a compression that continued the conversation in a new segment reloads it.
 /// The conversation spans every segment of its compression chain, so a pane that recorded an
 /// older segment's id still shows what Hermes writes now. Only the store's worker touches it.
+/// Cached `PRAGMA table_info` schema derived once when a Hermes database is opened.
+struct CachedSchema {
+    sessions_columns: HashSet<String>,
+    messages_select: Option<String>,
+    visible_filter: String,
+}
+
+impl CachedSchema {
+    fn inspect(database: &Connection) -> Self {
+        let sessions_columns = table_columns(database, "sessions");
+        let messages_columns = table_columns(database, "messages");
+        let messages_select = message_columns_from(&messages_columns);
+        let visible_filter = visible_rows_filter_from(&messages_columns);
+        Self { sessions_columns, messages_select, visible_filter }
+    }
+}
+
 pub struct HermesTranscriptReader {
     source: AgentTranscriptSource,
     home: PathBuf,
     environment: HashMap<String, String>,
     database: Option<Connection>,
     database_path: Option<PathBuf>,
+    schema: Option<CachedSchema>,
     last_lookup: Option<Instant>,
     decoder: HermesMessageDecoder,
     signature: Option<Signature>,
     entries: BTreeMap<i64, AgentTranscriptEntry>,
+    timeline: IncrementalTimeline,
     last_timeline: Option<AgentTimeline>,
 }
 
@@ -771,10 +815,12 @@ impl HermesTranscriptReader {
             environment,
             database: None,
             database_path: None,
+            schema: None,
             last_lookup: None,
             decoder: HermesMessageDecoder::default(),
             signature: None,
             entries: BTreeMap::new(),
+            timeline: IncrementalTimeline::new(AgentTimeline::ITEM_LIMIT),
             last_timeline: None,
         }
     }
@@ -819,6 +865,7 @@ impl HermesTranscriptReader {
             return false;
         };
         let Some(database) = open_read_only(&path) else { return false };
+        self.schema = Some(CachedSchema::inspect(&database));
         self.database = Some(database);
         self.database_path = Some(path);
         self.reset();
@@ -828,6 +875,7 @@ impl HermesTranscriptReader {
     fn close(&mut self) {
         self.database = None;
         self.database_path = None;
+        self.schema = None;
         self.last_lookup = Some(Instant::now());
         self.reset();
     }
@@ -835,6 +883,7 @@ impl HermesTranscriptReader {
     fn reset(&mut self) {
         self.signature = None;
         self.entries.clear();
+        self.timeline.clear();
         self.last_timeline = None;
     }
 
@@ -845,11 +894,14 @@ impl HermesTranscriptReader {
         }
         let previous = self.signature.replace(current.clone());
         self.decoder.cwd.clone_from(&current.cwd);
-        let Some(columns) = message_columns(database) else {
-            self.signature = None;
-            return Outcome::Unchanged;
+        let (columns, visible) = {
+            let schema = self.schema.get_or_insert_with(|| CachedSchema::inspect(database));
+            let Some(columns) = schema.messages_select.clone() else {
+                self.signature = None;
+                return Outcome::Unchanged;
+            };
+            (columns, schema.visible_filter.clone())
         };
-        let visible = visible_rows_filter(database);
 
         let incremental = previous.as_ref().filter(|previous| {
             previous.chain == current.chain
@@ -857,28 +909,33 @@ impl HermesTranscriptReader {
                 && previous.cwd == current.cwd
                 && current.newest_id >= previous.newest_id
         });
-        let loaded = match incremental {
-            Some(previous) => {
-                self.read_added(database, &current, previous, &columns, &visible)
-                    || self.load_newest(database, &current.chain, &columns, &visible)
-            }
-            None => self.load_newest(database, &current.chain, &columns, &visible),
+        let appended_cleanly = match incremental {
+            Some(previous) => match self.read_added(database, &current, previous, &columns, &visible) {
+                Some(clean) => Some(clean),
+                None => self.load_newest(database, &current.chain, &columns, &visible).then_some(false),
+            },
+            None => self.load_newest(database, &current.chain, &columns, &visible).then_some(false),
         };
-        if !loaded {
+        let Some(appended_cleanly) = appended_cleanly else {
             self.signature = None;
             return Outcome::Unchanged;
+        };
+        if !appended_cleanly {
+            let refs: Vec<&AgentTranscriptEntry> = self.entries.values().collect();
+            self.timeline.rebuild_refs(&refs);
         }
-        let entries: Vec<AgentTranscriptEntry> = self.entries.values().cloned().collect();
-        let timeline = AgentTimeline::from_entries(&entries);
-        if self.last_timeline.as_ref() == Some(&timeline) {
+        if self.last_timeline.as_ref() == Some(self.timeline.timeline()) {
             return Outcome::Unchanged;
         }
+        let timeline = self.timeline.snapshot();
         self.last_timeline = Some(timeline.clone());
         Outcome::Changed(timeline)
     }
 
-    fn read_signature(&self, database: &Connection) -> Option<Signature> {
-        let graph = load_lineage(database, &self.source.conversation_id)?;
+    fn read_signature(&mut self, database: &Connection) -> Option<Signature> {
+        let schema = self.schema.get_or_insert_with(|| CachedSchema::inspect(database));
+        let graph =
+            load_lineage_with_columns(database, &self.source.conversation_id, &schema.sessions_columns)?;
         let chain = graph.chain(&self.source.conversation_id);
         if chain.is_empty() {
             return None;
@@ -886,7 +943,7 @@ impl HermesTranscriptReader {
         let revisions =
             chain.iter().map(|id| graph.rows.get(id).map_or(0, |r| r.transcript_revision)).collect();
         let cwd = chain.iter().rev().find_map(|id| graph.rows.get(id).and_then(|r| r.cwd.clone()));
-        let visible = visible_rows_filter(database);
+        let visible = &schema.visible_filter;
         let sql = format!(
             "SELECT coalesce(max(id), 0), count(*) FROM messages WHERE session_id IN ({}) AND {visible}",
             placeholders(chain.len())
@@ -922,8 +979,10 @@ impl HermesTranscriptReader {
         }
     }
 
-    /// Reads the rows added since `previous`. False when older rows changed as well (a rewind
-    /// that did not bump the revision), which needs a full reload.
+    /// Reads the rows added since `previous`. `None` when older rows changed as well (a rewind
+    /// that did not bump the revision), which needs a full reload. `Some(true)` when the
+    /// incremental timeline fast-path folded every appended entry without truncation;
+    /// `Some(false)` when the caller should rebuild the timeline from `self.entries`.
     fn read_added(
         &mut self,
         database: &Connection,
@@ -931,7 +990,7 @@ impl HermesTranscriptReader {
         previous: &Signature,
         columns: &str,
         visible: &str,
-    ) -> bool {
+    ) -> Option<bool> {
         let sql = format!(
             "SELECT {columns} FROM messages WHERE session_id IN ({}) AND {visible} AND id > ? ORDER BY id",
             placeholders(current.chain.len())
@@ -939,17 +998,23 @@ impl HermesTranscriptReader {
         let mut arguments: Vec<rusqlite::types::Value> =
             current.chain.iter().map(|id| rusqlite::types::Value::Text(id.clone())).collect();
         arguments.push(rusqlite::types::Value::Integer(previous.newest_id));
-        let Some(rows) = query_rows(database, &sql, arguments) else { return false };
+        let rows = query_rows(database, &sql, arguments)?;
         if previous.visible_count + rows.len() as i64 != current.visible_count {
-            return false;
+            return None;
         }
+        let mut incremental_ok = true;
         for row in &rows {
-            self.entries.insert(row.id, self.decoder.entry(row));
+            let entry = self.decoder.entry(row);
+            if incremental_ok && !self.timeline.try_append(&entry) {
+                incremental_ok = false;
+            }
+            self.entries.insert(row.id, entry);
         }
         while self.entries.len() > TranscriptFollower::ENTRY_LIMIT {
             self.entries.pop_first();
+            incremental_ok = false;
         }
-        true
+        Some(incremental_ok)
     }
 }
 
@@ -1005,6 +1070,28 @@ pub(crate) fn query_rows(
     loop {
         match rows.next() {
             Ok(Some(row)) => result.push(message_row(row)),
+            Ok(None) => return Some(result),
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Executes a batched message query whose column 0 is `session_id` followed by [`message_columns`].
+pub(crate) fn query_rows_with_session_id(
+    database: &Connection,
+    sql: &str,
+    arguments: Vec<rusqlite::types::Value>,
+) -> Option<Vec<(String, MessageRow)>> {
+    let mut statement = database.prepare(sql).ok()?;
+    let mut rows = statement.query(params_from_iter(arguments)).ok()?;
+    let mut result = Vec::new();
+    loop {
+        match rows.next() {
+            Ok(Some(row)) => {
+                if let Some(session_id) = text(row, 0) {
+                    result.push((session_id, message_row_at(row, 1)));
+                }
+            }
             Ok(None) => return Some(result),
             Err(_) => return None,
         }

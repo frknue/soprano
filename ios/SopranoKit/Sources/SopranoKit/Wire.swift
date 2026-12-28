@@ -138,10 +138,12 @@ public struct Snapshot: Decodable, Sendable, Hashable {
     public var threads: [ThreadSummary]
     public var projects: [Project]
     public var agents: [AgentProfile]
+    public var accounts: [AccountGroup]
+    public var automations: [AutomationItem]
 
     enum CodingKeys: String, CodingKey {
         case hostName = "host_name"
-        case theme, threads, projects, agents
+        case theme, threads, projects, agents, accounts, automations
     }
 
     public init(from decoder: Decoder) throws {
@@ -151,17 +153,127 @@ public struct Snapshot: Decodable, Sendable, Hashable {
         threads = c.lenient(.threads, [])
         projects = c.lenient(.projects, [])
         agents = c.lenient(.agents, [])
+        accounts = c.lenient(.accounts, [])
+        automations = c.lenient(.automations, [])
     }
 
     public init(
         hostName: String, theme: DesktopTheme? = nil, threads: [ThreadSummary] = [],
-        projects: [Project] = [], agents: [AgentProfile] = []
+        projects: [Project] = [], agents: [AgentProfile] = [], accounts: [AccountGroup] = [],
+        automations: [AutomationItem] = []
     ) {
         self.hostName = hostName
         self.theme = theme
         self.threads = threads
         self.projects = projects
         self.agents = agents
+        self.accounts = accounts
+        self.automations = automations
+    }
+}
+
+public struct AccountGroup: Decodable, Sendable, Hashable, Identifiable {
+    public var providerID: String
+    public var providerName: String
+    public var activeAccountID: String?
+    public var accounts: [AccountInfo]
+
+    public var id: String { providerID }
+
+    enum CodingKeys: String, CodingKey {
+        case accounts
+        case providerID = "provider_id"
+        case providerName = "provider_name"
+        case activeAccountID = "active_account_id"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        providerID = c.lenient(.providerID, "")
+        providerName = c.lenient(.providerName, providerID)
+        activeAccountID = c.optional(.activeAccountID)
+        accounts = c.lenient(.accounts, [])
+    }
+}
+
+public struct AccountInfo: Decodable, Sendable, Hashable, Identifiable {
+    public var id: String
+    public var email: String
+    public var plan: String?
+    public var problem: String?
+    public var usageNotice: String?
+    public var windows: [UsageWindow]
+
+    enum CodingKeys: String, CodingKey {
+        case id, email, plan, problem, windows
+        case usageNotice = "usage_notice"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.lenient(.id, "")
+        email = c.lenient(.email, "")
+        plan = c.optional(.plan)
+        problem = c.optional(.problem)
+        usageNotice = c.optional(.usageNotice)
+        windows = c.lenient(.windows, [])
+    }
+}
+
+public struct UsageWindow: Decodable, Sendable, Hashable, Identifiable {
+    public var label: String
+    public var usedPercent: Int
+    public var resetsAtMs: Int64?
+
+    public var id: String { label }
+
+    enum CodingKeys: String, CodingKey {
+        case label
+        case usedPercent = "used_percent"
+        case resetsAtMs = "resets_at_ms"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        label = c.lenient(.label, "")
+        usedPercent = c.lenient(.usedPercent, 0)
+        resetsAtMs = c.optional(.resetsAtMs)
+    }
+}
+
+public struct AutomationItem: Decodable, Sendable, Hashable, Identifiable {
+    public var id: String
+    public var name: String
+    public var enabled: Bool
+    public var schedule: String
+    public var agentID: String
+    public var project: String
+    public var lastStatus: String?
+    public var lastRunMs: Int64?
+    public var lastOutput: String?
+    public var runCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, enabled, schedule, project
+        case agentID = "agent_id"
+        case lastStatus = "last_status"
+        case lastRunMs = "last_run_ms"
+        case lastOutput = "last_output"
+        case runCount = "run_count"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.lenient(.id, "")
+        name = c.lenient(.name, "")
+        enabled = c.lenient(.enabled, true)
+        schedule = c.lenient(.schedule, "")
+        agentID = c.lenient(.agentID, "")
+        project = c.lenient(.project, "")
+        lastStatus = c.optional(.lastStatus)
+        lastRunMs = c.optional(.lastRunMs)
+        lastOutput = c.optional(.lastOutput)
+        runCount = c.lenient(.runCount, 0)
     }
 }
 
@@ -204,11 +316,12 @@ public struct ThreadSummary: Decodable, Sendable, Hashable, Identifiable {
     public var canStop: Bool
     public var canRestart: Bool
     public var branch: String?
+    public var cwd: String?
     /// Unix epoch milliseconds when the agent entered its current status.
     public var sinceMs: Int64
 
     enum CodingKeys: String, CodingKey {
-        case id, title, project, status, section, branch
+        case id, title, project, status, section, branch, cwd
         case profileId = "profile_id"
         case profileName = "profile_name"
         case waitingReason = "waiting_reason"
@@ -236,6 +349,7 @@ public struct ThreadSummary: Decodable, Sendable, Hashable, Identifiable {
         canStop = c.lenient(.canStop, false)
         canRestart = c.lenient(.canRestart, false)
         branch = c.optional(.branch)
+        cwd = c.optional(.cwd)
         sinceMs = c.lenient(.sinceMs, 0)
     }
 
@@ -243,7 +357,7 @@ public struct ThreadSummary: Decodable, Sendable, Hashable, Identifiable {
         id: String, title: String, project: String = "", profileId: String = "", profileName: String = "",
         status: String = "idle", section: String = InboxSection.ready.rawValue, waitingReason: String? = nil,
         needsAttention: Bool = false, isChat: Bool = true, acceptsReplies: Bool = true,
-        canStop: Bool = true, canRestart: Bool = true, branch: String? = nil, sinceMs: Int64 = 0
+        canStop: Bool = true, canRestart: Bool = true, branch: String? = nil, cwd: String? = nil, sinceMs: Int64 = 0
     ) {
         self.id = id
         self.title = title
@@ -259,6 +373,7 @@ public struct ThreadSummary: Decodable, Sendable, Hashable, Identifiable {
         self.canStop = canStop
         self.canRestart = canRestart
         self.branch = branch
+        self.cwd = cwd
         self.sinceMs = sinceMs
     }
 }
@@ -292,18 +407,24 @@ public struct Project: Decodable, Sendable, Hashable, Identifiable {
 public struct AgentProfile: Decodable, Sendable, Hashable, Identifiable {
     public var id: String
     public var name: String
+    public var defaultOptions: [ConfigOption]
 
-    enum CodingKeys: String, CodingKey { case id, name }
+    enum CodingKeys: String, CodingKey {
+        case id, name
+        case defaultOptions = "default_options"
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = c.lenient(.id, "")
         name = c.lenient(.name, id)
+        defaultOptions = c.lenient(.defaultOptions, [])
     }
 
-    public init(id: String, name: String) {
+    public init(id: String, name: String, defaultOptions: [ConfigOption] = []) {
         self.id = id
         self.name = name
+        self.defaultOptions = defaultOptions
     }
 }
 
@@ -321,9 +442,10 @@ public struct ThreadDetail: Decodable, Sendable, Hashable {
     public var pendingApproval: Approval?
     public var pendingInput: UserInput?
     public var queuedPrompts: [String]
+    public var subagents: [Subagent]
 
     enum CodingKeys: String, CodingKey {
-        case summary, loading, preamble, turns, options
+        case summary, loading, preamble, turns, options, subagents
         case earlierTurns = "earlier_turns"
         case pendingApproval = "pending_approval"
         case pendingInput = "pending_input"
@@ -341,12 +463,13 @@ public struct ThreadDetail: Decodable, Sendable, Hashable {
         pendingApproval = c.optional(.pendingApproval)
         pendingInput = c.optional(.pendingInput)
         queuedPrompts = c.lenient(.queuedPrompts, [])
+        subagents = c.lenient(.subagents, [])
     }
 
     public init(
         summary: ThreadSummary, loading: Bool = false, preamble: [TurnItem] = [], earlierTurns: Int = 0,
         turns: [Turn] = [], options: [ConfigOption] = [], pendingApproval: Approval? = nil,
-        pendingInput: UserInput? = nil, queuedPrompts: [String] = []
+        pendingInput: UserInput? = nil, queuedPrompts: [String] = [], subagents: [Subagent] = []
     ) {
         self.summary = summary
         self.loading = loading
@@ -357,12 +480,50 @@ public struct ThreadDetail: Decodable, Sendable, Hashable {
         self.pendingApproval = pendingApproval
         self.pendingInput = pendingInput
         self.queuedPrompts = queuedPrompts
+        self.subagents = subagents
     }
 
     /// The turn the agent works on: the last one while it runs.
     public var activeTurn: Turn? {
         guard let last = turns.last, last.status == "running" else { return nil }
         return last
+    }
+}
+
+public struct Subagent: Decodable, Sendable, Hashable, Identifiable {
+    public var id: String
+    public var name: String
+    public var agentType: String?
+    public var task: String?
+    /// `running | completed | failed`
+    public var state: String
+    public var activity: String?
+    public var steps: [String]
+    public var model: String?
+    public var branch: String?
+    public var startedAtMs: Int64?
+    public var finishedAtMs: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, task, state, activity, steps, model, branch
+        case agentType = "agent_type"
+        case startedAtMs = "started_at_ms"
+        case finishedAtMs = "finished_at_ms"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.lenient(.id, "")
+        name = c.lenient(.name, "")
+        agentType = c.optional(.agentType)
+        task = c.optional(.task)
+        state = c.lenient(.state, "running")
+        activity = c.optional(.activity)
+        steps = c.lenient(.steps, [])
+        model = c.optional(.model)
+        branch = c.optional(.branch)
+        startedAtMs = c.optional(.startedAtMs)
+        finishedAtMs = c.optional(.finishedAtMs)
     }
 }
 

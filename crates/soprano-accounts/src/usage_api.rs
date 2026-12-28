@@ -754,13 +754,18 @@ fn post_antigravity(path: &str, headers: &[(&str, String)], body: &[u8]) -> Resu
     Err(last_error)
 }
 
-fn post_oauth_token(url: &str, headers: &[(&str, String)], body: &[u8]) -> Result<Vec<u8>, UsageApiError> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+/// Shared HTTP agent reused across all provider usage and OAuth token requests so TLS
+/// sessions and keep-alive connections are pooled instead of rebuilt per request.
+static HTTP_AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+    ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
         .http_status_as_error(false)
         .build()
-        .into();
-    let mut request = agent.post(url);
+        .into()
+});
+
+fn post_oauth_token(url: &str, headers: &[(&str, String)], body: &[u8]) -> Result<Vec<u8>, UsageApiError> {
+    let mut request = HTTP_AGENT.post(url);
     for (field, value) in headers {
         request = request.header(*field, value);
     }
@@ -812,12 +817,7 @@ pub(crate) fn is_oauth_auth_rejected(status: u16, body: &[u8]) -> bool {
 }
 
 fn post(url: &str, headers: &[(&str, String)], body: &[u8]) -> Result<Vec<u8>, UsageApiError> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let mut request = agent.post(url);
+    let mut request = HTTP_AGENT.post(url);
     for (field, value) in headers {
         request = request.header(*field, value);
     }
@@ -842,12 +842,7 @@ pub(crate) fn claude_headers(access_token: &str) -> Vec<(&'static str, String)> 
 }
 
 fn get(url: &str, headers: &[(&str, String)]) -> Result<Vec<u8>, UsageApiError> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let mut request = agent.get(url);
+    let mut request = HTTP_AGENT.get(url);
     for (field, value) in headers {
         request = request.header(*field, value);
     }

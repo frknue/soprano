@@ -15,6 +15,7 @@ soprano-platform = { path = "../soprano-platform" }
 soprano-ui = { path = "../soprano-ui" }
 gpui.workspace = true
 gpui-base = "=0.9.1"
+gpui-component.workspace = true
 async-channel = "2"
 base64 = "0.22"
 http_client = { package = "gpui-pre-http-client", version = "=0.3.12" }
@@ -28,6 +29,5 @@ unicode-segmentation = "1"
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 gpui_platform.workspace = true
-gpui-component.workspace = true
 tempfile = "3"
 

@@ -466,7 +466,7 @@ impl SettingsView {
                 .row(directory.clone())
                 .mono_title()
                 .leading(icon(IconName::Folder).size(15.).color(t.muted));
-            if !general::is_reachable_directory(directory) {
+            if self.directory_reachability.get(directory) == Some(&false) {
                 row = row.badge(form.badge("Not found", t.approval));
             }
             rows.push(

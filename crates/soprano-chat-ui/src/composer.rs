@@ -26,7 +26,7 @@ use gpui::{
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{
-    Enter, Escape, IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState,
+    Enter, Escape, IndentInline, InputEvent, InputState, MoveDown, MoveUp, Textarea, TextareaState,
 };
 use soprano_agents::{ApprovalOptions, UserInputRequest};
 use soprano_chat::{AgentChatPermission, AgentChatQuestion, ChatInteraction, ChatPhase};
@@ -45,9 +45,10 @@ use crate::composer_logic::{
 use crate::dictation::{Dictation, DictationEvent, spaced_transcript};
 use crate::keys;
 use crate::mentions::{
-    BranchTrigger, ComposerContextInfo, MENTION_ROW_LIMIT, MentionMenu, MentionToken, list_project_files,
-    matching_files, render_composer_context_bar,
+    BranchTrigger, ComposerContextInfo, IndexedProjectFile, MENTION_ROW_LIMIT, MentionMenu, MentionToken,
+    index_files, index_project_files, matching_indexed_files, render_composer_context_bar,
 };
+use crate::notes::{self, ComposerNote};
 use crate::popovers::{Popover, PopoverKind};
 use crate::source::SharedSession;
 use crate::timeline_view::CHAT_MAX_WIDTH;
@@ -77,6 +78,45 @@ pub enum ComposerEvent {
     FocusChanged(bool),
 }
 
+/// What the composer holds besides the keyboard: a message being written.
+#[derive(Default)]
+struct Draft {
+    text: String,
+    attachments: Vec<Attachment>,
+    notes: Vec<ComposerNote>,
+}
+
+impl Draft {
+    /// A message that was sent or queued, taken apart again.
+    fn of_message(message: &str) -> Self {
+        let (text, attachments) = attachments::split_message_attachments(message);
+        Self { text, attachments, notes: Vec::new() }
+    }
+
+    /// This draft, then `other`.
+    fn followed_by(mut self, other: Draft) -> Self {
+        self.text = [self.text.trim_end(), other.text.as_str()]
+            .into_iter()
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        for attachment in other.attachments {
+            if !self.attachments.iter().any(|a| a.path == attachment.path) {
+                self.attachments.push(attachment);
+            }
+        }
+        self.notes.extend(other.notes);
+        self
+    }
+}
+
+/// The open comment field of one of the composer's notes.
+pub(crate) struct NoteEditor {
+    pub index: usize,
+    pub input: Entity<InputState>,
+    _changes: Subscription,
+}
+
 /// The `/` menu while it shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SlashMenu {
@@ -84,6 +124,29 @@ pub(crate) struct SlashMenu {
     pub highlighted: Option<usize>,
     /// The highlighted command's text, which keeps it highlighted when the list changes.
     pub highlighted_insert: Option<String>,
+}
+
+/// Open `@` mention menu paired with its cached filtered matches, keyed by
+/// `(query, project_files_loaded_at)` so hover, render, and 50 ms streaming ticks never
+/// re-scan 10,000 project files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachedMentionMenu {
+    pub menu: MentionMenu,
+    pub cached_query: String,
+    pub cached_loaded_at: Option<Instant>,
+    pub matches: Vec<String>,
+}
+
+/// Snapshot of editor + index state at the last slash/mention menu sync so `render()` can skip
+/// menu synchronization when nothing affecting the caret or candidate list changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MenuSyncKey {
+    selection: std::ops::Range<usize>,
+    text_len: usize,
+    focused: bool,
+    commands_len: usize,
+    files_loaded_at: Option<Instant>,
+    blocked: bool,
 }
 
 pub struct ComposerView {
@@ -117,14 +180,16 @@ pub struct ComposerView {
     pub(crate) slash_scroll: gpui::ScrollHandle,
     /// Escape (or text the composer set) hid the menu until the caret leaves the token.
     slash_dismissed: bool,
-    /// The `@` file-mention menu while it shows.
-    pub(crate) mention: Option<MentionMenu>,
+    /// The `@` file-mention menu while it shows (with cached filtered matches).
+    pub(crate) mention: Option<CachedMentionMenu>,
     /// The `@` menu's scroll position (the highlight stays in view).
     pub(crate) mention_scroll: gpui::ScrollHandle,
     /// Escape (or text the composer set) hid the `@` menu until the caret leaves the token.
     mention_dismissed: bool,
-    /// Indexed relative paths under the session's `cwd` for `@` autocomplete.
-    project_files: Vec<String>,
+    /// State key from the last slash/mention menu sync.
+    last_menu_sync: Option<MenuSyncKey>,
+    /// Pre-lowercased indexed relative paths under the session's `cwd` for `@` autocomplete.
+    project_files: Vec<IndexedProjectFile>,
     project_files_root: Option<PathBuf>,
     project_files_loaded_at: Option<Instant>,
     file_index_task: Option<Task<()>>,
@@ -134,6 +199,7 @@ pub struct ComposerView {
     pub(crate) context_info: ComposerContextInfo,
     /// The folder `context_info` describes and when it was read.
     context_read: Option<(PathBuf, Instant)>,
+    context_info_task: Option<Task<()>>,
     /// The placeholder the editor shows now.
     shown_placeholder: String,
     /// The editor's text was set by the composer, not typed.
@@ -144,6 +210,11 @@ pub struct ComposerView {
     attachments_dir: PathBuf,
     /// The files and pasted images the composer's message brings along.
     pub(crate) attachments: Vec<Attachment>,
+    /// The quotes and commented lines the message refers to.
+    pub(crate) notes: Vec<ComposerNote>,
+    pub(crate) note_editor: Option<NoteEditor>,
+    /// The composer's own draft while it edits a queued message.
+    queued_edit: Option<Draft>,
     /// Why the last pasted image is not among them.
     pub(crate) attach_error: Option<String>,
     /// The microphone beside the send button.
@@ -154,7 +225,7 @@ pub struct ComposerView {
 
 impl Drop for ComposerView {
     fn drop(&mut self) {
-        self.attachments.drain(..).for_each(Attachment::discard);
+        self.discard_attachments();
     }
 }
 
@@ -193,10 +264,15 @@ impl ComposerView {
         let subscription =
             cx.subscribe_in(&editor, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => this.text_changed(window, cx),
-                InputEvent::Focus => cx.emit(ComposerEvent::FocusChanged(true)),
+                InputEvent::Focus => {
+                    this.last_menu_sync = None;
+                    this.sync_menus(window, cx);
+                    cx.emit(ComposerEvent::FocusChanged(true));
+                }
                 InputEvent::Blur => {
                     this.slash = None;
                     this.mention = None;
+                    this.last_menu_sync = None;
                     // ⌘ released while another view has the keyboard never reaches the composer.
                     this.alternate_held = false;
                     cx.emit(ComposerEvent::FocusChanged(false));
@@ -226,7 +302,7 @@ impl ComposerView {
         // Its error shows in the footer.
         let dictation_changed = cx.observe(&dictation, |_, _, cx| cx.notify());
         let cwd = session.borrow().launch.spec.cwd.clone();
-        let context_info = ComposerContextInfo::from_cwd(&cwd, None);
+        let context_info = ComposerContextInfo::placeholder_for_cwd(&cwd, None);
         let mut view = Self {
             session,
             agent_name,
@@ -251,6 +327,7 @@ impl ComposerView {
             mention: None,
             mention_scroll: gpui::ScrollHandle::new(),
             mention_dismissed: false,
+            last_menu_sync: None,
             project_files: Vec::new(),
             project_files_root: None,
             project_files_loaded_at: None,
@@ -258,16 +335,21 @@ impl ComposerView {
             remote_machine: None,
             context_info,
             context_read: Some((cwd, Instant::now())),
+            context_info_task: None,
             shown_placeholder: String::new(),
             setting_text: false,
             anchors: Rc::new(Anchors::default()),
             attachments_dir: std::env::temp_dir().join("soprano-attachments"),
             attachments: Vec::new(),
+            notes: Vec::new(),
+            note_editor: None,
+            queued_edit: None,
             attach_error: None,
             dictation,
             width: CHAT_MAX_WIDTH,
             _subscriptions: vec![subscription, activation, dictated, dictation_changed],
         };
+        view.refresh_context_info(cx);
         view.refresh(window, cx);
         view
     }
@@ -278,12 +360,22 @@ impl ComposerView {
         self.branch_switcher = None;
         self.slash = None;
         self.mention = None;
+        self.last_menu_sync = None;
         self.file_index_task = None;
+        self.context_info_task = None;
         self.auto_advance = None;
         self.dictation.update(cx, |dictation, cx| dictation.cancel(cx));
-        self.attachments.drain(..).for_each(Attachment::discard);
+        self.discard_attachments();
+        self.notes.clear();
+        self.note_editor = None;
         self.attach_error = None;
         cx.notify();
+    }
+
+    /// Drops what was never sent, also from a draft set aside.
+    fn discard_attachments(&mut self) {
+        let aside = self.queued_edit.take().map(|draft| draft.attachments).unwrap_or_default();
+        self.attachments.drain(..).chain(aside).for_each(Attachment::discard);
     }
 
     /// The composer's voice input.
@@ -313,7 +405,7 @@ impl ComposerView {
         self.shown_question = None;
         self.plan_expanded = false;
         self.history = ComposerHistory::default();
-        self.refresh_context_info();
+        self.refresh_context_info(cx);
         self.refresh(window, cx);
         if let Some(picker) = model_picker {
             self.popover = Some(picker);
@@ -352,33 +444,55 @@ impl ComposerView {
     /// machine name).
     pub fn set_machine_name(&mut self, machine: Option<String>, cx: &mut Context<Self>) {
         self.remote_machine = machine;
-        self.refresh_context_info();
+        self.refresh_context_info(cx);
         cx.notify();
     }
 
     /// Populates the `@` file-mention candidate list directly (also used in tests).
     pub fn set_project_files(&mut self, files: Vec<String>, cx: &mut Context<Self>) {
-        self.project_files = files;
+        self.project_files = index_files(files);
         self.project_files_root = Some(self.session.borrow().launch.spec.cwd.clone());
         self.project_files_loaded_at = Some(Instant::now());
+        self.refresh_mention_matches();
         cx.notify();
     }
 
-    fn refresh_context_info(&mut self) {
+    fn refresh_context_info(&mut self, cx: &mut Context<Self>) {
         let cwd = self.session.borrow().launch.spec.cwd.clone();
-        self.context_info = ComposerContextInfo::from_cwd(&cwd, self.remote_machine.as_deref());
-        self.context_read = Some((cwd, Instant::now()));
+        self.context_read = Some((cwd.clone(), Instant::now()));
+        if let Some(remote) = self.remote_machine.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            // Remote context info does no filesystem or subprocess I/O.
+            self.context_info_task = None;
+            self.context_info = ComposerContextInfo::from_cwd(&cwd, Some(remote));
+            return;
+        }
+        let target_cwd = cwd.clone();
+        self.context_info_task = Some(cx.spawn(async move |this, cx| {
+            let info = cx
+                .background_executor()
+                .spawn(async move { ComposerContextInfo::from_cwd(&target_cwd, None) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.context_info_task = None;
+                let still_local = this.remote_machine.as_deref().map(str::trim).is_none_or(str::is_empty);
+                let same_cwd = this.session.borrow().launch.spec.cwd == cwd;
+                if still_local && same_cwd && this.context_info != info {
+                    this.context_info = info;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// Reads the checkout and branch again once they may have changed: another folder, or
     /// [`CONTEXT_INFO_TTL`] after the last read. A refresh runs on every streamed update, too
     /// often to walk the folder and read `HEAD` each time.
-    fn refresh_stale_context_info(&mut self) {
+    fn refresh_stale_context_info(&mut self, cx: &mut Context<Self>) {
         let fresh = self.context_read.as_ref().is_some_and(|(cwd, at)| {
             *cwd == self.session.borrow().launch.spec.cwd && at.elapsed() < CONTEXT_INFO_TTL
         });
-        if !fresh {
-            self.refresh_context_info();
+        if !fresh && self.context_info_task.is_none() {
+            self.refresh_context_info(cx);
         }
     }
 
@@ -489,6 +603,159 @@ impl ComposerView {
         }
     }
 
+    // MARK: Quotes and comments
+
+    /// The quotes and commented lines the message refers to.
+    pub fn notes(&self) -> &[ComposerNote] {
+        &self.notes
+    }
+
+    /// Adds commented lines of a file or diff to the message.
+    pub fn add_note(&mut self, note: ComposerNote, cx: &mut Context<Self>) {
+        self.notes.push(note);
+        cx.notify();
+    }
+
+    /// Quotes `text` of the conversation and asks for a comment on it.
+    pub fn quote(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_note(ComposerNote::quote(text), cx);
+        self.open_note(self.notes.len() - 1, window, cx);
+    }
+
+    /// Takes one note out of the message again (its ✕).
+    pub fn remove_note(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index < self.notes.len() {
+            self.notes.remove(index);
+            self.close_note(window, cx);
+        }
+    }
+
+    /// Opens the comment of a note for typing; what is typed is the note's at once.
+    pub(crate) fn open_note(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(note) = self.notes.get(index) else { return };
+        let comment = note.comment.clone();
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Add a comment (optional)"));
+        input.update(cx, |input, cx| {
+            input.set_value(comment, window, cx);
+            input.focus(window, cx);
+        });
+        let changes =
+            cx.subscribe_in(&input, window, move |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    if let Some(note) = this.notes.get_mut(index) {
+                        note.comment = input.read(cx).value().to_string();
+                    }
+                }
+                InputEvent::PressEnter { .. } => this.close_note(window, cx),
+                InputEvent::Focus => cx.emit(ComposerEvent::FocusChanged(true)),
+                InputEvent::Blur => {}
+            });
+        self.note_editor = Some(NoteEditor { index, input, _changes: changes });
+        cx.notify();
+    }
+
+    /// Closes the comment field, whose text stays, and gives the editor the keyboard.
+    pub(crate) fn close_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.note_editor = None;
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    // MARK: Editing messages
+
+    /// Takes the message being written out of the composer.
+    fn take_draft(&mut self, cx: &mut Context<Self>) -> Draft {
+        self.note_editor = None;
+        self.attach_error = None;
+        Draft {
+            text: self.text(cx),
+            attachments: std::mem::take(&mut self.attachments),
+            notes: std::mem::take(&mut self.notes),
+        }
+    }
+
+    fn put_draft(&mut self, draft: Draft, window: &mut Window, cx: &mut Context<Self>) {
+        self.attachments = draft.attachments;
+        self.notes = draft.notes;
+        self.history = ComposerHistory::default();
+        self.set_text(&draft.text, window, cx);
+    }
+
+    /// Whether the composer holds a queued message's text.
+    pub fn is_editing_queued(&self) -> bool {
+        self.queued_edit.is_some()
+    }
+
+    /// Puts a queued message's text into the composer; what was there comes back when the edit
+    /// is saved (Return) or cancelled (Escape).
+    pub fn edit_queued(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question_request_id.is_some() {
+            return;
+        }
+        self.cancel_queued_edit(window, cx);
+        let Some(message) = self.session.borrow_mut().edit_queued_prompt(id) else { return };
+        self.queued_edit = Some(self.take_draft(cx));
+        self.put_draft(Draft::of_message(&message), window, cx);
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    /// Leaves the queued message as it was and takes the composer's own draft back.
+    pub fn cancel_queued_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.queued_edit.take() else { return };
+        self.session.borrow_mut().cancel_queued_edit();
+        self.put_draft(draft, window, cx);
+        cx.notify();
+    }
+
+    fn save_queued_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(message) = self.message(cx) else { return };
+        let Some(draft) = self.queued_edit.take() else { return };
+        self.session.borrow_mut().finish_queued_edit(&message);
+        self.put_draft(draft, window, cx);
+        cx.notify();
+    }
+
+    /// Puts a message the conversation went back to into the composer, before what is there.
+    pub fn take_back(&mut self, message: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let taken = Draft::of_message(message);
+        if let Some(aside) = self.queued_edit.take() {
+            self.queued_edit = Some(taken.followed_by(aside));
+            return;
+        }
+        let draft = self.take_draft(cx);
+        self.put_draft(taken.followed_by(draft), window, cx);
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    /// The queued message left the queue in another way (another agent took over): its edited
+    /// text is kept, before the draft set aside for it.
+    fn keep_orphaned_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.question_request_id.is_some() || self.session.borrow().editing_queued().is_some() {
+            return;
+        }
+        if let Some(aside) = self.queued_edit.take() {
+            let edited = self.take_draft(cx);
+            self.put_draft(edited.followed_by(aside), window, cx);
+        }
+    }
+
+    // MARK: Usage limit
+
+    /// Whether the turn the usage limit ended goes on by itself after the reset.
+    pub(crate) fn set_resume_at_reset(&mut self, resumes: bool, cx: &mut Context<Self>) {
+        self.session.borrow_mut().set_resume_at_reset(resumes);
+        cx.notify();
+    }
+
+    pub(crate) fn resume_after_limit(&mut self, cx: &mut Context<Self>) {
+        if self.session.borrow_mut().resume_after_limit() {
+            cx.emit(ComposerEvent::Submitted);
+        }
+        cx.notify();
+    }
+
     pub fn focus_editor(&self, window: &mut Window, cx: &mut App) {
         self.editor.update(cx, |editor, cx| editor.focus(window, cx));
     }
@@ -544,8 +811,17 @@ impl ComposerView {
         if self.question_request_id.is_some() {
             !self.text(cx).trim().is_empty()
         } else {
-            attachments::message_text(&self.text(cx), &self.attachments).is_some()
+            self.message(cx).is_some()
         }
+    }
+
+    /// The message as the agent reads it: the quotes and comments, the text, the files' paths.
+    fn message(&self, cx: &App) -> Option<String> {
+        let text = {
+            let session = self.session.borrow();
+            notes::with_notes(&self.notes, &self.text(cx), &session.launch.spec.cwd)
+        };
+        attachments::message_text(&text, &self.attachments)
     }
 
     fn is_stopped(&self) -> bool {
@@ -620,6 +896,7 @@ impl ComposerView {
     /// Re-reads the session.
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.update_question(window, cx);
+        self.keep_orphaned_edit(window, cx);
         self.sync_placeholder(window, cx);
         if self.permission().is_some() || self.question_request_id.is_some() {
             self.slash = None;
@@ -641,7 +918,7 @@ impl ComposerView {
                 self.focus_editor(window, cx);
             }
         }
-        self.refresh_stale_context_info();
+        self.refresh_stale_context_info(cx);
         cx.notify();
     }
 
@@ -699,9 +976,29 @@ impl ComposerView {
             self.slash_dismissed = true;
             self.mention_dismissed = true;
         }
+        self.last_menu_sync = None;
+        self.sync_menus(window, cx);
+        cx.notify();
+    }
+
+    /// Synchronizes both `/` and `@` menus and records the snapshot key so `render()` does not
+    /// re-run them when nothing affecting the caret, text, commands, or file index changed.
+    fn sync_menus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_slash_menu(window, cx);
         self.sync_mention_menu(window, cx);
-        cx.notify();
+        self.last_menu_sync = Some(self.menu_sync_key(window, cx));
+    }
+
+    fn menu_sync_key(&self, window: &Window, cx: &App) -> MenuSyncKey {
+        let editor = self.editor.read(cx);
+        MenuSyncKey {
+            selection: editor.selected_range(),
+            text_len: editor.value().len(),
+            focused: self.editor.focus_handle(cx).is_focused(window),
+            commands_len: self.session.borrow().commands().len(),
+            files_loaded_at: self.project_files_loaded_at,
+            blocked: self.question_request_id.is_some() || self.permission().is_some(),
+        }
     }
 
     /// Refreshes the cached list of project files on a background thread when stale or missing.
@@ -714,15 +1011,45 @@ impl ComposerView {
         }
         let target_cwd = cwd.clone();
         self.file_index_task = Some(cx.spawn(async move |this, cx| {
-            let files = cx.background_executor().spawn(async move { list_project_files(&target_cwd) }).await;
+            let files = cx.background_executor().spawn(async move { index_project_files(&target_cwd) }).await;
             let _ = this.update(cx, |this, cx| {
                 this.project_files = files;
                 this.project_files_root = Some(cwd);
                 this.project_files_loaded_at = Some(Instant::now());
                 this.file_index_task = None;
+                this.refresh_mention_matches();
                 cx.notify();
             });
         }));
+    }
+
+    /// Recomputes cached matches for an already-open `@` menu when `project_files` finishes
+    /// indexing or is updated.
+    fn refresh_mention_matches(&mut self) {
+        self.last_menu_sync = None;
+        let Some(cached) = self.mention.as_mut() else { return };
+        if cached.cached_loaded_at == self.project_files_loaded_at
+            && cached.cached_query == cached.menu.token.query
+        {
+            return;
+        }
+        let matches: Vec<String> =
+            matching_indexed_files(&self.project_files, &cached.menu.token.query, MENTION_ROW_LIMIT)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        let kept = cached.menu.highlighted_path.clone();
+        let highlighted = kept
+            .and_then(|path| matches.iter().position(|candidate| candidate == &path))
+            .or((!matches.is_empty()).then_some(0));
+        cached.menu.highlighted = highlighted;
+        cached.menu.highlighted_path = highlighted.and_then(|h| matches.get(h)).cloned();
+        cached.cached_query = cached.menu.token.query.clone();
+        cached.cached_loaded_at = self.project_files_loaded_at;
+        cached.matches = matches;
+        if let Some(index) = highlighted {
+            self.mention_scroll.scroll_to_item(index);
+        }
     }
 
     /// Opens, filters or closes the `@` file-mention menu for the token at the caret.
@@ -748,26 +1075,44 @@ impl ComposerView {
             return;
         }
         self.ensure_project_files(cx);
-        let matches: Vec<String> = matching_files(&self.project_files, &token.query, MENTION_ROW_LIMIT)
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+        let cache_hit = self.mention.as_ref().is_some_and(|cached| {
+            cached.cached_query == token.query && cached.cached_loaded_at == self.project_files_loaded_at
+        });
+        if cache_hit {
+            if let Some(cached) = self.mention.as_mut()
+                && cached.menu.token != token
+            {
+                self.popover = None;
+                cached.menu.token = token;
+            }
+            return;
+        }
+        let matches: Vec<String> =
+            matching_indexed_files(&self.project_files, &token.query, MENTION_ROW_LIMIT)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
         let kept = match &self.mention {
-            Some(menu) if menu.token == token => menu.highlighted_path.clone(),
+            Some(cached) if cached.menu.token == token => cached.menu.highlighted_path.clone(),
             _ => None,
         };
-        if self.mention.as_ref().is_none_or(|menu| menu.token != token) {
+        if self.mention.as_ref().is_none_or(|cached| cached.menu.token != token) {
             self.popover = None;
         }
         let highlighted = kept
             .and_then(|path| matches.iter().position(|candidate| candidate == &path))
             .or((!matches.is_empty()).then_some(0));
-        let changed =
-            self.mention.as_ref().is_none_or(|menu| menu.token != token || menu.highlighted != highlighted);
-        self.mention = Some(MentionMenu {
-            token,
-            highlighted,
-            highlighted_path: highlighted.and_then(|h| matches.get(h)).cloned(),
+        let changed = self
+            .mention
+            .as_ref()
+            .is_none_or(|cached| cached.menu.token != token || cached.menu.highlighted != highlighted);
+        let highlighted_path = highlighted.and_then(|h| matches.get(h)).cloned();
+        let cached_query = token.query.clone();
+        self.mention = Some(CachedMentionMenu {
+            menu: MentionMenu { token, highlighted, highlighted_path },
+            cached_query,
+            cached_loaded_at: self.project_files_loaded_at,
+            matches,
         });
         if changed && let Some(index) = highlighted {
             self.mention_scroll.scroll_to_item(index);
@@ -776,9 +1121,9 @@ impl ComposerView {
 
     /// Replaces the typed `@` token with `@<path> `, keeping what follows it.
     pub(crate) fn insert_mention(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(menu) = self.mention.take() else { return };
+        let Some(cached) = self.mention.take() else { return };
         let text = self.text(cx);
-        let (range, insert) = menu.token.replacement(path, &text);
+        let (range, insert) = cached.menu.token.replacement(path, &text);
         self.mention_dismissed = true;
         self.replace_range(range, &insert, window, cx);
         self.focus_editor(window, cx);
@@ -791,13 +1136,10 @@ impl ComposerView {
         cx.notify();
     }
 
-    pub(crate) fn shown_mentions(&self) -> Vec<String> {
+    pub(crate) fn shown_mentions(&self) -> &[String] {
         match &self.mention {
-            Some(menu) => matching_files(&self.project_files, &menu.token.query, MENTION_ROW_LIMIT)
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-            None => Vec::new(),
+            Some(cached) => &cached.matches,
+            None => &[],
         }
     }
 
@@ -806,28 +1148,31 @@ impl ComposerView {
         if count == 0 {
             return;
         }
-        let current = self.mention.as_ref().and_then(|m| m.highlighted);
+        let current = self.mention.as_ref().and_then(|c| c.menu.highlighted);
         let current = current.map_or(if delta > 0 { -1 } else { count as isize }, |h| h as isize);
         self.set_mention_highlight((current + delta).clamp(0, count as isize - 1) as usize, cx);
     }
 
     pub(crate) fn set_mention_highlight(&mut self, index: usize, cx: &mut Context<Self>) {
-        let path = self.shown_mentions().get(index).cloned();
-        if let Some(menu) = self.mention.as_mut() {
-            menu.highlighted = Some(index);
-            menu.highlighted_path = path;
+        if let Some(cached) = self.mention.as_mut() {
+            let path = cached.matches.get(index).cloned();
+            if cached.menu.highlighted == Some(index) && cached.menu.highlighted_path == path {
+                return;
+            }
+            cached.menu.highlighted = Some(index);
+            cached.menu.highlighted_path = path;
             self.mention_scroll.scroll_to_item(index);
             cx.notify();
         }
     }
 
     pub(crate) fn choose_highlighted_mention(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let mentions = self.shown_mentions();
-        let Some(path) = self.mention.as_ref().and_then(|m| m.highlighted).and_then(|h| mentions.get(h))
+        let Some(path) =
+            self.mention.as_ref().and_then(|c| c.menu.highlighted.and_then(|h| c.matches.get(h)).cloned())
         else {
             return false;
         };
-        self.insert_mention(path, window, cx);
+        self.insert_mention(&path, window, cx);
         true
     }
 
@@ -972,6 +1317,10 @@ impl ComposerView {
             self.dictation.update(cx, |dictation, cx| dictation.finish(Some(alternate), cx));
             return;
         }
+        if self.queued_edit.is_some() && self.question_request_id.is_none() {
+            self.save_queued_edit(window, cx);
+            return;
+        }
         if self.is_stopped() {
             cx.emit(ComposerEvent::RestartRequested);
             return;
@@ -980,9 +1329,7 @@ impl ComposerView {
             self.advance_question(window, cx);
             return;
         }
-        let Some(text) = attachments::message_text(&self.text(cx), &self.attachments) else {
-            return;
-        };
+        let Some(text) = self.message(cx) else { return };
         let sent = {
             let declinable = self.permission().is_some_and(|p| p.options.decline_option().is_some());
             let mut session = self.session.borrow_mut();
@@ -998,6 +1345,8 @@ impl ComposerView {
         }
         // Sent: the files stay for the agent to read.
         self.attachments.clear();
+        self.notes.clear();
+        self.note_editor = None;
         self.attach_error = None;
         self.set_text("", window, cx);
         self.history = ComposerHistory::default();
@@ -1005,9 +1354,9 @@ impl ComposerView {
         cx.notify();
     }
 
-    /// Escape: closes the `/` or `@` menu or a popover, else discards a recording, else stops the
-    /// running turn.
-    pub(crate) fn escape(&mut self, cx: &mut Context<Self>) -> bool {
+    /// Escape: closes the `/` or `@` menu or a popover, else discards a recording, else leaves a
+    /// queued message's edit, else stops the running turn.
+    pub(crate) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.slash.is_some() {
             self.dismiss_slash_menu(cx);
             return true;
@@ -1029,6 +1378,10 @@ impl ComposerView {
             return true;
         }
         if self.dictation.update(cx, |dictation, cx| dictation.cancel(cx)) {
+            return true;
+        }
+        if self.queued_edit.is_some() && self.question_request_id.is_none() {
+            self.cancel_queued_edit(window, cx);
             return true;
         }
         if !self.is_working() {
@@ -1189,8 +1542,9 @@ impl ComposerView {
         let subscription =
             cx.subscribe_in(&switcher, window, |this, _, event: &BranchSwitcherEvent, window, cx| {
                 this.branch_switcher = None;
-                if matches!(event, BranchSwitcherEvent::Switched(_)) {
-                    this.refresh_context_info();
+                if let BranchSwitcherEvent::Switched(branch) = event {
+                    this.context_info.branch = Some(branch.clone());
+                    this.refresh_context_info(cx);
                 }
                 this.focus_editor(window, cx);
                 cx.notify();
@@ -1276,8 +1630,8 @@ impl ComposerView {
         }
     }
 
-    fn on_escape(&mut self, _: &Escape, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.escape(cx) {
+    fn on_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        if self.escape(window, cx) {
             cx.stop_propagation();
         }
     }
@@ -1386,14 +1740,20 @@ impl ComposerView {
 
 impl Render for ComposerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_slash_menu(window, cx);
-        self.sync_mention_menu(window, cx);
+        // Only sync slash/mention menus when caret, text length, focus, commands, or file index changed.
+        if self.last_menu_sync.as_ref() != Some(&self.menu_sync_key(window, cx)) {
+            self.sync_menus(window, cx);
+        }
         // The width arrives without a window (`set_width`): the placeholder follows it here.
         self.sync_placeholder(window, cx);
         let t = cx.soprano_theme().clone();
         let can_attach = self.can_attach();
-        let has_attachments = self.question_request_id.is_none() && !self.attachments.is_empty();
-        let has_panel = self.permission().is_some() || self.question_request_id.is_some() || has_attachments;
+        let has_extras = self.question_request_id.is_none()
+            && (!self.attachments.is_empty() || !self.notes.is_empty() || self.queued_edit.is_some());
+        let has_panel = self.permission().is_some()
+            || self.question_request_id.is_some()
+            || has_extras
+            || self.session.borrow().usage_limit().is_some();
         let anchors = self.anchors.clone();
         let composer = cx.entity().downgrade();
         let accent = t.accent;
@@ -1446,6 +1806,9 @@ impl Render for ComposerView {
                     .children(self.render_plan(cx))
                     .children(self.render_approval(cx))
                     .children(self.render_question(cx))
+                    .children(self.render_usage_limit(cx))
+                    .children(self.render_queued_edit(cx))
+                    .children(self.render_notes(cx))
                     .children(self.render_attachments(cx))
                     .child(
                         div()

@@ -11,9 +11,20 @@ final class FakeService: SopranoService, @unchecked Sendable {
     private(set) var threadRequests: [(rev: String?, turns: Int?)] = []
     private(set) var sent: [(ThreadAction, String)] = []
 
-    init(snapshot: Result<Snapshot, APIError> = .success(Snapshot(hostName: "Mac")), threads: [Result<ThreadResponse, APIError>] = []) {
+    private var sendError: APIError?
+
+    init(
+        snapshot: Result<Snapshot, APIError> = .success(Snapshot(hostName: "Mac")),
+        threads: [Result<ThreadResponse, APIError>] = [],
+        sendError: APIError? = nil
+    ) {
         snapshotAnswer = snapshot
         threadAnswers = threads
+        self.sendError = sendError
+    }
+
+    func setSendError(_ error: APIError?) {
+        lock.withLock { sendError = error }
     }
 
     func snapshot() async throws -> Snapshot {
@@ -29,10 +40,13 @@ final class FakeService: SopranoService, @unchecked Sendable {
     }
 
     func send(_ action: ThreadAction, to threadID: String) async throws {
+        if let error = lock.withLock({ sendError }) { throw error }
         lock.withLock { sent.append((action, threadID)) }
     }
 
-    func newThread(profileID: String, cwd: String, prompt: String) async throws -> String? { "pane-9:tab-1" }
+    func newThread(profileID: String, cwd: String, prompt: String, options: [(String, String)]) async throws -> String? {
+        "pane-9:tab-1"
+    }
 
     func liveRequest() -> URLRequest { URLRequest(url: URL(string: "ws://127.0.0.1:1/api/ws")!) }
 }
@@ -141,5 +155,33 @@ final class FakeService: SopranoService, @unchecked Sendable {
         #expect(model.draft(for: "pane-1:tab-1") == "half a thought")
         model.setDraft("", for: "pane-1:tab-1")
         #expect(model.draft(for: "pane-1:tab-1") == "")
+    }
+
+    @Test func multipleHostsCanBePairedSwitchedAndRemovedIndividually() async throws {
+        let hostA = PairedSession(server: URL(string: "https://mac-a.ts.net:8443")!, token: "a", hostName: "Mac A")
+        let hostB = PairedSession(server: URL(string: "https://mac-b.ts.net:8443")!, token: "b", hostName: "Mac B")
+        let store = MemorySessionStore(hostA)
+        let model = AppModel(
+            store: store, defaults: defaults(), connects: false, makeService: { _ in FakeService() },
+            pairer: { _, _ in hostB })
+        try await model.pair(try #require(PairLink("https://mac-b.ts.net:8443/pair#t=abcdefghijklmnop")), deviceName: "iPhone")
+        #expect(model.sessions.count == 2)
+        #expect(model.session == hostB)
+        model.switchSession(hostA)
+        #expect(model.session == hostA)
+        model.removeSession(hostA)
+        #expect(model.sessions == [hostB] && model.session == hostB)
+    }
+
+    @Test func offlineRepliesQueueInOutboxAndFlushWhenReachable() async throws {
+        let service = FakeService(sendError: .unreachable)
+        let (model, _) = model(service)
+        let queued = try await model.sendReplyOrQueue("hello offline", to: "pane-1:tab-1")
+        #expect(queued)
+        #expect(model.pendingMessages(for: "pane-1:tab-1").map(\.text) == ["hello offline"])
+        service.setSendError(nil)
+        await model.flushOutbox()
+        #expect(model.pendingMessages(for: "pane-1:tab-1").isEmpty)
+        #expect(service.sent.count == 1)
     }
 }

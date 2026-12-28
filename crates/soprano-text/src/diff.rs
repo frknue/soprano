@@ -17,7 +17,7 @@ use soprano_git::changes::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::syntax::{self, CodeLanguage, SyntaxTokenKind};
+use crate::syntax::{self, CodeLanguage, SyntaxToken, SyntaxTokenKind};
 
 /// Height of one diff line (SF Mono 13 on a 20 pt line).
 pub const LINE_HEIGHT: f32 = 20.0;
@@ -65,6 +65,14 @@ impl From<GitDiffRowKind> for DiffLineKind {
 /// Columns `text` takes in a monospaced font, as the rows draw it: tabs four, CJK and emoji
 /// two; only the drawn prefix counts.
 pub fn columns(text: &str) -> usize {
+    if text.is_ascii() && !text.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+        return text
+            .as_bytes()
+            .iter()
+            .take(MAXIMUM_DRAWN_LENGTH)
+            .map(|&b| if b == b'\t' { 4 } else { 1 })
+            .sum();
+    }
     text.graphemes(true)
         .take(MAXIMUM_DRAWN_LENGTH)
         .map(|grapheme| match grapheme.chars().next() {
@@ -118,6 +126,8 @@ pub struct DiffDocument {
     pub old: GitDiffLayout,
     pub new: GitDiffLayout,
     pub highlights: GitDiffHighlights<SyntaxTokenKind>,
+    /// Precomputed intra-line emphasis ranges indexed by `lines` index.
+    emphases: Vec<Option<Range<usize>>>,
     pub additions: usize,
     pub deletions: usize,
     /// The largest line number either side shows.
@@ -144,6 +154,12 @@ impl DiffDocument {
             }
         });
         let highlights = GitDiffHighlights::compute(&lines, tokenize);
+        let mut emphases = vec![None; lines.len()];
+        for row in &unified.rows {
+            if let (Some(index), Some(range)) = (row.line_index, &row.changed_range) {
+                emphases[index] = compute_emphasis(&lines[index].text, range.clone());
+            }
+        }
         let (mut added, mut removed, mut context) = (0, 0, 0);
         let mut max_line = 1;
         let mut max_columns = 0;
@@ -170,6 +186,7 @@ impl DiffDocument {
             old,
             new,
             highlights,
+            emphases,
             additions: added,
             deletions: removed,
             max_line,
@@ -183,19 +200,9 @@ impl DiffDocument {
     /// unrelated lines that merely share indentation or a closing ")" would otherwise light
     /// up whole.
     pub fn emphasis(&self, row: &GitDiffRow) -> Option<Range<usize>> {
-        let range = row.changed_range.clone()?;
-        if range.is_empty() {
-            return None;
-        }
-        let text = &self.lines[row.line_index?].text;
-        if range.end > text.len() {
-            return None;
-        }
-        let non_blank =
-            |text: &str| text.graphemes(true).filter(|g| !g.chars().all(char::is_whitespace)).count();
-        let shared = non_blank(&text[..range.start]) + non_blank(&text[range.end..]);
-        let total = non_blank(text);
-        (shared >= 3 && shared * 4 >= total).then_some(range)
+        let index = row.line_index?;
+        row.changed_range.as_ref()?;
+        self.emphases.get(index).cloned().flatten()
     }
 
     /// The syntax tokens of a row's line as its own side of the file reads it.
@@ -255,38 +262,117 @@ impl StyledLine {
         tokens: Option<&[GitDiffToken<SyntaxTokenKind>]>,
         emphasis: Option<Range<usize>>,
     ) -> Self {
-        let cut = match raw.grapheme_indices(true).nth(MAXIMUM_DRAWN_LENGTH) {
-            Some((end, _)) => &raw[..end],
-            None => raw,
-        };
-        let mut syntax: Vec<Option<SyntaxTokenKind>> = vec![None; cut.len()];
-        for token in tokens.unwrap_or_default() {
-            if token.range.start < cut.len() {
-                syntax[token.range.start..token.range.end.min(cut.len())].fill(Some(token.kind));
+        let cut = if raw.len() <= MAXIMUM_DRAWN_LENGTH {
+            raw
+        } else {
+            match raw.grapheme_indices(true).nth(MAXIMUM_DRAWN_LENGTH) {
+                Some((end, _)) => &raw[..end],
+                None => raw,
             }
-        }
-        let mut emphasized = vec![false; cut.len()];
-        if let Some(range) = emphasis.filter(|range| range.start < cut.len()) {
-            emphasized[range.start..range.end.min(cut.len())].fill(true);
+        };
+        let tokens = tokens.unwrap_or_default();
+        let emphasis = emphasis.and_then(|range| {
+            let start = range.start.min(cut.len());
+            let end = range.end.min(cut.len());
+            (start < end).then_some(start..end)
+        });
+        if tokens.is_empty()
+            && emphasis.is_none()
+            && !cut.bytes().any(|b| b == b'\t' || b == b'\r' || b == 0x0B || b == 0x0C || b >= 0x80)
+        {
+            return Self { text: cut.to_owned(), spans: Vec::new() };
         }
 
         let mut line = Self { text: String::with_capacity(cut.len()), spans: Vec::new() };
+        let mut token_index = 0;
         for (offset, character) in cut.char_indices() {
+            while token_index < tokens.len() && tokens[token_index].range.end <= offset {
+                token_index += 1;
+            }
+            let kind = tokens
+                .get(token_index)
+                .filter(|token| token.range.start <= offset && offset < token.range.end)
+                .map(|token| token.kind);
+            let emphasized =
+                emphasis.as_ref().is_some_and(|range| range.start <= offset && offset < range.end);
             let start = line.text.len();
             match character {
                 '\t' => line.text.push_str("    "),
                 other => line.text.push(line_break_symbol(other).unwrap_or(other)),
             }
             let end = line.text.len();
-            let (kind, emphasis) = (syntax[offset], emphasized[offset]);
-            match line.spans.last_mut() {
-                Some(span) if span.end_matches(start, kind, emphasis) => span.range.end = end,
-                _ => line.spans.push(StyledSpan { range: start..end, syntax: kind, emphasized: emphasis }),
+            if kind.is_some() || emphasized {
+                match line.spans.last_mut() {
+                    Some(span) if span.end_matches(start, kind, emphasized) => span.range.end = end,
+                    _ => line.spans.push(StyledSpan { range: start..end, syntax: kind, emphasized }),
+                }
             }
         }
-        line.spans.retain(|span| span.syntax.is_some() || span.emphasized);
         line
     }
+    /// Like [`Self::build`], reading directly from `SyntaxToken`s without allocating an
+    /// intermediate `GitDiffToken` vector.
+    pub fn build_syntax(raw: &str, tokens: Option<&[SyntaxToken]>, emphasis: Option<Range<usize>>) -> Self {
+        let cut = if raw.len() <= MAXIMUM_DRAWN_LENGTH {
+            raw
+        } else {
+            match raw.grapheme_indices(true).nth(MAXIMUM_DRAWN_LENGTH) {
+                Some((end, _)) => &raw[..end],
+                None => raw,
+            }
+        };
+        let tokens = tokens.unwrap_or_default();
+        let emphasis = emphasis.and_then(|range| {
+            let start = range.start.min(cut.len());
+            let end = range.end.min(cut.len());
+            (start < end).then_some(start..end)
+        });
+        if tokens.is_empty()
+            && emphasis.is_none()
+            && !cut.bytes().any(|b| b == b'\t' || b == b'\r' || b == 0x0B || b == 0x0C || b >= 0x80)
+        {
+            return Self { text: cut.to_owned(), spans: Vec::new() };
+        }
+
+        let mut line = Self { text: String::with_capacity(cut.len()), spans: Vec::new() };
+        let mut token_index = 0;
+        for (offset, character) in cut.char_indices() {
+            while token_index < tokens.len() && tokens[token_index].range.end <= offset {
+                token_index += 1;
+            }
+            let kind = tokens
+                .get(token_index)
+                .filter(|token| token.range.start <= offset && offset < token.range.end)
+                .map(|token| token.kind);
+            let emphasized =
+                emphasis.as_ref().is_some_and(|range| range.start <= offset && offset < range.end);
+            let start = line.text.len();
+            match character {
+                '\t' => line.text.push_str("    "),
+                other => line.text.push(line_break_symbol(other).unwrap_or(other)),
+            }
+            let end = line.text.len();
+            if kind.is_some() || emphasized {
+                match line.spans.last_mut() {
+                    Some(span) if span.end_matches(start, kind, emphasized) => span.range.end = end,
+                    _ => line.spans.push(StyledSpan { range: start..end, syntax: kind, emphasized }),
+                }
+            }
+        }
+        line
+    }
+}
+
+fn compute_emphasis(text: &str, range: Range<usize>) -> Option<Range<usize>> {
+    if range.is_empty() || range.end > text.len() {
+        return None;
+    }
+    let non_blank =
+        |slice: &str| slice.graphemes(true).filter(|g| !g.chars().all(char::is_whitespace)).count();
+    let shared = non_blank(&text[..range.start]) + non_blank(&text[range.end..]);
+    let inside = non_blank(&text[range.start..range.end]);
+    let total = shared + inside;
+    (shared >= 3 && shared * 4 >= total).then_some(range)
 }
 
 impl StyledSpan {

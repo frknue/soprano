@@ -1,7 +1,7 @@
 //! The Source Control list (changed files per area with line counts), whole-file diffs,
 //! their inline and side-by-side layouts, and per-side syntax highlighting.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use crate::natural::natural_compare;
@@ -97,10 +97,17 @@ impl GitChangeList {
     /// the index side of each entry is a staged change, the working tree side
     /// an unstaged one.
     pub fn parse_status(data: &[u8]) -> Self {
+        Self::parse_status_and_ignored(data).0
+    }
+
+    /// Parses `git status --porcelain=v2 -z --branch --untracked-files=all --ignored=traditional`
+    /// into both the Source Control change list and ignored paths in a single pass.
+    pub fn parse_status_and_ignored(data: &[u8]) -> (Self, HashSet<String>) {
         let mut records = nul_records(data).into_iter();
         let mut head: Option<String> = None;
         let mut commit: Option<String> = None;
         let mut changes: Vec<GitChange> = Vec::new();
+        let mut ignored: HashSet<String> = HashSet::new();
 
         let append = |changes: &mut Vec<GitChange>, xy: &str, path: &str, original: Option<&str>| {
             let sides: Vec<char> = xy.chars().collect();
@@ -160,6 +167,14 @@ impl GitChangeList {
                     GitFileStatus::Untracked,
                     GitChangeArea::Untracked,
                 )),
+                Some('!') => {
+                    if let Some(rest) = record.get(2..) {
+                        let path = rest.strip_suffix('/').unwrap_or(rest);
+                        if !path.is_empty() {
+                            ignored.insert(path.to_owned());
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -171,7 +186,7 @@ impl GitChangeList {
             (_, Some(commit)) if commit != "(initial)" => Some(commit.chars().take(7).collect()),
             _ => None,
         };
-        Self { branch, changes }
+        (Self { branch, changes }, ignored)
     }
 
     /// Parses `git diff -z --numstat --no-renames`: `added\tdeleted\tpath`

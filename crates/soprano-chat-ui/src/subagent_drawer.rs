@@ -75,6 +75,8 @@ struct OpenDetailTab {
     transcript_source: Option<Rc<TranscriptSource>>,
     /// Used for live Soprano-orchestrated subagents.
     live_session: Option<SharedSession>,
+    /// Live `SessionSource` enabling incremental `TimelineView::refresh_session` updates.
+    session_source: Option<Rc<SessionSource>>,
     last_timeline: Option<AgentTimeline>,
     reply_input: Entity<TextareaState>,
 }
@@ -100,6 +102,9 @@ pub struct SubagentDrawer {
     delegate_draft: DelegateDraft,
     width: f32,
     expanded: bool,
+    /// Whether the drawer is currently visible; hosts may toggle this via [`Self::set_open`]
+    /// so hidden drawers skip live timeline refreshes.
+    open: bool,
     /// When embedded inside `RightSidebar`'s card frame, the host owns width, border, and resize.
     embedded: bool,
     resizing: Option<(Pixels, f32)>,
@@ -132,11 +137,22 @@ impl SubagentDrawer {
             },
             width: DEFAULT_DRAWER_WIDTH,
             expanded: false,
+            open: true,
             embedded: false,
             resizing: None,
             resize_highlighted: false,
             bounds: Rc::new(Cell::new(Bounds::default())),
         }
+    }
+
+    /// Whether the drawer is currently marked open/visible.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Marks the drawer as open or closed so hosts can skip live refreshes while hidden.
+    pub fn set_open(&mut self, open: bool) {
+        self.open = open;
     }
 
     /// Current drawer width in logical pixels.
@@ -188,21 +204,26 @@ impl SubagentDrawer {
         cx.notify();
     }
 
-    /// Updates the list of subagents for the current parent thread and refreshes any open detail
-    /// tabs' metadata/timelines.
+    /// Updates the list of subagents for the current parent thread and keeps open detail tabs'
+    /// metadata in sync (live timeline refreshes are handled incrementally by
+    /// [`Self::refresh_live_timelines`]).
     pub fn set_subagents(&mut self, subagents: Vec<SubagentSnapshot>, cx: &mut Context<Self>) {
         let changed = self.subagents != subagents;
         self.subagents = subagents;
+        let mut meta_changed = false;
         for tab in &mut self.open_tabs {
             if let Some(snap) = self.subagents.iter().find(|s| s.id == tab.id) {
-                tab.title = snap.name.clone();
-                tab.profile_id = snap.profile_id.clone();
-                if tab.live_session.is_some() {
-                    tab.timeline.update(cx, |tl, cx| tl.reload(false, cx));
+                if tab.title != snap.name {
+                    tab.title = snap.name.clone();
+                    meta_changed = true;
+                }
+                if tab.profile_id != snap.profile_id {
+                    tab.profile_id = snap.profile_id.clone();
+                    meta_changed = true;
                 }
             }
         }
-        if changed {
+        if changed || meta_changed {
             cx.notify();
         }
     }
@@ -233,8 +254,14 @@ impl SubagentDrawer {
         cx: &mut Context<Self>,
     ) {
         if let Some(existing) = self.open_tabs.iter_mut().find(|t| t.id == id) {
-            if let Some((session, _)) = live {
+            if let Some((session, source)) = live {
                 existing.live_session = Some(session);
+                existing.session_source = Some(source);
+            }
+            if let Some(source) = existing.session_source.clone() {
+                existing.timeline.update(cx, |tl, cx| {
+                    tl.refresh_session(&source, cx);
+                });
             }
             self.active_tab = DrawerTab::Detail(id.to_owned());
             cx.notify();
@@ -246,32 +273,32 @@ impl SubagentDrawer {
         let profile_id = snap.as_ref().and_then(|s| s.profile_id.clone());
         let agent_name = title.clone();
 
-        let (timeline, transcript_source, live_session, last_timeline) = if let Some((session, source)) = live
-        {
-            let timeline_source: Rc<dyn TimelineSource> = source;
-            let timeline = cx.new(|cx| {
-                let mut tl = TimelineView::new(timeline_source, agent_name, window, cx);
-                tl.set_detailed(false, cx);
-                tl
-            });
-            (timeline, None, Some(session), None)
-        } else {
-            let source = TranscriptSource::new();
-            let running = snap.as_ref().is_some_and(|s| s.state.is_running());
-            let empty = native_empty_text(snap.as_ref(), native_timeline.is_some());
-            let thread = native_timeline
-                .as_ref()
-                .map(|tl| ChatThread::from_transcript(tl, running))
-                .unwrap_or_default();
-            source.set(thread, empty);
-            let timeline_source: Rc<dyn TimelineSource> = source.clone();
-            let timeline = cx.new(|cx| {
-                let mut tl = TimelineView::new(timeline_source, agent_name, window, cx);
-                tl.set_detailed(false, cx);
-                tl
-            });
-            (timeline, Some(source), None, native_timeline)
-        };
+        let (timeline, transcript_source, live_session, session_source, last_timeline) =
+            if let Some((session, source)) = live {
+                let timeline_source: Rc<dyn TimelineSource> = source.clone();
+                let timeline = cx.new(|cx| {
+                    let mut tl = TimelineView::new(timeline_source, agent_name, window, cx);
+                    tl.set_detailed(false, cx);
+                    tl
+                });
+                (timeline, None, Some(session), Some(source), None)
+            } else {
+                let source = TranscriptSource::new();
+                let running = snap.as_ref().is_some_and(|s| s.state.is_running());
+                let empty = native_empty_text(snap.as_ref(), native_timeline.is_some());
+                let thread = native_timeline
+                    .as_ref()
+                    .map(|tl| ChatThread::from_transcript(tl, running))
+                    .unwrap_or_default();
+                source.set(thread, empty);
+                let timeline_source: Rc<dyn TimelineSource> = source.clone();
+                let timeline = cx.new(|cx| {
+                    let mut tl = TimelineView::new(timeline_source, agent_name, window, cx);
+                    tl.set_detailed(false, cx);
+                    tl
+                });
+                (timeline, Some(source), None, None, native_timeline)
+            };
 
         let reply_input = cx.new(|cx| {
             TextareaState::new(window, cx).auto_grow(1, 5).placeholder("Send a follow-up to this subagent…")
@@ -284,6 +311,7 @@ impl SubagentDrawer {
             timeline,
             transcript_source,
             live_session,
+            session_source,
             last_timeline,
             reply_input,
         });
@@ -308,14 +336,29 @@ impl SubagentDrawer {
         cx.notify();
     }
 
-    /// Refreshes live timelines (called on orchestrator ticks/updates).
+    /// Refreshes the active visible live detail tab incrementally via [`TimelineView::refresh_session`],
+    /// skipping hidden drawers, inactive tabs, and unnecessary `cx.notify()` calls.
     pub fn refresh_live_timelines(&mut self, cx: &mut Context<Self>) {
-        for tab in &self.open_tabs {
-            if tab.live_session.is_some() {
-                tab.timeline.update(cx, |tl, cx| tl.reload(false, cx));
-            }
+        if !self.open {
+            return;
         }
-        cx.notify();
+        let DrawerTab::Detail(active_id) = &self.active_tab else {
+            return;
+        };
+        let Some(tab) = self.open_tabs.iter().find(|tab| tab.id == *active_id) else {
+            return;
+        };
+        let updated = if let Some(source) = &tab.session_source {
+            tab.timeline.update(cx, |tl, cx| tl.refresh_session(source, cx))
+        } else if tab.live_session.is_some() {
+            tab.timeline.update(cx, |tl, cx| tl.reload(false, cx));
+            true
+        } else {
+            false
+        };
+        if updated {
+            cx.notify();
+        }
     }
 
     /// Shows an error on the inline delegate form if delegation failed.
@@ -476,6 +519,13 @@ impl SubagentDrawer {
                     .when(!active, |el| el.hover(move |s| s.bg(hover)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.active_tab = DrawerTab::Detail(select_id.clone());
+                        if let Some(tab) = this.open_tabs.iter().find(|t| t.id == select_id)
+                            && let Some(source) = &tab.session_source
+                        {
+                            tab.timeline.update(cx, |tl, cx| {
+                                tl.refresh_session(source, cx);
+                            });
+                        }
                         cx.emit(SubagentDrawerEvent::InspectChanged(Some(select_id.clone())));
                         cx.notify();
                     }))

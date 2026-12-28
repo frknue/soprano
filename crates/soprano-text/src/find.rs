@@ -6,9 +6,22 @@ use std::ops::Range;
 
 /// Every non-overlapping match of `query` in `text`, in order. An empty query matches nothing.
 pub fn find_all(text: &str, query: &str) -> Vec<Range<usize>> {
+    if query.is_empty() {
+        return Vec::new();
+    }
     let mut matches = Vec::new();
+    if query.is_ascii() {
+        let needle = query.as_bytes();
+        let mut from = 0;
+        while let Some(found) = match_ascii_at_or_after(text.as_bytes(), needle, from) {
+            from = found.end;
+            matches.push(found);
+        }
+        return matches;
+    }
+    let folded: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
     let mut from = 0;
-    while let Some(found) = match_at_or_after(text, query, from) {
+    while let Some(found) = match_folded_at_or_after(text, &folded, from) {
         from = found.end;
         matches.push(found);
     }
@@ -17,46 +30,115 @@ pub fn find_all(text: &str, query: &str) -> Vec<Range<usize>> {
 
 /// The first match starting at or after `from`, wrapping to the start of the text.
 pub fn find_next(text: &str, query: &str, from: usize) -> Option<Range<usize>> {
-    match_at_or_after(text, query, from.min(text.len())).or_else(|| match_at_or_after(text, query, 0))
+    if query.is_empty() {
+        return None;
+    }
+    let from = from.min(text.len());
+    if query.is_ascii() {
+        let needle = query.as_bytes();
+        return match_ascii_at_or_after(text.as_bytes(), needle, from)
+            .or_else(|| match_ascii_at_or_after(text.as_bytes(), needle, 0));
+    }
+    let folded: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    match_folded_at_or_after(text, &folded, from).or_else(|| match_folded_at_or_after(text, &folded, 0))
 }
 
 /// The last match ending at or before `before`, wrapping to the end of the text.
 pub fn find_previous(text: &str, query: &str, before: usize) -> Option<Range<usize>> {
-    let matches = find_all(text, query);
-    matches.iter().rev().find(|found| found.end <= before).or_else(|| matches.last()).cloned()
-}
-
-fn match_at_or_after(text: &str, query: &str, from: usize) -> Option<Range<usize>> {
     if query.is_empty() {
         return None;
     }
+    let before = before.min(text.len());
     if query.is_ascii() {
-        // ASCII bytes only ever start ASCII characters, so every hit is on a boundary.
         let needle = query.as_bytes();
-        let haystack = text.as_bytes();
-        if haystack.len() < needle.len() {
-            return None;
-        }
-        return (from..=haystack.len() - needle.len())
-            .find(|start| haystack[*start..*start + needle.len()].eq_ignore_ascii_case(needle))
-            .map(|start| start..start + needle.len());
+        return match_ascii_ending_at_or_before(text.as_bytes(), needle, before)
+            .or_else(|| match_ascii_ending_at_or_before(text.as_bytes(), needle, text.len()));
     }
     let folded: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-    text.char_indices().filter(|(start, _)| *start >= from).find_map(|(start, _)| {
-        let mut wanted = folded.iter();
-        let mut end = start;
-        for character in text[start..].chars() {
-            for lower in character.to_lowercase() {
-                if wanted.next() != Some(&lower) {
-                    return None;
-                }
-            }
-            end += character.len_utf8();
-            if wanted.len() == 0 {
-                return Some(start..end);
+    match_folded_ending_at_or_before(text, &folded, before)
+        .or_else(|| match_folded_ending_at_or_before(text, &folded, text.len()))
+}
+
+fn match_ascii_at_or_after(haystack: &[u8], needle: &[u8], from: usize) -> Option<Range<usize>> {
+    if haystack.len() < needle.len() || from > haystack.len() - needle.len() {
+        return None;
+    }
+    let first = needle[0];
+    let limit = haystack.len() - needle.len();
+    for start in from..=limit {
+        if haystack[start].eq_ignore_ascii_case(&first)
+            && haystack[start..start + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return Some(start..start + needle.len());
+        }
+    }
+    None
+}
+
+fn match_ascii_ending_at_or_before(haystack: &[u8], needle: &[u8], before: usize) -> Option<Range<usize>> {
+    if before < needle.len() || haystack.len() < needle.len() {
+        return None;
+    }
+    let first = needle[0];
+    let max_start = before.min(haystack.len()) - needle.len();
+    for start in (0..=max_start).rev() {
+        if haystack[start].eq_ignore_ascii_case(&first)
+            && haystack[start..start + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return Some(start..start + needle.len());
+        }
+    }
+    None
+}
+
+fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn match_folded_at(slice: &str, folded: &[char]) -> Option<usize> {
+    let mut wanted = folded.iter();
+    let mut end = 0;
+    for character in slice.chars() {
+        for lower in character.to_lowercase() {
+            if wanted.next() != Some(&lower) {
+                return None;
             }
         }
-        None
+        end += character.len_utf8();
+        if wanted.len() == 0 {
+            return Some(end);
+        }
+    }
+    None
+}
+
+fn match_folded_at_or_after(text: &str, folded: &[char], from: usize) -> Option<Range<usize>> {
+    let base = ceil_char_boundary(text, from);
+    let tail = &text[base..];
+    tail.char_indices().find_map(|(rel, _)| {
+        let len = match_folded_at(&tail[rel..], folded)?;
+        Some(base + rel..base + rel + len)
+    })
+}
+
+fn match_folded_ending_at_or_before(text: &str, folded: &[char], before: usize) -> Option<Range<usize>> {
+    let limit = floor_char_boundary(text, before);
+    let prefix = &text[..limit];
+    prefix.char_indices().rev().find_map(|(start, _)| {
+        let len = match_folded_at(&prefix[start..], folded)?;
+        Some(start..start + len)
     })
 }
 
@@ -82,5 +164,16 @@ mod tests {
         assert_eq!(find_previous(text, "one", 8), Some(0..3));
         assert_eq!(find_previous(text, "one", 2), Some(8..11));
         assert_eq!(find_next(text, "three", 0), None);
+    }
+
+    #[test]
+    fn non_ascii_backward_and_multi_match_search_respect_byte_boundaries() {
+        let text = "Grüße GRÜSSE grüße";
+        assert_eq!(find_previous(text, "GRÜẞE", 10), Some(0..7));
+        assert_eq!(find_previous(text, "GRÜẞE", 0), Some(16..23));
+        assert_eq!(find_previous(text, "GRÜẞE", 23), Some(16..23));
+        // Mid-character `from` / `before` offsets clamp cleanly without panicking.
+        assert_eq!(find_next(text, "grüße", 3), Some(16..23));
+        assert_eq!(find_previous(text, "grüße", 19), Some(0..7));
     }
 }
