@@ -290,8 +290,7 @@ impl SubagentState {
     }
 }
 
-/// What an agent waiting on a person waits for. All three show as needing input; an
-/// automation run tells a finished turn, which completes the run, from a prompt that blocks
+/// What an agent waiting on a person waits for: a finished turn versus a prompt that blocks
 /// the agent until someone answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AgentWaitingReason {
@@ -314,7 +313,7 @@ impl AgentWaitingReason {
 }
 
 /// What Soprano adds to an agent CLI's command line when it starts the agent with a first
-/// message (automation runs, threads of the Agent Dashboard).
+/// message (such as a thread of the Agent Dashboard).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentLaunch {
     pub prompt: String,

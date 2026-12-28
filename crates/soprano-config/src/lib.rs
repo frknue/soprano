@@ -7,14 +7,12 @@
 //!   [`ConfigIssue`]s instead of failures.
 //! - [`ConfigStore`]: the live projection of the file (load, watch, write, observers).
 //! - [`KeyChord`], keycaps and [`DefaultKeybindings`]: shortcut text ↔ bindings.
-//! - [`AppSettings`], [`Automation`] entries, [`CronSchedule`], [`AppVersion`].
+//! - [`AppSettings`], [`AppVersion`].
 
 pub mod app_settings;
 pub mod app_version;
-pub mod automation;
 pub mod config;
 pub mod config_file;
-pub mod cron;
 pub mod default_keybindings;
 pub mod jsonc;
 pub mod key_chord;
@@ -27,13 +25,11 @@ pub use app_settings::{
     KNOWN_THEME_IDS, MobileSettings, is_known_theme_id,
 };
 pub use app_version::AppVersion;
-pub use automation::{Automation, AutomationEntry, AutomationSession, AutomationWorkspace};
 pub use config::{
     AgentConfig, BindingOverride, ChatUiConfig, ConfigIssue, EditorConfig, KeybindingsConfig, Limits,
     MobileConfig, NotificationsConfig, ResolvedConfig, Severity, SopranoConfig, StatusBarConfig, expand_path,
     install_agents,
 };
-pub use cron::{AutomationCadence, CronParseError, CronSchedule};
 pub use default_keybindings::DefaultKeybindings;
 pub use key_chord::{
     KeyChord, KeyPlatform, PlatformModifiers, keycaps, keycaps_for, prefix_legend, prefix_legend_for,

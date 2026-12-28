@@ -1,7 +1,7 @@
 //! soprano-editor: Soprano's file surfaces in GPUI over soprano-text's models.
 //!
 //! - [`rich`]: rendered Markdown, selectable styled text with links, code blocks and diff
-//!   rows, shared by the chat, the Automations run detail and the views below.
+//!   rows, shared by the chat and the views below.
 //! - [`EditorView`] (with [`EditorDocuments`], the documents shared by every tab), the
 //!   [`DiffView`] and the [`MarkdownReaderView`].
 //! - [`colors`]: the theme colors and syntax color maps those draw with.

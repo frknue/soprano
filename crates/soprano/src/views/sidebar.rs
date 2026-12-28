@@ -1,7 +1,7 @@
 //! The left sidebar (`Views/SidebarView.swift`) in Herdr's frame (HERDR-UI §5, SHELL-MAP): the
 //! brand row with the session switcher, Search and the sidebar toggle; the active session's
 //! windows with their panes tab by tab; every agent of the session grouped by what it needs;
-//! the Automations, Statistics and Settings rows. App-level work goes out as [`Command`]s; plain model
+//! the Statistics and Settings rows. App-level work goes out as [`Command`]s; plain model
 //! changes (activate, focus, collapse, spawn) go through the [`WorkspaceHandle`].
 
 mod model;
@@ -1058,7 +1058,6 @@ impl Sidebar {
     fn footer(&self, page: Option<Page>, cx: &App) -> impl IntoElement {
         let theme = cx.soprano_theme();
         let z = |v: f32| theme.z(v);
-        let automations_shell = self.shell.clone();
         let statistics_shell = self.shell.clone();
         let settings_shell = self.shell.clone();
         let entry = |id: &'static str, glyph: IconName, label: &'static str, selected: bool| {
@@ -1079,17 +1078,6 @@ impl Sidebar {
             .px(z(8.))
             .pt(z(4.))
             .pb(z(8.))
-            .child(
-                entry(
-                    "sidebar-automations",
-                    IconName::AlarmClock,
-                    "Automations",
-                    page == Some(Page::Automations),
-                )
-                .on_click(move |_, _, cx| {
-                    shell::dispatch(&automations_shell, Command::ToggleAutomations, cx)
-                }),
-            )
             .child(
                 entry(
                     "sidebar-statistics",

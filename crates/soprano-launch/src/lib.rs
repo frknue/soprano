@@ -1,6 +1,6 @@
 //! How a pane's process starts: argv, working directory and environment for plain shells,
 //! agent CLIs (with their launch-scoped Soprano hooks) and chat ACP servers, plus the
-//! login-shell command runner the accounts and automations layers use.
+//! login-shell command runner the accounts layer uses.
 //!
 //! Ports `TerminalConfig` (`Terminal/TerminalSurfaceView.swift`), `AgentChatLaunch`
 //! (`Chat/AgentChatSession.swift`), `CommandRunner` (`Accounts/CommandRunner.swift`),

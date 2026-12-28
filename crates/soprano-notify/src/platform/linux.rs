@@ -160,7 +160,6 @@ mod tests {
             plays_sound: false,
             thread_identifier: "pane-1".into(),
             target,
-            automation_run_id: None,
         };
         assert_eq!(body_text(&banner), "Session 1 ▸ Terminal 1 ▸ Terminal 1");
         banner.body = "Done".into();

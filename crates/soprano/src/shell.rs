@@ -23,10 +23,9 @@ pub const SIDEBAR_VISIBLE_KEY: &str = "soprano-sidebar-visible";
 /// opens Chat UI with this agent pre-selected).
 pub const LAST_CHAT_AGENT_KEY: &str = "soprano-last-chat-agent";
 
-/// A full-workspace page right of the sidebar (`showAutomations`).
+/// A full-workspace page right of the sidebar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
-    Automations,
     Statistics,
 }
 
@@ -98,15 +97,10 @@ pub enum Command {
     OpenSettingsFile,
     /// Open the Agents window, bring it forward, or close it while it is in front.
     ToggleDashboard,
-    ToggleAutomations,
-    /// Show the Automations page (on its list).
-    OpenAutomations,
-    /// A sidebar row was chosen: the Automations or Statistics page gives way to the workspace.
+    /// A sidebar row was chosen: the Statistics page gives way to the workspace.
     LeavePage,
     /// Show the statistics board, or return from it to the workspace.
     ToggleStatistics,
-    /// Show the Automations page on a run's report.
-    OpenAutomationRun(String),
     /// Choose a Markdown file and open it in a live reader there.
     OpenMarkdown(MarkdownTarget),
     /// A file URL clicked in a chat answer or dashboard transcript.

@@ -40,7 +40,6 @@ macro_rules! icon_names {
 }
 
 icon_names! {
-    AlarmClock => "alarm-clock",
     AppWindow => "app-window",
     Archive => "archive",
     ArrowDown => "arrow-down",
@@ -213,8 +212,6 @@ impl IconName {
     pub const FILE_TAB: IconName = IconName::FileText;
     /// Stop (`stop.fill`).
     pub const STOP: IconName = IconName::Square;
-    /// Alarm (`alarm`).
-    pub const ALARM: IconName = IconName::AlarmClock;
     /// Statistics board (`chart.bar.xaxis`).
     pub const STATISTICS: IconName = IconName::ChartColumn;
     /// Accounts and usage (`person.crop.circle`).

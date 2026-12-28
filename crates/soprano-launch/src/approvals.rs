@@ -1,7 +1,7 @@
 //! Every agent starts with its approval prompts skipped ("bypass permissions"). Most of them
-//! work where nobody watches (a thread of the Agent Dashboard, an automation run, a tab behind
-//! another), and a prompt there waits unseen. There is no exception: an approval mode an
-//! agent's own `args` name gives way, because the CLIs refuse or misread it beside the bypass.
+//! work where nobody watches (a thread of the Agent Dashboard, a tab behind another), and a
+//! prompt there waits unseen. There is no exception: an approval mode an agent's own `args`
+//! name gives way, because the CLIs refuse or misread it beside the bypass.
 
 /// What an agent's CLI takes about approvals: the switch that skips them, and the options
 /// that say something else.

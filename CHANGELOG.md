@@ -19,6 +19,9 @@ the single source of truth for the version shown in **Settings ▸ About**.
 - **Chat UI Model & Effort Picker**: Added the harness logo to each model row in the model picker, and merged the effort/thinking selector into the same chip and a right-hand column inside the model dropdown. The column always shows the current model's levels, also while browsing another agent, and picking a model or level keeps the dropdown open at a fixed size (`→` / `←` move between models and levels, `Esc` closes).
 - **Right Panel Surface Switcher**: Replaced the four separate Files / Changes / History / Subagents buttons in the main tab bar with a single right-panel toggle (`⌘L` / `toggle-right-sidebar`) and a T3-Code-style surface bar inside the right sidebar (open surface tabs with `×` close buttons, a `+` dropdown menu to open Files, Changes, History, or Subagents, an expand-width toggle, and a centered **Open a surface** launcher with `F` / `C` / `H` / `S` quick keys when all surface tabs are closed).
 
+### Removed
+- **Automations**: removed the scheduled Automations feature, including the sidebar entry, **Commands ▸ Automations**, the `⌘P` palette entry, the Automations page and editor, the `automations` setting in `settings.json` (existing entries are silently ignored), and the background scheduler.
+
 ### Fixed
 - Chats keep their model and effort level when Soprano or the agent restarts, instead of reopening on the agent's defaults.
 - **Accounts & Usage**: expired or rejected OAuth sessions (such as an expired Claude Code refresh token) are now surfaced immediately as **Disconnected** with a `Session expired; re-authenticate` notice and a one-click **Re-authenticate** button in both the status bar usage popover and **Settings ▸ Accounts**, while connected accounts without usage data explain why (loading, rate-limited, or temporarily unavailable) instead of showing a generic `no usage data`.
