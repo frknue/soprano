@@ -32,14 +32,26 @@ struct CodexModel {
     default_effort: Option<String>,
 }
 
+/// A skill returned by Codex's `skills/list`, surfaced in the `/` menu and sent as a structured
+/// `skill` input item alongside `$<name>` when invoked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CodexSkill {
+    name: String,
+    path: String,
+    description: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 enum PendingCodexRequest {
     Initialize { acp_id: u64 },
     ModelList,
+    SkillsList,
     ThreadStart { acp_id: u64 },
     ThreadResume { acp_id: u64 },
     TurnStart { acp_id: u64 },
     TurnSteer { acp_id: u64 },
+    CompactStart { acp_id: u64 },
+    ReviewStart { acp_id: u64 },
     Revert { acp_id: u64, turn_id: String },
 }
 
@@ -54,12 +66,14 @@ enum PendingServerRequest {
 struct BridgeState {
     next_acp_id: u64,
     next_server_req_id: u64,
+    cwd: Option<String>,
     thread_id: Option<String>,
     active_turn_id: Option<String>,
     pending_prompt_acp_id: Option<u64>,
     current_model: Option<String>,
     current_effort: Option<String>,
     models: Vec<CodexModel>,
+    skills: Vec<CodexSkill>,
     pending_requests: HashMap<u64, PendingCodexRequest>,
     pending_server_requests: HashMap<String, PendingServerRequest>,
     /// Agent message item ids that already emitted `item/agentMessage/delta` chunks, so
@@ -186,6 +200,33 @@ impl BridgeState {
         }
         Value::Array(options)
     }
+
+    fn available_commands(&self) -> Vec<Value> {
+        let mut seen = HashSet::new();
+        let mut commands = Vec::new();
+        for (name, description, hint) in [
+            ("compact", "Compact the conversation to free up context", None),
+            ("review", "Review code changes", Some("[instructions]")),
+        ] {
+            seen.insert(name.to_owned());
+            let mut entry = json!({"name": name, "description": description});
+            if let Some(hint) = hint {
+                entry["input"] = json!({"hint": hint});
+            }
+            commands.push(entry);
+        }
+        for skill in &self.skills {
+            if !seen.insert(skill.name.clone()) {
+                continue;
+            }
+            let mut entry = json!({"name": skill.name});
+            if let Some(description) = &skill.description {
+                entry["description"] = Value::String(description.clone());
+            }
+            commands.push(entry);
+        }
+        commands
+    }
 }
 
 /// A [`JsonRpcPeer`] that speaks ACP to [`AgentChatSession`](crate::AgentChatSession) while
@@ -201,7 +242,10 @@ pub struct CodexAppServerPeer {
 
 impl CodexAppServerPeer {
     pub fn new(argv: Vec<String>, cwd: Option<PathBuf>, env: Option<Vec<(String, String)>>) -> Self {
-        Self::with_inner(Box::new(JsonRpcConnection::new(argv, cwd, env)))
+        let initial_cwd = cwd.as_deref().and_then(|p| p.to_str()).map(str::to_owned);
+        let peer = Self::with_inner(Box::new(JsonRpcConnection::new(argv, cwd, env)));
+        lock(&peer.state).cwd = initial_cwd;
+        peer
     }
 
     pub fn with_inner(inner: Box<dyn JsonRpcPeer>) -> Self {
@@ -264,7 +308,13 @@ impl JsonRpcPeer for CodexAppServerPeer {
             }
             "session/new" => {
                 let cwd = params.get("cwd").and_then(Value::as_str).map(str::to_owned);
-                let model = lock(&self.state).current_model.clone();
+                let (model, skills_cwd) = {
+                    let mut s = lock(&self.state);
+                    if let Some(cwd) = &cwd {
+                        s.cwd = Some(cwd.clone());
+                    }
+                    (s.current_model.clone(), s.cwd.clone())
+                };
                 let mut codex_params = Map::new();
                 if let Some(cwd) = cwd {
                     codex_params.insert("cwd".into(), Value::String(cwd));
@@ -281,11 +331,19 @@ impl JsonRpcPeer for CodexAppServerPeer {
                     Value::Object(codex_params),
                     PendingCodexRequest::ThreadStart { acp_id },
                 )?;
+                request_skills_list(&self.inner, &self.state, skills_cwd.as_deref(), false);
             }
             "session/load" => {
                 let thread_id =
                     params.get("sessionId").and_then(Value::as_str).unwrap_or_default().to_owned();
                 let cwd = params.get("cwd").and_then(Value::as_str).map(str::to_owned);
+                let skills_cwd = {
+                    let mut s = lock(&self.state);
+                    if let Some(cwd) = &cwd {
+                        s.cwd = Some(cwd.clone());
+                    }
+                    s.cwd.clone()
+                };
                 let mut codex_params = Map::new();
                 codex_params.insert("threadId".into(), Value::String(thread_id));
                 if let Some(cwd) = cwd {
@@ -300,38 +358,81 @@ impl JsonRpcPeer for CodexAppServerPeer {
                     Value::Object(codex_params),
                     PendingCodexRequest::ThreadResume { acp_id },
                 )?;
+                request_skills_list(&self.inner, &self.state, skills_cwd.as_deref(), false);
             }
             "session/prompt" => {
                 let text = extract_prompt_text(&params);
-                let (thread_id, model, effort) = {
+                let (thread_id, model, effort, skills) = {
                     let s = lock(&self.state);
-                    (s.thread_id.clone(), s.current_model.clone(), s.current_effort.clone())
+                    (s.thread_id.clone(), s.current_model.clone(), s.current_effort.clone(), s.skills.clone())
                 };
                 let Some(thread_id) = thread_id else {
                     return Err(JsonRpcError::new(JsonRpcError::INTERNAL_ERROR, "No Codex thread open."));
                 };
-                let mut codex_params = Map::new();
-                codex_params.insert("threadId".into(), Value::String(thread_id));
-                codex_params
-                    .insert("input".into(), json!([{"type": "text", "text": text, "text_elements": []}]));
-                if let Some(model) = model {
-                    codex_params.insert("model".into(), Value::String(model));
+                match parse_codex_slash_command(&text) {
+                    Some(("compact", "")) => {
+                        let mut inner_guard = lock(&self.inner);
+                        let mut state_guard = lock(&self.state);
+                        let codex_id =
+                            inner_guard.request("thread/compact/start", json!({"threadId": thread_id}))?;
+                        state_guard.pending_prompt_acp_id = Some(acp_id);
+                        state_guard.cancel_requested = false;
+                        state_guard
+                            .pending_requests
+                            .insert(codex_id, PendingCodexRequest::CompactStart { acp_id });
+                        drop(state_guard);
+                        drop(inner_guard);
+                        if let Some(sink) = lock(&self.sink).clone() {
+                            sink.send(PeerEvent::Notification {
+                                method: "_omp/compaction/start".into(),
+                                params: json!({}),
+                            });
+                        }
+                    }
+                    Some(("review", args)) => {
+                        let target = if args.is_empty() {
+                            json!({"type": "uncommittedChanges"})
+                        } else {
+                            json!({"type": "custom", "instructions": args})
+                        };
+                        let mut inner_guard = lock(&self.inner);
+                        let mut state_guard = lock(&self.state);
+                        let codex_id = inner_guard.request(
+                            "review/start",
+                            json!({"threadId": thread_id, "delivery": "inline", "target": target}),
+                        )?;
+                        state_guard.pending_prompt_acp_id = Some(acp_id);
+                        state_guard.cancel_requested = false;
+                        state_guard
+                            .pending_requests
+                            .insert(codex_id, PendingCodexRequest::ReviewStart { acp_id });
+                    }
+                    _ => {
+                        let mut codex_params = Map::new();
+                        codex_params.insert("threadId".into(), Value::String(thread_id));
+                        codex_params.insert("input".into(), build_codex_turn_input(&text, &skills));
+                        if let Some(model) = model {
+                            codex_params.insert("model".into(), Value::String(model));
+                        }
+                        if let Some(effort) = effort {
+                            codex_params.insert("effort".into(), Value::String(effort));
+                        }
+                        let mut inner_guard = lock(&self.inner);
+                        let mut state_guard = lock(&self.state);
+                        let codex_id = inner_guard.request("turn/start", Value::Object(codex_params))?;
+                        state_guard.pending_prompt_acp_id = Some(acp_id);
+                        state_guard.cancel_requested = false;
+                        state_guard
+                            .pending_requests
+                            .insert(codex_id, PendingCodexRequest::TurnStart { acp_id });
+                    }
                 }
-                if let Some(effort) = effort {
-                    codex_params.insert("effort".into(), Value::String(effort));
-                }
-                let mut inner_guard = lock(&self.inner);
-                let mut state_guard = lock(&self.state);
-                let codex_id = inner_guard.request("turn/start", Value::Object(codex_params))?;
-                state_guard.pending_prompt_acp_id = Some(acp_id);
-                state_guard.cancel_requested = false;
-                state_guard.pending_requests.insert(codex_id, PendingCodexRequest::TurnStart { acp_id });
             }
             "_session/steering" => {
                 let text = extract_prompt_text(&params);
-                let (thread_id, turn_id) = {
+                let (thread_id, turn_id, skills) = {
                     let s = lock(&self.state);
-                    (s.thread_id.clone(), s.active_turn_id.clone())
+                    (s.thread_id.clone(), s.active_turn_id.clone(), s.skills.clone())
                 };
                 let (Some(thread_id), Some(turn_id)) = (thread_id, turn_id) else {
                     if let Some(sink) = lock(&self.sink).clone() {
@@ -345,7 +446,7 @@ impl JsonRpcPeer for CodexAppServerPeer {
                 let codex_params = json!({
                     "threadId": thread_id,
                     "expectedTurnId": turn_id,
-                    "input": [{"type": "text", "text": text, "text_elements": []}],
+                    "input": build_codex_turn_input(&text, &skills),
                 });
                 send_codex_request(
                     &self.inner,
@@ -626,14 +727,44 @@ fn handle_inner_event(
                         }
                     }
                 }
+                PendingCodexRequest::SkillsList => {
+                    if let Ok(value) = result {
+                        let skills = parse_codex_skills(&value);
+                        let update = {
+                            let mut s = lock(state);
+                            s.skills = skills;
+                            s.thread_id.clone().map(|sid| (sid, s.available_commands()))
+                        };
+                        if let Some((session_id, commands)) = update {
+                            emit_session_update(
+                                sink,
+                                &session_id,
+                                json!({
+                                    "sessionUpdate": "available_commands_update",
+                                    "availableCommands": commands,
+                                }),
+                            );
+                        }
+                    }
+                }
                 PendingCodexRequest::ThreadStart { acp_id } => match result {
                     Ok(value) => {
-                        let (session_id, options) = record_thread_open(state, &value);
+                        let (session_id, options, commands) = record_thread_open(state, &value);
                         match session_id {
-                            Some(id) => sink.send(PeerEvent::Response {
-                                id: acp_id,
-                                result: Ok(json!({"sessionId": id, "configOptions": options})),
-                            }),
+                            Some(id) => {
+                                sink.send(PeerEvent::Response {
+                                    id: acp_id,
+                                    result: Ok(json!({"sessionId": id, "configOptions": options})),
+                                });
+                                emit_session_update(
+                                    sink,
+                                    &id,
+                                    json!({
+                                        "sessionUpdate": "available_commands_update",
+                                        "availableCommands": commands,
+                                    }),
+                                );
+                            }
                             None => sink.send(PeerEvent::Response {
                                 id: acp_id,
                                 result: Err(JsonRpcError::new(
@@ -647,7 +778,7 @@ fn handle_inner_event(
                 },
                 PendingCodexRequest::ThreadResume { acp_id } => match result {
                     Ok(value) => {
-                        let (session_id, options) = record_thread_open(state, &value);
+                        let (session_id, options, commands) = record_thread_open(state, &value);
                         match session_id {
                             Some(id) => {
                                 if let Some(turns) =
@@ -659,6 +790,14 @@ fn handle_inner_event(
                                     id: acp_id,
                                     result: Ok(json!({"sessionId": id, "configOptions": options})),
                                 });
+                                emit_session_update(
+                                    sink,
+                                    &id,
+                                    json!({
+                                        "sessionUpdate": "available_commands_update",
+                                        "availableCommands": commands,
+                                    }),
+                                );
                             }
                             None => sink.send(PeerEvent::Response {
                                 id: acp_id,
@@ -671,28 +810,45 @@ fn handle_inner_event(
                     }
                     Err(error) => sink.send(PeerEvent::Response { id: acp_id, result: Err(error) }),
                 },
-                PendingCodexRequest::TurnStart { acp_id } => match result {
-                    Ok(value) => {
-                        if let Some(turn_id) =
-                            value.get("turn").and_then(|t| t.get("id")).and_then(Value::as_str)
-                        {
-                            sink.send(PeerEvent::Notification {
-                                method: "_session/prompt_id".into(),
-                                params: json!({"promptId": turn_id}),
-                            });
-                            record_active_turn(inner, state, turn_id);
+                PendingCodexRequest::TurnStart { acp_id } | PendingCodexRequest::ReviewStart { acp_id } => {
+                    match result {
+                        Ok(value) => {
+                            if let Some(turn_id) =
+                                value.get("turn").and_then(|t| t.get("id")).and_then(Value::as_str)
+                            {
+                                sink.send(PeerEvent::Notification {
+                                    method: "_session/prompt_id".into(),
+                                    params: json!({"promptId": turn_id}),
+                                });
+                                record_active_turn(inner, state, turn_id);
+                            }
+                        }
+                        Err(error) => {
+                            let mut s = lock(state);
+                            if s.pending_prompt_acp_id == Some(acp_id) {
+                                s.pending_prompt_acp_id = None;
+                                s.cancel_requested = false;
+                            }
+                            drop(s);
+                            sink.send(PeerEvent::Response { id: acp_id, result: Err(error) });
                         }
                     }
-                    Err(error) => {
+                }
+                PendingCodexRequest::CompactStart { acp_id } => {
+                    if let Err(error) = result {
                         let mut s = lock(state);
                         if s.pending_prompt_acp_id == Some(acp_id) {
                             s.pending_prompt_acp_id = None;
                             s.cancel_requested = false;
                         }
                         drop(s);
+                        sink.send(PeerEvent::Notification {
+                            method: "_omp/compaction/end".into(),
+                            params: json!({"errorMessage": error.message}),
+                        });
                         sink.send(PeerEvent::Response { id: acp_id, result: Err(error) });
                     }
-                },
+                }
                 PendingCodexRequest::TurnSteer { acp_id } => {
                     let outcome = match result {
                         Ok(_) => json!({"outcome": "steered"}),
@@ -725,8 +881,10 @@ fn handle_inner_event(
                         | PendingCodexRequest::ThreadResume { acp_id }
                         | PendingCodexRequest::TurnStart { acp_id }
                         | PendingCodexRequest::TurnSteer { acp_id }
+                        | PendingCodexRequest::CompactStart { acp_id }
+                        | PendingCodexRequest::ReviewStart { acp_id }
                         | PendingCodexRequest::Revert { acp_id, .. } => Some(acp_id),
-                        PendingCodexRequest::ModelList => None,
+                        PendingCodexRequest::ModelList | PendingCodexRequest::SkillsList => None,
                     })
                     .collect();
                 if let Some(prompt_id) = s.pending_prompt_acp_id.take()
@@ -785,7 +943,7 @@ fn keep_output_tail(output: &mut String, max: usize) {
     output.drain(..cut);
 }
 
-fn record_thread_open(state: &Arc<Mutex<BridgeState>>, value: &Value) -> (Option<String>, Value) {
+fn record_thread_open(state: &Arc<Mutex<BridgeState>>, value: &Value) -> (Option<String>, Value, Vec<Value>) {
     let mut s = lock(state);
     let session_id = value.get("thread").and_then(|t| t.get("id")).and_then(Value::as_str).map(str::to_owned);
     if let Some(id) = &session_id {
@@ -798,7 +956,30 @@ fn record_thread_open(state: &Arc<Mutex<BridgeState>>, value: &Value) -> (Option
         s.current_effort = Some(effort.to_owned());
     }
     let options = s.config_options();
-    (session_id, options)
+    let commands = s.available_commands();
+    (session_id, options, commands)
+}
+
+fn request_skills_list(
+    inner: &Arc<Mutex<Box<dyn JsonRpcPeer>>>,
+    state: &Arc<Mutex<BridgeState>>,
+    cwd: Option<&str>,
+    force_reload: bool,
+) {
+    let mut params = Map::new();
+    if let Some(cwd) = cwd.filter(|c| !c.is_empty()) {
+        params.insert("cwds".into(), json!([cwd]));
+    }
+    if force_reload {
+        params.insert("forceReload".into(), Value::Bool(true));
+    }
+    let _ = send_codex_request(
+        inner,
+        state,
+        "skills/list",
+        Value::Object(params),
+        PendingCodexRequest::SkillsList,
+    );
 }
 
 fn handle_codex_notification(
@@ -810,6 +991,11 @@ fn handle_codex_notification(
 ) {
     if method == "account/rateLimits/updated" {
         lock(state).note_rate_limits(params.get("rateLimits").unwrap_or(&Value::Null));
+        return;
+    }
+    if method == "skills/changed" {
+        let cwd = lock(state).cwd.clone();
+        request_skills_list(inner, state, cwd.as_deref(), true);
         return;
     }
     if method == "thread/started" {
@@ -1021,6 +1207,22 @@ fn handle_codex_notification(
                         method: "_omp/compaction/end".into(),
                         params: json!({}),
                     });
+                }
+                "exitedReviewMode" => {
+                    let already_streamed = lock(state).streamed_messages.contains(item_id);
+                    if !already_streamed
+                        && let Some(review) = item.get("review").and_then(Value::non_empty_string)
+                    {
+                        emit_session_update(
+                            sink,
+                            &session_id,
+                            json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "messageId": item_id,
+                                "content": {"type": "text", "text": review},
+                            }),
+                        );
+                    }
                 }
                 _ => {
                     let (was_started, start, mut complete, streamed_output) = {
@@ -1269,6 +1471,19 @@ fn replay_codex_turns(sink: &PeerSink, session_id: &str, turns: &[Value]) {
                                 "sessionUpdate": "agent_message_chunk",
                                 "messageId": item_id,
                                 "content": {"type": "text", "text": text},
+                            }),
+                        );
+                    }
+                }
+                "exitedReviewMode" => {
+                    if let Some(review) = item.get("review").and_then(Value::non_empty_string) {
+                        emit_session_update(
+                            sink,
+                            session_id,
+                            json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "messageId": item_id,
+                                "content": {"type": "text", "text": review},
                             }),
                         );
                     }
@@ -1770,6 +1985,86 @@ fn codex_reasoning_text(item: &Value) -> String {
         .unwrap_or_default()
 }
 
+fn parse_codex_skills(value: &Value) -> Vec<CodexSkill> {
+    let Some(entries) = value.get("data").and_then(Value::as_array) else { return Vec::new() };
+    let mut seen = HashSet::new();
+    let mut skills = Vec::new();
+    for entry in entries {
+        let Some(list) = entry.get("skills").and_then(Value::as_array) else { continue };
+        for skill in list {
+            if skill.get("enabled").and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            let Some(name) = skill.get("name").and_then(Value::non_empty_string) else { continue };
+            let Some(path) = skill.get("path").and_then(Value::non_empty_string) else { continue };
+            if !seen.insert(name.to_owned()) {
+                continue;
+            }
+            let description = skill
+                .get("interface")
+                .and_then(|iface| iface.get("shortDescription"))
+                .and_then(Value::non_empty_string)
+                .or_else(|| skill.get("shortDescription").and_then(Value::non_empty_string))
+                .or_else(|| skill.get("description").and_then(Value::non_empty_string))
+                .map(str::to_owned);
+            skills.push(CodexSkill { name: name.to_owned(), path: path.to_owned(), description });
+        }
+    }
+    skills
+}
+
+/// Splits a leading `/command [args]` prompt into `(command, trimmed_args)`.
+fn parse_codex_slash_command(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let name = &rest[..end];
+    if name.is_empty() {
+        return None;
+    }
+    Some((name, rest[end..].trim()))
+}
+
+/// Builds Codex `turn/start` / `turn/steer` `input` items. A line starting with `/<skill>`
+/// (from Soprano's `/` menu) is rewritten to `$<skill>` and paired with a `skill` input item;
+/// a `$<skill>` mention is paired with its `skill` item as-is.
+fn build_codex_turn_input(text: &str, skills: &[CodexSkill]) -> Value {
+    let mut rewritten = String::with_capacity(text.len());
+    let mut matched_skills: Vec<&CodexSkill> = Vec::new();
+    let mut seen_paths = HashSet::new();
+
+    for segment in text.split_inclusive('\n') {
+        let trimmed_start = segment.trim_start_matches([' ', '\t']);
+        let indent_len = segment.len() - trimmed_start.len();
+        let mut handled = false;
+        if let Some(prefix) = trimmed_start.as_bytes().first().copied()
+            && matches!(prefix, b'/' | b'$')
+        {
+            let rest = &trimmed_start[1..];
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let token = &rest[..end];
+            if let Some(skill) = skills.iter().find(|s| s.name == token) {
+                if seen_paths.insert(skill.path.as_str()) {
+                    matched_skills.push(skill);
+                }
+                rewritten.push_str(&segment[..indent_len]);
+                rewritten.push('$');
+                rewritten.push_str(rest);
+                handled = true;
+            }
+        }
+        if !handled {
+            rewritten.push_str(segment);
+        }
+    }
+
+    let mut items = vec![json!({"type": "text", "text": rewritten, "text_elements": []})];
+    for skill in matched_skills {
+        items.push(json!({"type": "skill", "name": skill.name, "path": skill.path}));
+    }
+    Value::Array(items)
+}
+
 fn parse_codex_models(value: &Value) -> Vec<CodexModel> {
     let Some(data) = value.get("data").and_then(Value::as_array) else { return Vec::new() };
     data.iter()
@@ -1879,6 +2174,8 @@ mod tests {
         next_id: u64,
         received: Arc<Mutex<Vec<(String, Value)>>>,
         resumed_turns: Vec<Value>,
+        /// Skills returned by `skills/list`.
+        skills: Arc<Mutex<Vec<Value>>>,
         /// Notifications `turn/start` sends instead of the default turn.
         turn_script: Option<Vec<(&'static str, Value)>>,
         /// `turn/start` answers nothing, as when Codex has not named the turn yet.
@@ -1894,6 +2191,7 @@ mod tests {
                 next_id: 0,
                 received,
                 resumed_turns,
+                skills: Arc::new(Mutex::new(Vec::new())),
                 turn_script: None,
                 hold_turn_start: false,
                 shared_sink: Arc::new(Mutex::new(None)),
@@ -1964,6 +2262,54 @@ mod tests {
                 }
                 "thread/revert" => {
                     sink.send(PeerEvent::Response { id, result: Ok(json!({"thread": {"id": "thr-1"}})) });
+                }
+                "skills/list" => {
+                    let cwd = params
+                        .get("cwds")
+                        .and_then(Value::as_array)
+                        .and_then(|c| c.first())
+                        .and_then(Value::as_str)
+                        .unwrap_or("/work");
+                    let skills = lock(&self.skills).clone();
+                    sink.send(PeerEvent::Response {
+                        id,
+                        result: Ok(json!({"data": [{"cwd": cwd, "skills": skills, "errors": []}]})),
+                    });
+                }
+                "thread/compact/start" => {
+                    let tid = params.get("threadId").and_then(Value::as_str).unwrap_or("thr-1");
+                    sink.send(PeerEvent::Response { id, result: Ok(json!({})) });
+                    sink.send(PeerEvent::Notification {
+                        method: "turn/started".into(),
+                        params: json!({"threadId": tid, "turn": {"id": "turn-compact"}}),
+                    });
+                    sink.send(PeerEvent::Notification {
+                        method: "item/completed".into(),
+                        params: json!({"threadId": tid, "turnId": "turn-compact", "item": {"type": "contextCompaction", "id": "cmp-1"}}),
+                    });
+                    sink.send(PeerEvent::Notification {
+                        method: "turn/completed".into(),
+                        params: json!({"threadId": tid, "turn": {"id": "turn-compact", "status": "completed", "error": null}}),
+                    });
+                }
+                "review/start" => {
+                    let tid = params.get("threadId").and_then(Value::as_str).unwrap_or("thr-1");
+                    sink.send(PeerEvent::Response {
+                        id,
+                        result: Ok(json!({"reviewThreadId": tid, "turn": {"id": "turn-review"}})),
+                    });
+                    sink.send(PeerEvent::Notification {
+                        method: "turn/started".into(),
+                        params: json!({"threadId": tid, "turn": {"id": "turn-review"}}),
+                    });
+                    sink.send(PeerEvent::Notification {
+                        method: "item/completed".into(),
+                        params: json!({"threadId": tid, "turnId": "turn-review", "item": {"type": "exitedReviewMode", "id": "rev-1", "review": "Looks good."}}),
+                    });
+                    sink.send(PeerEvent::Notification {
+                        method: "turn/completed".into(),
+                        params: json!({"threadId": tid, "turn": {"id": "turn-review", "status": "completed", "error": null}}),
+                    });
                 }
                 "turn/start" if self.hold_turn_start => {}
                 "turn/start" => {
@@ -2625,5 +2971,165 @@ mod tests {
         ]);
         let limit = session.usage_limit().expect("limited");
         assert_eq!(limit.resets_at.map(|at| at.timestamp()), Some(4_000_000_000));
+    }
+
+    #[test]
+    fn codex_loads_slash_commands_and_skills_at_session_start_and_refreshes_on_skills_changed() {
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let shared_sink = Arc::new(Mutex::new(None));
+        let skills = Arc::new(Mutex::new(vec![
+            json!({
+                "name": "swarm",
+                "description": "Long swarm description",
+                "interface": {"shortDescription": "Run parallel subagent waves"},
+                "path": "/skills/swarm/SKILL.md",
+                "enabled": true,
+                "scope": "user"
+            }),
+            json!({
+                "name": "disabled-skill",
+                "description": "Should not appear",
+                "path": "/skills/disabled/SKILL.md",
+                "enabled": false,
+                "scope": "user"
+            }),
+        ]));
+        let (recorded, server_sink, server_skills) =
+            (Arc::clone(&received), Arc::clone(&shared_sink), Arc::clone(&skills));
+        let launch = AgentChatLaunch::new(
+            &DefaultAgents::codex(),
+            LaunchSpec { argv: vec!["codex".into()], cwd: PathBuf::from("/work"), env: Vec::new() },
+        )
+        .expect("codex supports chat");
+        let mut session = AgentChatSession::with_peer_factory(
+            launch,
+            Box::new(move |_| {
+                let mut server = FakeCodexServer::new(Arc::clone(&recorded), Vec::new());
+                server.shared_sink = Arc::clone(&server_sink);
+                server.skills = Arc::clone(&server_skills);
+                Box::new(CodexAppServerPeer::with_inner(Box::new(server)))
+            }),
+        );
+
+        session.start(None);
+        drain(&mut session);
+        assert_eq!(*session.phase(), ChatPhase::Ready);
+        assert!(session.can_compact());
+        let names: Vec<(&str, Option<&str>)> =
+            session.commands().iter().map(|c| (c.name.as_str(), c.description.as_deref())).collect();
+        assert_eq!(
+            names,
+            vec![
+                ("compact", Some("Compact the conversation to free up context")),
+                ("review", Some("Review code changes")),
+                ("swarm", Some("Run parallel subagent waves")),
+            ]
+        );
+        assert!(lock(&received).iter().any(|(m, p)| m == "skills/list" && p == &json!({"cwds": ["/work"]})));
+
+        // `skills/changed` reloads skills with `forceReload: true` and updates `session.commands()`.
+        lock(&skills).push(json!({
+            "name": "qa",
+            "description": "Run QA pass",
+            "path": "/skills/qa/SKILL.md",
+            "enabled": true,
+            "scope": "repo"
+        }));
+        let sink = lock(&shared_sink).clone().expect("started");
+        sink.send(PeerEvent::Notification { method: "skills/changed".into(), params: json!({}) });
+        drain(&mut session);
+        assert!(session.commands().iter().any(|c| c.name == "qa"));
+        assert!(
+            lock(&received)
+                .iter()
+                .any(|(m, p)| m == "skills/list" && p == &json!({"cwds": ["/work"], "forceReload": true}))
+        );
+    }
+
+    #[test]
+    fn codex_executes_skill_compact_and_review_slash_commands() {
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let skills = Arc::new(Mutex::new(vec![json!({
+            "name": "swarm",
+            "description": "Run parallel subagent waves",
+            "path": "/skills/swarm/SKILL.md",
+            "enabled": true,
+            "scope": "user"
+        })]));
+        let (recorded, server_skills) = (Arc::clone(&received), Arc::clone(&skills));
+        let launch = AgentChatLaunch::new(
+            &DefaultAgents::codex(),
+            LaunchSpec { argv: vec!["codex".into()], cwd: PathBuf::from("/work"), env: Vec::new() },
+        )
+        .expect("codex supports chat");
+        let mut session = AgentChatSession::with_peer_factory(
+            launch,
+            Box::new(move |_| {
+                let mut server = FakeCodexServer::new(Arc::clone(&recorded), Vec::new());
+                server.skills = Arc::clone(&server_skills);
+                Box::new(CodexAppServerPeer::with_inner(Box::new(server)))
+            }),
+        );
+
+        session.start(None);
+        drain(&mut session);
+
+        // Skill invocation rewrites leading `/swarm` to `$swarm` and adds a `skill` input item.
+        assert!(session.send("/swarm fix the bug"));
+        drain(&mut session);
+        let turn_inputs: Vec<Value> = lock(&received)
+            .iter()
+            .filter(|(m, _)| m == "turn/start")
+            .map(|(_, p)| p["input"].clone())
+            .collect();
+        assert_eq!(
+            turn_inputs,
+            vec![json!([
+                {"type": "text", "text": "$swarm fix the bug", "text_elements": []},
+                {"type": "skill", "name": "swarm", "path": "/skills/swarm/SKILL.md"}
+            ])]
+        );
+
+        // Plain path starting with `/` is left untouched.
+        assert!(session.send("/Users/me/app.rs has a bug"));
+        drain(&mut session);
+        let last_input =
+            lock(&received).iter().rfind(|(m, _)| m == "turn/start").map(|(_, p)| p["input"].clone());
+        assert_eq!(
+            last_input,
+            Some(json!([{"type": "text", "text": "/Users/me/app.rs has a bug", "text_elements": []}]))
+        );
+
+        // `/compact` routes to `thread/compact/start`.
+        assert!(session.send("/compact "));
+        drain(&mut session);
+        assert_eq!(*session.phase(), ChatPhase::Ready);
+        assert!(
+            lock(&received)
+                .iter()
+                .any(|(m, p)| m == "thread/compact/start" && p == &json!({"threadId": "thr-1"}))
+        );
+
+        // `/review` and `/review <instructions>` route to `review/start` and show reviewer output.
+        assert!(session.send("/review"));
+        drain(&mut session);
+        assert!(session.send("/review check error handling"));
+        drain(&mut session);
+        let review_targets: Vec<Value> = lock(&received)
+            .iter()
+            .filter(|(m, _)| m == "review/start")
+            .map(|(_, p)| p["target"].clone())
+            .collect();
+        assert_eq!(
+            review_targets,
+            vec![
+                json!({"type": "uncommittedChanges"}),
+                json!({"type": "custom", "instructions": "check error handling"}),
+            ]
+        );
+        let last_turn = session.thread().turns.last().expect("review turn").clone();
+        assert!(last_turn.items.iter().any(
+            |i| matches!(&i.kind, TurnItemKind::AssistantMessage { text, .. } if text == "Looks good.")
+        ));
     }
 }

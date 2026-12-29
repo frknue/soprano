@@ -144,7 +144,7 @@ struct MenuSyncKey {
     selection: std::ops::Range<usize>,
     text_len: usize,
     focused: bool,
-    commands_len: usize,
+    commands_version: u64,
     files_loaded_at: Option<Instant>,
     blocked: bool,
 }
@@ -995,7 +995,7 @@ impl ComposerView {
             selection: editor.selected_range(),
             text_len: editor.value().len(),
             focused: self.editor.focus_handle(cx).is_focused(window),
-            commands_len: self.session.borrow().commands().len(),
+            commands_version: self.session.borrow().commands_version(),
             files_loaded_at: self.project_files_loaded_at,
             blocked: self.question_request_id.is_some() || self.permission().is_some(),
         }

@@ -117,6 +117,34 @@ fn parse_claude_models(models: &[Value]) -> Vec<ClaudeModel> {
         .collect()
 }
 
+/// The `commands` of Claude Code's `initialize` control response, mapped to ACP
+/// `availableCommands` entries.
+fn parse_claude_init_commands(commands: &[Value]) -> Vec<Value> {
+    let mut seen = HashSet::new();
+    commands
+        .iter()
+        .filter_map(|command| {
+            let raw_name = command.get("name").and_then(Value::non_empty_string)?;
+            let name = raw_name.strip_prefix('/').unwrap_or(raw_name);
+            if name.is_empty() || !seen.insert(name.to_owned()) {
+                return None;
+            }
+            let mut entry = json!({"name": name});
+            let description = command
+                .get("menuDescription")
+                .and_then(Value::non_empty_string)
+                .or_else(|| command.get("description").and_then(Value::non_empty_string));
+            if let Some(description) = description {
+                entry["description"] = Value::String(description.to_owned());
+            }
+            if let Some(hint) = command.get("argumentHint").and_then(Value::non_empty_string) {
+                entry["input"] = json!({"hint": hint});
+            }
+            Some(entry)
+        })
+        .collect()
+}
+
 /// A Claude Code `control_request` waiting for the user's decision in Chat UI.
 #[derive(Clone, Debug)]
 pub enum PendingClaudeRequest {
@@ -150,6 +178,9 @@ pub struct ClaudeStreamTranslator {
     replied_this_turn: bool,
     pub current_model: String,
     pub available_models: Vec<ClaudeModel>,
+    /// The `/` commands Claude Code advertised in `initialize` (and any extras from `system/init`),
+    /// kept so a later bare `system/init` `slash_commands` list does not strip descriptions or hints.
+    available_commands: Vec<Value>,
     /// The effort level Claude Code applies (its settings' `applied.effort`), or the one picked
     /// since; `None` while unknown or when the model takes none.
     pub current_effort: Option<String>,
@@ -239,6 +270,7 @@ impl ClaudeStreamTranslator {
                 .iter()
                 .map(|(value, name)| ClaudeModel::alias(value, name))
                 .collect(),
+            available_commands: Vec::new(),
             current_effort: None,
             permission_mode: "default".into(),
             applied_permission_mode: "default".into(),
@@ -565,19 +597,24 @@ impl ClaudeStreamTranslator {
                         })));
                     }
                     if let Some(commands) = msg.get("slash_commands").and_then(Value::as_array) {
-                        let available: Vec<Value> = commands
+                        let mut merged = self.available_commands.clone();
+                        let mut seen: HashSet<String> = merged
                             .iter()
-                            .filter_map(Value::non_empty_string)
-                            .map(|name| {
-                                json!({
-                                    "name": name.strip_prefix('/').unwrap_or(name),
-                                })
-                            })
+                            .filter_map(|c| c.get("name").and_then(Value::as_str).map(str::to_owned))
                             .collect();
-                        if !available.is_empty() {
+                        let mut added = false;
+                        for name in commands.iter().filter_map(Value::non_empty_string) {
+                            let name = name.strip_prefix('/').unwrap_or(name);
+                            if !name.is_empty() && seen.insert(name.to_owned()) {
+                                merged.push(json!({"name": name}));
+                                added = true;
+                            }
+                        }
+                        if added {
+                            self.available_commands = merged.clone();
                             out.push(self.session_update(json!({
                                 "sessionUpdate": "available_commands_update",
-                                "availableCommands": available,
+                                "availableCommands": merged,
                             })));
                         }
                     }
@@ -961,6 +998,20 @@ impl ClaudeStreamTranslator {
                         self.adopt_running_model(&current);
                     }
                     changed = true;
+                }
+                // The `initialize` reply also lists slash commands and skills with descriptions
+                // and hints before the first prompt (when `system/init` arrives).
+                let commands = body
+                    .and_then(|r| r.get("commands"))
+                    .and_then(Value::as_array)
+                    .map(|commands| parse_claude_init_commands(commands))
+                    .unwrap_or_default();
+                if !commands.is_empty() {
+                    self.available_commands = commands.clone();
+                    out.push(self.session_update(json!({
+                        "sessionUpdate": "available_commands_update",
+                        "availableCommands": commands,
+                    })));
                 }
                 if request_id.starts_with(SETTINGS_REQUEST) {
                     let effort = body
@@ -2963,5 +3014,85 @@ mod tests {
         assert_eq!(updates, ["user_message_chunk", "agent_message_chunk"]);
         assert!(matches!(response, Some(Err(_))), "expected spawn error response, got {response:?}");
         assert!(peer.has_exited());
+    }
+
+    #[test]
+    fn claude_initialize_populates_slash_commands_with_descriptions_and_hints_before_first_prompt() {
+        let mut tr = ClaudeStreamTranslator::new("sess-init");
+        tr.pending_open = Some(1);
+
+        let init_events = tr.handle_message(&json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": "soprano-initialize-1",
+                "response": {
+                    "models": [{"value": "default", "displayName": "Default (recommended)"}],
+                    "commands": [
+                        {
+                            "name": "compact",
+                            "description": "Long description",
+                            "menuDescription": "Free up context",
+                            "argumentHint": "<instructions>"
+                        },
+                        {
+                            "name": "/swarm",
+                            "description": "Run parallel subagent waves",
+                            "argumentHint": ""
+                        },
+                        {
+                            "name": "swarm",
+                            "description": "Duplicate ignored"
+                        }
+                    ]
+                }
+            }
+        }));
+
+        let commands_from = |events: &[PeerEvent]| -> Option<Vec<Value>> {
+            events.iter().find_map(|event| match event {
+                PeerEvent::Notification { method, params }
+                    if method == "session/update"
+                        && params.pointer("/update/sessionUpdate").and_then(Value::as_str)
+                            == Some("available_commands_update") =>
+                {
+                    params.pointer("/update/availableCommands").and_then(Value::as_array).cloned()
+                }
+                _ => None,
+            })
+        };
+
+        assert_eq!(
+            commands_from(&init_events),
+            Some(vec![
+                json!({"name": "compact", "description": "Free up context", "input": {"hint": "<instructions>"}}),
+                json!({"name": "swarm", "description": "Run parallel subagent waves"}),
+            ])
+        );
+
+        // A later `system/init` with bare `slash_commands` keeps rich metadata and only appends extras.
+        let system_events = tr.handle_message(&json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": "sess-init",
+            "slash_commands": ["/compact", "/swarm", "/mcp-extra"]
+        }));
+        assert_eq!(
+            commands_from(&system_events),
+            Some(vec![
+                json!({"name": "compact", "description": "Free up context", "input": {"hint": "<instructions>"}}),
+                json!({"name": "swarm", "description": "Run parallel subagent waves"}),
+                json!({"name": "mcp-extra"}),
+            ])
+        );
+
+        // Repeating `system/init` with no new commands emits no redundant update.
+        let repeat_events = tr.handle_message(&json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": "sess-init",
+            "slash_commands": ["/compact", "/swarm"]
+        }));
+        assert_eq!(commands_from(&repeat_events), None);
     }
 }

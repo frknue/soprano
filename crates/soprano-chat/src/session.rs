@@ -693,6 +693,7 @@ pub struct AgentChatSession {
     handoff_context: Option<String>,
     /// The `/` commands the agent offers.
     commands: Vec<AgentChatCommand>,
+    commands_version: u64,
     /// Context tokens in use and the window's size, after the last turn.
     context_usage: Option<(i64, i64)>,
     session_id: Option<String>,
@@ -774,6 +775,7 @@ impl AgentChatSession {
             picked_options: None,
             handoff_context: None,
             commands: Vec::new(),
+            commands_version: 0,
             context_usage: None,
             session_id: None,
             supports_steering: false,
@@ -875,6 +877,10 @@ impl AgentChatSession {
 
     pub fn commands(&self) -> &[AgentChatCommand] {
         &self.commands
+    }
+
+    pub fn commands_version(&self) -> u64 {
+        self.commands_version
     }
 
     /// Context tokens in use and the window's size, after the last turn.
@@ -1096,6 +1102,7 @@ impl AgentChatSession {
         self.builder = AcpTurnBuilder::new(Some(self.launch.working_directory()), self.launch.tool_style);
         self.plan.clear();
         self.commands.clear();
+        self.commands_version = self.commands_version.wrapping_add(1);
         self.context_usage = None;
         self.compaction_notice = None;
         self.start(conversation_id.as_deref());
@@ -2211,6 +2218,7 @@ impl AgentChatSession {
             }
             Some("available_commands_update") => {
                 self.commands = AgentChatCommand::parse(update.get("availableCommands"));
+                self.commands_version = self.commands_version.wrapping_add(1);
                 self.changed();
             }
             _ => {
