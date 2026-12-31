@@ -32,7 +32,10 @@ use crate::split_node::SplitNode;
 use crate::window::{LayoutTab, TerminalSessionState, WorkspaceWindowState};
 
 pub use closing::{CloseOutcome, CloseRequest};
-pub use presentation::{ActiveLocation, ActivitySummary, AgentDashboardEntry, PaneShortcut};
+pub use presentation::{
+    ActiveLocation, ActivitySummary, AgentDashboardEntry, CommandOutcome, PaneShortcut, RoomTerminalInfo,
+    StandaloneTerminalRoom,
+};
 
 /// A token for one Codex surface's readiness fallback. Monotonic values prevent an older
 /// surface's fallback from completing a restarted or same-id replacement agent.
@@ -98,13 +101,13 @@ pub struct Workspace {
     windows: BTreeMap<String, WorkspaceWindowState>,
     terminal_sessions: BTreeMap<String, TerminalSessionState>,
     active_window_id: String,
-    /// Pane rendered full-size instead of the split tree. Transient view state — never
-    /// persisted in sessions.
-    maximized_pane_id: Option<String>,
     /// Terminal tabs whose shell is running a command (a dev server, a build, an editor)
     /// instead of waiting at its prompt. Runtime state sampled from the surfaces by the host;
     /// never persisted.
     running_command_targets: HashSet<TerminalTarget>,
+    /// Unseen completion outcomes (`Some(0)` -> succeeded, `Some(n)` -> failed, `None` -> finished)
+    /// for tucked or background terminal tabs, cleared once that terminal is viewed.
+    last_command_outcomes: HashMap<TerminalTarget, CommandOutcome>,
     next_id: u64,
     next_agent_readiness_generation: u64,
     active_agent_readiness_generations: HashMap<TerminalTarget, u64>,
@@ -150,6 +153,7 @@ impl Workspace {
                     id: "layout-1".into(),
                     layout: Some(SplitNode::leaf(pane_id)),
                     active_pane_id: pane_id.into(),
+                    maximized_pane_id: None,
                 }],
                 0,
             ),
@@ -164,8 +168,8 @@ impl Workspace {
             windows,
             terminal_sessions,
             active_window_id: window_id.to_owned(),
-            maximized_pane_id: None,
             running_command_targets: HashSet::new(),
+            last_command_outcomes: HashMap::new(),
             next_id: 2,
             next_agent_readiness_generation: 0,
             active_agent_readiness_generations: HashMap::new(),
@@ -276,8 +280,72 @@ impl Workspace {
         self.active_window().and_then(WorkspaceWindowState::layout)
     }
 
+    /// The active room's maximized pane, if any (validated against live panes).
     pub fn maximized_pane_id(&self) -> Option<&str> {
-        self.maximized_pane_id.as_deref()
+        let pane_id = self.active_window()?.maximized_pane_id()?;
+        self.panes.contains_key(pane_id).then_some(pane_id)
+    }
+
+    /// Records the exit outcome of a command that just finished in a terminal pane while that
+    /// terminal was hidden (tucked behind maximize or in another room), so its `>_` pill can
+    /// report `✓` / `✗` until looked at.
+    pub fn record_terminal_command_finished(&mut self, target: &TerminalTarget, exit_code: Option<i32>) {
+        let Some(pane) = self.panes.get(&target.pane_id) else { return };
+        let Some(tab) = pane.tab(&target.tab_id) else { return };
+        if tab.agent.is_some() || tab.pane_type != PaneType::Terminal {
+            return;
+        }
+        let is_visible = self.is_pane_visible(&target.pane_id);
+        if is_visible {
+            if self.last_command_outcomes.remove(target).is_some() {
+                self.notify_model(false);
+            }
+            return;
+        }
+        let outcome = match exit_code {
+            Some(0) => CommandOutcome::Succeeded,
+            Some(_) => CommandOutcome::Failed,
+            None => CommandOutcome::Finished,
+        };
+        if self.last_command_outcomes.insert(target.clone(), outcome) != Some(outcome) {
+            self.notify_model(false);
+        }
+    }
+
+    /// Whether `pane_id` is currently visible on screen (in the active window's active tab and
+    /// not hidden behind another maximized pane).
+    pub fn is_pane_visible(&self, pane_id: &str) -> bool {
+        let Some(window) = self.active_window() else { return false };
+        let Some(layout) = window.layout() else { return false };
+        if !layout.contains_leaf(pane_id) {
+            return false;
+        }
+        self.maximized_pane_id().is_none_or(|maximized| maximized == pane_id)
+    }
+
+    /// Clears any unseen command completion outcomes for every pane in `layout_tab_id`.
+    pub(super) fn clear_outcomes_in_pane(&mut self, pane_id: &str) -> bool {
+        let before = self.last_command_outcomes.len();
+        self.last_command_outcomes.retain(|target, _| target.pane_id != pane_id);
+        self.last_command_outcomes.len() != before
+    }
+
+    /// Clears any unseen command completion outcomes for all currently visible panes.
+    pub(super) fn clear_visible_command_outcomes(&mut self) -> bool {
+        let visible_panes: HashSet<String> = self
+            .active_window()
+            .and_then(|window| window.layout())
+            .map(|layout| {
+                if let Some(maximized) = self.maximized_pane_id() {
+                    HashSet::from([maximized.to_owned()])
+                } else {
+                    layout.leaf_ids()
+                }
+            })
+            .unwrap_or_default();
+        let before = self.last_command_outcomes.len();
+        self.last_command_outcomes.retain(|target, _| !visible_panes.contains(&target.pane_id));
+        self.last_command_outcomes.len() != before
     }
 
     pub fn running_command_targets(&self) -> &HashSet<TerminalTarget> {
@@ -441,11 +509,17 @@ impl Workspace {
         true
     }
 
-    /// Restores the full layout before a topology-affecting operation so nothing operates
-    /// blind on hidden panes. Notifies immediately — callers notify again after their own
-    /// mutation, which is harmless.
+    /// Restores the active room's full layout before a topology-affecting operation so nothing
+    /// operates blind on hidden panes. Notifies immediately — callers notify again after their
+    /// own mutation, which is harmless.
     fn exit_maximize(&mut self) {
-        if self.maximized_pane_id.take().is_some() {
+        let cleared = self
+            .windows
+            .get_mut(&self.active_window_id)
+            .and_then(|window| window.active_tab_mut().maximized_pane_id.take())
+            .is_some();
+        if cleared {
+            self.clear_visible_command_outcomes();
             self.notify_model(true);
         }
     }

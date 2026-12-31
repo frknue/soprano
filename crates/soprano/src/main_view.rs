@@ -50,11 +50,11 @@ use crate::content::{ContentEvent, ContentHost, PaneContent, terminal_theme};
 use crate::palette::{self, PaletteAction, PaletteEntry};
 use crate::services::Services;
 use crate::shell::{CloseTarget, Command, MarkdownTarget, Page, Shell, dispatch};
+use crate::views::inbox_sidebar::InboxSidebar;
 use crate::views::pane_header::chat_toggle_hint;
-use crate::views::sidebar::Sidebar;
 use crate::views::split_tree::SplitTree;
 use crate::views::status_bar::StatusBar;
-use crate::views::tab_rows::{LayoutTabRow, TAB_ROW_HEIGHT, WindowTabRow};
+use crate::views::thread_header::{THREAD_HEADER_HEIGHT, ThreadHeader, ZEN_BAR_HEIGHT};
 use crate::workspace::{WorkspaceHandle, WorkspaceUpdate};
 use crate::{menus, sizing, window_chrome};
 use soprano_statistics::{StatisticsBoard, StatisticsEvent};
@@ -130,17 +130,28 @@ pub struct Startup {
     pub mobile_commands: async_channel::Receiver<soprano_mobile::MobileCommand>,
 }
 
+/// Saved layout state before entering full-viewport zen terminal mode (`⇧⌘J`), restored on exit.
+#[derive(Clone, Debug)]
+struct ZenRestore {
+    prev_sidebar_visible: bool,
+    prev_right_sidebar_open: bool,
+    prev_maximized_pane: Option<String>,
+    pane_id: String,
+    layout_tab_id: String,
+}
+
 pub struct MainView {
     workspace: WorkspaceHandle,
     shell: Entity<Shell>,
     services: Services,
     content: Entity<ContentHost>,
     split_tree: Entity<SplitTree>,
-    sidebar: Entity<Sidebar>,
-    window_tabs: Entity<WindowTabRow>,
-    layout_tabs: Entity<LayoutTabRow>,
+    sidebar: Entity<InboxSidebar>,
+    thread_header: Entity<ThreadHeader>,
     status_bar: Entity<StatusBar>,
     right_sidebar: Entity<RightSidebar>,
+    /// Active full-viewport zen terminal session, if any (`⇧⌘J`).
+    zen_terminal: Option<ZenRestore>,
     /// Main window's Subagents & Orchestration drawer, mounted inside `right_sidebar`'s Subagents tab
     /// so both terminal agent tabs and Chat UI tabs get the full side-by-side orchestration view.
     subagent_drawer: Entity<SubagentDrawer>,
@@ -204,7 +215,7 @@ impl MainView {
     ) -> Self {
         let split_tree = cx.new(|cx| SplitTree::new(workspace.clone(), content.clone(), shell.clone(), cx));
         let sidebar =
-            cx.new(|cx| Sidebar::new(workspace.clone(), shell.clone(), services.clone(), window, cx));
+            cx.new(|cx| InboxSidebar::new(workspace.clone(), shell.clone(), services.clone(), window, cx));
         let right_sidebar = cx.new(|cx| RightSidebar::new(services.state.clone(), window, cx));
         let drawer_initially_open = {
             let sidebar = right_sidebar.read(cx);
@@ -220,10 +231,8 @@ impl MainView {
             .update(cx, |sidebar, cx| sidebar.set_subagents_view(subagent_drawer.clone().into(), cx));
         let surface_shortcuts = right_sidebar_shortcuts(shell.read(cx));
         right_sidebar.update(cx, |sidebar, cx| sidebar.set_shortcuts(surface_shortcuts, cx));
-        let window_tabs = cx
-            .new(|cx| WindowTabRow::new(workspace.clone(), shell.clone(), right_sidebar.clone(), window, cx));
-        let layout_tabs = cx
-            .new(|cx| LayoutTabRow::new(workspace.clone(), shell.clone(), right_sidebar.clone(), window, cx));
+        let thread_header =
+            cx.new(|cx| ThreadHeader::new(workspace.clone(), shell.clone(), right_sidebar.clone(), cx));
         let status_bar =
             cx.new(|cx| StatusBar::new(workspace.clone(), shell.clone(), services.clone(), window, cx));
         let toasts = ToastStack::new(cx);
@@ -457,10 +466,10 @@ impl MainView {
             content,
             split_tree,
             sidebar,
-            window_tabs,
-            layout_tabs,
+            thread_header,
             status_bar,
             right_sidebar,
+            zen_terminal: None,
             subagent_drawer,
             drawer_parent_tab: None,
             toasts,
@@ -715,6 +724,37 @@ impl MainView {
                     drawer.open_subagent(&subagent_id, live, native, window, cx);
                 });
             }
+            Command::ToggleTerminal => self.toggle_room_terminal(window, cx),
+            Command::MaximizeTerminal => self.toggle_zen_terminal(window, cx),
+            Command::NewTerminalBeside => self.spawn_terminal_beside(window, cx),
+            Command::UnfoldRoomTerminals(pane_id) => {
+                self.exit_zen_mode_if_active(false, window, cx);
+                self.workspace.update(cx, |ws| ws.unfold_room_terminals(&pane_id));
+                self.sync_keyboard_focus(window, cx);
+            }
+            Command::FocusAgentCard { pane_id, tab_id } => {
+                self.exit_zen_mode_if_active(false, window, cx);
+                self.workspace.update(cx, |ws| ws.focus_agent_card(&pane_id, &tab_id));
+                self.sync_keyboard_focus(window, cx);
+            }
+            Command::FocusStandaloneRoom { layout_tab_id } => {
+                self.exit_zen_mode_if_active(false, window, cx);
+                self.workspace.update(cx, |ws| ws.activate_layout_tab(&layout_tab_id));
+                self.sync_keyboard_focus(window, cx);
+            }
+            Command::OpenWorkspaceOverview => {
+                let items = palette::workspace_overview_items(&self.workspace, cx);
+                self.show_picker(
+                    items,
+                    Some("Workspace Overview — search sessions, windows, rooms and panes…"),
+                    Vec::new(),
+                    window,
+                    cx,
+                );
+            }
+            Command::NewThread => self.open_new_thread_picker(window, cx),
+            Command::ExitZenMode => self.exit_zen_mode_if_active(true, window, cx),
+            Command::JumpToUrgentAgent => self.jump_to_urgent_agent(window, cx),
             Command::ShowNotice { title, message } => {
                 self.present_dialog(DialogContent::alert(title, message), |_, _, _| {}, window, cx)
             }
@@ -767,7 +807,24 @@ impl MainView {
                 self.close(CloseTarget::Pane(pane), window, cx);
             }
             BindingCommand::CloseActivePaneTab => self.close_active_pane_tab(window, cx),
-            BindingCommand::ToggleMaximize => ws.update(cx, |ws| ws.toggle_maximize()),
+            BindingCommand::ToggleMaximize => {
+                if self.zen_terminal.is_some() {
+                    self.exit_zen_mode_if_active(true, window, cx);
+                } else {
+                    let is_plain_term = {
+                        let r = ws.read(cx);
+                        r.is_plain_terminal_pane(r.active_pane_id())
+                    };
+                    if is_plain_term {
+                        self.toggle_zen_terminal(window, cx);
+                    } else {
+                        ws.update(cx, |ws| ws.toggle_maximize());
+                    }
+                }
+            }
+            BindingCommand::ToggleTerminal => self.toggle_room_terminal(window, cx),
+            BindingCommand::MaximizeTerminal => self.toggle_zen_terminal(window, cx),
+            BindingCommand::WorkspaceOverview => self.run(Command::OpenWorkspaceOverview, window, cx),
             BindingCommand::StartCopyMode => self.run(Command::StartCopyMode, window, cx),
             BindingCommand::NewWindow => self.run(Command::NewWindow, window, cx),
             BindingCommand::NewWindowCurrentDirectory => {
@@ -806,9 +863,7 @@ impl MainView {
                 let id = ws.read(cx).active_window_id().to_owned();
                 self.close(CloseTarget::Window(id), window, cx);
             }
-            BindingCommand::NewTerminal => {
-                ws.update(cx, |ws| ws.spawn_terminal(None));
-            }
+            BindingCommand::NewTerminal => self.spawn_terminal_beside(window, cx),
             BindingCommand::NewBrowser => {
                 ws.update(cx, |ws| ws.spawn_browser(None));
             }
@@ -2098,6 +2153,15 @@ impl MainView {
         }) {
             self.subagent_drawer.update(cx, |drawer, cx| drawer.reset_for_parent(cx));
         }
+        // If a zen terminal pane closed or the user switched to another room, cleanly exit zen.
+        if let Some(zen) = &self.zen_terminal {
+            let ws = self.workspace.read(cx);
+            let still_same_room = ws.pane(&zen.pane_id).is_some()
+                && ws.active_window().is_some_and(|w| w.active_tab().id == zen.layout_tab_id);
+            if !still_same_room {
+                self.exit_zen_mode_if_active(false, window, cx);
+            }
+        }
         self.sync_right_sidebar(window, cx);
         self.sync_main_subagent_drawer(cx);
         if self.picker.is_none() && self.dialog.is_none() && self.settings.is_none() {
@@ -2164,7 +2228,224 @@ impl MainView {
                 let target = target.clone();
                 self.workspace.update(cx, |ws| notifications.borrow_mut().surface_did_focus(ws, target));
             }
+            ContentEvent::QuoteInReply { target, text } => {
+                self.handle_quote_in_reply(target, text, window, cx);
+            }
+            ContentEvent::PasteIntoTerminal(text) => {
+                self.handle_paste_into_terminal(text, window, cx);
+            }
         }
+    }
+
+    // MARK: - Unfolding Thread (⌘J / ⇧⌘J / Bidirectional Bridges)
+
+    fn toggle_room_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.zen_terminal.is_some() {
+            self.exit_zen_mode_if_active(false, window, cx);
+        }
+        self.close_page(false, window, cx);
+        self.workspace.update(cx, |ws| ws.toggle_room_terminal());
+        self.sync_keyboard_focus(window, cx);
+    }
+
+    fn spawn_terminal_beside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.zen_terminal.is_some() {
+            self.exit_zen_mode_if_active(false, window, cx);
+        }
+        self.close_page(false, window, cx);
+        // Preserve explicitly opened right inspection surfaces (`⌘L`) by collapsing the inbox first
+        // if horizontal space is tight for side-by-side splits.
+        let zoom = cx.soprano_theme().zoom();
+        let viewport_w = f32::from(window.viewport_size().width) / zoom;
+        let right_open = self.right_sidebar.read(cx).is_open();
+        let sidebar_visible = self.shell.read(cx).sidebar_visible;
+        if right_open && sidebar_visible && viewport_w < 1160.0 {
+            self.shell.update(cx, |shell, cx| {
+                shell.sidebar_visible = false;
+                cx.notify();
+            });
+        }
+        self.workspace.update(cx, |ws| ws.spawn_terminal(None));
+        self.sync_keyboard_focus(window, cx);
+    }
+
+    fn toggle_zen_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.zen_terminal.is_some() {
+            self.exit_zen_mode_if_active(true, window, cx);
+            return;
+        }
+        self.close_page(false, window, cx);
+        let prev_sidebar_visible = self.shell.read(cx).sidebar_visible;
+        let prev_right_sidebar_open = self.right_sidebar.read(cx).is_open();
+        let prev_maximized_pane = self.workspace.read(cx).maximized_pane_id().map(str::to_owned);
+
+        let Some(term_pane_id) = self.workspace.update(cx, |ws| ws.ensure_room_terminal_focused()) else {
+            return;
+        };
+        let Some(layout_tab_id) =
+            self.workspace.read(cx).layout_tab_id_of_pane(&term_pane_id).map(str::to_owned)
+        else {
+            return;
+        };
+        self.workspace.update(cx, |ws| ws.set_room_maximized_pane(Some(&term_pane_id)));
+        self.shell.update(cx, |shell, cx| {
+            shell.sidebar_visible = false;
+            shell.zen_mode = true;
+            cx.notify();
+        });
+        if prev_right_sidebar_open {
+            self.right_sidebar.update(cx, |sidebar, cx| sidebar.set_open(false, window, cx));
+        }
+        self.zen_terminal = Some(ZenRestore {
+            prev_sidebar_visible,
+            prev_right_sidebar_open,
+            prev_maximized_pane,
+            pane_id: term_pane_id,
+            layout_tab_id,
+        });
+        self.sync_keyboard_focus(window, cx);
+        cx.notify();
+    }
+
+    fn exit_zen_mode_if_active(&mut self, restore_layout: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(restore) = self.zen_terminal.take() else { return };
+        self.shell.update(cx, |shell, cx| {
+            shell.zen_mode = false;
+            shell.sidebar_visible = restore.prev_sidebar_visible;
+            cx.notify();
+        });
+        if restore.prev_right_sidebar_open {
+            self.right_sidebar.update(cx, |sidebar, cx| sidebar.set_open(true, window, cx));
+        }
+        if restore_layout {
+            self.workspace
+                .update(cx, |ws| ws.set_room_maximized_pane(restore.prev_maximized_pane.as_deref()));
+        }
+        self.sync_right_sidebar(window, cx);
+        self.sync_keyboard_focus(window, cx);
+        cx.notify();
+    }
+
+    fn jump_to_urgent_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let urgent = {
+            let ws = self.workspace.read(cx);
+            let mut entries = ws.agent_dashboard_entries();
+            entries.sort_by_key(|e| {
+                if e.needs_attention {
+                    0
+                } else if e.status == soprano_types::AgentStatus::Error {
+                    1
+                } else if e.status == soprano_types::AgentStatus::Waiting {
+                    2
+                } else {
+                    3
+                }
+            });
+            entries.into_iter().next()
+        };
+        self.exit_zen_mode_if_active(false, window, cx);
+        self.shell.update(cx, |shell, cx| {
+            shell.set_sidebar_visible(true);
+            cx.notify();
+        });
+        if let Some(entry) = urgent {
+            self.workspace.update(cx, |ws| ws.focus_agent_card(&entry.pane_id, &entry.tab_id));
+            self.sync_keyboard_focus(window, cx);
+        }
+    }
+
+    fn open_new_thread_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let roots = self.shell.read(cx).settings.project_directories.clone();
+        let choices = agents_window::project_choices(self.workspace.read(cx), &roots);
+        let profile_id = self
+            .shell
+            .read(cx)
+            .last_chat_agent()
+            .or_else(|| soprano_launch::ChatLaunch::chat_profiles().first().map(|p| p.id.clone()))
+            .unwrap_or_else(|| "claude-code".into());
+        let workspace = self.workspace.clone();
+        let shell = self.shell.clone();
+        let items: Vec<PaletteEntry> = choices
+            .into_iter()
+            .map(|choice| {
+                let ws = workspace.clone();
+                let sh = shell.clone();
+                let pid = profile_id.clone();
+                let cwd = choice.path.clone();
+                PaletteEntry {
+                    item: soprano_ui::PickerItem::new(format!("new-thread-{}", choice.path), choice.name)
+                        .icon(soprano_ui::IconName::NEW_THREAD)
+                        .description(choice.path.clone())
+                        .search_text(choice.path),
+                    action: Rc::new(move |_, _, cx| {
+                        let as_chat = sh.read(cx).launches_as_chat(&pid);
+                        if let Some(target) =
+                            ws.update(cx, |ws| ws.open_thread_with_mode(&pid, &cwd, None, as_chat))
+                        {
+                            ws.update(cx, |ws| ws.focus_agent_card(&target.pane_id, &target.tab_id));
+                        }
+                    }),
+                }
+            })
+            .collect();
+        self.show_picker(items, Some("New Thread — choose a project…"), Vec::new(), window, cx);
+    }
+
+    fn handle_quote_in_reply(
+        &mut self,
+        target: &TerminalTarget,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let agent_target = {
+            let ws = self.workspace.read(cx);
+            ws.layout_tab_id_of_pane(&target.pane_id).and_then(|lt| ws.primary_agent_in_room(lt))
+        };
+        let Some(agent_target) = agent_target else {
+            self.toast(ToastLevel::Info, "No agent thread in this room to quote into.", cx);
+            return;
+        };
+        if self.zen_terminal.is_some() {
+            self.exit_zen_mode_if_active(false, window, cx);
+        }
+        let is_chat = self
+            .workspace
+            .read(cx)
+            .tab(&agent_target.pane_id, &agent_target.tab_id)
+            .is_some_and(|t| t.is_chat());
+        if is_chat {
+            // Focus the chat and tuck the terminal so the composer is front and center.
+            self.workspace.update(cx, |ws| {
+                ws.focus_agent_card(&agent_target.pane_id, &agent_target.tab_id);
+                ws.set_room_maximized_pane(Some(&agent_target.pane_id));
+            });
+            self.content.update(cx, |host, cx| {
+                host.quote_in_chat(&agent_target, text, window, cx);
+            });
+        } else {
+            self.workspace.update(cx, |ws| ws.focus_agent_card(&agent_target.pane_id, &agent_target.tab_id));
+            self.content.update(cx, |host, cx| {
+                host.paste_command_into_terminal(&agent_target, text, window, cx);
+            });
+            self.sync_keyboard_focus(window, cx);
+        }
+    }
+
+    fn handle_paste_into_terminal(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(term_pane_id) = self.workspace.update(cx, |ws| ws.ensure_room_terminal_focused()) else {
+            return;
+        };
+        let Some(term_tab_id) =
+            self.workspace.read(cx).pane(&term_pane_id).and_then(|p| p.active_tab()).map(|t| t.id.clone())
+        else {
+            return;
+        };
+        let target = TerminalTarget::new(term_pane_id, term_tab_id);
+        self.content.update(cx, |host, cx| {
+            host.paste_command_into_terminal(&target, text, window, cx);
+        });
+        self.sync_keyboard_focus(window, cx);
     }
 
     fn present_clipboard_prompt(
@@ -3150,11 +3431,19 @@ impl MainView {
         let shell = self.shell.read(cx);
         let gap = theme.z(8.0);
         let page = shell.page;
-        let show_window_tabs = !shell.settings.hide_window_tabs;
-        let _ = window;
-        let tab_row_height = theme.z(TAB_ROW_HEIGHT);
+        let zen_mode = shell.zen_mode;
+        let header_height = theme.z(if zen_mode { ZEN_BAR_HEIGHT } else { THREAD_HEADER_HEIGHT });
         let status_bar_height = theme.z(STATUS_BAR_HEIGHT);
+        let right_open = self.right_sidebar.read(cx).is_open();
         let right_sidebar_width = theme.z(self.right_sidebar.read(cx).width());
+        let is_single_pane = {
+            let ws = self.workspace.read(cx);
+            let effective_single =
+                ws.maximized_pane_id().is_some() || ws.layout().is_some_and(|l| l.leaf_count() <= 1);
+            let single_tab = ws.pane(ws.active_pane_id()).is_none_or(|p| p.tabs.len() <= 1);
+            effective_single && single_tab
+        };
+        let flush_canvas = is_single_pane && !right_open;
         let body: AnyElement = match page {
             Some(page) => div()
                 .flex()
@@ -3169,17 +3458,13 @@ impl MainView {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .when(show_window_tabs, |work| {
-                    work.child(self.window_tabs.clone().cached(fixed_height_row_style(tab_row_height)))
-                })
-                .child(self.layout_tabs.clone().cached(fixed_height_row_style(tab_row_height)))
+                .child(self.thread_header.clone().cached(fixed_height_row_style(header_height)))
                 .child(
                     div()
                         .flex()
                         .flex_1()
                         .min_h_0()
-                        .p(gap)
-                        .gap(gap)
+                        .when(!flush_canvas, |body| body.p(gap).gap(gap))
                         .child(
                             div()
                                 .flex_1()
@@ -3187,7 +3472,7 @@ impl MainView {
                                 .h_full()
                                 .child(self.split_tree.clone().cached(fill_style())),
                         )
-                        .when(self.right_sidebar.read(cx).is_open(), |body| {
+                        .when(right_open, |body| {
                             body.child(
                                 self.right_sidebar
                                     .clone()
@@ -3204,7 +3489,9 @@ impl MainView {
             .min_w_0()
             .h_full()
             .child(body)
-            .child(self.status_bar.clone().cached(fixed_height_row_style(status_bar_height)))
+            .when(!zen_mode, |work| {
+                work.child(self.status_bar.clone().cached(fixed_height_row_style(status_bar_height)))
+            })
             .into_any_element()
     }
 

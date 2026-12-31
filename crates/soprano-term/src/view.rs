@@ -37,6 +37,8 @@ actions!(
     [
         /// Copy the selection (Ghostty's `copy_to_clipboard`).
         Copy,
+        /// Quote the selection into the room's agent composer ("Quote in reply").
+        QuoteInReply,
         /// Paste the clipboard (Ghostty's `paste_from_clipboard`).
         Paste,
         /// Select everything, scrollback included.
@@ -60,6 +62,7 @@ pub fn default_key_bindings() -> Vec<KeyBinding> {
     if cfg!(target_os = "macos") {
         vec![
             KeyBinding::new("cmd-c", Copy, c),
+            KeyBinding::new("cmd-shift-q", QuoteInReply, c),
             KeyBinding::new("cmd-v", Paste, c),
             KeyBinding::new("cmd-a", SelectAll, c),
             KeyBinding::new("cmd-k", ClearScreen, c),
@@ -75,6 +78,7 @@ pub fn default_key_bindings() -> Vec<KeyBinding> {
             // uses `Ctrl+Shift+C`.
             KeyBinding::new("ctrl-c", NoAction, c),
             KeyBinding::new("ctrl-shift-c", Copy, c),
+            KeyBinding::new("ctrl-shift-q", QuoteInReply, c),
             KeyBinding::new("ctrl-shift-v", Paste, c),
             KeyBinding::new("ctrl-shift-a", SelectAll, c),
             KeyBinding::new("shift-home", ScrollToTop, c),
@@ -922,6 +926,37 @@ impl TerminalView {
 
     pub fn selection_text(&self) -> Option<String> {
         self.grid.borrow().terminal.vt().selection_text()
+    }
+
+    /// Emits `TerminalEvent::QuoteInReply` with the currently selected terminal output and
+    /// clears the selection. Returns whether there was non-empty selected text.
+    pub fn quote_selection_in_reply(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = self.selection_text().map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) else {
+            return false;
+        };
+        self.grid.borrow_mut().terminal.vt_mut().clear_selection();
+        cx.emit(TerminalEvent::QuoteInReply(text));
+        cx.notify();
+        true
+    }
+
+    /// Pastes a command or snippet into the terminal without submitting it (strips trailing
+    /// newlines so nothing auto-executes). Honors bracketed paste mode when active.
+    pub fn paste_command(&mut self, text: &str) {
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            return;
+        }
+        let bracketed = self.grid.borrow().terminal.vt().bracketed_paste();
+        if bracketed {
+            let mut payload = Vec::with_capacity(trimmed.len() + 12);
+            payload.extend_from_slice(b"\x1b[200~");
+            payload.extend_from_slice(trimmed.as_bytes());
+            payload.extend_from_slice(b"\x1b[201~");
+            self.write(&payload);
+        } else {
+            self.write(trimmed.as_bytes());
+        }
     }
 
     /// Copies the selection to the clipboard; whether there was one. With
@@ -2679,8 +2714,13 @@ impl Render for TerminalView {
         let terminal_focused = self.focus.is_focused(window);
         let bg = color_hsla(self.settings.theme.background);
 
+        let has_selection = !self.destroyed && self.has_selection();
+        let pill_bg = color_hsla(self.settings.theme.background);
+        let pill_fg = color_hsla(self.settings.theme.foreground);
+
         div()
             .id(("terminal", cx.entity_id()))
+            .relative()
             .track_focus(&self.focus)
             .key_context(KEY_CONTEXT)
             .size_full()
@@ -2688,6 +2728,9 @@ impl Render for TerminalView {
             .cursor(if self.link.is_some() { CursorStyle::PointingHand } else { CursorStyle::IBeam })
             .on_action(cx.listener(|this, _: &Copy, _, cx| {
                 this.copy_selection(cx);
+            }))
+            .on_action(cx.listener(|this, _: &QuoteInReply, _, cx| {
+                this.quote_selection_in_reply(cx);
             }))
             .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste_from_clipboard(cx)))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
@@ -2833,6 +2876,32 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             )
+            .when(has_selection, |d| {
+                d.child(
+                    div()
+                        .id(("terminal-quote-pill", cx.entity_id()))
+                        .absolute()
+                        .top(px(8.0))
+                        .right(px(12.0))
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .bg(pill_bg)
+                        .border_1()
+                        .border_color(pill_fg.opacity(0.22))
+                        .text_size(px(11.5))
+                        .text_color(pill_fg)
+                        .shadow_sm()
+                        .cursor_pointer()
+                        .hover(move |s| s.border_color(pill_fg.opacity(0.45)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.quote_selection_in_reply(cx);
+                        }))
+                        .child("Quote in reply"),
+                )
+            })
             .when(self.destroyed, |d| d.opacity(0.6))
     }
 }

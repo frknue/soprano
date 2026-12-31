@@ -137,6 +137,51 @@ impl ActivitySummary {
     }
 }
 
+/// Outcome state for tucked/background terminal commands in a room (`>_` pill).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandOutcome {
+    Running,
+    Succeeded,
+    Failed,
+    Finished,
+}
+
+/// Terminal summary for one `LayoutTab` ("room"), driving the `>_` pill on thread cards and the
+/// 52 px thread header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomTerminalInfo {
+    pub layout_tab_id: String,
+    /// Number of non-agent terminal panes in this room.
+    pub terminal_count: usize,
+    /// Number of running shell commands across non-agent terminal panes in this room.
+    pub running_commands: usize,
+    /// Live running state or unseen completion outcome for tucked terminals.
+    pub outcome: Option<CommandOutcome>,
+    /// First non-agent terminal pane in this room, if any.
+    pub primary_terminal_pane_id: Option<String>,
+    /// True when the room has terminals that are currently hidden behind a maximized non-terminal pane.
+    pub is_tucked: bool,
+}
+
+/// A standalone terminal room shown in the conditional `Terminals N ⌄` sidebar section: either an
+/// agentless layout tab, or a room whose agents are all stopped while a command is still running.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StandaloneTerminalRoom {
+    pub window_id: String,
+    pub layout_tab_id: String,
+    pub window_title: String,
+    pub title: String,
+    pub pane_id: String,
+    pub tab_id: String,
+    pub pane_count: usize,
+    pub running_commands: usize,
+    pub outcome: Option<CommandOutcome>,
+    pub is_active: bool,
+    /// True when this room also contains stopped agent(s) so the inbox can suppress duplicate
+    /// Stopped rows for it while a dev server or script keeps running.
+    pub has_stopped_agents: bool,
+}
+
 /// The focused location, for the status bar: `Session 1  /  Soprano  /  Claude · Tab 2`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveLocation {
@@ -330,6 +375,172 @@ impl Workspace {
             }
         }
         summary
+    }
+
+    // MARK: - Room terminal & standalone terminal queries
+
+    /// The `LayoutTab` id holding `pane_id`.
+    pub fn layout_tab_id_of_pane(&self, pane_id: &str) -> Option<&str> {
+        let window = self.window_containing_pane(pane_id)?;
+        let index = window.tab_index_containing_pane(pane_id)?;
+        Some(window.tabs()[index].id.as_str())
+    }
+
+    /// The first agent pane `(pane_id, tab_id)` in `layout_tab_id`, if any (used to route
+    /// terminal "Quote in reply" back to the room's conversation).
+    pub fn primary_agent_in_room(&self, layout_tab_id: &str) -> Option<TerminalTarget> {
+        let window = self.window_containing_layout_tab(layout_tab_id)?;
+        let index = window.tab_index_of(layout_tab_id)?;
+        let layout = window.tabs()[index].layout.as_ref()?;
+        for pane_id in layout.ordered_leaf_ids() {
+            let Some(pane) = self.panes.get(&pane_id) else { continue };
+            if let Some(tab) = pane.active_tab().filter(|t| t.agent.is_some()) {
+                return Some(TerminalTarget::new(&pane.id, &tab.id));
+            }
+            if let Some(tab) = pane.tabs.iter().find(|t| t.agent.is_some()) {
+                return Some(TerminalTarget::new(&pane.id, &tab.id));
+            }
+        }
+        None
+    }
+
+    /// Terminal summary for one `LayoutTab` ("room").
+    pub fn room_terminal_info(&self, layout_tab_id: &str) -> Option<RoomTerminalInfo> {
+        let window = self.window_containing_layout_tab(layout_tab_id)?;
+        let index = window.tab_index_of(layout_tab_id)?;
+        let layout_tab = &window.tabs()[index];
+        let layout = layout_tab.layout.as_ref()?;
+
+        let mut terminal_count = 0usize;
+        let mut running_commands = 0usize;
+        let mut primary_terminal_pane_id = None;
+        let mut unseen_outcome: Option<CommandOutcome> = None;
+
+        for pane_id in layout.ordered_leaf_ids() {
+            let Some(pane) = self.panes.get(&pane_id) else { continue };
+            let is_term_pane = pane
+                .active_tab()
+                .is_some_and(|tab| tab.pane_type == crate::PaneType::Terminal && tab.agent.is_none());
+            if is_term_pane {
+                terminal_count += 1;
+                if primary_terminal_pane_id.is_none() {
+                    primary_terminal_pane_id = Some(pane_id.clone());
+                }
+            }
+            for tab in &pane.tabs {
+                if tab.agent.is_some() || tab.pane_type != crate::PaneType::Terminal {
+                    continue;
+                }
+                let target = TerminalTarget::new(&pane.id, &tab.id);
+                if self.is_running_command(tab, &pane.id) {
+                    running_commands += 1;
+                } else if let Some(&outcome) = self.last_command_outcomes.get(&target) {
+                    // Failed outranks Succeeded/Finished.
+                    unseen_outcome = match (unseen_outcome, outcome) {
+                        (_, CommandOutcome::Failed) | (Some(CommandOutcome::Failed), _) => {
+                            Some(CommandOutcome::Failed)
+                        }
+                        (None, other) => Some(other),
+                        (Some(CommandOutcome::Finished), CommandOutcome::Succeeded) => {
+                            Some(CommandOutcome::Succeeded)
+                        }
+                        (existing, _) => existing,
+                    };
+                }
+            }
+        }
+
+        let outcome = if running_commands > 0 { Some(CommandOutcome::Running) } else { unseen_outcome };
+        let is_tucked = terminal_count > 0
+            && layout_tab
+                .maximized_pane_id
+                .as_deref()
+                .is_some_and(|max_id| !self.is_plain_terminal_pane(max_id));
+
+        Some(RoomTerminalInfo {
+            layout_tab_id: layout_tab_id.to_owned(),
+            terminal_count,
+            running_commands,
+            outcome,
+            primary_terminal_pane_id,
+            is_tucked,
+        })
+    }
+
+    /// Standalone terminal rooms for the conditional `Terminals N ⌄` sidebar section:
+    /// - Rooms with no agent tabs at all (manual shells, `nvim`, dev servers), plus
+    /// - Rooms whose agents are all `Stopped` while a shell command is still running.
+    pub fn standalone_terminal_rooms(&self) -> Vec<StandaloneTerminalRoom> {
+        let mut rooms = Vec::new();
+        for window in self.active_session_windows() {
+            let is_active_window = window.id == self.active_window_id;
+            for (tab_idx, layout_tab) in window.tabs().iter().enumerate() {
+                let Some(layout) = layout_tab.layout.as_ref() else { continue };
+                let leaf_ids = layout.ordered_leaf_ids();
+                let mut any_agent = false;
+                let mut any_live_agent = false;
+                let mut running_commands = 0usize;
+                let mut first_terminal: Option<(String, String, String)> = None;
+                let mut agent_title: Option<String> = None;
+
+                for pane_id in &leaf_ids {
+                    let Some(pane) = self.panes.get(pane_id) else { continue };
+                    for tab in &pane.tabs {
+                        if let Some(agent) = tab.agent.as_ref() {
+                            any_agent = true;
+                            if agent.status != AgentStatus::Stopped {
+                                any_live_agent = true;
+                            }
+                            if agent_title.is_none() {
+                                agent_title =
+                                    Some(terminal_title::display(&tab.title, tab.cwd.as_deref(), None));
+                            }
+                        } else if tab.pane_type == crate::PaneType::Terminal {
+                            if self.is_running_command(tab, pane_id) {
+                                running_commands += 1;
+                            }
+                            if first_terminal.is_none() {
+                                let label = terminal_title::display(&tab.title, tab.cwd.as_deref(), None);
+                                first_terminal = Some((pane_id.clone(), tab.id.clone(), label));
+                            }
+                        }
+                    }
+                }
+
+                // Pure non-agent room (or stopped-agent room with an active command).
+                let include = if !any_agent { true } else { !any_live_agent && running_commands > 0 };
+                if !include {
+                    continue;
+                }
+
+                let (pane_id, tab_id, term_title) = if let Some(found) = first_terminal {
+                    found
+                } else {
+                    let fallback_pane = layout_tab.active_pane_id.clone();
+                    let Some(pane) = self.panes.get(&fallback_pane) else { continue };
+                    let Some(tab) = pane.active_tab() else { continue };
+                    let label = terminal_title::display(&tab.title, tab.cwd.as_deref(), None);
+                    (fallback_pane, tab.id.clone(), label)
+                };
+
+                let title = if any_agent { agent_title.unwrap_or(term_title) } else { term_title };
+                let outcome = self.room_terminal_info(&layout_tab.id).and_then(|info| info.outcome);
+                rooms.push(StandaloneTerminalRoom {
+                    window_id: window.id.clone(),
+                    layout_tab_id: layout_tab.id.clone(),
+                    window_title: window.title.clone(),
+                    title,
+                    pane_id,
+                    tab_id,
+                    pane_count: leaf_ids.len(),
+                    running_commands,
+                    outcome,
+                    is_active: is_active_window && window.active_tab_index() == tab_idx,
+                    has_stopped_agents: any_agent && !any_live_agent,
+                });
+            }
+        }
+        rooms
     }
 
     // MARK: - Status bar

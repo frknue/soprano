@@ -80,6 +80,8 @@ pub enum ChatViewEvent {
     SubagentFollowUp { task_id: String, message: String },
     /// User stopped a running orchestrated subagent in the drawer.
     CancelSubagent { task_id: String },
+    /// User asked to paste a command or snippet into the room's terminal (without executing).
+    PasteIntoTerminal(String),
 }
 
 /// State while the chat shows one of its subagents' transcripts instead of the parent conversation.
@@ -187,6 +189,9 @@ impl ChatView {
             cx.subscribe_in(&timeline, window, |this, _, event: &TimelineEvent, window, cx| match event {
                 TimelineEvent::QuoteRequested(text) => {
                     this.composer.update(cx, |composer, cx| composer.quote(text, window, cx));
+                }
+                TimelineEvent::PasteIntoTerminal(text) => {
+                    cx.emit(ChatViewEvent::PasteIntoTerminal(text.clone()));
                 }
                 TimelineEvent::EditQueuedRequested(id) => {
                     this.composer.update(cx, |composer, cx| composer.edit_queued(id, window, cx));
@@ -699,6 +704,12 @@ impl ChatView {
     pub fn focus_composer(&self, window: &mut Window, cx: &mut App) {
         let editor = self.composer.read(cx).editor.clone();
         editor.update(cx, |editor, cx| editor.focus(window, cx));
+    }
+
+    /// Quotes `text` (for example from a terminal selection) into this chat's composer without
+    /// submitting, and focuses the composer.
+    pub fn quote(&self, text: &str, window: &mut Window, cx: &mut App) {
+        self.composer.update(cx, |composer, cx| composer.quote(text, window, cx));
     }
 
     /// Where images pasted into the composer are kept as files for the agent to read.

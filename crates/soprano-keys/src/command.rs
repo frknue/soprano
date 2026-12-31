@@ -31,6 +31,12 @@ pub enum BindingCommand {
     /// with it.
     CloseActivePaneTab,
     ToggleMaximize,
+    /// `toggle-terminal` (`⌘J`): unfold/focus the room's bottom terminal, or tuck it away.
+    ToggleTerminal,
+    /// `maximize-terminal` (`⇧⌘J`): fill the viewport with the focused terminal, or restore.
+    MaximizeTerminal,
+    /// `workspace-overview` (`⇧⌘O`): open the on-demand session/window/pane tree overview.
+    WorkspaceOverview,
     StartCopyMode,
     /// `new-window`: ask for a directory and create a logical window there.
     NewWindow,
@@ -107,6 +113,9 @@ impl BindingCommand {
             "close-pane" => Self::ClosePane,
             "kill-pane" | "close-active" => Self::CloseActivePaneTab,
             "maximize-pane" => Self::ToggleMaximize,
+            "toggle-terminal" => Self::ToggleTerminal,
+            "maximize-terminal" => Self::MaximizeTerminal,
+            "workspace-overview" => Self::WorkspaceOverview,
             "copy-mode" | "copy-mode-right-bracket" => Self::StartCopyMode,
             "new-window" => Self::NewWindow,
             "new-window-current-directory" => Self::NewWindowCurrentDirectory,

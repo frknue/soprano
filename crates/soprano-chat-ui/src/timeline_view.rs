@@ -67,6 +67,8 @@ pub enum TimelineEvent {
     FollowingChanged(bool),
     /// The person quoted this text of the conversation.
     QuoteRequested(String),
+    /// The person asked to paste a command or snippet into the room's terminal without executing.
+    PasteIntoTerminal(String),
     /// The person wants to edit this queued message.
     EditQueuedRequested(String),
 }
@@ -852,11 +854,11 @@ impl TimelineView {
         }
     }
 
-    /// The "Quote" pill beside the selected text.
+    /// The "Quote" and "To terminal" pills beside the selected text.
     fn render_quote_offer(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let (_, position) = self.quote_offer.as_ref()?;
         let t = cx.soprano_theme();
-        let pill = soprano_ui::floating_pill(
+        let quote_pill = soprano_ui::floating_pill(
             "timeline-quote",
             IconName::TextQuote,
             "Quote",
@@ -866,14 +868,36 @@ impl TimelineView {
         .debug_selector(|| "timeline-quote".into())
         .cursor_pointer()
         .tooltip(soprano_ui::tooltip("Quote the selected text in your message"))
-        .on_mouse_down_out(cx.listener(|this, _, _, cx| this.withdraw_quote(cx)))
         .on_click(cx.listener(|this, _, window, cx| {
             let Some((text, _)) = this.quote_offer.take() else { return };
             TextSelection::clear(window, cx);
             cx.emit(TimelineEvent::QuoteRequested(text));
             cx.notify();
         }));
-        Some(soprano_ui::floating(*position, pill))
+        let term_pill = soprano_ui::floating_pill(
+            "timeline-paste-terminal",
+            IconName::Terminal,
+            "To terminal",
+            t.chat_zoom_factor(),
+            t,
+        )
+        .cursor_pointer()
+        .tooltip(soprano_ui::tooltip("Paste selection into room terminal (does not run)"))
+        .on_click(cx.listener(|this, _, window, cx| {
+            let Some((text, _)) = this.quote_offer.take() else { return };
+            TextSelection::clear(window, cx);
+            cx.emit(TimelineEvent::PasteIntoTerminal(text));
+            cx.notify();
+        }));
+        let bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(t.cz(4.0))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.withdraw_quote(cx)))
+            .child(quote_pill)
+            .child(term_pill);
+        Some(soprano_ui::floating(*position, bar))
     }
 
     /// Copies `text` and shows the row's Copy button as a check for a moment.

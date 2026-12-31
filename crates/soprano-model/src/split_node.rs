@@ -292,15 +292,38 @@ impl SplitNode {
         new_id: &str,
         direction: SplitDirection,
     ) -> Option<SplitNode> {
+        self.inserting_split_with_percentage(target_id, new_id, direction, 50.0)
+    }
+
+    /// Inserts a split at the target pane with an explicit split percentage for the first child,
+    /// placing the new pane as the second child.
+    pub fn inserting_split_with_percentage(
+        &self,
+        target_id: &str,
+        new_id: &str,
+        direction: SplitDirection,
+        split_percentage: f64,
+    ) -> Option<SplitNode> {
         let edge = match direction {
             SplitDirection::Horizontal => PaneEdge::Right,
             SplitDirection::Vertical => PaneEdge::Bottom,
         };
-        self.inserting_node(target_id, &SplitNode::leaf(new_id), edge)
+        self.inserting_node_with_percentage(target_id, &SplitNode::leaf(new_id), edge, split_percentage)
     }
 
     /// Splits the target pane evenly, putting `node` (a pane or a whole layout) on its `edge`.
     pub fn inserting_node(&self, target_id: &str, node: &SplitNode, edge: PaneEdge) -> Option<SplitNode> {
+        self.inserting_node_with_percentage(target_id, node, edge, 50.0)
+    }
+
+    /// Splits the target pane with `split_percentage` for the first child, putting `node` on `edge`.
+    pub fn inserting_node_with_percentage(
+        &self,
+        target_id: &str,
+        node: &SplitNode,
+        edge: PaneEdge,
+        split_percentage: f64,
+    ) -> Option<SplitNode> {
         match self {
             SplitNode::Leaf(id) => (id == target_id).then(|| {
                 let (first, second) = if edge.is_leading() {
@@ -308,15 +331,19 @@ impl SplitNode {
                 } else {
                     (self.clone(), node.clone())
                 };
-                SplitNode::split(edge.direction(), first, second, 50.0)
+                SplitNode::split(edge.direction(), first, second, split_percentage)
             }),
             SplitNode::Split(branch) => {
-                if let Some(first) = branch.first.inserting_node(target_id, node, edge) {
+                if let Some(first) =
+                    branch.first.inserting_node_with_percentage(target_id, node, edge, split_percentage)
+                {
                     let mut new_branch = branch.clone();
                     new_branch.first = first;
                     return Some(SplitNode::Split(new_branch));
                 }
-                if let Some(second) = branch.second.inserting_node(target_id, node, edge) {
+                if let Some(second) =
+                    branch.second.inserting_node_with_percentage(target_id, node, edge, split_percentage)
+                {
                     let mut new_branch = branch.clone();
                     new_branch.second = second;
                     return Some(SplitNode::Split(new_branch));

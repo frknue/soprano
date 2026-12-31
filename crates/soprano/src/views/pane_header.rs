@@ -803,6 +803,7 @@ pub enum NewTabPlace {
     /// As a tab of this pane (the pane header's `+`).
     InPane(String),
     /// As a new tab of the active window (the tab row's `+`).
+    #[allow(dead_code)]
     NewLayoutTab,
 }
 

@@ -239,6 +239,10 @@ pub enum ContentEvent {
     SurfaceFocused(TerminalTarget),
     /// A terminal was destroyed or restarted: its pending clipboard prompts are denied.
     TerminalDestroyed(u64),
+    /// User chose "Quote in reply" on selected terminal output.
+    QuoteInReply { target: TerminalTarget, text: String },
+    /// User chose "Paste into terminal" on a chat selection or command block.
+    PasteIntoTerminal(String),
     /// Something to tell the user in a toast (no room for a file's tab, …).
     ShowError(String),
 }
@@ -557,6 +561,45 @@ impl ContentHost {
     pub fn active_chat(&self, cx: &App) -> Option<Entity<ChatView>> {
         let pane_id = self.workspace.read(cx).active_pane_id().to_owned();
         self.active_content(&pane_id, cx)?.chat().cloned()
+    }
+
+    /// Quotes `text` into the chat view at `target`, ensuring the surface exists first.
+    pub fn quote_in_chat(
+        &mut self,
+        target: &TerminalTarget,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let tab = self.workspace.read(cx).tab(&target.pane_id, &target.tab_id).cloned();
+        if let Some(tab) = tab {
+            self.ensure_content(&tab, &target.pane_id, None, window, cx);
+        }
+        let Some(PaneContent::Chat(chat)) = self.contents.get(target).cloned() else {
+            return false;
+        };
+        chat.update(cx, |view, cx| view.quote(text, window, cx));
+        true
+    }
+
+    /// Pastes `text` into the terminal at `target` without submitting it (never auto-executes),
+    /// ensuring the terminal surface exists first.
+    pub fn paste_command_into_terminal(
+        &mut self,
+        target: &TerminalTarget,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let tab = self.workspace.read(cx).tab(&target.pane_id, &target.tab_id).cloned();
+        if let Some(tab) = tab {
+            self.ensure_content(&tab, &target.pane_id, None, window, cx);
+        }
+        let Some(PaneContent::Terminal(terminal)) = self.contents.get(target).cloned() else {
+            return false;
+        };
+        terminal.update(cx, |view, _| view.paste_command(text));
+        true
     }
 
     /// Whether `handle` belongs to any pane content (a dead pane's focus is reclaimed).
@@ -1319,6 +1362,9 @@ impl ContentHost {
                         cx.emit(ContentEvent::ShowError(err));
                     }
                 }
+                ChatViewEvent::PasteIntoTerminal(text) => {
+                    cx.emit(ContentEvent::PasteIntoTerminal(text.clone()));
+                }
                 _ => {
                     let agent_name = view.read(cx).agent_name().to_owned();
                     host.handle_chat_event(&target_for_events, &agent_name, event, cx);
@@ -1891,7 +1937,8 @@ impl ContentHost {
             | ChatViewEvent::DrawerOpenSubagent(_)
             | ChatViewEvent::DelegateSubagent { .. }
             | ChatViewEvent::SubagentFollowUp { .. }
-            | ChatViewEvent::CancelSubagent { .. } => {}
+            | ChatViewEvent::CancelSubagent { .. }
+            | ChatViewEvent::PasteIntoTerminal(_) => {}
             ChatViewEvent::SubagentOpened(id) => {
                 if let Some((feed, _)) = &self.subagents {
                     feed.read(cx).pin(tab, id.as_deref());
@@ -2111,6 +2158,7 @@ impl ContentHost {
                     let mut targets = ws.running_command_targets().clone();
                     targets.remove(target);
                     ws.set_running_command_targets(targets);
+                    ws.record_terminal_command_finished(target, exit_code);
                     ws.agent_command_did_finish(target, exit_code);
                 });
             }
@@ -2154,6 +2202,9 @@ impl ContentHost {
                     KeybindingState::Prefix => {}
                 }
                 cx.emit(ContentEvent::CopyModeChanged(*state));
+            }
+            TerminalEvent::QuoteInReply(text) => {
+                cx.emit(ContentEvent::QuoteInReply { target: target.clone(), text: text.clone() });
             }
             TerminalEvent::FocusRequested => self.workspace.update(cx, |ws| ws.focus_tab(pane, tab, false)),
             TerminalEvent::Focused => cx.emit(ContentEvent::SurfaceFocused(target.clone())),

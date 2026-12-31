@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! What the sidebar shows, worked out from the workspace without GPUI: the window list (window
 //! rows, then each expanded window's panes tab by tab with the gaps between them), the agents
 //! grouped by what they need, and their `⌃1`–`⌃9` jump caps.

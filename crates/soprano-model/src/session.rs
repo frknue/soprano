@@ -115,7 +115,11 @@ impl SavedWindow {
     /// layers, else the single layout of the oldest workspaces.
     pub fn restorable_tabs(&self) -> Vec<SavedLayoutTab> {
         self.tabs.clone().or_else(|| self.depth_layers.clone()).unwrap_or_else(|| {
-            vec![SavedLayoutTab { layout: self.layout.clone(), active_pane_id: self.active_pane_id.clone() }]
+            vec![SavedLayoutTab {
+                layout: self.layout.clone(),
+                active_pane_id: self.active_pane_id.clone(),
+                maximized_pane_id: None,
+            }]
         })
     }
 
@@ -130,6 +134,9 @@ pub struct SavedLayoutTab {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<SplitNode>,
     pub active_pane_id: String,
+    /// Optional per-room maximized pane id; omitted in older snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximized_pane_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

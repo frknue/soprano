@@ -58,10 +58,10 @@ impl Workspace {
     /// Makes `tab_id` the visible, focused tab of its pane, bringing its window and layout tab
     /// to the front. A maximized caller keeps its size.
     fn show_tab(&mut self, tab_id: &str, pane_id: &str, window_id: &str) {
-        if self.maximized_pane_id.as_deref().is_some_and(|maximized| maximized != pane_id) {
+        let (window_changed, layout_tab_changed) = self.bring_pane_forward(window_id, pane_id);
+        if self.maximized_pane_id().is_some_and(|maximized| maximized != pane_id) {
             self.exit_maximize();
         }
-        let (window_changed, layout_tab_changed) = self.bring_pane_forward(window_id, pane_id);
         if let Some(pane) = self.panes.get_mut(pane_id) {
             pane.active_tab_index = pane.tab_index(tab_id).unwrap_or(0);
         }

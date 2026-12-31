@@ -108,13 +108,13 @@ impl Workspace {
                     id: layout_tab_id,
                     layout: Some(SplitNode::leaf(&pane_id)),
                     active_pane_id: pane_id,
+                    maximized_pane_id: None,
                 }],
                 0,
             ),
         );
         if activate {
             self.set_active_window(&window_id);
-            self.maximized_pane_id = None;
         } else if let Some(session) = self.terminal_sessions.get_mut(session_id) {
             session.active_window_id = window_id.clone();
         }
@@ -126,7 +126,6 @@ impl Workspace {
         if !self.set_active_window(window_id) {
             return;
         }
-        self.maximized_pane_id = None;
         self.notify_model(true);
     }
 
@@ -277,6 +276,7 @@ impl Workspace {
             id: self.next_layout_tab_id(),
             layout: Some(SplitNode::leaf(&pane_id)),
             active_pane_id: pane_id.clone(),
+            maximized_pane_id: None,
         };
         match self.window_working_on(&Self::project_root(cwd)) {
             Some(window_id) => self.windows.get_mut(&window_id)?.add_tab(layout_tab),
@@ -383,8 +383,8 @@ impl Workspace {
             id: layout_tab_id.clone(),
             layout: Some(SplitNode::leaf(&pane_id)),
             active_pane_id: pane_id,
+            maximized_pane_id: None,
         });
-        self.maximized_pane_id = None;
         self.notify_model(true);
         Some(layout_tab_id)
     }
@@ -422,10 +422,9 @@ impl Workspace {
         }
     }
 
-    /// A maximized pane belongs to the tab that was on screen, and the revealed tab's focused
-    /// pane counts as seen.
+    /// Reveals the active tab, keeping its saved per-room maximize state, and marks its focused
+    /// pane as seen.
     fn show_active_layout_tab(&mut self, window_id: &str) {
-        self.maximized_pane_id = None;
         if let Some(pane_id) = self.windows.get(window_id).map(|window| window.active_pane_id().to_owned()) {
             self.clear_attention_without_notification(&pane_id);
         }

@@ -95,20 +95,31 @@ impl SplitTree {
         &self,
         node: &SplitNode,
         path: Vec<SplitBranchSide>,
+        single_visible_leaf: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match node {
-            SplitNode::Leaf(pane_id) => self.render_pane(pane_id, window, cx),
+            SplitNode::Leaf(pane_id) => self.render_pane(pane_id, single_visible_leaf, window, cx),
             SplitNode::Split(branch) => {
                 let theme = cx.soprano_theme();
                 let gap = theme.z(GAP);
                 let horizontal = branch.direction == SplitDirection::Horizontal;
                 let fraction = (branch.split_percentage.clamp(10.0, 90.0) / 100.0) as f32;
-                let first =
-                    self.render_node(&branch.first, child_path(&path, SplitBranchSide::First), window, cx);
-                let second =
-                    self.render_node(&branch.second, child_path(&path, SplitBranchSide::Second), window, cx);
+                let first = self.render_node(
+                    &branch.first,
+                    child_path(&path, SplitBranchSide::First),
+                    false,
+                    window,
+                    cx,
+                );
+                let second = self.render_node(
+                    &branch.second,
+                    child_path(&path, SplitBranchSide::Second),
+                    false,
+                    window,
+                    cx,
+                );
                 let drag = DividerDrag { path: path.clone(), direction: branch.direction };
                 let id = SharedString::from(format!("split-divider-{}", path_key(&path)));
                 let workspace = self.workspace.clone();
@@ -155,9 +166,16 @@ impl SplitTree {
         }
     }
 
-    fn render_pane(&self, pane_id: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_pane(
+        &self,
+        pane_id: &str,
+        single_visible_leaf: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let workspace = self.workspace.read(cx);
         let Some(pane) = workspace.pane(pane_id) else { return Empty.into_any_element() };
+        let chrome_free = single_visible_leaf && pane.tabs.len() <= 1;
         let focused = workspace.active_pane_id() == pane_id;
         let attention =
             pane.tabs.iter().any(|tab| tab.agent.as_ref().is_some_and(|agent| agent.needs_attention));
@@ -187,6 +205,66 @@ impl SplitTree {
             .map(|(_, edge)| *edge);
         let (over_pane, over_tab, dropped_pane, dropped_tab) =
             (pane_id.to_owned(), pane_id.to_owned(), pane_id.to_owned(), pane_id.to_owned());
+        let pane_body = div()
+            .id(SharedString::from(format!("pane-body-{pane_id}")))
+            .debug_selector({
+                let selector = format!("pane-body-{pane_id}");
+                move || selector
+            })
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .relative()
+            .child(body)
+            .when_some(zone, |body, edge| body.child(drop_indicator(edge, cx)))
+            .when_some(drop_target, |body, target| {
+                body.on_drop(move |drag: &ExplorerDrag, window, cx| {
+                    let paths = drag.paths();
+                    content.update(cx, |host, cx| host.drop_paths(&target, paths, window, cx));
+                })
+            })
+            .on_drag_move(cx.listener(move |tree, event: &DragMoveEvent<PaneDrag>, _, cx| {
+                let accepts =
+                    tree.workspace.read(cx).can_move_pane_beside(&event.drag(cx).pane_id, &over_pane);
+                tree.track_drop_zone(&over_pane, event.event.position, event.bounds, accepts, cx);
+            }))
+            .on_drag_move(cx.listener(move |tree, event: &DragMoveEvent<LayoutTabDrag>, _, cx| {
+                let accepts =
+                    tree.workspace.read(cx).can_merge_layout_tab(&event.drag(cx).layout_tab_id, &over_tab);
+                tree.track_drop_zone(&over_tab, event.event.position, event.bounds, accepts, cx);
+            }))
+            .on_drop(cx.listener(move |tree, drag: &PaneDrag, _, cx| {
+                if let Some(edge) = tree.take_drop_zone(&dropped_pane, cx) {
+                    tree.workspace.update(cx, |ws| ws.move_pane_beside(&drag.pane_id, &dropped_pane, edge));
+                }
+            }))
+            .on_drop(cx.listener(move |tree, drag: &LayoutTabDrag, _, cx| {
+                if let Some(edge) = tree.take_drop_zone(&dropped_tab, cx) {
+                    tree.workspace
+                        .update(cx, |ws| ws.merge_layout_tab(&drag.layout_tab_id, &dropped_tab, edge));
+                }
+            }));
+
+        if chrome_free {
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .bg(theme.background)
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    let pane = focus_pane.clone();
+                    workspace_handle.update(cx, |ws| {
+                        if ws.active_pane_id() != pane {
+                            ws.focus_pane(&pane)
+                        }
+                    });
+                })
+                .child(pane_body)
+                .into_any_element();
+        }
+
         Card::new()
             .focused(focused)
             .attention(attention)
@@ -202,51 +280,7 @@ impl SplitTree {
                 });
             })
             .child(PaneHeader::new(pane_id, self.workspace.clone(), self.shell.clone()))
-            .child(
-                div()
-                    .id(SharedString::from(format!("pane-body-{pane_id}")))
-                    .debug_selector({
-                        let selector = format!("pane-body-{pane_id}");
-                        move || selector
-                    })
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .relative()
-                    .child(body)
-                    .when_some(zone, |body, edge| body.child(drop_indicator(edge, cx)))
-                    .when_some(drop_target, |body, target| {
-                        body.on_drop(move |drag: &ExplorerDrag, window, cx| {
-                            let paths = drag.paths();
-                            content.update(cx, |host, cx| host.drop_paths(&target, paths, window, cx));
-                        })
-                    })
-                    .on_drag_move(cx.listener(move |tree, event: &DragMoveEvent<PaneDrag>, _, cx| {
-                        let accepts =
-                            tree.workspace.read(cx).can_move_pane_beside(&event.drag(cx).pane_id, &over_pane);
-                        tree.track_drop_zone(&over_pane, event.event.position, event.bounds, accepts, cx);
-                    }))
-                    .on_drag_move(cx.listener(move |tree, event: &DragMoveEvent<LayoutTabDrag>, _, cx| {
-                        let accepts = tree
-                            .workspace
-                            .read(cx)
-                            .can_merge_layout_tab(&event.drag(cx).layout_tab_id, &over_tab);
-                        tree.track_drop_zone(&over_tab, event.event.position, event.bounds, accepts, cx);
-                    }))
-                    .on_drop(cx.listener(move |tree, drag: &PaneDrag, _, cx| {
-                        if let Some(edge) = tree.take_drop_zone(&dropped_pane, cx) {
-                            tree.workspace
-                                .update(cx, |ws| ws.move_pane_beside(&drag.pane_id, &dropped_pane, edge));
-                        }
-                    }))
-                    .on_drop(cx.listener(move |tree, drag: &LayoutTabDrag, _, cx| {
-                        if let Some(edge) = tree.take_drop_zone(&dropped_tab, cx) {
-                            tree.workspace.update(cx, |ws| {
-                                ws.merge_layout_tab(&drag.layout_tab_id, &dropped_tab, edge)
-                            });
-                        }
-                    })),
-            )
+            .child(pane_body)
             .into_any_element()
     }
 }
@@ -262,8 +296,9 @@ impl Render for SplitTree {
             }
             (_, layout) => layout,
         };
+        let single_leaf = matches!(effective, Some(SplitNode::Leaf(_)));
         let root = match effective {
-            Some(node) => self.render_node(&node, Vec::new(), window, cx),
+            Some(node) => self.render_node(&node, Vec::new(), single_leaf, window, cx),
             None => placeholder("No panes open".into(), cx),
         };
         div().size_full().min_w_0().min_h_0().flex().child(root)

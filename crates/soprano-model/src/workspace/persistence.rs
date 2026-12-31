@@ -60,6 +60,7 @@ impl Workspace {
                         .map(|tab| SavedLayoutTab {
                             layout: tab.layout.clone(),
                             active_pane_id: tab.active_pane_id.clone(),
+                            maximized_pane_id: tab.maximized_pane_id.clone(),
                         })
                         .collect(),
                 ),
@@ -184,10 +185,14 @@ impl Workspace {
                         } else {
                             first_pane_id
                         };
+                        let maximized_pane_id = saved_tab
+                            .maximized_pane_id
+                            .filter(|id| layout.leaf_count() > 1 && layout.contains_leaf(id));
                         restored_tabs.push(LayoutTab {
                             id: format!("layout-{max_id}"),
                             layout: Some(layout),
                             active_pane_id,
+                            maximized_pane_id,
                         });
                     }
                     let Some(first_pane_id) = restored_tabs
@@ -261,6 +266,7 @@ impl Workspace {
                             id: format!("layout-{max_id}"),
                             layout: Some(layout),
                             active_pane_id,
+                            maximized_pane_id: None,
                         }],
                         0,
                     ),
@@ -318,9 +324,9 @@ impl Workspace {
         }
         self.next_id = max_id;
 
-        self.maximized_pane_id = None;
         // Restored ids can repeat ones in use before; their commands are gone.
         self.running_command_targets.clear();
+        self.last_command_outcomes.clear();
         self.workspace_restore_generation += 1;
         self.notify_model(true);
         CloseOutcome::Closed

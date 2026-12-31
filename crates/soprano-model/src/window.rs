@@ -8,13 +8,15 @@ use serde::{Deserialize, Serialize};
 use crate::split_node::{PaneEdge, SplitBranchSide, SplitNode};
 use soprano_types::SplitDirection;
 
-/// One tab of a logical window: a complete split layout of its own. Hidden tabs keep their
-/// panes, and so their terminals, alive.
+/// One tab of a logical window: a complete split layout of its own ("room"). Hidden tabs keep
+/// their panes, and so their terminals, alive, along with whether one pane is maximized.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayoutTab {
     pub id: String,
     pub layout: Option<SplitNode>,
     pub active_pane_id: String,
+    /// When set, only this pane is rendered in the room while sibling panes stay alive.
+    pub maximized_pane_id: Option<String>,
 }
 
 /// A live group of windows. Switching groups leaves their terminals running.
@@ -87,6 +89,23 @@ impl WorkspaceWindowState {
 
     pub fn active_tab(&self) -> &LayoutTab {
         &self.tabs[self.active_tab_index]
+    }
+
+    pub fn active_tab_mut(&mut self) -> &mut LayoutTab {
+        &mut self.tabs[self.active_tab_index]
+    }
+
+    pub fn tab_mut(&mut self, index: usize) -> Option<&mut LayoutTab> {
+        self.tabs.get_mut(index)
+    }
+
+    /// The active tab's maximized pane, if any.
+    pub fn maximized_pane_id(&self) -> Option<&str> {
+        self.tabs[self.active_tab_index].maximized_pane_id.as_deref()
+    }
+
+    pub fn set_maximized_pane_id(&mut self, pane_id: Option<String>) {
+        self.tabs[self.active_tab_index].maximized_pane_id = pane_id;
     }
 
     /// The active tab's split layout.
@@ -245,12 +264,22 @@ impl WorkspaceWindowState {
 
     /// Splits `pane_id` in whichever tab holds it and focuses the new pane there.
     pub fn insert_split(&mut self, pane_id: &str, new_pane_id: &str, direction: SplitDirection) -> bool {
+        self.insert_split_with_percentage(pane_id, new_pane_id, direction, 50.0)
+    }
+
+    /// Splits `pane_id` in whichever tab holds it with `split_percentage` for the first child,
+    /// focusing the new pane there.
+    pub fn insert_split_with_percentage(
+        &mut self,
+        pane_id: &str,
+        new_pane_id: &str,
+        direction: SplitDirection,
+        split_percentage: f64,
+    ) -> bool {
         let Some(index) = self.tab_index_containing_pane(pane_id) else { return false };
-        let Some(updated) = self.tabs[index]
-            .layout
-            .as_ref()
-            .and_then(|layout| layout.inserting_split(pane_id, new_pane_id, direction))
-        else {
+        let Some(updated) = self.tabs[index].layout.as_ref().and_then(|layout| {
+            layout.inserting_split_with_percentage(pane_id, new_pane_id, direction, split_percentage)
+        }) else {
             return false;
         };
         self.tabs[index].layout = Some(updated);
@@ -267,13 +296,18 @@ impl WorkspaceWindowState {
         match layout.removing(pane_id) {
             None => {
                 self.tabs[index].layout = None;
+                self.tabs[index].maximized_pane_id = None;
                 self.remove_tab(index);
             }
             Some(updated) => {
                 let first = updated.first_leaf().to_owned();
+                let single_leaf = updated.leaf_count() <= 1;
                 self.tabs[index].layout = Some(updated);
                 if self.tabs[index].active_pane_id == pane_id {
                     self.tabs[index].active_pane_id = first;
+                }
+                if single_leaf || self.tabs[index].maximized_pane_id.as_deref() == Some(pane_id) {
+                    self.tabs[index].maximized_pane_id = None;
                 }
             }
         }

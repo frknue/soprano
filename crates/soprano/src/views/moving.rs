@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Moving panes and layout tabs around: what a drag carries, the chip that follows the
 //! pointer, which edge of a pane a drop lands on, and the Move menus of pane headers and
 //! layout tabs. The moves themselves are the workspace's (`Workspace::move_pane_beside` and

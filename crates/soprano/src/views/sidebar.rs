@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! The left sidebar (`Views/SidebarView.swift`) in Herdr's frame (HERDR-UI §5, SHELL-MAP): the
 //! brand row with the session switcher, Search and the sidebar toggle; the active session's
 //! windows with their panes tab by tab; every agent of the session grouped by what it needs;

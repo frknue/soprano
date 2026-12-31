@@ -341,6 +341,8 @@ there; bind one in `settings.json`).
 | `⌘I` | New chat beside the focused pane |
 | `⇧⌘I` | Switch the active agent tab between Chat UI and its terminal CLI (preserving the conversation) |
 | `⌃A` → `F` (or `⌘F` in a chat) | Find in Chat — search messages, tool calls and diffs in the active chat |
+| `⌘J` | Show and focus this thread's terminal below (35% height), or tuck it away and return to chat without stopping running commands |
+| `⇧⌘J` | Fill the viewport with the focused terminal (full-screen zen mode for Neovim/CLIs) under a slim return bar, or restore the previous layout |
 | `⌘D` | New terminal pane beside the focused one |
 | `⌘B` | New browser pane |
 | `⌃A` → `V` | Open the active tab's directory in Visual Studio Code |
@@ -354,6 +356,7 @@ there; bind one in `settings.json`).
 | `⌘P` | Command palette; `Esc` or a click outside it closes it |
 | `⇧⌘D` | Open the Agent Dashboard in its own window, bring it forward, or close it while it is in front |
 | `⇧⌘U` | Open or close Statistics |
+| `⇧⌘O` | Open the on-demand Workspace Overview (browse all sessions, windows, rooms and panes) |
 | `⇧⌘F` | Search and switch to a logical window (`⌘F` stays with the focused pane) |
 | `⇧⌘P` | Search configured projects or choose a directory |
 | `⌘,` | Settings |

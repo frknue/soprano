@@ -1769,6 +1769,8 @@ impl Render for ComposerView {
             .on_paste(move |clipboard, _, cx| {
                 composer.update(cx, |this, cx| this.paste(clipboard, cx)).unwrap_or(false)
             });
+        let editor_focused = self.editor.focus_handle(cx).is_focused(window);
+        let compact = !editor_focused && !has_panel && self.text(cx).trim().is_empty();
         div()
             .id("chat-composer")
             .key_context("ChatComposer")
@@ -1785,7 +1787,7 @@ impl Render for ComposerView {
                     .id("chat-composer-card")
                     .debug_selector(|| "chat-composer-card".into())
                     .w_full()
-                    .rounded(t.cz(16.0))
+                    .rounded(t.cz(if compact { 12.0 } else { 16.0 }))
                     .border_1()
                     .border_color(t.foreground.opacity(if t.is_dark() { 0.05 } else { 0.08 }))
                     // Opaque: without a blur behind it, the conversation would read through
@@ -1813,8 +1815,14 @@ impl Render for ComposerView {
                     .child(
                         div()
                             .px(t.cz(16.0) - px(EDITOR_INSET_X))
-                            .pt(t.cz(if has_panel { 10.0 } else { 16.0 }))
-                            .pb(t.cz(8.0))
+                            .pt(t.cz(if compact {
+                                8.0
+                            } else if has_panel {
+                                10.0
+                            } else {
+                                16.0
+                            }))
+                            .pb(t.cz(if compact { 4.0 } else { 8.0 }))
                             .font_family(UI_FONT_FAMILY)
                             .text_size(t.cz(text_size::BODY))
                             .line_height(t.cz(EDITOR_LINE_HEIGHT))

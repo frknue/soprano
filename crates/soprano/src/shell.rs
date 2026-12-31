@@ -35,6 +35,7 @@ pub enum CloseTarget {
     Session(String),
     Window(String),
     Pane(String),
+    #[allow(dead_code)]
     LayoutTab(String),
     ActiveLayoutTab,
     PaneTab {
@@ -119,12 +120,38 @@ pub enum Command {
     /// Open Find in Chat for the active chat tab.
     FindInChat,
     /// Focus a parent tab and enter one of its subagents when the tab runs in Chat UI.
+    #[allow(dead_code)]
     OpenSubagent {
         pane_id: String,
         tab_id: String,
         subagent_id: String,
         reveal: bool,
     },
+    /// Unfold/focus the active room's bottom terminal (`⌘J`), or tuck it away.
+    ToggleTerminal,
+    /// Fill the viewport with the focused terminal (`⇧⌘J`), or restore the previous layout.
+    MaximizeTerminal,
+    /// Open a new terminal pane beside the focused pane (`⌘D`).
+    NewTerminalBeside,
+    /// Open a room with its terminals unfolded and focused (clicking a `>_` pill on a card).
+    UnfoldRoomTerminals(String),
+    /// Focus an agent thread card from the inbox without disturbing its tucked/unfolded state.
+    FocusAgentCard {
+        pane_id: String,
+        tab_id: String,
+    },
+    /// Focus a standalone terminal room from the conditional `Terminals` inbox section.
+    FocusStandaloneRoom {
+        layout_tab_id: String,
+    },
+    /// Open the on-demand full session/window/tab/pane Workspace Overview (`⇧⌘O`).
+    OpenWorkspaceOverview,
+    /// Start a new agent thread in a chosen project (inbox `✎` button).
+    NewThread,
+    /// Exit full-viewport zen terminal mode and restore the previous layout.
+    ExitZenMode,
+    /// From zen mode, jump to the most urgent agent needing attention.
+    JumpToUrgentAgent,
     /// A one-button notice over the window.
     ShowNotice {
         title: String,
@@ -140,6 +167,8 @@ pub struct Shell {
     pub machines: Vec<Machine>,
     pub keybindings: KeyBindingConfig,
     pub sidebar_visible: bool,
+    /// True while full-viewport zen terminal mode (`⇧⌘J`) is active.
+    pub zen_mode: bool,
     /// The width the sidebar has (and reopens at).
     pub sidebar_width: f32,
     pub keybinding_mode: KeybindingState,
@@ -216,6 +245,7 @@ impl Shell {
             machines: Vec::new(),
             keybindings,
             sidebar_visible,
+            zen_mode: false,
             sidebar_width,
             keybinding_mode: KeybindingState::Normal,
             control_held: false,

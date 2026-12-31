@@ -172,21 +172,91 @@ fn closing_a_tab_asks_about_every_tab_in_its_panes_and_cancelling_keeps_it() {
 }
 
 #[test]
-fn switching_tabs_ends_a_maximized_pane() {
+fn each_layout_tab_remembers_its_own_maximized_pane_across_switches_and_restore() {
     let mut workspace = Workspace::new();
     let root = workspace.active_pane_id().to_owned();
-    workspace.split_pane(SplitDirection::Horizontal, &root).expect("split");
+    let second = workspace.split_pane(SplitDirection::Horizontal, &root).expect("split");
     workspace.toggle_maximize();
-    assert!(workspace.maximized_pane_id().is_some());
+    assert_eq!(workspace.maximized_pane_id(), Some(second.as_str()));
 
     workspace.create_layout_tab(None, None).expect("tab");
     assert!(workspace.maximized_pane_id().is_none());
 
     workspace.activate_previous_layout_tab();
-    workspace.toggle_maximize();
-    assert!(workspace.maximized_pane_id().is_some());
-    workspace.activate_next_layout_tab();
+    assert_eq!(workspace.maximized_pane_id(), Some(second.as_str()));
+
+    let mut restored = Workspace::new();
+    restored.restore_workspace(workspace.snapshot_workspace());
+    assert_eq!(restored.maximized_pane_id(), Some(second.as_str()));
+}
+
+#[test]
+fn toggle_room_terminal_unfolds_below_tucks_back_to_agent_and_tracks_command_outcomes() {
+    let mut workspace = Workspace::new();
+    let agent = workspace.open_thread("omp", "/tmp/shop", None).expect("thread");
+    workspace.focus_agent_card(&agent.pane_id, &agent.tab_id);
+    assert_eq!(workspace.active_pane_id(), agent.pane_id);
+
+    // First ⌘J creates a plain terminal below at 65/35% in the thread's cwd.
+    let term_pane = workspace.toggle_room_terminal().expect("terminal");
+    assert_ne!(term_pane, agent.pane_id);
+    assert_eq!(workspace.active_pane_id(), term_pane);
+    assert!(workspace.is_plain_terminal_pane(&term_pane));
+    assert_eq!(
+        workspace.pane(&term_pane).and_then(|p| p.active_tab()).and_then(|t| t.cwd.as_deref()),
+        Some("/tmp/shop")
+    );
+    let SplitNode::Split(branch) = workspace.layout().expect("layout") else { panic!("expected split") };
+    assert_eq!(branch.direction, SplitDirection::Vertical);
+    assert_eq!(branch.split_percentage, 65.0);
+
+    // Second ⌘J from the terminal tucks it by maximizing the agent pane.
+    let returned = workspace.toggle_room_terminal().expect("tucked");
+    assert_eq!(returned, agent.pane_id);
+    assert_eq!(workspace.maximized_pane_id(), Some(agent.pane_id.as_str()));
+
+    // A command finishing while tucked records its outcome on the room's pill.
+    let term_tab = workspace.pane(&term_pane).unwrap().active_tab().unwrap().id.clone();
+    let term_target = soprano_types::TerminalTarget::new(&term_pane, &term_tab);
+    let layout_tab_id = workspace.layout_tab_id_of_pane(&agent.pane_id).unwrap().to_owned();
+    workspace.record_terminal_command_finished(&term_target, Some(0));
+    let info = workspace.room_terminal_info(&layout_tab_id).expect("info");
+    assert_eq!(info.terminal_count, 1);
+    assert!(info.is_tucked);
+    assert_eq!(info.outcome, Some(crate::CommandOutcome::Succeeded));
+
+    // Clicking the card keeps terminals tucked; clicking the pill unfolds and clears outcome.
+    workspace.focus_agent_card(&agent.pane_id, &agent.tab_id);
+    assert_eq!(workspace.maximized_pane_id(), Some(agent.pane_id.as_str()));
+    let unfolded = workspace.unfold_room_terminals(&agent.pane_id).expect("unfold");
+    assert_eq!(unfolded, term_pane);
     assert!(workspace.maximized_pane_id().is_none());
+    let info = workspace.room_terminal_info(&layout_tab_id).expect("info");
+    assert_eq!(info.outcome, None);
+}
+
+#[test]
+fn standalone_terminal_rooms_include_agentless_tabs_and_stopped_agent_rooms_with_running_commands() {
+    let mut workspace = Workspace::new();
+    // Initial pane is an agentless terminal room.
+    assert_eq!(workspace.standalone_terminal_rooms().len(), 1);
+
+    let agent = workspace.open_thread("omp", "/tmp/shop", None).expect("thread");
+    workspace.focus_agent_card(&agent.pane_id, &agent.tab_id);
+    let term_pane = workspace.toggle_room_terminal().expect("term");
+    let term_tab = workspace.pane(&term_pane).unwrap().active_tab().unwrap().id.clone();
+
+    // Live agent room with terminal is not standalone.
+    assert_eq!(workspace.standalone_terminal_rooms().len(), 1);
+
+    // Once the agent stops while the terminal runs a dev server, the room surfaces under Terminals.
+    workspace.stop_agent(&agent);
+    workspace.set_running_command_targets(std::collections::HashSet::from([
+        soprano_types::TerminalTarget::new(&term_pane, &term_tab),
+    ]));
+    let rooms = workspace.standalone_terminal_rooms();
+    assert_eq!(rooms.len(), 2);
+    assert!(rooms.iter().any(|room| room.has_stopped_agents && room.running_commands == 1));
 }
 
 #[test]

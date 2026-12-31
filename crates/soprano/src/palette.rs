@@ -138,6 +138,45 @@ pub fn command_items(
             last.item = last.item.clone().search_text(search);
         }
     }
+    entries.push(entry(
+        searchable(
+            spec(
+                "toggle-terminal",
+                IconName::Terminal,
+                "Toggle Room Terminal",
+                "Show and focus this thread's terminal below, or tuck it away and return to chat",
+                short(&["toggle-terminal"]),
+            ),
+            "terminal shell drawer bottom unfold tuck",
+        ),
+        command(shell, Command::ToggleTerminal),
+    ));
+    entries.push(entry(
+        searchable(
+            spec(
+                "maximize-terminal",
+                IconName::Maximize2,
+                "Fullscreen Terminal (Zen Mode)",
+                "Fill the viewport with the focused terminal, or restore the previous layout",
+                short(&["maximize-terminal"]),
+            ),
+            "zen neovim nvim maximize fullscreen terminal",
+        ),
+        command(shell, Command::MaximizeTerminal),
+    ));
+    entries.push(entry(
+        searchable(
+            spec(
+                "workspace-overview",
+                IconName::Layers,
+                "Workspace Overview…",
+                "Browse all sessions, windows, layout tabs and panes",
+                short(&["workspace-overview"]),
+            ),
+            "sessions windows tabs panes tree overview",
+        ),
+        command(shell, Command::OpenWorkspaceOverview),
+    ));
     // Switching between Chat UI and terminal CLI, and searching inside a chat.
     entries.push(entry(
         searchable(
@@ -936,6 +975,84 @@ pub fn session_items(workspace: &WorkspaceHandle, cx: &App) -> Vec<PaletteEntry>
             }
         })
         .collect()
+}
+
+/// "Workspace Overview…" (`⇧⌘O`): searchable full hierarchy across every session, window,
+/// layout tab ("room"), and pane tab so power users can jump anywhere or inspect multi-pane
+/// layouts on demand.
+pub fn workspace_overview_items(workspace: &WorkspaceHandle, cx: &App) -> Vec<PaletteEntry> {
+    let ws = workspace.read(cx);
+    let mut entries = Vec::new();
+    let multi_session = ws.ordered_sessions().len() > 1;
+    for session in ws.ordered_sessions() {
+        for window in ws.ordered_windows_in(&session.id) {
+            for (tab_idx, layout_tab) in window.tabs().iter().enumerate() {
+                let Some(layout) = layout_tab.layout.as_ref() else { continue };
+                let leaf_ids = layout.ordered_leaf_ids();
+                let room_suffix =
+                    if window.tabs().len() > 1 { format!(" · Room {}", tab_idx + 1) } else { String::new() };
+                for pane_id in &leaf_ids {
+                    let Some(pane) = ws.pane(pane_id) else { continue };
+                    for tab in &pane.tabs {
+                        let is_active = window.id == ws.active_window_id()
+                            && window.active_tab().id == layout_tab.id
+                            && ws.active_pane_id() == pane.id
+                            && pane.active_tab().is_some_and(|active| active.id == tab.id);
+                        let kind_icon = if tab.is_chat() {
+                            IconName::MessageSquare
+                        } else if tab.agent.is_some() {
+                            IconName::Bot
+                        } else if tab.pane_type == PaneType::Browser {
+                            IconName::Globe
+                        } else {
+                            IconName::Terminal
+                        };
+                        let title = soprano_model::terminal_title::display(
+                            &tab.title,
+                            tab.effective_working_directory().as_deref(),
+                            tab.agent
+                                .as_ref()
+                                .and_then(|a| AgentCatalog::shared().profile(&a.profile_id))
+                                .map(|p| p.name)
+                                .as_deref(),
+                        );
+                        let mut parts = Vec::new();
+                        if multi_session {
+                            parts.push(session.name.clone());
+                        }
+                        parts.push(format!("{}{room_suffix}", window.title));
+                        if leaf_ids.len() > 1 {
+                            parts.push(format!("{} panes", leaf_ids.len()));
+                        }
+                        if is_active {
+                            parts.push("Current".into());
+                        }
+                        let description = parts.join(" · ");
+                        let search = format!(
+                            "{} {} {} {}",
+                            session.name,
+                            window.title,
+                            title,
+                            tab.search_terms().join(" ")
+                        );
+                        let handle = workspace.clone();
+                        let pid = pane.id.clone();
+                        let tid = tab.id.clone();
+                        entries.push(PaletteEntry {
+                            item: PickerItem::new(format!("overview-{}:{}", pane.id, tab.id), title)
+                                .icon(kind_icon)
+                                .description(description)
+                                .search_text(search),
+                            action: Rc::new(move |_, _, cx| {
+                                handle.update(cx, |ws| ws.focus_tab(&pid, &tid, false));
+                            }),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    entries
 }
 
 /// "Find Window…": the active session's windows; a query that found a pane tab rather than

@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! The window tabs row and the layout tab row (`WindowTabBarView.swift`, `LayoutTabBarView.swift`,
 //! `TabPillButton.swift`, `StatusCountBadgeView.swift`) in Herdr's tab row look (HERDR-UI §6).
 //!

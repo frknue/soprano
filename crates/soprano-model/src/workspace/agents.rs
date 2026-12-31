@@ -328,6 +328,10 @@ impl Workspace {
         if targets == self.running_command_targets {
             return;
         }
+        // Any target that started running again supersedes its previous finished outcome.
+        for target in &targets {
+            self.last_command_outcomes.remove(target);
+        }
         self.running_command_targets = targets;
         self.notify_model(false);
     }

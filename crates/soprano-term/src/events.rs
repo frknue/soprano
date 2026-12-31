@@ -63,6 +63,9 @@ pub enum TerminalEvent {
     AgentInputSubmitted,
     /// Copy mode began, started selecting, or ended.
     CopyModeStateChanged(KeybindingState),
+    /// The user chose "Quote in reply" on a terminal text selection to send it into the room's
+    /// agent composer without submitting.
+    QuoteInReply(String),
     /// A click in the terminal: the host makes its pane the active one.
     FocusRequested,
     /// The terminal gained keyboard focus in the active window.

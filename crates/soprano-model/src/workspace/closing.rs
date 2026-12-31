@@ -125,7 +125,6 @@ impl Workspace {
                 self.ordered_sessions().first().map(|session| session.active_window_id.clone())
         {
             self.active_window_id = next_window;
-            self.maximized_pane_id = None;
         }
         self.notify_model(true);
         CloseOutcome::Closed
@@ -162,7 +161,6 @@ impl Workspace {
             self.create_window_in(&session_id, super::Place::default(), None, activate);
             return CloseOutcome::Closed;
         }
-        self.maximized_pane_id = None;
         self.notify_model(true);
         CloseOutcome::Closed
     }
@@ -266,9 +264,6 @@ impl Workspace {
             return outcome;
         }
 
-        if self.maximized_pane_id.as_ref().is_some_and(|id| pane_ids.contains(id)) {
-            self.maximized_pane_id = None;
-        }
         if let Some(window) = self.windows.get_mut(&window_id) {
             window.remove_tab(index);
         }
