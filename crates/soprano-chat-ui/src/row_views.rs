@@ -954,8 +954,9 @@ impl TimelineView {
             .into_any_element()
     }
 
-    /// The changed-files card: `rounded-lg`, header "N changed files +A −D" with "Expand/Collapse
-    /// all folders", then the folder tree with per-file stats. Clicking a file shows its diff.
+    /// The changed-files card: `rounded-lg`, collapsible header "N changed files +A −D" (collapsed
+    /// by default), with "Expand/Collapse all folders" and the folder tree when open. Clicking a
+    /// file shows its diff.
     pub(crate) fn render_card(
         &mut self,
         row_id: &str,
@@ -966,26 +967,42 @@ impl TimelineView {
         let t = cx.soprano_theme().clone();
         let tree = &model.tree;
         let count = model.files.len();
+        let expanded = model.expanded;
         let has_directories = tree.has_directories;
         let all_open = model.closed_folders.is_empty();
         let narrow = width < CARD_NARROW_WIDTH;
         let turn_id = model.turn_id.clone();
+        let toggle_turn_id = turn_id.clone();
         let all_paths = tree.directory_paths.clone();
         let fill = if t.is_dark() { t.input.opacity(0.2) } else { t.raised };
         div()
             .w_full()
             .rounded(t.cz(8.0))
+            .overflow_hidden()
             .bg(fill)
             .flex()
             .flex_col()
             .child(
                 div()
+                    .id(SharedString::from(format!("{row_id}-files-header")))
                     .h(t.cz(40.0))
                     .px(t.cz(12.0))
                     .flex()
                     .items_center()
-                    .gap(t.cz(12.0))
+                    .gap(t.cz(8.0))
                     .overflow_hidden()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.hover))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle(ExpansionSet::ChangedFiles, &toggle_turn_id, cx)
+                    }))
+                    .child(
+                        div().w(t.cz(14.0)).flex_none().flex().justify_center().child(
+                            icon(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
+                                .size(11.0 * t.chat_zoom_factor())
+                                .color(t.muted),
+                        ),
+                    )
                     .child(
                         div()
                             .min_w_0()
@@ -998,13 +1015,15 @@ impl TimelineView {
                     )
                     .when(!narrow, |header| {
                         header.child(
-                            DiffStat::new(model.additions(), model.deletions(), text_size::SMALL)
-                                .scale(t.chat_zoom())
-                                .minus_sign(true),
+                            div().ml(t.cz(4.0)).child(
+                                DiffStat::new(model.additions(), model.deletions(), text_size::SMALL)
+                                    .scale(t.chat_zoom())
+                                    .minus_sign(true),
+                            ),
                         )
                     })
                     .child(div().flex_1())
-                    .when(has_directories, |header| {
+                    .when(expanded && has_directories, |header| {
                         let tip = if all_open { "Collapse all folders" } else { "Expand all folders" };
                         let turn = turn_id.clone();
                         header.child(
@@ -1016,28 +1035,33 @@ impl TimelineView {
                             .scale(t.chat_zoom_factor())
                             .tooltip(tip)
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
                                 let closed = if all_open { all_paths.clone() } else { HashSet::new() };
                                 this.set_closed_folders(&turn, closed, cx)
                             })),
                         )
                     }),
             )
-            .child(div().px(t.cz(if narrow { 4.0 } else { 8.0 })).pb(t.cz(8.0)).flex().flex_col().children(
-                tree.rows.iter().enumerate().map(|(index, tree_row)| {
-                    let closed = model.closed_folders.contains(tree_row.node.path());
-                    self.render_tree_row(
-                        row_id,
-                        index,
-                        &model.turn_id,
-                        tree_row,
-                        closed,
-                        has_directories,
-                        narrow,
-                        &model.closed_folders,
-                        cx,
-                    )
-                }),
-            ))
+            .when(expanded, |card| {
+                card.child(
+                    div().px(t.cz(if narrow { 4.0 } else { 8.0 })).pb(t.cz(8.0)).flex().flex_col().children(
+                        tree.rows.iter().enumerate().map(|(index, tree_row)| {
+                            let closed = model.closed_folders.contains(tree_row.node.path());
+                            self.render_tree_row(
+                                row_id,
+                                index,
+                                &model.turn_id,
+                                tree_row,
+                                closed,
+                                has_directories,
+                                narrow,
+                                &model.closed_folders,
+                                cx,
+                            )
+                        }),
+                    ),
+                )
+            })
             .into_any_element()
     }
 

@@ -424,3 +424,53 @@ fn clicking_a_changed_file_outside_the_project_reveals_its_diff(cx: &mut TestApp
         assert_eq!(diff, Some(true), "{path}: its diff shows, open");
     }
 }
+
+#[gpui::test]
+fn changed_files_card_starts_collapsed_and_expands_when_toggled(cx: &mut TestAppContext) {
+    let (timeline, cx) = open_timeline(cx, edit_thread("src/app.rs"), size(px(800.), px(500.)));
+    draw(cx);
+    let assistant_index = timeline
+        .view
+        .read_with(cx, |t, _| {
+            t.rows().iter().position(
+                |r| matches!(&r.content, TimelineRowContent::Assistant(m) if m.changed_files.is_some()),
+            )
+        })
+        .expect("assistant row with changed-files card");
+
+    let collapsed_state = timeline.view.read_with(cx, |t, _| {
+        let expanded = match &t.rows()[assistant_index].content {
+            TimelineRowContent::Assistant(m) => m.changed_files.as_ref().map(|c| c.expanded),
+            _ => None,
+        };
+        let height = t.list.bounds_for_item(assistant_index).map(|b| b.size.height);
+        (expanded, height)
+    });
+    assert_eq!(collapsed_state.0, Some(false), "collapsed by default");
+
+    timeline.view.update(cx, |t, cx| t.toggle(ExpansionSet::ChangedFiles, "t1", cx));
+    draw(cx);
+    let expanded_state = timeline.view.read_with(cx, |t, _| {
+        let expanded = match &t.rows()[assistant_index].content {
+            TimelineRowContent::Assistant(m) => m.changed_files.as_ref().map(|c| c.expanded),
+            _ => None,
+        };
+        let height = t.list.bounds_for_item(assistant_index).map(|b| b.size.height);
+        (expanded, height)
+    });
+    assert_eq!(expanded_state.0, Some(true), "expanded after toggle");
+    assert!(
+        expanded_state.1 > collapsed_state.1,
+        "expanding the card increases row height: {:?} -> {:?}",
+        collapsed_state.1,
+        expanded_state.1
+    );
+
+    timeline.view.update(cx, |t, cx| t.toggle(ExpansionSet::ChangedFiles, "t1", cx));
+    draw(cx);
+    let recollapsed = timeline.view.read_with(cx, |t, _| match &t.rows()[assistant_index].content {
+        TimelineRowContent::Assistant(m) => m.changed_files.as_ref().map(|c| c.expanded),
+        _ => None,
+    });
+    assert_eq!(recollapsed, Some(false), "collapsed again after second toggle");
+}

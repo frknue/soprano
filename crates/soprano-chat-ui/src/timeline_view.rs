@@ -674,6 +674,9 @@ impl TimelineView {
                 (TimelineRowContent::WorkEntry(m), ExpansionSet::Entries) => (m.entry.id == id, m.expanded),
                 (TimelineRowContent::FileDiff(m), ExpansionSet::Diffs) => (m.id == id, m.expanded),
                 (TimelineRowContent::User(m), ExpansionSet::Messages) => (m.message.id == id, m.expanded),
+                (TimelineRowContent::ChangedFiles(m), ExpansionSet::ChangedFiles) => {
+                    (m.turn_id == id, m.expanded)
+                }
                 _ => (false, false),
             };
             matches && (expanded || !opened)

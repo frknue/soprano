@@ -31,6 +31,8 @@ pub struct TimelineExpansion {
     pub entries: HashSet<String>,
     /// Long user messages shown in full.
     pub messages: HashSet<String>,
+    /// Changed-files cards shown open (collapsed by default), keyed by turn id.
+    pub changed_files: HashSet<String>,
     /// Changed-files cards: turn id → closed folder paths.
     pub closed_folders: HashMap<String, HashSet<String>>,
     /// File diffs ([`FileDiffRowModel::id`]) that were toggled.
@@ -46,6 +48,7 @@ pub enum ExpansionSet {
     Groups,
     Entries,
     Messages,
+    ChangedFiles,
     Diffs,
 }
 
@@ -76,6 +79,7 @@ impl TimelineExpansion {
             ExpansionSet::Groups => &mut self.groups,
             ExpansionSet::Entries => &mut self.entries,
             ExpansionSet::Messages => &mut self.messages,
+            ExpansionSet::ChangedFiles => &mut self.changed_files,
             ExpansionSet::Diffs => &mut self.diffs,
         }
     }
@@ -102,8 +106,11 @@ impl TimelineExpansion {
     /// Opens `id` in any set; `true` when it was closed.
     pub fn open(&mut self, set: ExpansionSet, id: &str) -> bool {
         match set {
-            // Entries and messages are open while listed, whatever the work log's default.
-            ExpansionSet::Entries | ExpansionSet::Messages => self.set_mut(set).insert(id.to_owned()),
+            // Entries, messages and changed-files cards are open while listed, whatever the
+            // work log's default.
+            ExpansionSet::Entries | ExpansionSet::Messages | ExpansionSet::ChangedFiles => {
+                self.set_mut(set).insert(id.to_owned())
+            }
             ExpansionSet::Turns | ExpansionSet::Groups | ExpansionSet::Diffs => {
                 let was_open = match set {
                     ExpansionSet::Turns => self.is_turn_open(id),
@@ -169,6 +176,7 @@ pub(crate) struct CachedChangedFileTree {
 pub struct ChangedFilesModel {
     pub turn_id: String,
     pub files: Vec<ChangedFileStat>,
+    pub expanded: bool,
     pub closed_folders: HashSet<String>,
     pub(crate) tree: Arc<CachedChangedFileTree>,
 }
@@ -177,6 +185,7 @@ impl PartialEq for ChangedFilesModel {
     fn eq(&self, other: &Self) -> bool {
         self.turn_id == other.turn_id
             && self.files == other.files
+            && self.expanded == other.expanded
             && self.closed_folders == other.closed_folders
     }
 }
@@ -184,17 +193,27 @@ impl PartialEq for ChangedFilesModel {
 impl Eq for ChangedFilesModel {}
 
 impl ChangedFilesModel {
-    pub fn new(turn_id: String, files: Vec<ChangedFileStat>, closed_folders: HashSet<String>) -> Self {
-        let nodes = changed_file_tree::build(&files);
-        let rows = changed_file_tree::rows(&nodes, &closed_folders);
-        let directory_paths: HashSet<String> =
-            changed_file_tree::directory_paths(&nodes).into_iter().collect();
-        let has_directories = files.iter().any(|f| f.path.contains('/'));
+    pub fn new(
+        turn_id: String,
+        files: Vec<ChangedFileStat>,
+        expanded: bool,
+        closed_folders: HashSet<String>,
+    ) -> Self {
         let additions = files.iter().map(|f| f.additions).sum();
         let deletions = files.iter().map(|f| f.deletions).sum();
+        let (rows, directory_paths, has_directories) = if expanded {
+            let nodes = changed_file_tree::build(&files);
+            let rows = changed_file_tree::rows(&nodes, &closed_folders);
+            let directory_paths: HashSet<String> =
+                changed_file_tree::directory_paths(&nodes).into_iter().collect();
+            let has_directories = !directory_paths.is_empty();
+            (rows, directory_paths, has_directories)
+        } else {
+            (Vec::new(), HashSet::new(), false)
+        };
         let tree =
             Arc::new(CachedChangedFileTree { rows, directory_paths, has_directories, additions, deletions });
-        Self { turn_id, files, closed_folders, tree }
+        Self { turn_id, files, expanded, closed_folders, tree }
     }
 
     pub fn additions(&self) -> usize {
@@ -459,8 +478,10 @@ pub fn find_hits(
         })
         .collect();
     let shown: HashSet<&str> = shown.iter().map(|row| row.id.as_str()).collect();
-    // Entries and messages only change how a row draws, not which rows there are.
+    // Entries, messages and changed-files cards only change how a row draws, not which rows
+    // there are.
     let open = TimelineExpansion {
+        changed_files: expansion.changed_files.clone(),
         closed_folders: expansion.closed_folders.clone(),
         ..TimelineExpansion::detailed()
     };
@@ -557,6 +578,13 @@ fn hidden_match(
             (!expansion.messages.contains(id) && match_below_fold(&model.message.text, needle))
                 .then(|| (ExpansionSet::Messages, id.clone()))
         }
+        TimelineRowContent::Assistant(model) => model.changed_files.as_ref().and_then(|cf| {
+            let matches_files = cf.files.iter().any(|f| has(&f.path));
+            (!has(&model.text) && matches_files && !expansion.changed_files.contains(&cf.turn_id))
+                .then(|| (ExpansionSet::ChangedFiles, cf.turn_id.clone()))
+        }),
+        TimelineRowContent::ChangedFiles(model) => (!expansion.changed_files.contains(&model.turn_id))
+            .then(|| (ExpansionSet::ChangedFiles, model.turn_id.clone())),
         _ => None,
     }
 }
@@ -804,6 +832,7 @@ impl<'a> TurnRows<'a> {
             ChangedFilesModel::new(
                 turn.id.clone(),
                 files,
+                expansion.changed_files.contains(&turn.id),
                 expansion.closed_folders.get(&turn.id).cloned().unwrap_or_default(),
             )
         });
@@ -1232,14 +1261,35 @@ mod tests {
         let TimelineRowContent::Fold(fold) = &rows[1].content else { panic!("no fold") };
         assert_eq!(fold.label, "Worked for 52s");
         let TimelineRowContent::Assistant(answer) = &rows[2].content else { panic!("no answer") };
-        assert_eq!(
-            answer.changed_files.as_ref().map(|c| c.files.clone()),
-            Some(vec![ChangedFileStat { path: "a.swift".into(), additions: 1, deletions: 0 }])
-        );
+        let card = answer.changed_files.as_ref().expect("changed files card");
+        assert_eq!(card.files, vec![ChangedFileStat { path: "a.swift".into(), additions: 1, deletions: 0 }]);
+        assert!(!card.expanded, "changed-files card starts collapsed by default");
         assert_eq!(rows.len(), 3);
-        // In the detailed work log, the edit shows as its file's diff row.
+        // In the detailed work log, the edit shows as its file's diff row while the summary
+        // card stays collapsed until opened.
         let open = timeline_rows(thread, "", &TimelineExpansion::detailed());
         assert!(open.iter().any(|r| matches!(r.content, TimelineRowContent::FileDiff(_))));
+        let detailed_card = open.iter().find_map(|r| match &r.content {
+            TimelineRowContent::Assistant(a) => a.changed_files.as_ref(),
+            _ => None,
+        });
+        assert_eq!(detailed_card.map(|c| c.expanded), Some(false));
+
+        // Toggling Expanded opens the card and populates its file tree rows.
+        let mut expanded = TimelineExpansion::default();
+        expanded.toggle(ExpansionSet::ChangedFiles, &thread.turns[0].id);
+        let opened_rows = timeline_rows(thread, "", &expanded);
+        let TimelineRowContent::Assistant(opened_answer) = &opened_rows[2].content else {
+            panic!("no answer")
+        };
+        let opened_card = opened_answer.changed_files.as_ref().expect("opened card");
+        assert!(opened_card.expanded);
+        assert_eq!(opened_card.tree.rows.len(), 1);
+
+        // Find-in-Chat matching a changed filename reveals the collapsed card.
+        let hits = find_hits(thread, &TimelineExpansion::default(), &rows, "a.swift");
+        let answer_hit = hits.iter().find(|h| h.row_id == rows[2].id).expect("answer card hit");
+        assert!(answer_hit.reveal.contains(&(ExpansionSet::ChangedFiles, thread.turns[0].id.clone())));
     }
 
     fn transcript_item(id: &str, seconds: i64, kind: TimelineItemKind) -> AgentTimelineItem {
