@@ -4,7 +4,7 @@
 //! and completion notifications back to the parent thread.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -134,6 +134,11 @@ pub struct Orchestrator {
     tasks: HashMap<String, OrchestratedTask>,
     /// Insertion order so lists and lookups stay deterministic.
     order: Vec<String>,
+    /// Incremented whenever a parent tab starts a fresh session, closes, or returns to a plain
+    /// terminal, so in-flight async delegations for the previous session are dropped.
+    parent_generations: HashMap<String, u64>,
+    /// Incremented when a workspace restore clears all tasks.
+    global_generation: u64,
     next_id: u64,
     worktrees_base: PathBuf,
 }
@@ -142,7 +147,14 @@ impl EventEmitter<OrchestratorEvent> for Orchestrator {}
 
 impl Orchestrator {
     pub fn new(worktrees_base: PathBuf) -> Self {
-        Self { tasks: HashMap::new(), order: Vec::new(), next_id: 1, worktrees_base }
+        Self {
+            tasks: HashMap::new(),
+            order: Vec::new(),
+            parent_generations: HashMap::new(),
+            global_generation: 0,
+            next_id: 1,
+            worktrees_base,
+        }
     }
 
     /// Resolves provider aliases (`claude` → `claude-code`, `gemini`/`antigravity` → `agy`, etc.).
@@ -183,6 +195,8 @@ impl Orchestrator {
         let isolation = request.isolation;
         let title_for_wt = request.title.clone();
         let task_id_for_wt = task_id.clone();
+        let expected_parent_gen = self.parent_generations.get(&request.parent_tab_id).copied().unwrap_or(0);
+        let expected_global_gen = self.global_generation;
 
         cx.spawn(async move |this, cx| {
             let (effective_cwd, branch, worktree) = match isolation {
@@ -209,6 +223,12 @@ impl Orchestrator {
                 }
             };
             this.update(cx, |orch, cx| {
+                if orch.global_generation != expected_global_gen
+                    || orch.parent_generations.get(&request.parent_tab_id).copied().unwrap_or(0)
+                        != expected_parent_gen
+                {
+                    return Err("Parent session changed before subagent started.".to_owned());
+                }
                 orch.finish_delegate(
                     task_id,
                     task_prompt,
@@ -601,6 +621,157 @@ impl Orchestrator {
         self.prune_finished_tasks();
         cx.notify();
         Ok(())
+    }
+
+    /// Stops and removes every orchestrated subagent owned by `parent_tab_id` (for example when
+    /// the tab starts a new chat session, returns to a plain terminal, or closes) and invalidates
+    /// any in-flight delegation for that parent.
+    pub fn clear_parent(&mut self, parent_tab_id: &str, cx: &mut Context<Self>) {
+        let generation = self.parent_generations.entry(parent_tab_id.to_owned()).or_insert(0);
+        *generation = generation.wrapping_add(1);
+        let doomed: Vec<String> = self
+            .order
+            .iter()
+            .filter(|id| self.tasks.get(*id).is_some_and(|t| t.parent_tab_id == parent_tab_id))
+            .cloned()
+            .collect();
+        if doomed.is_empty() {
+            return;
+        }
+        let doomed_set: HashSet<&str> = doomed.iter().map(String::as_str).collect();
+        self.order.retain(|id| !doomed_set.contains(id.as_str()));
+        for id in doomed {
+            if let Some(task) = self.tasks.remove(&id) {
+                let mut session = task.session.borrow_mut();
+                session.cancel();
+                session.stop();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Stops and removes orchestrated subagents whose parent tab no longer exists in the
+    /// workspace (keeping `"global"` tasks started outside any tab).
+    pub fn retain_parents(&mut self, live_tab_ids: &HashSet<String>, cx: &mut Context<Self>) {
+        let doomed: Vec<(String, String)> = self
+            .order
+            .iter()
+            .filter_map(|id| {
+                let task = self.tasks.get(id)?;
+                (task.parent_tab_id != "global" && !live_tab_ids.contains(&task.parent_tab_id))
+                    .then(|| (id.clone(), task.parent_tab_id.clone()))
+            })
+            .collect();
+        if doomed.is_empty() {
+            return;
+        }
+        let doomed_ids: HashSet<&str> = doomed.iter().map(|(id, _)| id.as_str()).collect();
+        self.order.retain(|id| !doomed_ids.contains(id.as_str()));
+        for (id, parent_tab_id) in doomed {
+            let generation = self.parent_generations.entry(parent_tab_id).or_insert(0);
+            *generation = generation.wrapping_add(1);
+            if let Some(task) = self.tasks.remove(&id) {
+                let mut session = task.session.borrow_mut();
+                session.cancel();
+                session.stop();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Stops and removes every orchestrated subagent (for example when restoring a workspace
+    /// snapshot whose saved tab ids could collide with tabs from the previous workspace).
+    pub fn clear_all(&mut self, cx: &mut Context<Self>) {
+        self.global_generation = self.global_generation.wrapping_add(1);
+        self.parent_generations.clear();
+        if self.tasks.is_empty() {
+            return;
+        }
+        self.order.clear();
+        for (_, task) in self.tasks.drain() {
+            let mut session = task.session.borrow_mut();
+            session.cancel();
+            session.stop();
+        }
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_task(
+        &mut self,
+        id: &str,
+        parent_tab_id: &str,
+        state: SubagentState,
+        cx: &mut Context<Self>,
+    ) {
+        let profile = AgentCatalog::shared().profile("claude-code").expect("profile");
+        let launch = AgentChatLaunch::new(
+            &profile,
+            soprano_chat::LaunchSpec {
+                argv: vec!["true".into()],
+                cwd: std::env::temp_dir(),
+                env: Vec::new(),
+            },
+        )
+        .expect("launch");
+        let session: SharedSession = Rc::new(RefCell::new(AgentChatSession::new(launch)));
+        let source = Rc::new(SessionSource::new(session.clone()));
+        let started_at = Utc::now();
+        let finished_at = (!state.is_running()).then_some(started_at);
+        let mut task = OrchestratedTask {
+            id: id.to_owned(),
+            parent_pane_id: None,
+            parent_tab_id: parent_tab_id.to_owned(),
+            title: id.to_owned(),
+            role: Some("test".into()),
+            task_prompt: "prompt".into(),
+            profile_id: "claude-code".into(),
+            agent_name: "Claude Code".into(),
+            requested_model: None,
+            requested_thinking: None,
+            cwd: std::env::temp_dir(),
+            branch: None,
+            worktree: None,
+            state,
+            started_at,
+            finished_at,
+            session,
+            source,
+            summary: Some("Verdict: PASS".into()),
+            error: None,
+            has_seen_working: true,
+            notify_parent_on_complete: false,
+            completion_emitted: true,
+            cached_snapshot: SubagentSnapshot {
+                id: id.to_owned(),
+                name: String::new(),
+                agent_type: None,
+                task: None,
+                state,
+                started_at: Some(started_at),
+                finished_at,
+                activity: None,
+                steps: Vec::new(),
+                steps_recorded: true,
+                has_transcript: true,
+                profile_id: Some("claude-code".into()),
+                model: None,
+                branch: None,
+                worktree_path: None,
+                is_orchestrated: true,
+                summary: None,
+                error: None,
+                context_usage: None,
+            },
+            last_notified: Instant::now(),
+            pending_notify: false,
+            trailing_notify: None,
+            _pump: cx.spawn(async move |_, _| {}),
+        };
+        task.cached_snapshot = compute_task_snapshot(&task);
+        self.tasks.insert(id.to_owned(), task);
+        self.order.push(id.to_owned());
+        cx.notify();
     }
 
     /// The live [`SharedSession`] of an orchestrated subagent, for interactive UI inspection.
@@ -1361,6 +1532,45 @@ mod tests {
             for i in 5..(MAX_FINISHED_TASKS + 5) {
                 assert!(orch.tasks.contains_key(&format!("done-{i}")), "newer done-{i} should be retained");
             }
+        });
+    }
+
+    #[gpui::test]
+    fn clear_parent_removes_only_that_parents_tasks_and_bumps_generation(cx: &mut gpui::TestAppContext) {
+        let orch = cx.new(|_| Orchestrator::new(std::env::temp_dir().join("soprano-orch-clear-test")));
+        orch.update(cx, |orch, cx| {
+            orch.insert_test_task("orch-1", "tab-a", SubagentState::Done, cx);
+            orch.insert_test_task("orch-2", "tab-a", SubagentState::Running, cx);
+            orch.insert_test_task("orch-3", "tab-b", SubagentState::Done, cx);
+
+            orch.clear_parent("tab-a", cx);
+
+            assert!(orch.subagents("tab-a").is_empty());
+            assert_eq!(orch.subagents("tab-b").len(), 1);
+            assert_eq!(orch.subagents("tab-b")[0].id, "orch-3");
+            assert_eq!(orch.parent_generations.get("tab-a").copied(), Some(1));
+        });
+    }
+
+    #[gpui::test]
+    fn retain_parents_drops_closed_tabs_and_keeps_live_and_global(cx: &mut gpui::TestAppContext) {
+        let orch = cx.new(|_| Orchestrator::new(std::env::temp_dir().join("soprano-orch-retain-test")));
+        orch.update(cx, |orch, cx| {
+            orch.insert_test_task("orch-live", "tab-live", SubagentState::Done, cx);
+            orch.insert_test_task("orch-closed", "tab-closed", SubagentState::Done, cx);
+            orch.insert_test_task("orch-global", "global", SubagentState::Done, cx);
+
+            let live = HashSet::from(["tab-live".to_owned()]);
+            orch.retain_parents(&live, cx);
+
+            assert_eq!(orch.subagents("tab-live").len(), 1);
+            assert!(orch.subagents("tab-closed").is_empty());
+            assert_eq!(orch.subagents("global").len(), 1);
+
+            orch.clear_all(cx);
+            assert!(orch.subagents("tab-live").is_empty());
+            assert!(orch.subagents("global").is_empty());
+            assert_eq!(orch.global_generation, 1);
         });
     }
 }

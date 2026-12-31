@@ -830,6 +830,17 @@ impl ContentHost {
         }
     }
 
+    fn clear_subagents_for_tab(&self, tab_id: &str, cx: &mut Context<Self>) {
+        if let Some(orch) = self.orchestrator.clone() {
+            orch.update(cx, |orch, cx| orch.clear_parent(tab_id, cx));
+        }
+        if let Some((feed, _)) = &self.subagents {
+            let feed = feed.clone();
+            let model = self.workspace.model.clone();
+            feed.update(cx, |feed, cx| feed.sync(&model, cx));
+        }
+    }
+
     fn handle_lifecycle(
         &mut self,
         action: &TerminalLifecycleAction,
@@ -863,6 +874,7 @@ impl ContentHost {
                 self.remember_chat(target, cx);
                 self.harvest_chat_options(target, cx);
                 let options = self.chat_options(target, cx);
+                self.clear_subagents_for_tab(&target.tab_id, cx);
                 self.remove_content(target, cx);
                 if let PaneContent::Chat(view) = self.ensure_content(&tab, &target.pane_id, None, window, cx)
                 {
@@ -897,6 +909,12 @@ impl ContentHost {
                         // tear down the previous view and build the matching one.
                         let returned_from_chat =
                             matches!(previous, PaneContent::Chat(_)) && tab.pane_type == PaneType::Terminal;
+                        let started_fresh_chat = matches!(previous, PaneContent::Terminal(_))
+                            && tab.is_chat()
+                            && tab.agent.as_ref().is_some_and(|agent| agent.conversation.is_none());
+                        if returned_from_chat || started_fresh_chat {
+                            self.clear_subagents_for_tab(&target.tab_id, cx);
+                        }
                         if returned_from_chat {
                             self.returning_from_chat.insert(target.clone());
                         }
@@ -947,8 +965,19 @@ impl ContentHost {
                 .flat_map(|pane| pane.tabs.iter().map(|tab| TerminalTarget::new(&pane.id, &tab.id)))
                 .collect()
         };
+        let live_tabs: HashSet<String> = live.iter().map(|target| target.tab_id.clone()).collect();
         let orphans: Vec<TerminalTarget> =
             self.contents.keys().filter(|target| !live.contains(*target)).cloned().collect();
+        if let Some(orch) = self.orchestrator.clone() {
+            orch.update(cx, |orch, cx| {
+                for target in &orphans {
+                    if !live_tabs.contains(&target.tab_id) {
+                        orch.clear_parent(&target.tab_id, cx);
+                    }
+                }
+                orch.retain_parents(&live_tabs, cx);
+            });
+        }
         for target in orphans {
             cx.default_global::<soprano_ui::StatusClock>().forget(&target.tab_id);
             self.remove_content(&target, cx);
@@ -958,6 +987,9 @@ impl ContentHost {
 
     fn invalidate_all(&mut self, cx: &mut Context<Self>) {
         self.last_visible_state = None;
+        if let Some(orch) = self.orchestrator.clone() {
+            orch.update(cx, |orch, cx| orch.clear_all(cx));
+        }
         let targets: Vec<TerminalTarget> = self.contents.keys().cloned().collect();
         for target in targets {
             cx.default_global::<soprano_ui::StatusClock>().forget(&target.tab_id);
@@ -3118,6 +3150,84 @@ pub(crate) mod tests {
             assert!(session.borrow().session_id().is_none());
             assert!(session.borrow().thread().turns.is_empty());
             assert!(terminals.created.borrow().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn new_chat_in_tab_clears_previous_sessions_subagents_without_affecting_other_tabs(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(soprano_ui::init_for_tests);
+        let mut model = Workspace::new();
+        let pane_a = model.spawn_agent("omp", Some("/work/repo"), true).expect("chat a");
+        let target_a = TerminalTarget::new(&pane_a, &model.pane(&pane_a).unwrap().tabs[0].id);
+        let pane_b = model.spawn_agent("omp", Some("/work/repo"), true).expect("chat b");
+        let target_b = TerminalTarget::new(&pane_b, &model.pane(&pane_b).unwrap().tabs[0].id);
+        model.stop_agent(&target_a);
+        model.stop_agent(&target_b);
+        let (workspace, host, _, cx) = host(model, cx);
+
+        let orchestrator = cx.update(|_, cx| {
+            let orch = cx.new(|_| {
+                crate::orchestrator::Orchestrator::new(
+                    std::env::temp_dir().join("soprano-new-chat-subagents"),
+                )
+            });
+            let feed = cx.new(|cx| {
+                let mut feed = SubagentFeed::new(
+                    &workspace,
+                    soprano_agents::SubagentMonitor::with_home(
+                        std::env::temp_dir(),
+                        std::time::Duration::from_secs(60),
+                    ),
+                    cx,
+                );
+                feed.set_orchestrator(orch.clone(), cx);
+                feed
+            });
+            host.update(cx, |host, cx| {
+                host.set_orchestrator(orch.clone(), cx);
+                host.set_subagent_feed(feed, cx);
+            });
+            orch.update(cx, |orch, cx| {
+                orch.insert_test_task("orch-a1", &target_a.tab_id, soprano_types::SubagentState::Done, cx);
+                orch.insert_test_task("orch-a2", &target_a.tab_id, soprano_types::SubagentState::Done, cx);
+                orch.insert_test_task("orch-b1", &target_b.tab_id, soprano_types::SubagentState::Done, cx);
+            });
+            orch
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            assert_eq!(host.read(cx).subagents_for(&target_a, cx).len(), 2);
+            assert_eq!(host.read(cx).subagents_for(&target_b, cx).len(), 1);
+            workspace.update(cx, |ws| {
+                assert!(ws.new_chat_in_tab(&target_a));
+                ws.stop_agent(&target_a);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            assert!(
+                host.read(cx).subagents_for(&target_a, cx).is_empty(),
+                "a fresh chat session in the same tab must not show the previous session's subagents"
+            );
+            assert!(orchestrator.read(cx).subagents(&target_a.tab_id).is_empty());
+            assert_eq!(
+                host.read(cx).subagents_for(&target_b, cx).len(),
+                1,
+                "other tabs' subagents must stay untouched"
+            );
+            // Closing tab B clears its orchestrated subagents too.
+            workspace.update(cx, |ws| {
+                ws.remove_tab_from_pane(&target_b.pane_id, &target_b.tab_id);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update(|_, cx| {
+            assert!(orchestrator.read(cx).subagents(&target_b.tab_id).is_empty());
         });
     }
 

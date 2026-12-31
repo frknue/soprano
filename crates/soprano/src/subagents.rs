@@ -2,11 +2,13 @@
 //! conversation (terminal agents and chat panes alike, keyed by tab id) and notifies its
 //! observers, on the main thread, whenever one of them changed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
 use gpui::{App, Context, Entity, Subscription, Task};
-use soprano_agents::{AgentTimeline, AgentTranscriptSource, SubagentMonitor, SubagentSnapshot};
+use soprano_agents::{
+    AgentTimeline, AgentTranscriptFormat, AgentTranscriptSource, SubagentMonitor, SubagentSnapshot,
+};
 use soprano_model::Workspace;
 
 use crate::orchestrator::Orchestrator;
@@ -16,6 +18,8 @@ pub struct SubagentFeed {
     monitor: SubagentMonitor,
     /// What the monitor follows, by tab id.
     sources: HashMap<String, AgentTranscriptSource>,
+    /// Tabs that currently have an attached agent (`tab.agent.is_some()`).
+    agent_tabs: HashSet<String>,
     /// Optional live cross-provider orchestrator whose subagents merge into every tab's feed.
     orchestrator: Option<Entity<Orchestrator>>,
     _workspace: Subscription,
@@ -38,16 +42,17 @@ impl SubagentFeed {
                 }
             }
         });
-        let subscription = cx.observe(&workspace.model, |feed, model, cx| feed.track(model.read(cx)));
+        let subscription = cx.observe(&workspace.model, |feed, model, cx| feed.sync(&model, cx));
         let mut feed = Self {
             monitor,
             sources: HashMap::new(),
+            agent_tabs: HashSet::new(),
             orchestrator: None,
             _workspace: subscription,
             _orchestrator: None,
             _changes: task,
         };
-        feed.track(workspace.read(cx));
+        let _ = feed.track(workspace.read(cx));
         feed
     }
 
@@ -60,22 +65,61 @@ impl SubagentFeed {
         cx.notify();
     }
 
+    /// Synchronizes followed transcript sources with `workspace` immediately, clearing
+    /// orchestrated subagents for any tab whose agent ended or switched to a different
+    /// conversation, and notifies observers whenever the followed set changed.
+    pub fn sync(&mut self, workspace: &Entity<Workspace>, cx: &mut Context<Self>) {
+        let (sources_changed, reset_tabs) = self.track(workspace.read(cx));
+        if !reset_tabs.is_empty()
+            && let Some(orch) = self.orchestrator.clone()
+        {
+            cx.defer(move |cx| {
+                orch.update(cx, |orch, cx| {
+                    for tab_id in reset_tabs {
+                        orch.clear_parent(&tab_id, cx);
+                    }
+                });
+            });
+        }
+        if sources_changed {
+            cx.notify();
+        }
+    }
+
     /// Follows every agent tab whose conversation is known; re-tracks only when that set changed.
-    fn track(&mut self, ws: &Workspace) {
-        let sources: HashMap<String, AgentTranscriptSource> = ws
-            .panes()
-            .values()
-            .flat_map(|pane| &pane.tabs)
-            .filter_map(|tab| {
-                let agent = tab.agent.as_ref()?;
-                let source = AgentTranscriptSource::new(&agent.profile_id, agent.conversation.as_ref())?;
-                Some((tab.id.clone(), source))
-            })
-            .collect();
-        if sources != self.sources {
+    /// Returns whether `sources` changed and any tab ids whose agent session ended or changed
+    /// conversation in place.
+    fn track(&mut self, ws: &Workspace) -> (bool, Vec<String>) {
+        let mut sources = HashMap::new();
+        let mut agent_tabs = HashSet::new();
+        for tab in ws.panes().values().flat_map(|pane| &pane.tabs) {
+            if let Some(agent) = tab.agent.as_ref() {
+                agent_tabs.insert(tab.id.clone());
+                if let Some(source) =
+                    AgentTranscriptSource::new(&agent.profile_id, agent.conversation.as_ref())
+                {
+                    sources.insert(tab.id.clone(), source);
+                }
+            }
+        }
+        let mut reset_tabs: Vec<String> =
+            self.agent_tabs.iter().filter(|tab_id| !agent_tabs.contains(*tab_id)).cloned().collect();
+        for (tab_id, next_source) in &sources {
+            if let Some(prev_source) = self.sources.get(tab_id)
+                && prev_source.format == next_source.format
+                && prev_source.format != AgentTranscriptFormat::Hermes
+                && prev_source.conversation_id != next_source.conversation_id
+            {
+                reset_tabs.push(tab_id.clone());
+            }
+        }
+        self.agent_tabs = agent_tabs;
+        let sources_changed = sources != self.sources;
+        if sources_changed {
             self.monitor.track(sources.clone());
             self.sources = sources;
         }
+        (sources_changed, reset_tabs)
     }
 
     /// The subagents of the agent in tab `tab_id` (both live orchestrated subagents and native

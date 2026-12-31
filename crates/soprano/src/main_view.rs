@@ -28,7 +28,7 @@ use soprano_keys::{
     Platform, ResolverChange,
 };
 use soprano_mobile::MobileSource as _;
-use soprano_model::{CloseOutcome, CloseRequest, WorkspaceChange};
+use soprano_model::{CloseOutcome, CloseRequest, TerminalLifecycleAction, WorkspaceChange, WorkspaceEvent};
 use soprano_notify::{Authorization, BannerClick, NotificationManager, TerminalNotification};
 use soprano_settings::{
     NotificationAuthorization, NotificationStatusProvider, SettingsEvent, SettingsTab, SettingsView,
@@ -2088,6 +2088,15 @@ impl MainView {
         }
         if self.services.sessions.update(cx, |sessions, _| sessions.take_changed()) {
             cx.notify();
+        }
+        if update.events.iter().any(|event| {
+            matches!(
+                event,
+                WorkspaceEvent::Terminal(TerminalLifecycleAction::NewChat(target))
+                    if self.drawer_parent_tab.as_deref() == Some(target.tab_id.as_str())
+            )
+        }) {
+            self.subagent_drawer.update(cx, |drawer, cx| drawer.reset_for_parent(cx));
         }
         self.sync_right_sidebar(window, cx);
         self.sync_main_subagent_drawer(cx);

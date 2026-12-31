@@ -6,6 +6,7 @@
 //!   live streaming [`TimelineView`], and an interactive follow-up composer for orchestrated subagents.
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use chrono::Utc;
@@ -209,7 +210,26 @@ impl SubagentDrawer {
     /// [`Self::refresh_live_timelines`]).
     pub fn set_subagents(&mut self, subagents: Vec<SubagentSnapshot>, cx: &mut Context<Self>) {
         let changed = self.subagents != subagents;
+        let removed_ids: HashSet<String> = self
+            .subagents
+            .iter()
+            .filter(|old| !subagents.iter().any(|next| next.id == old.id))
+            .map(|old| old.id.clone())
+            .collect();
         self.subagents = subagents;
+        let mut tabs_changed = false;
+        if !removed_ids.is_empty() {
+            let before = self.open_tabs.len();
+            self.open_tabs.retain(|tab| !removed_ids.contains(&tab.id));
+            tabs_changed = self.open_tabs.len() != before;
+            if let DrawerTab::Detail(active_id) = &self.active_tab
+                && removed_ids.contains(active_id)
+            {
+                self.active_tab = DrawerTab::List;
+                tabs_changed = true;
+                cx.emit(SubagentDrawerEvent::InspectChanged(None));
+            }
+        }
         let mut meta_changed = false;
         for tab in &mut self.open_tabs {
             if let Some(snap) = self.subagents.iter().find(|s| s.id == tab.id) {
@@ -223,7 +243,7 @@ impl SubagentDrawer {
                 }
             }
         }
-        if changed || meta_changed {
+        if changed || tabs_changed || meta_changed {
             cx.notify();
         }
     }
@@ -1732,5 +1752,22 @@ mod tests {
         assert_eq!(subagent_age_text(&sub, now), "now");
         sub.finished_at = Some(now - chrono::Duration::hours(2));
         assert_eq!(subagent_age_text(&sub, now), "2h ago");
+    }
+
+    #[gpui::test]
+    fn set_subagents_closes_open_detail_tabs_for_removed_subagents(cx: &mut gpui::TestAppContext) {
+        cx.update(soprano_ui::init_for_tests);
+        let (drawer, cx) = cx.add_window_view(SubagentDrawer::new);
+        let sub_a = sample_subagent("sub-a", "Review A", SubagentState::Done);
+        let sub_b = sample_subagent("sub-b", "Review B", SubagentState::Done);
+        drawer.update_in(cx, |drawer, window, cx| {
+            drawer.set_subagents(vec![sub_a.clone(), sub_b.clone()], cx);
+            drawer.open_subagent("sub-a", None, None, window, cx);
+            assert_eq!(drawer.active_detail_id(), Some("sub-a"));
+            // Clearing all subagents (e.g. New Chat in the same tab) drops stale detail tabs.
+            drawer.set_subagents(Vec::new(), cx);
+            assert_eq!(drawer.active_detail_id(), None);
+            assert!(drawer.open_tabs.is_empty());
+        });
     }
 }
