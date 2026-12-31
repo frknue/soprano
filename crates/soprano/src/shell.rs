@@ -93,6 +93,8 @@ pub enum Command {
     ToggleSourceControl,
     ToggleSessionHistory,
     ToggleSubagents,
+    /// Open and focus the Subagents drawer without closing it if already open.
+    OpenSubagentsDrawer,
     OpenSettings,
     OpenAccountsSettings,
     OpenSettingsFile,
@@ -152,6 +154,8 @@ pub enum Command {
     ExitZenMode,
     /// From zen mode, jump to the most urgent agent needing attention.
     JumpToUrgentAgent,
+    /// Return keyboard focus from a chrome input (e.g. inbox search on Escape) back to the active pane.
+    ReturnFocusToPanes,
     /// A one-button notice over the window.
     ShowNotice {
         title: String,

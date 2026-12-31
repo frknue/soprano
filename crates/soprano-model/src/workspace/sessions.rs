@@ -109,6 +109,7 @@ impl Workspace {
                     layout: Some(SplitNode::leaf(&pane_id)),
                     active_pane_id: pane_id,
                     maximized_pane_id: None,
+                    last_agent_target: None,
                 }],
                 0,
             ),
@@ -126,6 +127,7 @@ impl Workspace {
         if !self.set_active_window(window_id) {
             return;
         }
+        self.clear_visible_command_outcomes();
         self.notify_model(true);
     }
 
@@ -277,6 +279,7 @@ impl Workspace {
             layout: Some(SplitNode::leaf(&pane_id)),
             active_pane_id: pane_id.clone(),
             maximized_pane_id: None,
+            last_agent_target: Some(TerminalTarget::new(&pane_id, &tab_id)),
         };
         match self.window_working_on(&Self::project_root(cwd)) {
             Some(window_id) => self.windows.get_mut(&window_id)?.add_tab(layout_tab),
@@ -384,6 +387,7 @@ impl Workspace {
             layout: Some(SplitNode::leaf(&pane_id)),
             active_pane_id: pane_id,
             maximized_pane_id: None,
+            last_agent_target: None,
         });
         self.notify_model(true);
         Some(layout_tab_id)
@@ -428,6 +432,7 @@ impl Workspace {
         if let Some(pane_id) = self.windows.get(window_id).map(|window| window.active_pane_id().to_owned()) {
             self.clear_attention_without_notification(&pane_id);
         }
+        self.clear_visible_command_outcomes();
         self.notify_model(true);
     }
 

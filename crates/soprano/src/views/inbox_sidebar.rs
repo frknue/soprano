@@ -1,19 +1,21 @@
 //! The unified Inbox Sidebar for Soprano's Unfolding Thread layout:
 //! - Brand row with session switcher, New Thread (`✎`), and sidebar toggle
-//! - Inline search filter across threads and standalone terminals
+//! - Inline search filter across threads and standalone terminals (keeps keyboard focus while
+//!   typing, `Esc` clears search and returns focus to the active pane)
 //! - Attention-grouped agent cards (`Needs you` / `Working` / `Ready` / `Stopped`) with one card
-//!   per agent, `⌃1–9` jump caps, and a clickable `>_` terminal pill on the room's first card
-//!   that unfolds terminals directly and reports running / `✓` / `✗` outcomes
-//! - Conditional `Terminals N ⌄` section shown only when standalone terminal rooms (or
-//!   stopped-agent rooms with active commands) exist
-//! - Footer with Workspace Overview (`⇧⌘O`), Statistics, and Settings
+//!   per agent, `⌃1–9` jump caps matched 1-to-1 to `agent_target(n)`, clickable subagent badges,
+//!   and a clickable `>_` terminal pill on the room's first card that unfolds terminals directly
+//!   and reports running / `✓` / `✗` outcomes
+//! - Conditional `Terminals N ⌄` section shown only when standalone rooms (or stopped-agent rooms
+//!   with active commands) exist, with accurate room icons and right-click menus
+//! - Footer with Workspace Overview, Statistics, and Settings
 
 use std::collections::{HashMap, HashSet};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use gpui::{
-    AnyElement, App, AppContext, Context, ElementId, Entity, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
+    AnyElement, App, AppContext, Context, ElementId, Entity, Focusable as _, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div, img,
     prelude::FluentBuilder,
 };
@@ -22,15 +24,17 @@ use gpui_component::scroll::ScrollbarMode;
 use soprano_agents::SubagentSnapshot;
 use soprano_agents::dashboard::{AgentDashboardSection, AgentDashboardSnapshot, DashboardEntryStatus};
 use soprano_model::{
-    AgentDashboardEntry, CommandOutcome, RoomTerminalInfo, StandaloneTerminalRoom, WorkspaceSession,
+    AgentDashboardEntry, CommandOutcome, RoomTerminalInfo, StandaloneRoomKind, StandaloneTerminalRoom,
+    WorkspaceSession,
 };
-use soprano_types::AgentStatus;
+use soprano_types::{AgentStatus, TerminalTarget};
 use soprano_ui::keycaps::{KeyPlatform, chord_cap};
+use soprano_ui::live_time::TickCadence;
 use soprano_ui::status::{StatusClock, StatusPill, StatusPillSpec};
 use soprano_ui::tooltip::tooltip;
 use soprano_ui::{
     ActiveSopranoTheme, ContextMenu, Icon, IconButton, IconName, Keycaps, MenuItem, Monogram, ScrollList,
-    SectionHeader, SidebarRow, SopranoTheme, agent_icon_stem, icon,
+    SectionHeader, SidebarRow, SopranoTheme, icon,
 };
 
 use crate::services::Services;
@@ -40,6 +44,11 @@ use crate::workspace::WorkspaceHandle;
 
 const BRAND_HEIGHT: f32 = 46.0;
 const BRAND_INSET: f32 = 14.0;
+
+fn with_shortcut(label: &str, shell: &Shell, binding_ids: &[&str]) -> String {
+    let caps = shell.shortcut(binding_ids);
+    if caps.is_empty() { label.to_owned() } else { format!("{label} ({})", caps.join(" ")) }
+}
 
 pub struct InboxSidebar {
     this: WeakEntity<Self>,
@@ -51,6 +60,9 @@ pub struct InboxSidebar {
     query: String,
     folded_sections: HashSet<AgentDashboardSection>,
     terminals_folded: bool,
+    /// Exact ordered 1..=9 jump targets currently displayed in the inbox, so `⌃1–⌃9` always
+    /// selects the exact agent whose badge is shown on screen.
+    jump_targets: Vec<TerminalTarget>,
     watched: Vec<String>,
     _branch_task: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -104,10 +116,22 @@ impl InboxSidebar {
             query: String::new(),
             folded_sections,
             terminals_folded: false,
+            jump_targets: Vec::new(),
             watched: Vec::new(),
             _branch_task: branch_task,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// True while the inbox's search field holds keyboard focus (so workspace updates and app
+    /// shortcuts do not steal keystrokes while the user is filtering threads).
+    pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
+        self.search_input.focus_handle(cx).contains_focused(window, cx)
+    }
+
+    /// The exact agent target shown with `⌃<number>` (1-based) in the inbox right now.
+    pub fn agent_target(&self, number: usize) -> Option<TerminalTarget> {
+        number.checked_sub(1).and_then(|idx| self.jump_targets.get(idx).cloned())
     }
 
     fn toggle_section(&mut self, section: AgentDashboardSection, cx: &mut Context<Self>) {
@@ -224,6 +248,37 @@ impl InboxSidebar {
         items
     }
 
+    fn terminal_room_menu(&self, room: &StandaloneTerminalRoom) -> Vec<MenuItem> {
+        let shell = self.shell.clone();
+        let layout_tab_id = room.layout_tab_id.clone();
+        vec![
+            MenuItem::new("Open").on_select({
+                let shell = shell.clone();
+                let lt = layout_tab_id.clone();
+                move |_, cx| {
+                    dispatch(&shell, Command::LeavePage, cx);
+                    dispatch(&shell, Command::FocusStandaloneRoom { layout_tab_id: lt.clone() }, cx);
+                }
+            }),
+            MenuItem::new("Fullscreen Terminal").on_select({
+                let shell = shell.clone();
+                let lt = layout_tab_id.clone();
+                move |_, cx| {
+                    dispatch(&shell, Command::LeavePage, cx);
+                    dispatch(&shell, Command::FocusStandaloneRoom { layout_tab_id: lt.clone() }, cx);
+                    dispatch(&shell, Command::MaximizeTerminal, cx);
+                }
+            }),
+            MenuItem::separator(),
+            MenuItem::new("Close Room").on_select({
+                let shell = shell.clone();
+                move |_, cx| {
+                    dispatch(&shell, Command::Close(CloseTarget::LayoutTab(layout_tab_id.clone())), cx);
+                }
+            }),
+        ]
+    }
+
     fn command_item(&self, title: &'static str, command: Command) -> MenuItem {
         let shell = self.shell.clone();
         MenuItem::new(title).on_select(move |_, cx| dispatch(&shell, command.clone(), cx))
@@ -245,6 +300,8 @@ impl InboxSidebar {
         let theme = cx.soprano_theme();
         let z = |v: f32| theme.z(v);
         let hover = theme.hover;
+        let shell_ref = self.shell.read(cx);
+        let hide_tip = with_shortcut("Hide Sidebar", shell_ref, &["toggle-sidebar"]);
         let show_sessions = self.menu_handler(|sidebar, cx| sidebar.session_menu(cx));
         let new_thread_shell = self.shell.clone();
         let toggle_shell = self.shell.clone();
@@ -300,34 +357,50 @@ impl InboxSidebar {
             )
             .child(
                 IconButton::new("inbox-sidebar-toggle", IconName::Sidebar)
-                    .tooltip("Hide Sidebar (⌘E)")
+                    .tooltip(hide_tip)
                     .on_click(move |_, _, cx| dispatch(&toggle_shell, Command::ToggleSidebar, cx)),
             )
     }
 
-    fn search_bar(&self, cx: &App) -> impl IntoElement {
+    fn search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.soprano_theme();
         let z = |v: f32| theme.z(v);
-        div().flex_none().px(z(10.)).pb(z(6.)).child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(z(6.))
-                .h(z(28.))
-                .px(z(8.))
-                .rounded(z(7.))
-                .bg(theme.background.opacity(0.65))
-                .border_1()
-                .border_color(theme.border)
-                .child(icon(IconName::Search).size(12.5).color(theme.dim))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&self.search_input).appearance(false).cleanable(true)),
-                ),
-        )
+        let shell = self.shell.clone();
+        div()
+            .flex_none()
+            .px(z(10.))
+            .pb(z(6.))
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    if !this.query.is_empty() {
+                        this.query.clear();
+                        this.search_input.update(cx, |input, cx| input.set_value("", window, cx));
+                        cx.notify();
+                    }
+                    dispatch(&shell, Command::ReturnFocusToPanes, cx);
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(z(6.))
+                    .h(z(28.))
+                    .px(z(8.))
+                    .rounded(z(7.))
+                    .bg(theme.background.opacity(0.65))
+                    .border_1()
+                    .border_color(theme.border)
+                    .child(icon(IconName::Search).size(12.5).color(theme.dim))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.search_input).appearance(false).cleanable(true)),
+                    ),
+            )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -349,6 +422,7 @@ impl InboxSidebar {
         let theme = cx.soprano_theme();
         let z = |v: f32| theme.z(v);
         let shell = self.shell.clone();
+        let shell_ref = self.shell.read(cx);
         let pane_id = entry.pane_id.clone();
         let tab_id = entry.tab_id.clone();
         let hover = theme.hover;
@@ -370,11 +444,13 @@ impl InboxSidebar {
             };
             let pill_bg = if !info.is_tucked { theme.raised } else { theme.background.opacity(0.6) };
             let pill_tip = match info.outcome {
-                Some(CommandOutcome::Running) => "Command running — click to unfold terminals",
-                Some(CommandOutcome::Succeeded) => "Command succeeded — click to unfold terminals",
-                Some(CommandOutcome::Failed) => "Command failed — click to unfold terminals",
-                Some(CommandOutcome::Finished) => "Command finished — click to unfold terminals",
-                None => "Click to unfold this room's terminals (⌘J)",
+                Some(CommandOutcome::Running) => "Command running — click to unfold terminals".into(),
+                Some(CommandOutcome::Succeeded) => "Command succeeded — click to unfold terminals".into(),
+                Some(CommandOutcome::Failed) => "Command failed — click to unfold terminals".into(),
+                Some(CommandOutcome::Finished) => "Command finished — click to unfold terminals".into(),
+                None => {
+                    with_shortcut("Click to unfold this room's terminals", shell_ref, &["toggle-terminal"])
+                }
             };
             div()
                 .id(ElementId::Name(format!("inbox-term-pill-{}", entry.id()).into()))
@@ -421,25 +497,41 @@ impl InboxSidebar {
             StatusPill::new(pill_spec).relative_to(Some(since)).now(now).into_any_element()
         };
 
-        let meta_parts: Vec<String> = [
-            branch,
-            (subagent_running > 0).then(|| {
-                if subagent_running == 1 {
-                    "1 subagent".into()
-                } else {
-                    format!("{subagent_running} subagents")
-                }
-            }),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        let meta_text = (!meta_parts.is_empty()).then(|| meta_parts.join(" · "));
+        let subagent_pill = (subagent_running > 0).then(|| {
+            let sub_shell = self.shell.clone();
+            let sub_pane = entry.pane_id.clone();
+            let sub_tab = entry.tab_id.clone();
+            let label = if subagent_running == 1 {
+                "1 subagent".to_owned()
+            } else {
+                format!("{subagent_running} subagents")
+            };
+            let accent = theme.accent;
+            div()
+                .id(ElementId::Name(format!("inbox-subagents-{}", entry.id()).into()))
+                .cursor_pointer()
+                .text_size(z(11.0))
+                .text_color(accent)
+                .hover(|s| s.underline())
+                .tooltip(tooltip("Open Subagents drawer for this thread"))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    dispatch(&sub_shell, Command::LeavePage, cx);
+                    dispatch(
+                        &sub_shell,
+                        Command::FocusAgentCard { pane_id: sub_pane.clone(), tab_id: sub_tab.clone() },
+                        cx,
+                    );
+                    dispatch(&sub_shell, Command::OpenSubagentsDrawer, cx);
+                })
+                .child(label)
+        });
 
         let entry_for_menu = entry.clone();
         let menu_shell = self.shell.clone();
         let this = self.this.clone();
-        let provider_icon = agent_icon_stem(&entry.profile_id);
+        let provider_icon = soprano_ui::agent_icon_stem(&entry.profile_id);
 
         div()
             .id(ElementId::Name(format!("inbox-card-{}", entry.id()).into()))
@@ -514,41 +606,87 @@ impl InboxSidebar {
                     )
                     .when_some(term_pill, |row, pill| row.child(pill)),
             )
-            .when_some(meta_text, |card, meta| {
-                card.child(div().pl(z(19.)).truncate().text_size(z(11.0)).text_color(theme.dim).child(meta))
+            .when(branch.is_some() || subagent_pill.is_some(), |card| {
+                let has_branch = branch.is_some();
+                card.child(
+                    div()
+                        .pl(z(19.))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(z(5.))
+                        .min_w_0()
+                        .when_some(branch, |row, b| {
+                            row.child(div().truncate().text_size(z(11.0)).text_color(theme.dim).child(b))
+                        })
+                        .when(has_branch && subagent_pill.is_some(), |row| {
+                            row.child(div().text_size(z(11.0)).text_color(theme.dim).child("·"))
+                        })
+                        .when_some(subagent_pill, |row, pill| row.child(pill)),
+                )
             })
             .into_any_element()
     }
 
-    fn render_stopped_row(&self, entry: &AgentDashboardEntry, is_selected: bool, cx: &App) -> AnyElement {
+    fn render_stopped_row(
+        &self,
+        entry: &AgentDashboardEntry,
+        is_selected: bool,
+        jump_number: Option<usize>,
+        control_held: bool,
+        platform: KeyPlatform,
+        cx: &App,
+    ) -> AnyElement {
         let theme = cx.soprano_theme();
         let z = |v: f32| theme.z(v);
         let shell = self.shell.clone();
         let pane_id = entry.pane_id.clone();
         let tab_id = entry.tab_id.clone();
-        SidebarRow::new(ElementId::Name(format!("inbox-stopped-{}", entry.id()).into()))
+        let entry_for_menu = entry.clone();
+        let menu_shell = self.shell.clone();
+        let this = self.this.clone();
+        div()
             .w_full()
-            .height(28.)
-            .selected(is_selected)
-            .tooltip(entry.location())
-            .child(Monogram::new(entry.window_title.clone()).size(14.0))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(z(12.0))
-                    .text_color(theme.muted)
-                    .child(entry.title()),
-            )
-            .on_click(move |_, _, cx| {
-                dispatch(&shell, Command::LeavePage, cx);
-                dispatch(
-                    &shell,
-                    Command::FocusAgentCard { pane_id: pane_id.clone(), tab_id: tab_id.clone() },
-                    cx,
-                );
+            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                cx.stop_propagation();
+                let Ok(items) = this.read_with(cx, |sidebar, _| sidebar.card_menu(&entry_for_menu, false))
+                else {
+                    return;
+                };
+                let menu = ContextMenu::new(event.position, items, window, cx);
+                menu_shell.update(cx, |shell, cx| shell.show_popup(menu, window, cx));
             })
+            .child(
+                SidebarRow::new(ElementId::Name(format!("inbox-stopped-{}", entry.id()).into()))
+                    .w_full()
+                    .height(28.)
+                    .selected(is_selected)
+                    .tooltip(entry.location())
+                    .child(Monogram::new(entry.window_title.clone()).size(14.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(z(12.0))
+                            .text_color(theme.muted)
+                            .child(entry.title()),
+                    )
+                    .when(control_held && jump_number.is_some(), |row| {
+                        let num = jump_number.unwrap_or_default();
+                        row.child(
+                            Keycaps::new([chord_cap(true, false, false, &num.to_string(), platform)]).small(),
+                        )
+                    })
+                    .on_click(move |_, _, cx| {
+                        dispatch(&shell, Command::LeavePage, cx);
+                        dispatch(
+                            &shell,
+                            Command::FocusAgentCard { pane_id: pane_id.clone(), tab_id: tab_id.clone() },
+                            cx,
+                        );
+                    }),
+            )
             .into_any_element()
     }
 
@@ -559,6 +697,11 @@ impl InboxSidebar {
         let layout_tab_id = room.layout_tab_id.clone();
         let running = room.running_commands > 0;
         let icon_color = if running { theme.running_command } else { theme.muted };
+        let glyph = match room.kind {
+            StandaloneRoomKind::Terminal => IconName::Terminal,
+            StandaloneRoomKind::Browser => IconName::Globe,
+            StandaloneRoomKind::Document => IconName::FileText,
+        };
         let badge: Option<(SharedString, gpui::Hsla)> = match room.outcome {
             Some(CommandOutcome::Running) => Some(("●".into(), theme.running_command)),
             Some(CommandOutcome::Succeeded) => Some(("✓".into(), theme.done)),
@@ -571,45 +714,78 @@ impl InboxSidebar {
         } else {
             format!("{} · {}", room.window_title, room.title)
         };
-        SidebarRow::new(ElementId::Name(format!("inbox-term-room-{}", room.layout_tab_id).into()))
+        let room_for_menu = room.clone();
+        let menu_shell = self.shell.clone();
+        let this = self.this.clone();
+        div()
             .w_full()
-            .height(28.)
-            .selected(room.is_active)
-            .tooltip(format!(
-                "{label} ({} pane{})",
-                room.pane_count,
-                if room.pane_count == 1 { "" } else { "s" }
-            ))
-            .child(Icon::new(IconName::Terminal).size(13.5).color(icon_color))
+            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                cx.stop_propagation();
+                let Ok(items) = this.read_with(cx, |sidebar, _| sidebar.terminal_room_menu(&room_for_menu))
+                else {
+                    return;
+                };
+                let menu = ContextMenu::new(event.position, items, window, cx);
+                menu_shell.update(cx, |shell, cx| shell.show_popup(menu, window, cx));
+            })
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(z(12.0))
-                    .text_color(if room.is_active { theme.foreground } else { theme.muted })
-                    .child(label),
+                SidebarRow::new(ElementId::Name(format!("inbox-term-room-{}", room.layout_tab_id).into()))
+                    .w_full()
+                    .height(28.)
+                    .selected(room.is_active)
+                    .tooltip(format!(
+                        "{label} ({} pane{})",
+                        room.pane_count,
+                        if room.pane_count == 1 { "" } else { "s" }
+                    ))
+                    .child(Icon::new(glyph).size(13.5).color(icon_color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(z(12.0))
+                            .text_color(if room.is_active { theme.foreground } else { theme.muted })
+                            .child(label),
+                    )
+                    .when(room.pane_count > 1, |row| {
+                        row.child(
+                            div()
+                                .text_size(z(10.5))
+                                .text_color(theme.dim)
+                                .child(format!("{}p", room.pane_count)),
+                        )
+                    })
+                    .when_some(badge, |row, (glyph, color)| {
+                        row.child(
+                            div()
+                                .text_size(z(10.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(color)
+                                .child(glyph),
+                        )
+                    })
+                    .on_click(move |_, _, cx| {
+                        dispatch(&shell, Command::LeavePage, cx);
+                        dispatch(
+                            &shell,
+                            Command::FocusStandaloneRoom { layout_tab_id: layout_tab_id.clone() },
+                            cx,
+                        );
+                    }),
             )
-            .when(room.pane_count > 1, |row| {
-                row.child(
-                    div().text_size(z(10.5)).text_color(theme.dim).child(format!("{}p", room.pane_count)),
-                )
-            })
-            .when_some(badge, |row, (glyph, color)| {
-                row.child(
-                    div().text_size(z(10.0)).font_weight(FontWeight::BOLD).text_color(color).child(glyph),
-                )
-            })
-            .on_click(move |_, _, cx| {
-                dispatch(&shell, Command::LeavePage, cx);
-                dispatch(&shell, Command::FocusStandaloneRoom { layout_tab_id: layout_tab_id.clone() }, cx);
-            })
             .into_any_element()
     }
 
     fn footer(&self, page: Option<Page>, cx: &App) -> impl IntoElement {
         let theme = cx.soprano_theme();
         let z = |v: f32| theme.z(v);
+        let shell_ref = self.shell.read(cx);
+        let overview_tip = with_shortcut(
+            "Workspace Overview — all sessions, windows and splits",
+            shell_ref,
+            &["workspace-overview"],
+        );
         let overview_shell = self.shell.clone();
         let statistics_shell = self.shell.clone();
         let settings_shell = self.shell.clone();
@@ -633,7 +809,7 @@ impl InboxSidebar {
             .pb(z(8.))
             .child(
                 entry("inbox-workspace-overview", IconName::Layers, "Workspace", false)
-                    .tooltip("Workspace Overview — all sessions, windows and splits (⇧⌘O)")
+                    .tooltip(overview_tip)
                     .on_click(move |_, _, cx| dispatch(&overview_shell, Command::OpenWorkspaceOverview, cx)),
             )
             .child(
@@ -653,6 +829,7 @@ impl Render for InboxSidebar {
         let control_held = shell.control_held;
         let page = shell.page;
         let hide_window_bar = shell.settings.hide_window_bar;
+        let new_term_tip = with_shortcut("New Terminal Room", shell, &["new-tab-direct", "new-tab"]);
         let platform = KeyPlatform::current();
         let now = SystemTime::now();
 
@@ -686,7 +863,6 @@ impl Render for InboxSidebar {
         let filtered_entries: Vec<AgentDashboardEntry> = all_entries
             .into_iter()
             .filter(|entry| {
-                // Suppress duplicate Stopped row when the room's active dev server is surfaced under Terminals.
                 if entry.status == AgentStatus::Stopped
                     && let Some(lt) = ws.layout_tab_id_of_pane(&entry.pane_id)
                     && suppressed_stopped_rooms.contains(lt)
@@ -702,7 +878,6 @@ impl Render for InboxSidebar {
             })
             .collect();
 
-        // Group into Needs you / Working / Ready / Stopped using AgentDashboardSnapshot.
         #[derive(Clone)]
         struct InboxEntry(AgentDashboardEntry);
         impl DashboardEntryStatus for InboxEntry {
@@ -716,8 +891,6 @@ impl Render for InboxSidebar {
         let snapshot = AgentDashboardSnapshot::new(filtered_entries.into_iter().map(InboxEntry).collect());
         let grouped = AgentDashboardSection::group(&snapshot.entries);
 
-        // Precompute room terminal info & mark which agent card is the first in each room so
-        // multi-agent rooms only show the `>_` pill on their first card.
         let mut seen_rooms: HashSet<String> = HashSet::new();
         let mut room_infos: HashMap<String, RoomTerminalInfo> = HashMap::new();
         let mut pill_owner_by_entry: HashMap<String, String> = HashMap::new();
@@ -733,19 +906,24 @@ impl Render for InboxSidebar {
             }
         }
 
-        // Compute jump numbers 1..=9 matching sidebar order.
+        // Compute visible 1..=9 jump targets ONLY from expanded sections so every badge on screen
+        // matches `self.agent_target(n)` 1-to-1.
         let mut jump_numbers: HashMap<String, usize> = HashMap::new();
-        let mut next_jump = 1usize;
-        for (_, entries) in &grouped {
+        let mut jump_targets: Vec<TerminalTarget> = Vec::new();
+        for (section, entries) in &grouped {
+            let folded = !searching && self.folded_sections.contains(section);
+            if folded {
+                continue;
+            }
             for InboxEntry(entry) in entries {
-                if next_jump <= 9 {
-                    jump_numbers.insert(entry.id(), next_jump);
-                    next_jump += 1;
+                if jump_targets.len() < 9 {
+                    jump_targets.push(entry.target());
+                    jump_numbers.insert(entry.id(), jump_targets.len());
                 }
             }
         }
+        self.jump_targets = jump_targets;
 
-        // Precompute agent pills & branches while we still hold `ws` and `clock`.
         struct RenderedAgent {
             entry: AgentDashboardEntry,
             is_selected: bool,
@@ -756,8 +934,10 @@ impl Render for InboxSidebar {
             since: SystemTime,
             jump_number: Option<usize>,
         }
+        let mut tick_cadence: Option<TickCadence> = None;
         let mut sections: Vec<(AgentDashboardSection, Vec<RenderedAgent>)> = Vec::new();
         for (section, entries) in grouped {
+            let folded = !searching && self.folded_sections.contains(&section);
             let mut items = Vec::with_capacity(entries.len());
             for InboxEntry(entry) in entries {
                 let is_selected = entry.pane_id == active_pane_id
@@ -780,6 +960,21 @@ impl Render for InboxSidebar {
                     waiting_reason,
                     (entry.status == AgentStatus::Running).then_some(since),
                 );
+                if !folded && section != AgentDashboardSection::Stopped {
+                    let row_cadence = if entry.status == AgentStatus::Running
+                        && now.duration_since(since).unwrap_or_default() < Duration::from_secs(60)
+                    {
+                        TickCadence::Second
+                    } else {
+                        TickCadence::Minute
+                    };
+                    tick_cadence = match (tick_cadence, row_cadence) {
+                        (Some(TickCadence::Second), _) | (_, TickCadence::Second) => {
+                            Some(TickCadence::Second)
+                        }
+                        _ => Some(TickCadence::Minute),
+                    };
+                }
                 let jump_number = jump_numbers.get(&entry.id()).copied();
                 items.push(RenderedAgent {
                     entry,
@@ -806,6 +1001,11 @@ impl Render for InboxSidebar {
 
         *cx.default_global::<StatusClock>() = clock;
 
+        if let Some(cadence) = tick_cadence {
+            soprano_ui::live_time::tick_with_cadence("inbox-time", cadence, window, cx);
+        }
+
+        let search_bar = self.search_bar(cx);
         let inset = window_chrome::traffic_light_inset(window, hide_window_bar).unwrap_or(BRAND_INSET);
         let theme = cx.soprano_theme();
         let z = |v: f32| theme.z(v);
@@ -827,7 +1027,14 @@ impl Render for InboxSidebar {
             if !folded {
                 for item in items {
                     let element = if section == AgentDashboardSection::Stopped {
-                        self.render_stopped_row(&item.entry, item.is_selected, cx)
+                        self.render_stopped_row(
+                            &item.entry,
+                            item.is_selected,
+                            item.jump_number,
+                            control_held,
+                            platform,
+                            cx,
+                        )
                     } else {
                         self.render_agent_card(
                             &item.entry,
@@ -849,7 +1056,6 @@ impl Render for InboxSidebar {
             }
         }
 
-        // Conditional `Terminals N ⌄` section — only rendered when standalone terminal rooms exist.
         if !filtered_terminals.is_empty() {
             let count = filtered_terminals.len();
             let folded = !searching && self.terminals_folded;
@@ -863,7 +1069,7 @@ impl Render for InboxSidebar {
                     IconButton::new("inbox-new-terminal-room", IconName::Plus)
                         .icon_size(13.)
                         .color(theme.dim)
-                        .tooltip("New Terminal Room (⌘T)")
+                        .tooltip(new_term_tip)
                         .on_click(move |_, _, cx| {
                             dispatch(&new_term_shell, Command::RunBinding("new-tab-direct".into()), cx)
                         }),
@@ -907,7 +1113,7 @@ impl Render for InboxSidebar {
             .text_size(z(soprano_ui::fonts::size::UI))
             .text_color(theme.foreground)
             .child(self.brand_row(inset, session_name, cx))
-            .child(self.search_bar(cx))
+            .child(search_bar)
             .child(
                 ScrollList::new("inbox-sidebar-list", &self.scroll)
                     .mode(ScrollbarMode::Always)

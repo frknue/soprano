@@ -266,6 +266,12 @@ impl RightSidebar {
         }
     }
 
+    /// Opens and selects the Subagents tab without closing it if it is already visible.
+    pub fn open_subagents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_tab(RightSidebarTab::Subagents, window, cx);
+        self.set_open(true, window, cx);
+    }
+
     fn toggle_tab(&mut self, tab: RightSidebarTab, window: &mut Window, cx: &mut Context<Self>) {
         let had_focus = self.contains_focus(window, cx);
         match self.state.toggle_tab(tab, had_focus) {

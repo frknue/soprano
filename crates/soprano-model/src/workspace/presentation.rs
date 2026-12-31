@@ -163,7 +163,15 @@ pub struct RoomTerminalInfo {
     pub is_tucked: bool,
 }
 
-/// A standalone terminal room shown in the conditional `Terminals N ⌄` sidebar section: either an
+/// What kind of standalone non-agent room a sidebar row represents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StandaloneRoomKind {
+    Terminal,
+    Browser,
+    Document,
+}
+
+/// A standalone room shown in the conditional `Terminals N ⌄` sidebar section: either an
 /// agentless layout tab, or a room whose agents are all stopped while a command is still running.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StandaloneTerminalRoom {
@@ -173,6 +181,7 @@ pub struct StandaloneTerminalRoom {
     pub title: String,
     pub pane_id: String,
     pub tab_id: String,
+    pub kind: StandaloneRoomKind,
     pub pane_count: usize,
     pub running_commands: usize,
     pub outcome: Option<CommandOutcome>,
@@ -386,12 +395,24 @@ impl Workspace {
         Some(window.tabs()[index].id.as_str())
     }
 
-    /// The first agent pane `(pane_id, tab_id)` in `layout_tab_id`, if any (used to route
-    /// terminal "Quote in reply" back to the room's conversation).
+    /// The remembered last-focused agent `(pane_id, tab_id)` in `layout_tab_id`, falling back to
+    /// the first agent in layout order. Used to route `ThreadHeader`, `⌘J` tucking, and terminal
+    /// "Quote in reply" back to the right agent in multi-agent rooms.
     pub fn primary_agent_in_room(&self, layout_tab_id: &str) -> Option<TerminalTarget> {
         let window = self.window_containing_layout_tab(layout_tab_id)?;
         let index = window.tab_index_of(layout_tab_id)?;
-        let layout = window.tabs()[index].layout.as_ref()?;
+        let layout_tab = &window.tabs()[index];
+        let layout = layout_tab.layout.as_ref()?;
+        if let Some(last) = &layout_tab.last_agent_target
+            && layout.contains_leaf(&last.pane_id)
+            && self
+                .panes
+                .get(&last.pane_id)
+                .and_then(|p| p.tab(&last.tab_id))
+                .is_some_and(|t| t.agent.is_some())
+        {
+            return Some(last.clone());
+        }
         for pane_id in layout.ordered_leaf_ids() {
             let Some(pane) = self.panes.get(&pane_id) else { continue };
             if let Some(tab) = pane.active_tab().filter(|t| t.agent.is_some()) {
@@ -404,7 +425,8 @@ impl Workspace {
         None
     }
 
-    /// Terminal summary for one `LayoutTab` ("room").
+    /// Terminal summary for one `LayoutTab` ("room"). Counts every non-agent terminal tab across
+    /// all panes (including mixed pane tabs).
     pub fn room_terminal_info(&self, layout_tab_id: &str) -> Option<RoomTerminalInfo> {
         let window = self.window_containing_layout_tab(layout_tab_id)?;
         let index = window.tab_index_of(layout_tab_id)?;
@@ -418,24 +440,16 @@ impl Workspace {
 
         for pane_id in layout.ordered_leaf_ids() {
             let Some(pane) = self.panes.get(&pane_id) else { continue };
-            let is_term_pane = pane
-                .active_tab()
-                .is_some_and(|tab| tab.pane_type == crate::PaneType::Terminal && tab.agent.is_none());
-            if is_term_pane {
-                terminal_count += 1;
-                if primary_terminal_pane_id.is_none() {
-                    primary_terminal_pane_id = Some(pane_id.clone());
-                }
-            }
+            let mut pane_has_terminal = false;
             for tab in &pane.tabs {
                 if tab.agent.is_some() || tab.pane_type != crate::PaneType::Terminal {
                     continue;
                 }
+                pane_has_terminal = true;
                 let target = TerminalTarget::new(&pane.id, &tab.id);
                 if self.is_running_command(tab, &pane.id) {
                     running_commands += 1;
                 } else if let Some(&outcome) = self.last_command_outcomes.get(&target) {
-                    // Failed outranks Succeeded/Finished.
                     unseen_outcome = match (unseen_outcome, outcome) {
                         (_, CommandOutcome::Failed) | (Some(CommandOutcome::Failed), _) => {
                             Some(CommandOutcome::Failed)
@@ -446,6 +460,12 @@ impl Workspace {
                         }
                         (existing, _) => existing,
                     };
+                }
+            }
+            if pane_has_terminal {
+                terminal_count += 1;
+                if primary_terminal_pane_id.is_none() {
+                    primary_terminal_pane_id = Some(pane_id.clone());
                 }
             }
         }
@@ -467,8 +487,9 @@ impl Workspace {
         })
     }
 
-    /// Standalone terminal rooms for the conditional `Terminals N ⌄` sidebar section:
-    /// - Rooms with no agent tabs at all (manual shells, `nvim`, dev servers), plus
+    /// Standalone rooms for the conditional `Terminals N ⌄` sidebar section:
+    /// - Rooms with no agent tabs at all (manual shells, `nvim`, dev servers; browser/document
+    ///   rooms carry their accurate [`StandaloneRoomKind`]), plus
     /// - Rooms whose agents are all `Stopped` while a shell command is still running.
     pub fn standalone_terminal_rooms(&self) -> Vec<StandaloneTerminalRoom> {
         let mut rooms = Vec::new();
@@ -481,6 +502,7 @@ impl Workspace {
                 let mut any_live_agent = false;
                 let mut running_commands = 0usize;
                 let mut first_terminal: Option<(String, String, String)> = None;
+                let mut running_terminal: Option<(String, String, String)> = None;
                 let mut agent_title: Option<String> = None;
 
                 for pane_id in &leaf_ids {
@@ -496,31 +518,48 @@ impl Workspace {
                                     Some(terminal_title::display(&tab.title, tab.cwd.as_deref(), None));
                             }
                         } else if tab.pane_type == crate::PaneType::Terminal {
+                            let label = terminal_title::display(&tab.title, tab.cwd.as_deref(), None);
                             if self.is_running_command(tab, pane_id) {
                                 running_commands += 1;
+                                if running_terminal.is_none() {
+                                    running_terminal = Some((pane_id.clone(), tab.id.clone(), label.clone()));
+                                }
                             }
                             if first_terminal.is_none() {
-                                let label = terminal_title::display(&tab.title, tab.cwd.as_deref(), None);
                                 first_terminal = Some((pane_id.clone(), tab.id.clone(), label));
                             }
                         }
                     }
                 }
 
-                // Pure non-agent room (or stopped-agent room with an active command).
+                // Pure non-agent room, or stopped-agent room with a running command.
                 let include = if !any_agent { true } else { !any_live_agent && running_commands > 0 };
                 if !include {
                     continue;
                 }
 
-                let (pane_id, tab_id, term_title) = if let Some(found) = first_terminal {
-                    found
+                let (pane_id, tab_id, term_title, kind) = if let Some((p, t, l)) =
+                    running_terminal.or(first_terminal)
+                {
+                    (p, t, l, StandaloneRoomKind::Terminal)
                 } else {
                     let fallback_pane = layout_tab.active_pane_id.clone();
                     let Some(pane) = self.panes.get(&fallback_pane) else { continue };
                     let Some(tab) = pane.active_tab() else { continue };
-                    let label = terminal_title::display(&tab.title, tab.cwd.as_deref(), None);
-                    (fallback_pane, tab.id.clone(), label)
+                    let kind =
+                        if tab.is_diff() || tab.is_editor() || tab.is_markdown() || tab.is_file_preview() {
+                            StandaloneRoomKind::Document
+                        } else if tab.pane_type == crate::PaneType::Browser {
+                            StandaloneRoomKind::Browser
+                        } else {
+                            StandaloneRoomKind::Terminal
+                        };
+                    let label = if tab.pane_type == crate::PaneType::Browser {
+                        tab.title.clone()
+                    } else {
+                        terminal_title::display(&tab.title, tab.cwd.as_deref(), None)
+                    };
+                    (fallback_pane, tab.id.clone(), label, kind)
                 };
 
                 let title = if any_agent { agent_title.unwrap_or(term_title) } else { term_title };
@@ -532,6 +571,7 @@ impl Workspace {
                     title,
                     pane_id,
                     tab_id,
+                    kind,
                     pane_count: leaf_ids.len(),
                     running_commands,
                     outcome,

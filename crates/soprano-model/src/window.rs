@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::split_node::{PaneEdge, SplitBranchSide, SplitNode};
-use soprano_types::SplitDirection;
+use soprano_types::{SplitDirection, TerminalTarget};
 
 /// One tab of a logical window: a complete split layout of its own ("room"). Hidden tabs keep
 /// their panes, and so their terminals, alive, along with whether one pane is maximized.
@@ -17,6 +17,9 @@ pub struct LayoutTab {
     pub active_pane_id: String,
     /// When set, only this pane is rendered in the room while sibling panes stay alive.
     pub maximized_pane_id: Option<String>,
+    /// Last focused agent `(pane_id, tab_id)` in this room, used for multi-agent routing
+    /// (ThreadHeader, Quote in reply, and tucking terminals back to the originating agent).
+    pub last_agent_target: Option<TerminalTarget>,
 }
 
 /// A live group of windows. Switching groups leaves their terminals running.
@@ -259,6 +262,11 @@ impl WorkspaceWindowState {
         };
         self.tabs[index].layout = Some(updated);
         self.tabs[index].active_pane_id = focus.to_owned();
+        // Moving/inserting into a room must never leave the newly focused pane hidden behind
+        // an incompatible maximize state.
+        if self.tabs[index].maximized_pane_id.as_deref() != Some(focus) {
+            self.tabs[index].maximized_pane_id = None;
+        }
         true
     }
 
@@ -284,6 +292,7 @@ impl WorkspaceWindowState {
         };
         self.tabs[index].layout = Some(updated);
         self.tabs[index].active_pane_id = new_pane_id.to_owned();
+        self.tabs[index].maximized_pane_id = None;
         true
     }
 
@@ -297,6 +306,7 @@ impl WorkspaceWindowState {
             None => {
                 self.tabs[index].layout = None;
                 self.tabs[index].maximized_pane_id = None;
+                self.tabs[index].last_agent_target = None;
                 self.remove_tab(index);
             }
             Some(updated) => {
@@ -308,6 +318,9 @@ impl WorkspaceWindowState {
                 }
                 if single_leaf || self.tabs[index].maximized_pane_id.as_deref() == Some(pane_id) {
                     self.tabs[index].maximized_pane_id = None;
+                }
+                if self.tabs[index].last_agent_target.as_ref().is_some_and(|t| t.pane_id == pane_id) {
+                    self.tabs[index].last_agent_target = None;
                 }
             }
         }

@@ -1,9 +1,8 @@
 //! The 52 px unified Thread Header (and 38 px full-viewport Zen Return Bar) for the Unfolding
 //! Thread layout: replaces stacked window/layout tab rows with Soprano Agents' calm header while
-//! keeping terminals (`⌘J`), splits (`⌘D`), full-viewport Neovim (`⇧⌘J`), and the right inspector
-//! (`⌘L`) one click away.
+//! keeping terminals, splits, full-viewport Neovim, and the right inspector one click away.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use gpui::{
     App, Context, Entity, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
@@ -12,6 +11,7 @@ use gpui::{
 use soprano_explorer::RightSidebar;
 use soprano_model::{CommandOutcome, Workspace, terminal_title};
 use soprano_types::{AgentCatalog, AgentStatus};
+use soprano_ui::live_time::TickCadence;
 use soprano_ui::status::{StatusClock, StatusPill, StatusPillSpec};
 use soprano_ui::tooltip::tooltip;
 use soprano_ui::{
@@ -34,6 +34,11 @@ pub struct ThreadHeader {
     _subscriptions: Vec<Subscription>,
 }
 
+fn with_shortcut(label: &str, shell: &Shell, binding_ids: &[&str]) -> String {
+    let caps = shell.shortcut(binding_ids);
+    if caps.is_empty() { label.to_owned() } else { format!("{label} ({})", caps.join(" ")) }
+}
+
 impl ThreadHeader {
     pub fn new(
         workspace: WorkspaceHandle,
@@ -52,6 +57,7 @@ impl ThreadHeader {
 
     fn overflow_menu(&self, cx: &App) -> Vec<MenuItem> {
         let ws = self.workspace.read(cx);
+        let shell_ref = self.shell.read(cx);
         let active_pane = ws.pane(ws.active_pane_id());
         let active_tab = active_pane.and_then(|p| p.active_tab());
         let can_toggle_chat = active_tab.is_some_and(|tab| {
@@ -60,31 +66,45 @@ impl ThreadHeader {
         });
         let is_chat = active_tab.is_some_and(|tab| tab.is_chat());
 
-        let cmd = |title: &'static str, command: Command| {
+        let cmd = |title: String, command: Command| {
             let shell = self.shell.clone();
             MenuItem::new(title).on_select(move |_, cx| dispatch(&shell, command.clone(), cx))
         };
 
         let mut items = vec![
-            cmd("Toggle Terminal Below (⌘J)", Command::ToggleTerminal),
-            cmd("New Terminal Beside (⌘D)", Command::NewTerminalBeside),
-            cmd("Fullscreen Terminal (⇧⌘J)", Command::MaximizeTerminal),
+            cmd(
+                with_shortcut("Toggle Room Terminal", shell_ref, &["toggle-terminal"]),
+                Command::ToggleTerminal,
+            ),
+            cmd(
+                with_shortcut("New Terminal Beside", shell_ref, &["new-terminal"]),
+                Command::NewTerminalBeside,
+            ),
+            cmd(
+                with_shortcut("Fullscreen Terminal", shell_ref, &["maximize-terminal"]),
+                Command::MaximizeTerminal,
+            ),
             MenuItem::separator(),
         ];
         if can_toggle_chat {
-            let label =
-                if is_chat { "Switch to Terminal CLI (⇧⌘I)" } else { "Switch to Chat UI (⇧⌘I)" };
-            items.push(cmd(label, Command::ToggleChatUi { pane_id: None, tab_id: None }));
+            let label = if is_chat { "Switch to Terminal CLI" } else { "Switch to Chat UI" };
+            items.push(cmd(
+                with_shortcut(label, shell_ref, &["toggle-chat-ui"]),
+                Command::ToggleChatUi { pane_id: None, tab_id: None },
+            ));
             items.push(MenuItem::separator());
         }
         items.extend([
-            cmd("Workspace Overview… (⇧⌘O)", Command::OpenWorkspaceOverview),
-            cmd("Agents Window (⇧⌘D)", Command::ToggleDashboard),
+            cmd(
+                with_shortcut("Workspace Overview…", shell_ref, &["workspace-overview"]),
+                Command::OpenWorkspaceOverview,
+            ),
+            cmd(with_shortcut("Agents Window", shell_ref, &["agent-dashboard"]), Command::ToggleDashboard),
             MenuItem::separator(),
-            cmd("Open in VS Code", Command::OpenInVsCode),
-            cmd("Open in Soprano Git", Command::OpenInSopranoGit),
+            cmd("Open in VS Code".into(), Command::OpenInVsCode),
+            cmd("Open in Soprano Git".into(), Command::OpenInSopranoGit),
             MenuItem::separator(),
-            cmd("Close Room", Command::Close(CloseTarget::ActiveLayoutTab)),
+            cmd("Close Room".into(), Command::Close(CloseTarget::ActiveLayoutTab)),
         ]);
         items
     }
@@ -96,6 +116,7 @@ impl ThreadHeader {
         let hide_bar = shell_ref.settings.hide_window_bar;
         let leading_inset = window_chrome::traffic_light_inset(window, hide_bar).unwrap_or(14.0);
         let window_buttons = window_chrome::shows_window_buttons(hide_bar);
+        let restore_tip = with_shortcut("Restore previous layout", shell_ref, &["maximize-terminal"]);
 
         let ws = self.workspace.read(cx);
         let (project, title) = room_project_and_title(ws);
@@ -140,7 +161,7 @@ impl ThreadHeader {
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(theme.foreground)
                     .hover(move |s| s.bg(hover))
-                    .tooltip(tooltip("Restore previous layout (⇧⌘J)"))
+                    .tooltip(tooltip(restore_tip.clone()))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| dispatch(&exit_shell, Command::ExitZenMode, cx))
                     .child(icon(IconName::ChevronLeft).size(13.0).color(theme.muted))
@@ -176,32 +197,53 @@ impl ThreadHeader {
             })
             .child(
                 IconButton::new("zen-restore-button", IconName::Minimize2)
-                    .tooltip("Restore previous layout (⇧⌘J)")
+                    .tooltip(restore_tip)
                     .on_click(move |_, _, cx| dispatch(&restore_shell, Command::ExitZenMode, cx)),
             )
             .when(window_buttons, |bar| bar.child(WindowButtons))
     }
 
-    fn render_thread_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_thread_header(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = SystemTime::now();
         let mut clock = std::mem::take(cx.default_global::<StatusClock>());
         let ws = self.workspace.read(cx);
         let (project, title) = room_project_and_title(ws);
         let active_layout_tab_id = ws.active_window().map(|w| w.active_tab().id.clone());
         let room_info = active_layout_tab_id.as_deref().and_then(|id| ws.room_terminal_info(id));
-        let active_is_terminal = ws.is_plain_terminal_pane(ws.active_pane_id());
-        let agent_pill = active_layout_tab_id.as_deref().and_then(|tab_id| {
-            let target = ws.primary_agent_in_room(tab_id)?;
-            let agent = ws.agent(&target.pane_id, &target.tab_id)?;
-            let since = clock.since(&agent.id, agent.status, agent.started_at, now);
-            StatusPillSpec::of(
-                agent.status,
-                agent.waiting_reason,
-                (agent.status == AgentStatus::Running).then_some(since),
-            )
-        });
+        let active_pane_id = ws.active_pane_id().to_owned();
+        let active_is_terminal = ws.is_plain_terminal_pane(&active_pane_id);
+        let active_is_terminal_surface = ws.is_terminal_surface_pane(&active_pane_id);
+        let leaf_count = ws.layout().map_or(0, |l| l.leaf_count());
+        let (agent_pill, tick_cadence) = active_layout_tab_id
+            .as_deref()
+            .and_then(|tab_id| {
+                let target = ws.primary_agent_in_room(tab_id)?;
+                let agent = ws.agent(&target.pane_id, &target.tab_id)?;
+                let since = clock.since(&agent.id, agent.status, agent.started_at, now);
+                let pill = StatusPillSpec::of(
+                    agent.status,
+                    agent.waiting_reason,
+                    (agent.status == AgentStatus::Running).then_some(since),
+                );
+                let cadence = if agent.status == AgentStatus::Running {
+                    let elapsed = now.duration_since(since).unwrap_or_default();
+                    Some(if elapsed < Duration::from_secs(60) {
+                        TickCadence::Second
+                    } else {
+                        TickCadence::Minute
+                    })
+                } else {
+                    None
+                };
+                Some((pill, cadence))
+            })
+            .unwrap_or((None, None));
         let has_agent = active_layout_tab_id.as_deref().and_then(|id| ws.primary_agent_in_room(id)).is_some();
         *cx.default_global::<StatusClock>() = clock;
+
+        if let Some(cadence) = tick_cadence {
+            soprano_ui::live_time::tick_with_cadence("thread-header-time", cadence, window, cx);
+        }
 
         let theme = cx.soprano_theme();
         let z = |v: f32| theme.z(v);
@@ -219,7 +261,29 @@ impl ThreadHeader {
         let term_count = room_info.as_ref().map_or(0, |i| i.terminal_count);
         let term_outcome = room_info.as_ref().and_then(|i| i.outcome);
         let term_unfolded = room_info.as_ref().is_some_and(|i| i.terminal_count > 0 && !i.is_tucked);
-        let show_maximize = term_count > 0 || active_is_terminal;
+        let show_maximize = term_count > 0 || active_is_terminal_surface;
+
+        let sidebar_tip = with_shortcut("Show Sidebar", shell_ref, &["toggle-sidebar"]);
+        let split_tip = with_shortcut("New Terminal Beside", shell_ref, &["new-terminal"]);
+        let max_tip = with_shortcut("Fullscreen Terminal", shell_ref, &["maximize-terminal"]);
+        let right_tip = with_shortcut(
+            "Toggle Inspector — Files, Changes, History, Subagents",
+            shell_ref,
+            &["toggle-right-sidebar"],
+        );
+        let term_action_label = match term_outcome {
+            Some(CommandOutcome::Running) => "Terminal running — toggle terminal",
+            Some(CommandOutcome::Succeeded) => "Last command succeeded — toggle terminal",
+            Some(CommandOutcome::Failed) => "Last command failed — toggle terminal",
+            Some(CommandOutcome::Finished) => "Command finished — toggle terminal",
+            None if !has_agent && leaf_count <= 1 => "Split terminal below",
+            None if !has_agent => "Focus room terminal",
+            None if term_unfolded && active_is_terminal => "Tuck terminal away",
+            None if term_unfolded => "Focus room terminal",
+            None if term_count > 0 => "Unfold room terminal",
+            None => "Open terminal below",
+        };
+        let term_tooltip = with_shortcut(term_action_label, shell_ref, &["toggle-terminal"]);
 
         let sidebar_shell = self.shell.clone();
         let term_shell = self.shell.clone();
@@ -235,15 +299,6 @@ impl ThreadHeader {
         let muted = theme.muted;
         let fg = theme.foreground;
         let term_bg = if term_unfolded { raised } else { gpui::transparent_black() };
-        let term_tooltip = match term_outcome {
-            Some(CommandOutcome::Running) => "Terminal running — toggle (⌘J)",
-            Some(CommandOutcome::Succeeded) => "Last command succeeded — toggle terminal (⌘J)",
-            Some(CommandOutcome::Failed) => "Last command failed — toggle terminal (⌘J)",
-            Some(CommandOutcome::Finished) => "Command finished — toggle terminal (⌘J)",
-            None if term_unfolded => "Tuck terminal away (⌘J)",
-            None if term_count > 0 => "Unfold room terminal (⌘J)",
-            None => "Open terminal below (⌘J)",
-        };
 
         let term_badge: Option<(SharedString, gpui::Hsla)> = match term_outcome {
             Some(CommandOutcome::Running) => Some(("●".into(), theme.running_command)),
@@ -270,7 +325,7 @@ impl ThreadHeader {
             .when(!sidebar_visible, |row| {
                 row.child(
                     IconButton::new("thread-header-sidebar", IconName::Sidebar)
-                        .tooltip("Show Sidebar (⌘E)")
+                        .tooltip(sidebar_tip)
                         .on_click(move |_, _, cx| dispatch(&sidebar_shell, Command::ToggleSidebar, cx)),
                 )
             })
@@ -281,6 +336,7 @@ impl ThreadHeader {
                     .items_center()
                     .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
                     .gap(z(8.0))
                     .child(if has_agent {
                         Monogram::new(if project.is_empty() { title.clone() } else { project.clone() })
@@ -292,7 +348,9 @@ impl ThreadHeader {
                     .when(show_project, |row| {
                         row.child(
                             div()
-                                .flex_none()
+                                .min_w_0()
+                                .max_w(z(150.0))
+                                .truncate()
                                 .text_size(z(13.0))
                                 .text_color(muted)
                                 .child(SharedString::from(project)),
@@ -301,6 +359,7 @@ impl ThreadHeader {
                     })
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_size(z(13.5))
@@ -362,13 +421,13 @@ impl ThreadHeader {
                     )
                     .child(
                         IconButton::new("thread-header-split-beside", IconName::SplitRight)
-                            .tooltip("New Terminal Beside (⌘D)")
+                            .tooltip(split_tip)
                             .on_click(move |_, _, cx| dispatch(&split_shell, Command::NewTerminalBeside, cx)),
                     )
                     .when(show_maximize, |row| {
                         row.child(
                             IconButton::new("thread-header-zen", IconName::Maximize2)
-                                .tooltip("Fullscreen Terminal (⇧⌘J)")
+                                .tooltip(max_tip)
                                 .on_click(move |_, _, cx| {
                                     dispatch(&max_shell, Command::MaximizeTerminal, cx)
                                 }),
@@ -377,7 +436,7 @@ impl ThreadHeader {
                     .child(
                         IconButton::new("thread-header-right-sidebar", IconName::PanelRight)
                             .color(if right_open { fg } else { muted })
-                            .tooltip("Toggle Inspector — Files, Changes, History, Subagents (⌘L)")
+                            .tooltip(right_tip)
                             .on_click(move |_, _, cx| {
                                 dispatch(&right_shell, Command::ToggleRightSidebar, cx)
                             }),

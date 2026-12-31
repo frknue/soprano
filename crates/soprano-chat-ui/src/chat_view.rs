@@ -170,7 +170,10 @@ impl ChatView {
         }
         let source = Rc::new(SessionSource::new(session.clone()));
         let timeline = cx.new(|cx| TimelineView::new(source.clone(), agent_name.clone(), window, cx));
-        timeline.update(cx, |timeline, _| timeline.set_has_composer(true));
+        timeline.update(cx, |timeline, _| {
+            timeline.set_has_composer(true);
+            timeline.set_can_paste_to_terminal(true);
+        });
         let composer = cx.new(|cx| ComposerView::new(session.clone(), agent_name.clone(), window, cx));
         let subagents = cx.new(|_| SubagentsPanel::new());
         let drawer = cx.new(|cx| SubagentDrawer::new(window, cx));

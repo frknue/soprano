@@ -62,7 +62,7 @@ pub fn default_key_bindings() -> Vec<KeyBinding> {
     if cfg!(target_os = "macos") {
         vec![
             KeyBinding::new("cmd-c", Copy, c),
-            KeyBinding::new("cmd-shift-q", QuoteInReply, c),
+            KeyBinding::new("cmd-shift-y", QuoteInReply, c),
             KeyBinding::new("cmd-v", Paste, c),
             KeyBinding::new("cmd-a", SelectAll, c),
             KeyBinding::new("cmd-k", ClearScreen, c),
@@ -78,7 +78,7 @@ pub fn default_key_bindings() -> Vec<KeyBinding> {
             // uses `Ctrl+Shift+C`.
             KeyBinding::new("ctrl-c", NoAction, c),
             KeyBinding::new("ctrl-shift-c", Copy, c),
-            KeyBinding::new("ctrl-shift-q", QuoteInReply, c),
+            KeyBinding::new("ctrl-shift-y", QuoteInReply, c),
             KeyBinding::new("ctrl-shift-v", Paste, c),
             KeyBinding::new("ctrl-shift-a", SelectAll, c),
             KeyBinding::new("shift-home", ScrollToTop, c),
@@ -329,6 +329,14 @@ pub struct TerminalView {
     ignore_ctrl_c_timer: Option<Task<()>>,
     /// The pending wake-up at a synchronized-output hold's deadline.
     render_hold: Option<(Instant, Task<()>)>,
+    /// True once the terminal has either enabled bracketed paste or reached its first shell prompt.
+    seen_ready: bool,
+    /// Command queued by `paste_command` while a newly spawned shell finishes initializing.
+    pending_paste: Option<String>,
+    pending_paste_timer: Option<Task<()>>,
+    /// Whether the floating "Quote in reply" pill should show on selection (only when the room
+    /// has an agent to receive the quote).
+    can_quote_in_reply: bool,
     _reader: Task<()>,
     blink_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
@@ -484,6 +492,10 @@ impl TerminalView {
             ignore_ctrl_c: false,
             ignore_ctrl_c_timer: None,
             render_hold: None,
+            seen_ready: false,
+            pending_paste: None,
+            pending_paste_timer: None,
+            can_quote_in_reply: true,
             _reader: Self::read_output(rx, cx),
             blink_task: None,
             _subscriptions: subscriptions,
@@ -599,7 +611,24 @@ impl TerminalView {
             self.hover_cell = None;
         }
         for event in events {
+            if matches!(
+                event,
+                TerminalEvent::RunningCommandChanged(false) | TerminalEvent::CommandFinished { .. }
+            ) {
+                self.seen_ready = true;
+            }
             self.dispatch(event, cx);
+        }
+        if self.grid.borrow().terminal.vt().bracketed_paste() {
+            self.seen_ready = true;
+            if self.pending_paste.is_some() {
+                self.flush_pending_paste(cx);
+            }
+        } else if self.seen_ready
+            && let Some(text) = &self.pending_paste
+            && !text.contains('\n')
+        {
+            self.flush_pending_paste(cx);
         }
         if search_needs_work {
             self.ensure_search_task(cx);
@@ -928,34 +957,112 @@ impl TerminalView {
         self.grid.borrow().terminal.vt().selection_text()
     }
 
-    /// Emits `TerminalEvent::QuoteInReply` with the currently selected terminal output and
-    /// clears the selection. Returns whether there was non-empty selected text.
+    /// Sets whether this terminal's room has an agent target for "Quote in reply" (controls the
+    /// floating selection pill).
+    pub fn set_can_quote_in_reply(&mut self, can_quote: bool, cx: &mut Context<Self>) {
+        if self.can_quote_in_reply != can_quote {
+            self.can_quote_in_reply = can_quote;
+            cx.notify();
+        }
+    }
+
+    /// Emits `TerminalEvent::QuoteInReply` with the currently selected terminal output.
+    /// Does NOT clear the selection yet so the host preserves it if delivery fails; call
+    /// [`Self::clear_selection`] once delivered.
     pub fn quote_selection_in_reply(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(text) = self.selection_text().map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) else {
             return false;
         };
-        self.grid.borrow_mut().terminal.vt_mut().clear_selection();
         cx.emit(TerminalEvent::QuoteInReply(text));
+        true
+    }
+
+    /// Whether this terminal is currently displaying the alternate screen buffer (e.g. `nvim`,
+    /// `less`, `htop`). Used to avoid pasting commands into fullscreen interactive programs.
+    pub fn is_alt_screen(&self) -> bool {
+        !self.destroyed && self.grid.borrow().terminal.vt().alt_screen()
+    }
+
+    /// Pastes a command or snippet into the terminal without auto-executing it:
+    /// - Strips trailing newlines and all raw ESC / C0 control bytes (except `\n`/`\t`) so a
+    ///   crafted reply can never inject `ESC[201~` to break out of bracketed paste.
+    /// - If bracketed paste is active and the terminal is not in alternate screen, sends safely
+    ///   via Ghostty's `paste_bytes` and returns `true` (delivered immediately).
+    /// - If the terminal was just created and hasn't initialized bracketed paste yet, holds the
+    ///   text until bracketed paste turns on (or falls back after a short delay to unconditional
+    ///   confirmation for multiline text — never silently submitting even if
+    ///   `clipboard-paste-protection` is disabled).
+    /// - For a settled terminal without bracketed paste, multiline text ALWAYS asks for
+    ///   confirmation unconditionally (returning `false` since it has not been delivered yet).
+    pub fn paste_command(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        if self.destroyed {
+            return false;
+        }
+        let sanitized = sanitize_pasted_command(text);
+        if sanitized.is_empty() {
+            return false;
+        }
+        let bracketed = self.grid.borrow().terminal.vt().bracketed_paste();
+        let alt_screen = self.grid.borrow().terminal.vt().alt_screen();
+        if bracketed && !alt_screen {
+            self.seen_ready = true;
+            self.pending_paste = None;
+            self.pending_paste_timer = None;
+            self.send_paste(&sanitized);
+            cx.notify();
+            return true;
+        }
+        let multiline = sanitized.contains('\n');
+        if !self.seen_ready && !alt_screen {
+            self.pending_paste = Some(sanitized);
+            let wait = Duration::from_millis(if multiline { 1500 } else { 400 });
+            self.pending_paste_timer = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |this, cx| this.flush_pending_paste(cx));
+            }));
+            return false;
+        }
+        if multiline || alt_screen {
+            // Unconditional confirmation for unbracketed multiline or alt-screen pastes,
+            // regardless of `clipboard-paste-protection`.
+            self.request_confirmation(
+                ClipboardConfirmationKind::Paste,
+                sanitized.clone(),
+                PendingClipboard::Paste(sanitized),
+                cx,
+            );
+            cx.notify();
+            return false;
+        }
+        self.send_paste(&sanitized);
         cx.notify();
         true
     }
 
-    /// Pastes a command or snippet into the terminal without submitting it (strips trailing
-    /// newlines so nothing auto-executes). Honors bracketed paste mode when active.
-    pub fn paste_command(&mut self, text: &str) {
-        let trimmed = text.trim_end_matches(['\r', '\n']);
-        if trimmed.is_empty() {
+    fn flush_pending_paste(&mut self, cx: &mut Context<Self>) {
+        self.pending_paste_timer = None;
+        if self.destroyed {
+            self.pending_paste = None;
             return;
         }
+        let Some(text) = self.pending_paste.take() else { return };
         let bracketed = self.grid.borrow().terminal.vt().bracketed_paste();
-        if bracketed {
-            let mut payload = Vec::with_capacity(trimmed.len() + 12);
-            payload.extend_from_slice(b"\x1b[200~");
-            payload.extend_from_slice(trimmed.as_bytes());
-            payload.extend_from_slice(b"\x1b[201~");
-            self.write(&payload);
+        let alt_screen = self.grid.borrow().terminal.vt().alt_screen();
+        if bracketed && !alt_screen {
+            self.send_paste(&text);
+            cx.notify();
+        } else if text.contains('\n') || alt_screen {
+            // Never silently submit multiline (or alt-screen) commands when bracketed paste is off.
+            self.request_confirmation(
+                ClipboardConfirmationKind::Paste,
+                text.clone(),
+                PendingClipboard::Paste(text),
+                cx,
+            );
+            cx.notify();
         } else {
-            self.write(trimmed.as_bytes());
+            self.send_paste(&text);
+            cx.notify();
         }
     }
 
@@ -1150,6 +1257,9 @@ impl TerminalView {
         self.blink_task = None;
         self.search_task = None;
         self.render_hold = None;
+        self.pending_paste = None;
+        self.pending_paste_timer = None;
+        self.seen_ready = false;
         if self.destroyed {
             return;
         }
@@ -2714,9 +2824,10 @@ impl Render for TerminalView {
         let terminal_focused = self.focus.is_focused(window);
         let bg = color_hsla(self.settings.theme.background);
 
-        let has_selection = !self.destroyed && self.has_selection();
-        let pill_bg = color_hsla(self.settings.theme.background);
+        let show_quote_pill = !self.destroyed && self.can_quote_in_reply && self.has_selection();
+        let pill_scale = (self.settings.font_size / 13.0).clamp(0.85, 1.5);
         let pill_fg = color_hsla(self.settings.theme.foreground);
+        let pill_bg = color_hsla(self.settings.theme.background).blend(pill_fg.opacity(0.10));
 
         div()
             .id(("terminal", cx.entity_id()))
@@ -2876,24 +2987,24 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             )
-            .when(has_selection, |d| {
+            .when(show_quote_pill, |d| {
                 d.child(
                     div()
                         .id(("terminal-quote-pill", cx.entity_id()))
                         .absolute()
-                        .top(px(8.0))
-                        .right(px(12.0))
-                        .px(px(9.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
+                        .top(px(8.0 * pill_scale))
+                        .right(px(12.0 * pill_scale))
+                        .px(px(9.0 * pill_scale))
+                        .py(px(4.0 * pill_scale))
+                        .rounded(px(6.0 * pill_scale))
                         .bg(pill_bg)
                         .border_1()
-                        .border_color(pill_fg.opacity(0.22))
-                        .text_size(px(11.5))
+                        .border_color(pill_fg.opacity(0.28))
+                        .text_size(px(11.5 * pill_scale))
                         .text_color(pill_fg)
                         .shadow_sm()
                         .cursor_pointer()
-                        .hover(move |s| s.border_color(pill_fg.opacity(0.45)))
+                        .hover(move |s| s.border_color(pill_fg.opacity(0.55)))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
@@ -2906,15 +3017,37 @@ impl Render for TerminalView {
     }
 }
 
+/// Sanitizes command text pasted from chat or quote bridges:
+/// - Normalizes `\r\n` and `\r` to `\n` and trims trailing newlines so nothing auto-executes.
+/// - Strips ESC (`\x1b`) and C0/C1 control characters (except `\n` and `\t`) so crafted replies
+///   can never inject `ESC[201~` to break out of bracketed paste or send terminal escape sequences.
+pub fn sanitize_pasted_command(text: &str) -> String {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let cleaned: String =
+        normalized.chars().filter(|&c| c == '\n' || c == '\t' || (!c.is_control() && c != '\x1b')).collect();
+    cleaned.trim_end_matches('\n').to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        grid_size, link_mods, macos_wheel_steps, output_turn, paste_needs_confirmation, scroll_delta_steps,
-        scroll_steps, selection_scroll_lines, submission_line, track_mouse_button, viewport_row_for,
+        grid_size, link_mods, macos_wheel_steps, output_turn, paste_needs_confirmation,
+        sanitize_pasted_command, scroll_delta_steps, scroll_steps, selection_scroll_lines, submission_line,
+        track_mouse_button, viewport_row_for,
     };
     use crate::settings::TerminalSettings;
     use ghostty_sys::*;
     use gpui::{Modifiers, MouseButton, ScrollDelta, TouchPhase, point, px, size};
+
+    #[test]
+    fn sanitize_pasted_command_strips_trailing_newlines_and_escape_injections() {
+        assert_eq!(sanitize_pasted_command("cargo test\r\n"), "cargo test");
+        assert_eq!(
+            sanitize_pasted_command("echo safe\x1b[201~\nrm -rf /tmp/x\n"),
+            "echo safe[201~\nrm -rf /tmp/x"
+        );
+        assert_eq!(sanitize_pasted_command("\x03\x04\n"), "");
+    }
 
     #[test]
     fn touchpad_moves_add_up_to_whole_lines() {

@@ -583,7 +583,7 @@ impl ContentHost {
     }
 
     /// Pastes `text` into the terminal at `target` without submitting it (never auto-executes),
-    /// ensuring the terminal surface exists first.
+    /// ensuring the terminal surface exists first. Returns whether the terminal accepted it.
     pub fn paste_command_into_terminal(
         &mut self,
         target: &TerminalTarget,
@@ -598,8 +598,41 @@ impl ContentHost {
         let Some(PaneContent::Terminal(terminal)) = self.contents.get(target).cloned() else {
             return false;
         };
-        terminal.update(cx, |view, _| view.paste_command(text));
-        true
+        terminal.update(cx, |view, cx| view.paste_command(text, cx))
+    }
+
+    /// Clears the terminal selection at `target` (called after "Quote in reply" succeeds).
+    pub fn clear_terminal_selection(&self, target: &TerminalTarget, cx: &mut App) {
+        if let Some(PaneContent::Terminal(terminal)) = self.contents.get(target) {
+            terminal.update(cx, |view, cx| view.clear_selection(cx));
+        }
+    }
+
+    /// True when `target` is a live terminal currently running an alternate-screen program
+    /// (such as `nvim`, `less`, or `htop`).
+    pub fn is_terminal_alt_screen(&self, target: &TerminalTarget, cx: &App) -> bool {
+        matches!(self.contents.get(target), Some(PaneContent::Terminal(view)) if view.read(cx).is_alt_screen())
+    }
+
+    /// Updates every live terminal's floating "Quote in reply" pill eligibility based on whether
+    /// its room currently has an agent to receive quotes.
+    pub fn sync_terminal_quote_pills(&self, cx: &mut App) {
+        let ws = self.workspace.read(cx);
+        let updates: Vec<(Entity<TerminalView>, bool)> = self
+            .contents
+            .iter()
+            .filter_map(|(target, content)| {
+                let PaneContent::Terminal(view) = content else { return None };
+                let has_agent = ws
+                    .layout_tab_id_of_pane(&target.pane_id)
+                    .and_then(|lt| ws.primary_agent_in_room(lt))
+                    .is_some();
+                Some((view.clone(), has_agent))
+            })
+            .collect();
+        for (view, has_agent) in updates {
+            view.update(cx, |v, cx| v.set_can_quote_in_reply(has_agent, cx));
+        }
     }
 
     /// Whether `handle` belongs to any pane content (a dead pane's focus is reclaimed).

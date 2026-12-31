@@ -343,6 +343,7 @@ there; bind one in `settings.json`).
 | `⌃A` → `F` (or `⌘F` in a chat) | Find in Chat — search messages, tool calls and diffs in the active chat |
 | `⌘J` | Show and focus this thread's terminal below (35% height), or tuck it away and return to chat without stopping running commands |
 | `⇧⌘J` | Fill the viewport with the focused terminal (full-screen zen mode for Neovim/CLIs) under a slim return bar, or restore the previous layout |
+| `⇧⌘Y` (in a terminal) | Quote selected terminal output into the room's agent composer without submitting |
 | `⌘D` | New terminal pane beside the focused one |
 | `⌘B` | New browser pane |
 | `⌃A` → `V` | Open the active tab's directory in Visual Studio Code |

@@ -213,8 +213,8 @@ impl Workspace {
             return outcome;
         }
 
-        self.exit_maximize();
         self.cancel_agent_readiness_generations_in(pane_id);
+        self.last_command_outcomes.retain(|target, _| target.pane_id != pane_id);
         self.panes.remove(pane_id);
         let is_empty = match self.windows.get_mut(&window_id) {
             Some(window) => {

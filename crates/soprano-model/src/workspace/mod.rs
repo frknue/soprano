@@ -34,7 +34,7 @@ use crate::window::{LayoutTab, TerminalSessionState, WorkspaceWindowState};
 pub use closing::{CloseOutcome, CloseRequest};
 pub use presentation::{
     ActiveLocation, ActivitySummary, AgentDashboardEntry, CommandOutcome, PaneShortcut, RoomTerminalInfo,
-    StandaloneTerminalRoom,
+    StandaloneRoomKind, StandaloneTerminalRoom,
 };
 
 /// A token for one Codex surface's readiness fallback. Monotonic values prevent an older
@@ -154,6 +154,7 @@ impl Workspace {
                     layout: Some(SplitNode::leaf(pane_id)),
                     active_pane_id: pane_id.into(),
                     maximized_pane_id: None,
+                    last_agent_target: None,
                 }],
                 0,
             ),
@@ -287,16 +288,15 @@ impl Workspace {
     }
 
     /// Records the exit outcome of a command that just finished in a terminal pane while that
-    /// terminal was hidden (tucked behind maximize or in another room), so its `>_` pill can
-    /// report `✓` / `✗` until looked at.
+    /// exact tab was hidden (background tab inside a pane, tucked behind maximize, or in another
+    /// room), so its `>_` pill can report `✓` / `✗` until looked at.
     pub fn record_terminal_command_finished(&mut self, target: &TerminalTarget, exit_code: Option<i32>) {
         let Some(pane) = self.panes.get(&target.pane_id) else { return };
         let Some(tab) = pane.tab(&target.tab_id) else { return };
         if tab.agent.is_some() || tab.pane_type != PaneType::Terminal {
             return;
         }
-        let is_visible = self.is_pane_visible(&target.pane_id);
-        if is_visible {
+        if self.is_tab_visible(target) {
             if self.last_command_outcomes.remove(target).is_some() {
                 self.notify_model(false);
             }
@@ -323,28 +323,66 @@ impl Workspace {
         self.maximized_pane_id().is_none_or(|maximized| maximized == pane_id)
     }
 
-    /// Clears any unseen command completion outcomes for every pane in `layout_tab_id`.
+    /// Whether the exact `(pane_id, tab_id)` tab is currently visible on screen.
+    pub fn is_tab_visible(&self, target: &TerminalTarget) -> bool {
+        self.is_pane_visible(&target.pane_id)
+            && self
+                .panes
+                .get(&target.pane_id)
+                .and_then(PaneState::active_tab)
+                .is_some_and(|tab| tab.id == target.tab_id)
+    }
+
+    /// Remembers `(pane_id, tab_id)` as the last focused agent of its room if that tab holds an
+    /// agent.
+    pub(super) fn record_last_agent_in_room(&mut self, pane_id: &str, tab_id: &str) {
+        let has_agent =
+            self.panes.get(pane_id).and_then(|p| p.tab(tab_id)).is_some_and(|t| t.agent.is_some());
+        if !has_agent {
+            return;
+        }
+        let Some(window_id) = self.window_id_containing_pane(pane_id) else { return };
+        if let Some(window) = self.windows.get_mut(&window_id)
+            && let Some(idx) = window.tab_index_containing_pane(pane_id)
+            && let Some(lt) = window.tab_mut(idx)
+        {
+            lt.last_agent_target = Some(TerminalTarget::new(pane_id, tab_id));
+        }
+    }
+
+    /// Clears any unseen command completion outcomes for the active tab of `pane_id` (or all
+    /// tabs of `pane_id` when the pane is being removed).
     pub(super) fn clear_outcomes_in_pane(&mut self, pane_id: &str) -> bool {
+        let active_tab_id = self.panes.get(pane_id).and_then(PaneState::active_tab).map(|t| t.id.clone());
         let before = self.last_command_outcomes.len();
-        self.last_command_outcomes.retain(|target, _| target.pane_id != pane_id);
+        self.last_command_outcomes.retain(|target, _| {
+            !(target.pane_id == pane_id
+                && active_tab_id.as_deref().is_none_or(|active| target.tab_id == active))
+        });
         self.last_command_outcomes.len() != before
     }
 
-    /// Clears any unseen command completion outcomes for all currently visible panes.
+    /// Clears any unseen command completion outcomes for all currently visible `(pane, tab)` pairs.
     pub(super) fn clear_visible_command_outcomes(&mut self) -> bool {
-        let visible_panes: HashSet<String> = self
+        let visible_targets: HashSet<TerminalTarget> = self
             .active_window()
             .and_then(|window| window.layout())
             .map(|layout| {
-                if let Some(maximized) = self.maximized_pane_id() {
-                    HashSet::from([maximized.to_owned()])
-                } else {
-                    layout.leaf_ids()
-                }
+                let panes: Vec<String> = match self.maximized_pane_id() {
+                    Some(maximized) => vec![maximized.to_owned()],
+                    None => layout.ordered_leaf_ids(),
+                };
+                panes
+                    .into_iter()
+                    .filter_map(|pid| {
+                        let tid = self.panes.get(&pid)?.active_tab()?.id.clone();
+                        Some(TerminalTarget::new(pid, tid))
+                    })
+                    .collect()
             })
             .unwrap_or_default();
         let before = self.last_command_outcomes.len();
-        self.last_command_outcomes.retain(|target, _| !visible_panes.contains(&target.pane_id));
+        self.last_command_outcomes.retain(|target, _| !visible_targets.contains(target));
         self.last_command_outcomes.len() != before
     }
 
@@ -774,6 +812,9 @@ impl Workspace {
         };
         window.set_layout(Some(updated));
         window.set_active_pane_id(&pane_id);
+        if let Some(tab_id) = self.panes.get(&pane_id).and_then(|p| p.active_tab()).map(|t| t.id.clone()) {
+            self.record_last_agent_in_room(&pane_id, &tab_id);
+        }
         self.notify_model(true);
         true
     }

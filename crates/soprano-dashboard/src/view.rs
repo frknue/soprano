@@ -388,6 +388,7 @@ impl AgentDashboard {
             let mut timeline = TimelineView::new(source, "", window, cx);
             // The minimal work log until O.
             timeline.set_detailed(false, cx);
+            timeline.set_can_paste_to_terminal(false);
             timeline
         });
         let subagent_drawer = cx.new(|cx| {

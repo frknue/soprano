@@ -91,6 +91,7 @@ impl Workspace {
             layout: Some(SplitNode::leaf(pane_id)),
             active_pane_id: pane_id.to_owned(),
             maximized_pane_id: None,
+            last_agent_target: None,
         };
         if let Some(window) = self.windows.get_mut(&target) {
             window.append_tab(tab);
@@ -114,6 +115,7 @@ impl Workspace {
             layout: Some(SplitNode::leaf(pane_id)),
             active_pane_id: pane_id.to_owned(),
             maximized_pane_id: None,
+            last_agent_target: None,
         };
         let target = self.insert_window_beside(&source, tab);
         self.finish_move(&source, &target, pane_id);

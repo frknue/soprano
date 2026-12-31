@@ -354,7 +354,8 @@ impl TimelineView {
                 column.child(div().mt(t.cz(16.0)).child(self.render_card(row_id, files, lane - 8.0, cx)))
             })
             .when(model.show_meta, |column| {
-                let first_cmd = first_fenced_command(&model.text);
+                let first_cmd =
+                    self.can_paste_to_terminal.then(|| first_fenced_command(&model.text)).flatten();
                 column.child(
                     div()
                         .mt(t.cz(6.0))
@@ -1517,10 +1518,10 @@ fn wraps_beside(width: f32, numbers: f32, digit: f32) -> bool {
     text_width >= InlineDiff::MINIMUM_WRAP_COLUMNS as f32 * digit
 }
 
-/// Extracts the first fenced shell/command block (preferring `sh`/`bash`/`zsh`/`shell`/`console`,
-/// else falling back to any non-empty fenced code block) for the hover "Paste into terminal" action.
+/// Extracts the first fenced shell/command block (`sh`, `bash`, `zsh`, `shell`, `console`, `fish`)
+/// for the hover "Paste into terminal" action. Strips leading `$ ` prompts from `console` blocks
+/// and ignores non-shell code blocks (like `rust`, `json`, `ts`).
 fn first_fenced_command(markdown: &str) -> Option<String> {
-    let mut first_any: Option<String> = None;
     let mut lines = markdown.lines();
     while let Some(line) = lines.next() {
         let trimmed = line.trim_start();
@@ -1533,19 +1534,25 @@ fn first_fenced_command(markdown: &str) -> Option<String> {
                 }
                 body.push(code_line);
             }
-            let text = body.join("\n").trim().to_owned();
-            if text.is_empty() {
+            if !matches!(lang.as_str(), "sh" | "bash" | "zsh" | "shell" | "console" | "fish") {
                 continue;
             }
-            if matches!(lang.as_str(), "sh" | "bash" | "zsh" | "shell" | "console" | "fish" | "") {
+            let text = if lang == "console" {
+                let prompted: Vec<&str> = body.iter().filter_map(|l| l.strip_prefix("$ ")).collect();
+                if !prompted.is_empty() {
+                    prompted.join("\n").trim().to_owned()
+                } else {
+                    body.join("\n").trim().to_owned()
+                }
+            } else {
+                body.join("\n").trim().to_owned()
+            };
+            if !text.is_empty() {
                 return Some(text);
-            }
-            if first_any.is_none() {
-                first_any = Some(text);
             }
         }
     }
-    first_any
+    None
 }
 
 #[cfg(test)]
@@ -1553,10 +1560,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_fenced_command_prefers_shell_blocks_over_other_languages() {
+    fn first_fenced_command_only_extracts_shell_blocks_and_strips_console_prompts() {
         let md =
             "Try this:\n```rust\nfn main() {}\n```\nThen run:\n```bash\ncargo test -p soprano-model\n```\n";
         assert_eq!(first_fenced_command(md).as_deref(), Some("cargo test -p soprano-model"));
+        assert_eq!(first_fenced_command("```rust\nlet x = 1;\n```"), None);
+        assert_eq!(
+            first_fenced_command("```console\n$ cargo fmt\n$ cargo test\n   ok 42 passed\n```").as_deref(),
+            Some("cargo fmt\ncargo test")
+        );
+        assert_eq!(first_fenced_command("```console\n$HOME/bin/app\n```").as_deref(), Some("$HOME/bin/app"));
         assert_eq!(first_fenced_command("plain text only"), None);
     }
 

@@ -260,6 +260,163 @@ fn standalone_terminal_rooms_include_agentless_tabs_and_stopped_agent_rooms_with
 }
 
 #[test]
+fn paste_prefers_idle_terminal_and_splits_fresh_one_when_all_terminals_are_busy() {
+    let mut workspace = Workspace::new();
+    let agent = workspace.open_thread("omp", "/tmp/shop", None).expect("thread");
+    workspace.focus_agent_card(&agent.pane_id, &agent.tab_id);
+    let busy_pane = workspace.toggle_room_terminal().expect("first term");
+    let busy_tab = workspace.pane(&busy_pane).unwrap().active_tab().unwrap().id.clone();
+    let busy_target = soprano_types::TerminalTarget::new(&busy_pane, &busy_tab);
+    workspace.set_running_command_targets(std::collections::HashSet::from([busy_target.clone()]));
+
+    // With only a busy terminal in the room, paste splits a fresh idle terminal instead of
+    // writing into the running program.
+    workspace.focus_agent_card(&agent.pane_id, &agent.tab_id);
+    let (chosen, created) = workspace.ensure_idle_room_terminal_for_paste().expect("idle term");
+    assert!(created);
+    assert_ne!(chosen, busy_target);
+
+    // Next paste reuses the idle terminal rather than spawning another one.
+    workspace.focus_agent_card(&agent.pane_id, &agent.tab_id);
+    let (reused, created_again) = workspace.ensure_idle_room_terminal_for_paste().expect("reused");
+    assert!(!created_again);
+    assert_eq!(reused, chosen);
+}
+
+#[test]
+fn multi_agent_room_remembers_last_focused_agent_for_tucking_and_quotes() {
+    let mut workspace = Workspace::new();
+    let a = workspace.open_thread("omp", "/tmp/shop", None).expect("agent a");
+    workspace.focus_agent_card(&a.pane_id, &a.tab_id);
+    let b_pane = workspace.split_pane(SplitDirection::Horizontal, &a.pane_id).expect("agent b");
+    let b_tab = workspace.pane(&b_pane).unwrap().active_tab().unwrap().id.clone();
+    let b = soprano_types::TerminalTarget::new(&b_pane, &b_tab);
+    workspace.focus_agent_card(&b.pane_id, &b.tab_id);
+
+    let lt = workspace.layout_tab_id_of_pane(&b.pane_id).unwrap().to_owned();
+    assert_eq!(workspace.primary_agent_in_room(&lt), Some(b.clone()));
+
+    // Opening and tucking a terminal returns to agent B (not A).
+    let term = workspace.toggle_room_terminal().expect("term");
+    assert_eq!(workspace.active_pane_id(), term);
+    let tucked_to = workspace.toggle_room_terminal().expect("tuck");
+    assert_eq!(tucked_to, b.pane_id);
+    assert_eq!(workspace.maximized_pane_id(), Some(b.pane_id.as_str()));
+}
+
+#[test]
+fn moving_a_pane_into_a_tucked_room_and_closing_a_background_pane_keep_visibility_and_maximize_sound() {
+    let mut workspace = Workspace::new();
+    let bg_pane = workspace.active_pane_id().to_owned();
+    let agent = workspace.open_thread("omp", "/tmp/shop", None).expect("agent");
+    workspace.focus_agent_card(&agent.pane_id, &agent.tab_id);
+    let _term = workspace.toggle_room_terminal().expect("term");
+    workspace.toggle_room_terminal().expect("tuck");
+    assert_eq!(workspace.maximized_pane_id(), Some(agent.pane_id.as_str()));
+
+    // Closing an unrelated background pane must NOT unmaximize the active room.
+    workspace.create_layout_tab(None, None).expect("extra tab");
+    let extra_pane = workspace.active_pane_id().to_owned();
+    workspace.focus_agent_card(&agent.pane_id, &agent.tab_id);
+    assert_eq!(workspace.maximized_pane_id(), Some(agent.pane_id.as_str()));
+    assert_eq!(workspace.close_pane(&extra_pane), CloseOutcome::Closed);
+    assert_eq!(workspace.maximized_pane_id(), Some(agent.pane_id.as_str()));
+
+    // Moving a pane into a maximized room clears incompatible maximize so active pane is visible.
+    assert!(workspace.move_pane_beside(&bg_pane, &agent.pane_id, crate::PaneEdge::Right));
+    assert_eq!(workspace.active_pane_id(), bg_pane);
+    assert!(workspace.is_pane_visible(&bg_pane));
+}
+
+#[test]
+fn background_tab_failures_record_outcomes_and_visiting_standalone_room_focuses_running_terminal() {
+    let mut workspace = Workspace::new();
+    let agent = workspace.open_thread("omp", "/tmp/shop", None).expect("agent");
+    workspace.focus_agent_card(&agent.pane_id, &agent.tab_id);
+    let term_pane = workspace.toggle_room_terminal().expect("term");
+    let tab1 = workspace.pane(&term_pane).unwrap().active_tab().unwrap().id.clone();
+    let tab2 =
+        workspace.add_tab_to_pane(&term_pane, crate::PaneType::Terminal, None, None).expect("second tab");
+    // tab2 is now active; tab1 is hidden in the same visible pane -> failure on tab1 must record.
+    let target1 = soprano_types::TerminalTarget::new(&term_pane, &tab1);
+    let lt = workspace.layout_tab_id_of_pane(&agent.pane_id).unwrap().to_owned();
+    workspace.record_terminal_command_finished(&target1, Some(1));
+    assert_eq!(
+        workspace.room_terminal_info(&lt).and_then(|i| i.outcome),
+        Some(crate::CommandOutcome::Failed)
+    );
+
+    // Tuck behind stopped agent while tab2 runs a dev server -> focusing the standalone room
+    // must show the running terminal (not the stopped agent).
+    workspace.set_running_command_targets(std::collections::HashSet::from([
+        soprano_types::TerminalTarget::new(&term_pane, &tab2),
+    ]));
+    workspace.focus_agent_card(&agent.pane_id, &agent.tab_id);
+    workspace.set_room_maximized_pane(Some(&agent.pane_id));
+    workspace.stop_agent(&agent);
+    workspace.focus_standalone_terminal_room(&lt);
+    assert_eq!(workspace.active_pane_id(), term_pane);
+    assert!(workspace.is_pane_visible(&term_pane));
+}
+
+#[test]
+fn navigating_panes_and_switching_tabs_update_last_agent_and_clear_visible_command_outcomes() {
+    let mut workspace = Workspace::new();
+    let agent_a = workspace.open_thread("omp", "/tmp/shop", None).expect("agent a");
+    workspace.focus_agent_card(&agent_a.pane_id, &agent_a.tab_id);
+    let agent_b_pane = workspace.spawn_agent("claude-code", None, true).expect("agent b");
+    let agent_b_tab = active_tab_id(&workspace, &agent_b_pane);
+    let lt = workspace.layout_tab_id_of_pane(&agent_a.pane_id).unwrap().to_owned();
+    assert_eq!(
+        workspace.primary_agent_in_room(&lt),
+        Some(soprano_types::TerminalTarget::new(&agent_b_pane, &agent_b_tab))
+    );
+
+    // Navigating left back to agent_a must update the room's last-focused agent.
+    workspace.navigate_to_pane(soprano_types::NavigationDirection::Left);
+    assert_eq!(workspace.active_pane_id(), agent_a.pane_id);
+    assert_eq!(workspace.primary_agent_in_room(&lt), Some(agent_a.clone()));
+
+    // A failed command in a background tab clears as soon as `select_tab` makes that tab visible.
+    let term_pane = workspace.toggle_room_terminal().expect("term");
+    let tab1 = active_tab_id(&workspace, &term_pane);
+    let _tab2 = workspace.add_tab_to_pane(&term_pane, PaneType::Terminal, None, None).expect("tab2");
+    let target1 = soprano_types::TerminalTarget::new(&term_pane, &tab1);
+    workspace.record_terminal_command_finished(&target1, Some(1));
+    assert_eq!(
+        workspace.room_terminal_info(&lt).and_then(|i| i.outcome),
+        Some(crate::CommandOutcome::Failed)
+    );
+    workspace.prev_tab(&term_pane);
+    assert_eq!(workspace.room_terminal_info(&lt).and_then(|i| i.outcome), None);
+}
+
+#[test]
+fn stopped_cli_agent_is_not_a_live_terminal_surface_and_paste_skips_alt_screen_terminals() {
+    let mut workspace = Workspace::new();
+    let cli_agent = workspace.open_thread_with_mode("omp", "/tmp/shop", None, false).expect("cli agent");
+    workspace.focus_agent_card(&cli_agent.pane_id, &cli_agent.tab_id);
+    assert!(workspace.is_terminal_surface_pane(&cli_agent.pane_id));
+    workspace.stop_agent(&cli_agent);
+    assert!(!workspace.is_terminal_surface_pane(&cli_agent.pane_id));
+
+    // When the only plain terminal in the room is in alternate screen (e.g. nvim without OSC 133),
+    // paste must skip it and open a fresh idle terminal instead.
+    let chat_agent = workspace.open_thread("omp", "/tmp/shop", None).expect("chat agent");
+    workspace.focus_agent_card(&chat_agent.pane_id, &chat_agent.tab_id);
+    let alt_pane = workspace.toggle_room_terminal().expect("alt term");
+    let alt_tab = active_tab_id(&workspace, &alt_pane);
+    let alt_target = soprano_types::TerminalTarget::new(&alt_pane, &alt_tab);
+    workspace.focus_agent_card(&chat_agent.pane_id, &chat_agent.tab_id);
+
+    let (paste_target, created) = workspace
+        .ensure_idle_room_terminal_for_paste_where(|t| *t == alt_target)
+        .expect("fresh idle terminal");
+    assert!(created);
+    assert_ne!(paste_target, alt_target);
+}
+
+#[test]
 fn workspace_round_trip_restores_every_tab_and_the_active_one() {
     let mut source = Workspace::new();
     let root = source.active_pane_id().to_owned();

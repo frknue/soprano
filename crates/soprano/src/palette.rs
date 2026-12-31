@@ -980,7 +980,11 @@ pub fn session_items(workspace: &WorkspaceHandle, cx: &App) -> Vec<PaletteEntry>
 /// "Workspace Overview…" (`⇧⌘O`): searchable full hierarchy across every session, window,
 /// layout tab ("room"), and pane tab so power users can jump anywhere or inspect multi-pane
 /// layouts on demand.
-pub fn workspace_overview_items(workspace: &WorkspaceHandle, cx: &App) -> Vec<PaletteEntry> {
+pub fn workspace_overview_items(
+    workspace: &WorkspaceHandle,
+    shell: &Entity<Shell>,
+    cx: &App,
+) -> Vec<PaletteEntry> {
     let ws = workspace.read(cx);
     let mut entries = Vec::new();
     let multi_session = ws.ordered_sessions().len() > 1;
@@ -1036,6 +1040,7 @@ pub fn workspace_overview_items(workspace: &WorkspaceHandle, cx: &App) -> Vec<Pa
                             tab.search_terms().join(" ")
                         );
                         let handle = workspace.clone();
+                        let sh = shell.clone();
                         let pid = pane.id.clone();
                         let tid = tab.id.clone();
                         entries.push(PaletteEntry {
@@ -1045,6 +1050,7 @@ pub fn workspace_overview_items(workspace: &WorkspaceHandle, cx: &App) -> Vec<Pa
                                 .search_text(search),
                             action: Rc::new(move |_, _, cx| {
                                 handle.update(cx, |ws| ws.focus_tab(&pid, &tid, false));
+                                dispatch(&sh, Command::LeavePage, cx);
                             }),
                         });
                     }

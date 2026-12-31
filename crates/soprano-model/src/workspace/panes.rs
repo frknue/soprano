@@ -382,6 +382,11 @@ impl Workspace {
         let pane_is_visible =
             self.windows.get(&window_id).and_then(|w| w.layout()).is_some_and(|l| l.contains_leaf(pane_id));
         if self.active_window_id == window_id && pane_is_visible && self.active_pane_id() == pane_id {
+            if let Some(tab_id) =
+                self.panes.get(pane_id).and_then(PaneState::active_tab).map(|t| t.id.clone())
+            {
+                self.record_last_agent_in_room(pane_id, &tab_id);
+            }
             let cleared_attention = self.clear_attention_without_notification(pane_id);
             let cleared_outcomes = self.clear_outcomes_in_pane(pane_id);
             if cleared_attention || cleared_outcomes {
@@ -393,6 +398,9 @@ impl Workspace {
         // Only exit maximize if focusing a pane hidden behind maximize in the target room.
         if self.maximized_pane_id().is_some_and(|maximized| maximized != pane_id) {
             self.exit_maximize();
+        }
+        if let Some(tab_id) = self.panes.get(pane_id).and_then(PaneState::active_tab).map(|t| t.id.clone()) {
+            self.record_last_agent_in_room(pane_id, &tab_id);
         }
         self.clear_attention_without_notification(pane_id);
         self.clear_outcomes_in_pane(pane_id);
@@ -410,12 +418,14 @@ impl Workspace {
         if let Some(pane) = self.panes.get_mut(pane_id) {
             pane.active_tab_index = index;
         }
+        self.record_last_agent_in_room(pane_id, tab_id);
         let mut max_changed = false;
         if let Some(window) = self.windows.get_mut(&window_id)
             && let Some(maximized) = window.maximized_pane_id()
             && maximized != pane_id
         {
-            window.set_maximized_pane_id(Some(pane_id.to_owned()));
+            let multi_leaf = window.layout().is_some_and(|l| l.leaf_count() > 1);
+            window.set_maximized_pane_id(multi_leaf.then(|| pane_id.to_owned()));
             max_changed = true;
         }
         self.clear_attention_without_notification(pane_id);
@@ -423,65 +433,125 @@ impl Workspace {
         self.notify_model(window_changed || layout_tab_changed || max_changed);
     }
 
+    /// Focuses a standalone terminal room (or a stopped-agent room with an active dev server)
+    /// from the `Terminals` sidebar section, ensuring its running or primary terminal tab is
+    /// visible and focused (clearing incompatible maximize if a stopped agent was maximized).
+    pub fn focus_standalone_terminal_room(&mut self, layout_tab_id: &str) {
+        let Some(window_id) =
+            self.window_containing_layout_tab(layout_tab_id).map(|window| window.id.clone())
+        else {
+            return;
+        };
+        let Some(tab_index) = self.windows.get(&window_id).and_then(|w| w.tab_index_of(layout_tab_id)) else {
+            return;
+        };
+        let target_term = self
+            .find_room_terminal_target_in(&window_id, tab_index, true)
+            .or_else(|| self.find_room_terminal_target_in(&window_id, tab_index, false));
+        let window_changed = self.set_active_window(&window_id);
+        let tab_changed = self.windows.get_mut(&window_id).is_some_and(|w| w.activate_tab(tab_index));
+        let mut max_cleared = false;
+        if let Some(target) = target_term {
+            if let Some(pane) = self.panes.get_mut(&target.pane_id)
+                && let Some(idx) = pane.tab_index(&target.tab_id)
+            {
+                pane.active_tab_index = idx;
+            }
+            if let Some(window) = self.windows.get_mut(&window_id) {
+                window.set_active_pane_id(&target.pane_id);
+                if window.maximized_pane_id().is_some_and(|m| m != target.pane_id) {
+                    window.set_maximized_pane_id(None);
+                    max_cleared = true;
+                }
+            }
+        }
+        self.clear_visible_command_outcomes();
+        self.notify_model(window_changed || tab_changed || max_cleared);
+    }
+
     /// Opens the room containing `pane_id` in its unfolded layout (clearing maximize) and
-    /// focuses its first non-agent terminal pane, or creates a 35% bottom shell if none exists.
+    /// focuses its first non-agent terminal pane/tab, or creates a 35% bottom shell if none
+    /// exists. Validates capacity before switching rooms so a full room never mutates focus.
     pub fn unfold_room_terminals(&mut self, pane_id: &str) -> Option<String> {
         let window_id = self.window_id_containing_pane(pane_id)?;
+        let tab_index = self.windows.get(&window_id)?.tab_index_containing_pane(pane_id)?;
+        let existing_terminal = self.find_room_terminal_target_in(&window_id, tab_index, false);
+        if existing_terminal.is_none() {
+            let leaf_count = self.windows.get(&window_id)?.tabs()[tab_index]
+                .layout
+                .as_ref()
+                .map_or(0, SplitNode::leaf_count);
+            if leaf_count >= Self::MAX_PANES_PER_TAB {
+                return None;
+            }
+        }
         let (window_changed, layout_tab_changed) = self.bring_pane_forward(&window_id, pane_id);
         let max_cleared = self
             .windows
             .get_mut(&window_id)
             .and_then(|window| window.active_tab_mut().maximized_pane_id.take())
             .is_some();
-        let existing_terminal = self.room_terminal_pane_id(&window_id);
-        if let Some(term_pane_id) = existing_terminal {
+        if let Some(target) = existing_terminal {
+            if let Some(pane) = self.panes.get_mut(&target.pane_id)
+                && let Some(idx) = pane.tab_index(&target.tab_id)
+            {
+                pane.active_tab_index = idx;
+            }
             if let Some(window) = self.windows.get_mut(&window_id) {
-                window.set_active_pane_id(&term_pane_id);
+                window.set_active_pane_id(&target.pane_id);
             }
             self.clear_visible_command_outcomes();
             self.notify_model(window_changed || layout_tab_changed || max_cleared);
-            return Some(term_pane_id);
+            return Some(target.pane_id);
         }
         let anchor = self.active_pane_id().to_owned();
         self.split_plain_terminal_below(&anchor, 65.0)
     }
 
     /// `⌘J` — toggles this room's terminal arrangement:
-    /// - If the room has no non-agent terminal pane yet, splits a plain Ghostty shell below at
-    ///   35% height (inheriting cwd & remote) and focuses it.
+    /// - If the room has no sibling non-agent terminal pane yet (or is single-pane), splits a
+    ///   plain Ghostty shell below at 35% height (inheriting cwd & remote) and focuses it.
     /// - If the room's terminals are tucked (chat/another pane is maximized), unfolds the room
-    ///   and focuses the terminal pane.
+    ///   and focuses the terminal pane/tab.
     /// - If terminals are visible and a terminal pane currently has focus, tucks them away by
-    ///   maximizing the room's primary agent pane (keeping all terminal processes alive).
+    ///   maximizing the room's remembered primary agent pane (keeping all terminal processes alive).
     /// - If terminals are visible and a non-terminal pane has focus, jumps focus into the room's
-    ///   terminal pane.
+    ///   terminal pane/tab.
     pub fn toggle_room_terminal(&mut self) -> Option<String> {
         let window_id = self.active_window_id.clone();
         let active_pane = self.active_pane_id().to_owned();
         if active_pane.is_empty() {
             return None;
         }
-        let existing_terminal = self.room_terminal_pane_id(&window_id);
-        let primary_agent = self.room_agent_pane_id(&window_id);
+        let layout_tab_id = self.active_window()?.active_tab().id.clone();
+        let tab_index = self.active_window()?.active_tab_index();
+        let leaf_count = self.layout().map_or(0, SplitNode::leaf_count);
+        let existing_terminal = self.find_room_terminal_target_in(&window_id, tab_index, false);
+        let primary_agent = self.primary_agent_in_room(&layout_tab_id);
         let maximized = self.maximized_pane_id().map(str::to_owned);
 
-        // No sibling non-agent terminal pane in this room yet -> create one below at 35% height.
-        let Some(term_pane_id) = existing_terminal else {
+        let Some(term_target) = existing_terminal else {
             return self.split_plain_terminal_below(&active_pane, 65.0);
         };
+        if leaf_count <= 1 {
+            return self.split_plain_terminal_below(&active_pane, 65.0);
+        }
 
-        // If the room is currently maximized:
         if let Some(max_id) = maximized {
             if self.is_plain_terminal_pane(&max_id) {
-                // Terminal was maximized -> tuck back to primary agent if one exists, else unmaximize.
-                if let Some(agent_pane) = primary_agent {
-                    if let Some(window) = self.windows.get_mut(&window_id) {
-                        window.set_active_pane_id(&agent_pane);
-                        window.set_maximized_pane_id(Some(agent_pane.clone()));
+                if let Some(agent_target) = primary_agent {
+                    if let Some(pane) = self.panes.get_mut(&agent_target.pane_id)
+                        && let Some(idx) = pane.tab_index(&agent_target.tab_id)
+                    {
+                        pane.active_tab_index = idx;
                     }
-                    self.clear_attention_without_notification(&agent_pane);
+                    if let Some(window) = self.windows.get_mut(&window_id) {
+                        window.set_active_pane_id(&agent_target.pane_id);
+                        window.set_maximized_pane_id(Some(agent_target.pane_id.clone()));
+                    }
+                    self.clear_attention_without_notification(&agent_target.pane_id);
                     self.notify_model(true);
-                    return Some(agent_pane);
+                    return Some(agent_target.pane_id);
                 }
                 if let Some(window) = self.windows.get_mut(&window_id) {
                     window.set_maximized_pane_id(None);
@@ -490,73 +560,167 @@ impl Workspace {
                 self.notify_model(true);
                 return Some(max_id);
             }
-            // Chat/other pane was maximized -> unfold the room and focus the terminal.
+            if let Some(pane) = self.panes.get_mut(&term_target.pane_id)
+                && let Some(idx) = pane.tab_index(&term_target.tab_id)
+            {
+                pane.active_tab_index = idx;
+            }
             if let Some(window) = self.windows.get_mut(&window_id) {
                 window.set_maximized_pane_id(None);
-                window.set_active_pane_id(&term_pane_id);
+                window.set_active_pane_id(&term_target.pane_id);
             }
             self.clear_visible_command_outcomes();
             self.notify_model(true);
-            return Some(term_pane_id);
+            return Some(term_target.pane_id);
         }
 
-        // Room is unmaximized and has both chat and terminal(s).
         if self.is_plain_terminal_pane(&active_pane) {
-            if let Some(agent_pane) = primary_agent {
-                if let Some(window) = self.windows.get_mut(&window_id) {
-                    window.set_active_pane_id(&agent_pane);
-                    window.set_maximized_pane_id(Some(agent_pane.clone()));
+            if let Some(agent_target) = primary_agent {
+                if let Some(pane) = self.panes.get_mut(&agent_target.pane_id)
+                    && let Some(idx) = pane.tab_index(&agent_target.tab_id)
+                {
+                    pane.active_tab_index = idx;
                 }
-                self.clear_attention_without_notification(&agent_pane);
+                if let Some(window) = self.windows.get_mut(&window_id) {
+                    window.set_active_pane_id(&agent_target.pane_id);
+                    window.set_maximized_pane_id(Some(agent_target.pane_id.clone()));
+                }
+                self.clear_attention_without_notification(&agent_target.pane_id);
                 self.notify_model(true);
-                return Some(agent_pane);
+                return Some(agent_target.pane_id);
             }
-            // Pure terminal room: keep focused.
             return Some(active_pane);
         }
 
-        // Focused pane is not a terminal -> jump focus to the visible terminal pane.
+        if let Some(pane) = self.panes.get_mut(&term_target.pane_id)
+            && let Some(idx) = pane.tab_index(&term_target.tab_id)
+        {
+            pane.active_tab_index = idx;
+        }
         if let Some(window) = self.windows.get_mut(&window_id) {
-            window.set_active_pane_id(&term_pane_id);
+            window.set_active_pane_id(&term_target.pane_id);
         }
         self.clear_visible_command_outcomes();
         self.notify_model(false);
-        Some(term_pane_id)
+        Some(term_target.pane_id)
     }
 
-    /// Ensures the active room has a visible, focused plain terminal pane (creating one below
-    /// at 35% height if needed). Used by `⇧⌘J` and Chat -> "Paste into terminal".
-    pub fn ensure_room_terminal_focused(&mut self) -> Option<String> {
+    /// Ensures the active room has a visible, focused **idle** plain terminal tab for
+    /// "Paste into terminal" (preferring an idle shell in the room, or splitting a fresh 35%
+    /// bottom shell when every existing terminal is busy running `nvim` / a dev server).
+    /// `is_busy_surface` lets the host also exclude alternate-screen terminals (e.g. `nvim`
+    /// without OSC 133). Returns `(target, newly_created)`.
+    pub fn ensure_idle_room_terminal_for_paste(&mut self) -> Option<(TerminalTarget, bool)> {
+        self.ensure_idle_room_terminal_for_paste_where(|_| false)
+    }
+
+    pub fn ensure_idle_room_terminal_for_paste_where(
+        &mut self,
+        is_busy_surface: impl Fn(&TerminalTarget) -> bool,
+    ) -> Option<(TerminalTarget, bool)> {
         let window_id = self.active_window_id.clone();
         let active_pane = self.active_pane_id().to_owned();
         if active_pane.is_empty() {
             return None;
         }
-        if self.is_plain_terminal_pane(&active_pane) {
-            let max_cleared = self.maximized_pane_id().is_some_and(|m| m != active_pane);
-            if max_cleared && let Some(window) = self.windows.get_mut(&window_id) {
-                window.set_maximized_pane_id(None);
+        let tab_index = self.active_window()?.active_tab_index();
+        if let Some(tab) = self.panes.get(&active_pane).and_then(PaneState::active_tab)
+            && tab.pane_type == PaneType::Terminal
+            && tab.agent.is_none()
+            && !self.is_running_command(tab, &active_pane)
+        {
+            let target = TerminalTarget::new(&active_pane, &tab.id);
+            if !is_busy_surface(&target) {
+                let max_cleared = self.maximized_pane_id().is_some_and(|m| m != active_pane);
+                if max_cleared && let Some(window) = self.windows.get_mut(&window_id) {
+                    window.set_maximized_pane_id(None);
+                }
+                self.clear_visible_command_outcomes();
+                if max_cleared {
+                    self.notify_model(true);
+                }
+                return Some((target, false));
             }
-            self.clear_visible_command_outcomes();
-            if max_cleared {
-                self.notify_model(true);
-            }
-            return Some(active_pane);
         }
-        if let Some(term_pane_id) = self.room_terminal_pane_id(&window_id) {
+        if let Some(idle_target) =
+            self.find_idle_room_terminal_target(&window_id, tab_index, &is_busy_surface)
+        {
             let mut layout_changed = false;
+            if let Some(pane) = self.panes.get_mut(&idle_target.pane_id)
+                && let Some(idx) = pane.tab_index(&idle_target.tab_id)
+            {
+                pane.active_tab_index = idx;
+            }
             if let Some(window) = self.windows.get_mut(&window_id) {
-                if window.maximized_pane_id().is_some_and(|m| m != term_pane_id) {
+                if window.maximized_pane_id().is_some_and(|m| m != idle_target.pane_id) {
                     window.set_maximized_pane_id(None);
                     layout_changed = true;
                 }
-                window.set_active_pane_id(&term_pane_id);
+                window.set_active_pane_id(&idle_target.pane_id);
             }
             self.clear_visible_command_outcomes();
             self.notify_model(layout_changed);
-            return Some(term_pane_id);
+            return Some((idle_target, false));
         }
-        self.split_plain_terminal_below(&active_pane, 65.0)
+        let new_pane = self.split_plain_terminal_below(&active_pane, 65.0)?;
+        let new_tab = self.panes.get(&new_pane)?.active_tab()?.id.clone();
+        Some((TerminalTarget::new(new_pane, new_tab), true))
+    }
+
+    /// Ensures the active room has a focused PTY-backed terminal for full-viewport Zen mode
+    /// (`⇧⌘J`): if the active tab is already a terminal surface (plain shell OR CLI agent TUI),
+    /// keeps it; otherwise focuses an existing room terminal or splits a fresh 35% bottom shell.
+    /// Returns `(target, created_new)`.
+    pub fn ensure_room_terminal_for_zen(&mut self) -> Option<(TerminalTarget, bool)> {
+        let window_id = self.active_window_id.clone();
+        let active_pane = self.active_pane_id().to_owned();
+        if active_pane.is_empty() {
+            return None;
+        }
+        if let Some(tab) = self.panes.get(&active_pane).and_then(PaneState::active_tab)
+            && self.is_terminal_surface_tab(tab)
+        {
+            let target = TerminalTarget::new(&active_pane, &tab.id);
+            return Some((target, false));
+        }
+        let tab_index = self.active_window()?.active_tab_index();
+        if let Some(term_target) = self.find_room_terminal_target_in(&window_id, tab_index, false) {
+            if let Some(pane) = self.panes.get_mut(&term_target.pane_id)
+                && let Some(idx) = pane.tab_index(&term_target.tab_id)
+            {
+                pane.active_tab_index = idx;
+            }
+            if let Some(window) = self.windows.get_mut(&window_id) {
+                window.set_active_pane_id(&term_target.pane_id);
+            }
+            self.clear_visible_command_outcomes();
+            self.notify_model(false);
+            return Some((term_target, false));
+        }
+        let new_pane = self.split_plain_terminal_below(&active_pane, 65.0)?;
+        let new_tab = self.panes.get(&new_pane)?.active_tab()?.id.clone();
+        Some((TerminalTarget::new(new_pane, new_tab), true))
+    }
+
+    /// True when `tab` renders a live Ghostty PTY terminal (plain shell or running/ready
+    /// non-chat CLI/TUI agent; stopped dedicated agents have no live PTY).
+    pub fn is_terminal_surface_tab(&self, tab: &PaneTab) -> bool {
+        match tab.pane_type {
+            PaneType::Terminal => true,
+            PaneType::Agent => {
+                (!tab.is_chat() || tab.remote.is_some())
+                    && tab.agent.as_ref().is_none_or(|a| a.status != soprano_types::AgentStatus::Stopped)
+            }
+            PaneType::Browser => false,
+        }
+    }
+
+    /// True when the active tab of `pane_id` renders a Ghostty PTY terminal.
+    pub fn is_terminal_surface_pane(&self, pane_id: &str) -> bool {
+        self.panes
+            .get(pane_id)
+            .and_then(PaneState::active_tab)
+            .is_some_and(|tab| self.is_terminal_surface_tab(tab))
     }
 
     /// Splits a plain Ghostty terminal pane below `pane_id` with `first_percent` given to the
@@ -612,17 +776,72 @@ impl Workspace {
             .is_some_and(|tab| tab.pane_type == PaneType::Terminal && tab.agent.is_none())
     }
 
-    fn room_terminal_pane_id(&self, window_id: &str) -> Option<String> {
-        let layout = self.windows.get(window_id)?.layout()?;
-        layout.ordered_leaf_ids().into_iter().find(|id| self.is_plain_terminal_pane(id))
+    fn find_room_terminal_target_in(
+        &self,
+        window_id: &str,
+        tab_index: usize,
+        running_only: bool,
+    ) -> Option<TerminalTarget> {
+        let layout = self.windows.get(window_id)?.tabs().get(tab_index)?.layout.as_ref()?;
+        for pane_id in layout.ordered_leaf_ids() {
+            let Some(pane) = self.panes.get(&pane_id) else { continue };
+            if let Some(tab) = pane.active_tab()
+                && tab.pane_type == PaneType::Terminal
+                && tab.agent.is_none()
+                && (!running_only || self.is_running_command(tab, &pane_id))
+            {
+                return Some(TerminalTarget::new(&pane_id, &tab.id));
+            }
+        }
+        for pane_id in layout.ordered_leaf_ids() {
+            let Some(pane) = self.panes.get(&pane_id) else { continue };
+            for tab in &pane.tabs {
+                if tab.pane_type == PaneType::Terminal
+                    && tab.agent.is_none()
+                    && (!running_only || self.is_running_command(tab, &pane_id))
+                {
+                    return Some(TerminalTarget::new(&pane_id, &tab.id));
+                }
+            }
+        }
+        None
     }
 
-    fn room_agent_pane_id(&self, window_id: &str) -> Option<String> {
-        let layout = self.windows.get(window_id)?.layout()?;
-        layout
-            .ordered_leaf_ids()
-            .into_iter()
-            .find(|id| self.panes.get(id).is_some_and(|pane| pane.tabs.iter().any(|tab| tab.agent.is_some())))
+    fn find_idle_room_terminal_target(
+        &self,
+        window_id: &str,
+        tab_index: usize,
+        is_busy_surface: &dyn Fn(&TerminalTarget) -> bool,
+    ) -> Option<TerminalTarget> {
+        let layout = self.windows.get(window_id)?.tabs().get(tab_index)?.layout.as_ref()?;
+        for pane_id in layout.ordered_leaf_ids() {
+            let Some(pane) = self.panes.get(&pane_id) else { continue };
+            if let Some(tab) = pane.active_tab()
+                && tab.pane_type == PaneType::Terminal
+                && tab.agent.is_none()
+                && !self.is_running_command(tab, &pane_id)
+            {
+                let target = TerminalTarget::new(&pane_id, &tab.id);
+                if !is_busy_surface(&target) {
+                    return Some(target);
+                }
+            }
+        }
+        for pane_id in layout.ordered_leaf_ids() {
+            let Some(pane) = self.panes.get(&pane_id) else { continue };
+            for tab in &pane.tabs {
+                if tab.pane_type == PaneType::Terminal
+                    && tab.agent.is_none()
+                    && !self.is_running_command(tab, &pane_id)
+                {
+                    let target = TerminalTarget::new(&pane_id, &tab.id);
+                    if !is_busy_surface(&target) {
+                        return Some(target);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Focuses one pane tab. `reveal_in_sidebar` unfolds the window group the sidebar lists it
@@ -660,6 +879,7 @@ impl Workspace {
         if let Some(pane) = self.panes.get_mut(pane_id) {
             pane.active_tab_index = index;
         }
+        self.record_last_agent_in_room(pane_id, tab_id);
         self.clear_attention_without_notification(pane_id);
         self.clear_outcomes_in_pane(pane_id);
         self.notify_model(window_changed || layout_tab_changed);
@@ -675,6 +895,12 @@ impl Workspace {
             layout.adjacent_pane(&active, direction).or_else(|| layout.wrapping_pane(&active, direction))
         {
             self.set_active_pane_id(&target);
+            if let Some(tab_id) =
+                self.panes.get(&target).and_then(PaneState::active_tab).map(|t| t.id.clone())
+            {
+                self.record_last_agent_in_room(&target, &tab_id);
+            }
+            self.clear_visible_command_outcomes();
         }
         self.notify_model(false);
     }
@@ -768,26 +994,48 @@ impl Workspace {
         self.notify_model(true);
     }
 
-    /// Explicitly sets or clears the active room's maximized pane (used by zen mode enter &
-    /// exact restore). Only maximizes when the room has more than one pane and contains `pane_id`.
+    /// Explicitly sets or clears the active room's maximized pane.
     pub fn set_room_maximized_pane(&mut self, pane_id: Option<&str>) {
+        let Some(layout_tab_id) = self.active_window().map(|w| w.active_tab().id.clone()) else {
+            return;
+        };
+        self.set_layout_tab_maximized_pane(&layout_tab_id, pane_id);
+    }
+
+    /// Explicitly sets or clears `maximized_pane_id` on a specific `layout_tab_id` (even when
+    /// another room is active), validating that the room has >1 pane and contains `pane_id`.
+    pub fn set_layout_tab_maximized_pane(&mut self, layout_tab_id: &str, pane_id: Option<&str>) {
+        let Some(window_id) = self.window_containing_layout_tab(layout_tab_id).map(|w| w.id.clone()) else {
+            return;
+        };
+        let Some(tab_index) = self.windows.get(&window_id).and_then(|w| w.tab_index_of(layout_tab_id)) else {
+            return;
+        };
         let valid = pane_id.filter(|id| {
             self.panes.contains_key(*id)
-                && self.layout().is_some_and(|layout| layout.leaf_count() > 1 && layout.contains_leaf(id))
+                && self
+                    .windows
+                    .get(&window_id)
+                    .and_then(|w| w.tabs().get(tab_index))
+                    .and_then(|t| t.layout.as_ref())
+                    .is_some_and(|layout| layout.leaf_count() > 1 && layout.contains_leaf(id))
         });
-        let current = self.maximized_pane_id().map(str::to_owned);
         let next = valid.map(str::to_owned);
-        if current == next {
-            return;
+        let changed =
+            self.windows.get_mut(&window_id).and_then(|w| w.tab_mut(tab_index)).is_some_and(|tab| {
+                if tab.maximized_pane_id == next {
+                    return false;
+                }
+                if let Some(ref id) = next {
+                    tab.active_pane_id = id.clone();
+                }
+                tab.maximized_pane_id = next;
+                true
+            });
+        if changed {
+            self.clear_visible_command_outcomes();
+            self.notify_model(true);
         }
-        if let Some(window) = self.windows.get_mut(&self.active_window_id) {
-            if let Some(ref id) = next {
-                window.set_active_pane_id(id);
-            }
-            window.set_maximized_pane_id(next);
-        }
-        self.clear_visible_command_outcomes();
-        self.notify_model(true);
     }
 
     // MARK: - Pane tabs
@@ -828,6 +1076,7 @@ impl Workspace {
         pane.tabs.push(tab);
         pane.active_tab_index = pane.tabs.len() - 1;
         let (window_changed, layout_tab_changed) = self.bring_pane_forward(&window_id, pane_id);
+        self.record_last_agent_in_room(pane_id, &tab_id);
         self.notify_model(window_changed || layout_tab_changed);
         Some(tab_id)
     }
@@ -856,8 +1105,13 @@ impl Workspace {
             return;
         }
         pane.active_tab_index = index(pane);
+        let tab_id = pane.active_tab().map(|t| t.id.clone());
         let (window_changed, layout_tab_changed) = self.bring_pane_forward(&window_id, pane_id);
+        if let Some(tab_id) = tab_id {
+            self.record_last_agent_in_room(pane_id, &tab_id);
+        }
         self.clear_attention_without_notification(pane_id);
+        self.clear_visible_command_outcomes();
         self.notify_model(window_changed || layout_tab_changed);
     }
 

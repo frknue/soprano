@@ -136,7 +136,12 @@ struct ZenRestore {
     prev_sidebar_visible: bool,
     prev_right_sidebar_open: bool,
     prev_maximized_pane: Option<String>,
+    prev_active_pane: String,
+    prev_active_tab: Option<String>,
+    prev_leaf_count: usize,
+    created_terminal: bool,
     pane_id: String,
+    tab_id: String,
     layout_tab_id: String,
 }
 
@@ -591,6 +596,13 @@ impl MainView {
                 self.sync_main_subagent_drawer(cx);
                 self.after_right_sidebar_toggle(window, cx);
             }
+            Command::OpenSubagentsDrawer => {
+                self.right_sidebar.update(cx, |sidebar, cx| sidebar.open_subagents(window, cx));
+                self.sync_main_subagent_drawer(cx);
+                if !self.right_sidebar.read(cx).contains_focus(window, cx) {
+                    self.return_keyboard_focus_to_panes(window, cx);
+                }
+            }
             Command::OpenSettings => self.show_settings(None, window, cx),
             Command::OpenAccountsSettings => self.show_settings(Some(SettingsTab::Accounts), window, cx),
             Command::OpenSettingsFile => {
@@ -729,21 +741,24 @@ impl MainView {
             Command::NewTerminalBeside => self.spawn_terminal_beside(window, cx),
             Command::UnfoldRoomTerminals(pane_id) => {
                 self.exit_zen_mode_if_active(false, window, cx);
-                self.workspace.update(cx, |ws| ws.unfold_room_terminals(&pane_id));
-                self.sync_keyboard_focus(window, cx);
+                if self.workspace.update(cx, |ws| ws.unfold_room_terminals(&pane_id)).is_none() {
+                    self.toast(ToastLevel::Warning, "This room already has the maximum number of panes.", cx);
+                } else {
+                    self.return_keyboard_focus_to_panes(window, cx);
+                }
             }
             Command::FocusAgentCard { pane_id, tab_id } => {
-                self.exit_zen_mode_if_active(false, window, cx);
                 self.workspace.update(cx, |ws| ws.focus_agent_card(&pane_id, &tab_id));
-                self.sync_keyboard_focus(window, cx);
+                self.exit_zen_mode_if_active(false, window, cx);
+                self.return_keyboard_focus_to_panes(window, cx);
             }
             Command::FocusStandaloneRoom { layout_tab_id } => {
+                self.workspace.update(cx, |ws| ws.focus_standalone_terminal_room(&layout_tab_id));
                 self.exit_zen_mode_if_active(false, window, cx);
-                self.workspace.update(cx, |ws| ws.activate_layout_tab(&layout_tab_id));
-                self.sync_keyboard_focus(window, cx);
+                self.return_keyboard_focus_to_panes(window, cx);
             }
             Command::OpenWorkspaceOverview => {
-                let items = palette::workspace_overview_items(&self.workspace, cx);
+                let items = palette::workspace_overview_items(&self.workspace, &self.shell, cx);
                 self.show_picker(
                     items,
                     Some("Workspace Overview — search sessions, windows, rooms and panes…"),
@@ -755,6 +770,7 @@ impl MainView {
             Command::NewThread => self.open_new_thread_picker(window, cx),
             Command::ExitZenMode => self.exit_zen_mode_if_active(true, window, cx),
             Command::JumpToUrgentAgent => self.jump_to_urgent_agent(window, cx),
+            Command::ReturnFocusToPanes => self.return_keyboard_focus_to_panes(window, cx),
             Command::ShowNotice { title, message } => {
                 self.present_dialog(DialogContent::alert(title, message), |_, _, _| {}, window, cx)
             }
@@ -770,12 +786,19 @@ impl MainView {
         let ws = self.workspace.clone();
         match command {
             BindingCommand::SelectAgent(number) => {
-                let target = usize::try_from(number)
-                    .ok()
-                    .and_then(|n| crate::views::sidebar::agent_target(ws.read(cx), n));
+                let sidebar_visible = self.shell.read(cx).sidebar_visible;
+                let target = usize::try_from(number).ok().and_then(|n| {
+                    if sidebar_visible {
+                        self.sidebar.read(cx).agent_target(n)
+                    } else {
+                        crate::views::sidebar::agent_target(ws.read(cx), n)
+                    }
+                });
                 if let Some(target) = target {
-                    ws.update(cx, |ws| ws.focus_tab(&target.pane_id, &target.tab_id, true));
+                    ws.update(cx, |ws| ws.focus_agent_card(&target.pane_id, &target.tab_id));
+                    self.exit_zen_mode_if_active(false, window, cx);
                     self.close_page(true, window, cx);
+                    self.return_keyboard_focus_to_panes(window, cx);
                 }
             }
             BindingCommand::LaunchAgent(id) => {
@@ -811,11 +834,11 @@ impl MainView {
                 if self.zen_terminal.is_some() {
                     self.exit_zen_mode_if_active(true, window, cx);
                 } else {
-                    let is_plain_term = {
+                    let is_term_surface = {
                         let r = ws.read(cx);
-                        r.is_plain_terminal_pane(r.active_pane_id())
+                        r.is_terminal_surface_pane(r.active_pane_id())
                     };
-                    if is_plain_term {
+                    if is_term_surface {
                         self.toggle_zen_terminal(window, cx);
                     } else {
                         ws.update(cx, |ws| ws.toggle_maximize());
@@ -2153,15 +2176,24 @@ impl MainView {
         }) {
             self.subagent_drawer.update(cx, |drawer, cx| drawer.reset_for_parent(cx));
         }
-        // If a zen terminal pane closed or the user switched to another room, cleanly exit zen.
+        // Enforce Zen mode invariants: if the room changed, another pane/tab took focus,
+        // the active tab ceased to be a live terminal surface (e.g. CLI→Chat or stopped CLI),
+        // splits were revealed, or the zen terminal closed, cleanly exit Zen.
         if let Some(zen) = &self.zen_terminal {
             let ws = self.workspace.read(cx);
-            let still_same_room = ws.pane(&zen.pane_id).is_some()
-                && ws.active_window().is_some_and(|w| w.active_tab().id == zen.layout_tab_id);
-            if !still_same_room {
+            let same_room = ws.active_window().is_some_and(|w| w.active_tab().id == zen.layout_tab_id);
+            let same_pane = ws.active_pane_id() == zen.pane_id;
+            let same_terminal_tab = ws
+                .pane(&zen.pane_id)
+                .and_then(|p| p.active_tab())
+                .is_some_and(|t| t.id == zen.tab_id && ws.is_terminal_surface_tab(t));
+            let still_maximized = ws.layout().is_none_or(|l| l.leaf_count() <= 1)
+                || ws.maximized_pane_id() == Some(zen.pane_id.as_str());
+            if !(same_room && same_pane && same_terminal_tab && still_maximized) {
                 self.exit_zen_mode_if_active(false, window, cx);
             }
         }
+        self.content.update(cx, |host, cx| host.sync_terminal_quote_pills(cx));
         self.sync_right_sidebar(window, cx);
         self.sync_main_subagent_drawer(cx);
         if self.picker.is_none() && self.dialog.is_none() && self.settings.is_none() {
@@ -2244,8 +2276,11 @@ impl MainView {
             self.exit_zen_mode_if_active(false, window, cx);
         }
         self.close_page(false, window, cx);
-        self.workspace.update(cx, |ws| ws.toggle_room_terminal());
-        self.sync_keyboard_focus(window, cx);
+        if self.workspace.update(cx, |ws| ws.toggle_room_terminal()).is_none() {
+            self.toast(ToastLevel::Warning, "This room already has the maximum number of panes.", cx);
+            return;
+        }
+        self.return_keyboard_focus_to_panes(window, cx);
     }
 
     fn spawn_terminal_beside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2253,6 +2288,15 @@ impl MainView {
             self.exit_zen_mode_if_active(false, window, cx);
         }
         self.close_page(false, window, cx);
+        // Validate pane capacity BEFORE touching sidebar visibility.
+        let can_add = {
+            let ws = self.workspace.read(cx);
+            ws.can_add_pane(ws.active_window_id())
+        };
+        if !can_add {
+            self.toast(ToastLevel::Warning, "This room already has the maximum number of panes.", cx);
+            return;
+        }
         // Preserve explicitly opened right inspection surfaces (`⌘L`) by collapsing the inbox first
         // if horizontal space is tight for side-by-side splits.
         let zoom = cx.soprano_theme().zoom();
@@ -2266,7 +2310,7 @@ impl MainView {
             });
         }
         self.workspace.update(cx, |ws| ws.spawn_terminal(None));
-        self.sync_keyboard_focus(window, cx);
+        self.return_keyboard_focus_to_panes(window, cx);
     }
 
     fn toggle_zen_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2277,17 +2321,27 @@ impl MainView {
         self.close_page(false, window, cx);
         let prev_sidebar_visible = self.shell.read(cx).sidebar_visible;
         let prev_right_sidebar_open = self.right_sidebar.read(cx).is_open();
-        let prev_maximized_pane = self.workspace.read(cx).maximized_pane_id().map(str::to_owned);
+        let (prev_maximized_pane, prev_active_pane, prev_active_tab, prev_leaf_count) = {
+            let ws = self.workspace.read(cx);
+            let active_pane = ws.active_pane_id().to_owned();
+            let active_tab = ws.pane(&active_pane).and_then(|p| p.active_tab()).map(|t| t.id.clone());
+            let leaf_count = ws.layout().map_or(1, soprano_model::SplitNode::leaf_count);
+            (ws.maximized_pane_id().map(str::to_owned), active_pane, active_tab, leaf_count)
+        };
 
-        let Some(term_pane_id) = self.workspace.update(cx, |ws| ws.ensure_room_terminal_focused()) else {
+        let Some((term_target, created_terminal)) =
+            self.workspace.update(cx, |ws| ws.ensure_room_terminal_for_zen())
+        else {
+            self.toast(ToastLevel::Warning, "This room already has the maximum number of panes.", cx);
             return;
         };
         let Some(layout_tab_id) =
-            self.workspace.read(cx).layout_tab_id_of_pane(&term_pane_id).map(str::to_owned)
+            self.workspace.read(cx).layout_tab_id_of_pane(&term_target.pane_id).map(str::to_owned)
         else {
             return;
         };
-        self.workspace.update(cx, |ws| ws.set_room_maximized_pane(Some(&term_pane_id)));
+        self.workspace
+            .update(cx, |ws| ws.set_layout_tab_maximized_pane(&layout_tab_id, Some(&term_target.pane_id)));
         self.shell.update(cx, |shell, cx| {
             shell.sidebar_visible = false;
             shell.zen_mode = true;
@@ -2300,29 +2354,83 @@ impl MainView {
             prev_sidebar_visible,
             prev_right_sidebar_open,
             prev_maximized_pane,
-            pane_id: term_pane_id,
+            prev_active_pane,
+            prev_active_tab,
+            prev_leaf_count,
+            created_terminal,
+            pane_id: term_target.pane_id,
+            tab_id: term_target.tab_id,
             layout_tab_id,
         });
-        self.sync_keyboard_focus(window, cx);
+        self.return_keyboard_focus_to_panes(window, cx);
         cx.notify();
     }
 
-    fn exit_zen_mode_if_active(&mut self, restore_layout: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn exit_zen_mode_if_active(
+        &mut self,
+        explicit_restore: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(restore) = self.zen_terminal.take() else { return };
         self.shell.update(cx, |shell, cx| {
             shell.zen_mode = false;
             shell.sidebar_visible = restore.prev_sidebar_visible;
             cx.notify();
         });
-        if restore.prev_right_sidebar_open {
-            self.right_sidebar.update(cx, |sidebar, cx| sidebar.set_open(true, window, cx));
+        // Symmetrically restore the right sidebar to its exact pre-zen state.
+        if self.right_sidebar.read(cx).is_open() != restore.prev_right_sidebar_open {
+            self.right_sidebar.update(cx, |sidebar, cx| {
+                sidebar.set_open(restore.prev_right_sidebar_open, window, cx);
+            });
         }
-        if restore_layout {
-            self.workspace
-                .update(cx, |ws| ws.set_room_maximized_pane(restore.prev_maximized_pane.as_deref()));
+        if explicit_restore && restore.created_terminal && restore.prev_leaf_count <= 1 {
+            // Zen itself created the terminal from a calm 1-pane view: tuck the new terminal
+            // cleanly behind the original pane while keeping the terminal process alive.
+            self.workspace.update(cx, |ws| {
+                ws.set_layout_tab_maximized_pane(&restore.layout_tab_id, Some(&restore.prev_active_pane));
+                if let Some(tab_id) = &restore.prev_active_tab
+                    && ws.tab(&restore.prev_active_pane, tab_id).is_some()
+                {
+                    ws.focus_agent_card(&restore.prev_active_pane, tab_id);
+                } else if ws.pane(&restore.prev_active_pane).is_some() {
+                    ws.focus_pane(&restore.prev_active_pane);
+                }
+            });
+        } else if explicit_restore {
+            self.workspace.update(cx, |ws| {
+                ws.set_layout_tab_maximized_pane(
+                    &restore.layout_tab_id,
+                    restore.prev_maximized_pane.as_deref(),
+                );
+                if let Some(tab_id) = &restore.prev_active_tab
+                    && ws.tab(&restore.prev_active_pane, tab_id).is_some()
+                {
+                    ws.focus_agent_card(&restore.prev_active_pane, tab_id);
+                } else if ws.pane(&restore.prev_active_pane).is_some() {
+                    ws.focus_pane(&restore.prev_active_pane);
+                }
+            });
+        } else {
+            // Auto-exit (split opened, tab/pane navigated, room switched, or CLI→Chat/stopped):
+            // only restore `prev_maximized_pane` when leaving the Zen room or when the active pane
+            // is already `prev_maximized_pane`; otherwise clear maximize so newly opened panes
+            // and the currently focused pane stay visible.
+            let restore_prev_max = {
+                let ws = self.workspace.read(cx);
+                let same_room =
+                    ws.active_window().is_some_and(|w| w.active_tab().id == restore.layout_tab_id);
+                let active_is_prev_max =
+                    restore.prev_maximized_pane.as_deref().is_some_and(|prev| ws.active_pane_id() == prev);
+                !same_room || active_is_prev_max
+            };
+            let target_max = restore_prev_max.then_some(restore.prev_maximized_pane.as_deref()).flatten();
+            self.workspace.update(cx, |ws| {
+                ws.set_layout_tab_maximized_pane(&restore.layout_tab_id, target_max);
+            });
         }
         self.sync_right_sidebar(window, cx);
-        self.sync_keyboard_focus(window, cx);
+        self.return_keyboard_focus_to_panes(window, cx);
         cx.notify();
     }
 
@@ -2343,15 +2451,15 @@ impl MainView {
             });
             entries.into_iter().next()
         };
+        if let Some(entry) = urgent {
+            self.workspace.update(cx, |ws| ws.focus_agent_card(&entry.pane_id, &entry.tab_id));
+        }
         self.exit_zen_mode_if_active(false, window, cx);
         self.shell.update(cx, |shell, cx| {
             shell.set_sidebar_visible(true);
             cx.notify();
         });
-        if let Some(entry) = urgent {
-            self.workspace.update(cx, |ws| ws.focus_agent_card(&entry.pane_id, &entry.tab_id));
-            self.sync_keyboard_focus(window, cx);
-        }
+        self.return_keyboard_focus_to_panes(window, cx);
     }
 
     fn open_new_thread_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2365,7 +2473,7 @@ impl MainView {
             .unwrap_or_else(|| "claude-code".into());
         let workspace = self.workspace.clone();
         let shell = self.shell.clone();
-        let items: Vec<PaletteEntry> = choices
+        let mut items: Vec<PaletteEntry> = choices
             .into_iter()
             .map(|choice| {
                 let ws = workspace.clone();
@@ -2383,11 +2491,50 @@ impl MainView {
                             ws.update(cx, |ws| ws.open_thread_with_mode(&pid, &cwd, None, as_chat))
                         {
                             ws.update(cx, |ws| ws.focus_agent_card(&target.pane_id, &target.tab_id));
+                            dispatch(&sh, Command::LeavePage, cx);
                         }
                     }),
                 }
             })
             .collect();
+        // Always include a folder chooser so empty/unconfigured workspaces never hit a dead end.
+        let ws_choose = workspace.clone();
+        let sh_choose = shell.clone();
+        let pid_choose = profile_id;
+        items.push(PaletteEntry {
+            item: soprano_ui::PickerItem::new("new-thread-choose-dir", "Choose Folder…")
+                .icon(soprano_ui::IconName::ADD_PROJECT)
+                .description("Pick any directory on disk for a new agent thread")
+                .search_text("choose folder directory browse open"),
+            action: Rc::new(move |_, _, cx| {
+                let receiver = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some("Choose folder for new thread".into()),
+                });
+                let ws = ws_choose.clone();
+                let sh = sh_choose.clone();
+                let pid = pid_choose.clone();
+                cx.spawn(async move |cx| {
+                    if let Ok(Ok(Some(paths))) = receiver.await
+                        && let Some(dir) = paths.into_iter().next()
+                    {
+                        let cwd = dir.to_string_lossy().into_owned();
+                        cx.update(|cx| {
+                            let as_chat = sh.read(cx).launches_as_chat(&pid);
+                            if let Some(target) =
+                                ws.update(cx, |ws| ws.open_thread_with_mode(&pid, &cwd, None, as_chat))
+                            {
+                                ws.update(cx, |ws| ws.focus_agent_card(&target.pane_id, &target.tab_id));
+                                dispatch(&sh, Command::LeavePage, cx);
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }),
+        });
         self.show_picker(items, Some("New Thread — choose a project…"), Vec::new(), window, cx);
     }
 
@@ -2406,46 +2553,95 @@ impl MainView {
             self.toast(ToastLevel::Info, "No agent thread in this room to quote into.", cx);
             return;
         };
-        if self.zen_terminal.is_some() {
-            self.exit_zen_mode_if_active(false, window, cx);
-        }
         let is_chat = self
             .workspace
             .read(cx)
             .tab(&agent_target.pane_id, &agent_target.tab_id)
             .is_some_and(|t| t.is_chat());
-        if is_chat {
-            // Focus the chat and tuck the terminal so the composer is front and center.
+        if !is_chat {
+            // Verify CLI agent isn't stopped before mutating focus or clearing selection.
+            let is_stopped = self
+                .workspace
+                .read(cx)
+                .agent(&agent_target.pane_id, &agent_target.tab_id)
+                .is_some_and(|a| a.status == soprano_types::AgentStatus::Stopped);
+            if is_stopped {
+                self.toast(
+                    ToastLevel::Warning,
+                    "The agent in this room is stopped — restart it to quote into it.",
+                    cx,
+                );
+                return;
+            }
+        }
+        if self.zen_terminal.is_some() {
+            self.exit_zen_mode_if_active(false, window, cx);
+        }
+        let delivered = if is_chat {
             self.workspace.update(cx, |ws| {
                 ws.focus_agent_card(&agent_target.pane_id, &agent_target.tab_id);
                 ws.set_room_maximized_pane(Some(&agent_target.pane_id));
             });
-            self.content.update(cx, |host, cx| {
-                host.quote_in_chat(&agent_target, text, window, cx);
-            });
+            self.content.update(cx, |host, cx| host.quote_in_chat(&agent_target, text, window, cx))
         } else {
             self.workspace.update(cx, |ws| ws.focus_agent_card(&agent_target.pane_id, &agent_target.tab_id));
-            self.content.update(cx, |host, cx| {
-                host.paste_command_into_terminal(&agent_target, text, window, cx);
-            });
-            self.sync_keyboard_focus(window, cx);
+            let ok = self
+                .content
+                .update(cx, |host, cx| host.paste_command_into_terminal(&agent_target, text, window, cx));
+            if ok {
+                self.sync_keyboard_focus(window, cx);
+            }
+            ok
+        };
+        if delivered {
+            self.content.update(cx, |host, cx| host.clear_terminal_selection(target, cx));
+        } else {
+            self.toast(ToastLevel::Warning, "Could not deliver quote to the room's agent.", cx);
         }
     }
 
     fn handle_paste_into_terminal(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(term_pane_id) = self.workspace.update(cx, |ws| ws.ensure_room_terminal_focused()) else {
+        let alt_screen_targets: HashSet<TerminalTarget> = {
+            let ws = self.workspace.read(cx);
+            let content = self.content.read(cx);
+            ws.layout()
+                .map(|layout| {
+                    layout
+                        .ordered_leaf_ids()
+                        .into_iter()
+                        .flat_map(|pane_id| {
+                            ws.pane(&pane_id)
+                                .map(|pane| {
+                                    pane.tabs
+                                        .iter()
+                                        .filter(|tab| {
+                                            tab.pane_type == soprano_model::PaneType::Terminal
+                                                && tab.agent.is_none()
+                                        })
+                                        .map(|tab| TerminalTarget::new(&pane.id, &tab.id))
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default()
+                        })
+                        .filter(|target| content.is_terminal_alt_screen(target, cx))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let Some((target, _created)) = self.workspace.update(cx, |ws| {
+            ws.ensure_idle_room_terminal_for_paste_where(|t| alt_screen_targets.contains(t))
+        }) else {
+            self.toast(
+                ToastLevel::Warning,
+                "Could not open an idle terminal (room is at the 20-pane limit).",
+                cx,
+            );
             return;
         };
-        let Some(term_tab_id) =
-            self.workspace.read(cx).pane(&term_pane_id).and_then(|p| p.active_tab()).map(|t| t.id.clone())
-        else {
-            return;
-        };
-        let target = TerminalTarget::new(term_pane_id, term_tab_id);
         self.content.update(cx, |host, cx| {
             host.paste_command_into_terminal(&target, text, window, cx);
         });
-        self.sync_keyboard_focus(window, cx);
+        self.return_keyboard_focus_to_panes(window, cx);
     }
 
     fn present_clipboard_prompt(
@@ -2651,10 +2847,14 @@ impl MainView {
     }
 
     /// Writes the window frame and, with `restoreLastSession`, the workspace (quit and close).
+    /// Transient Zen maximization is never persisted on quit.
     pub fn save_last_workspace_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_window_frame(window, cx);
         if !self.shell.read(cx).settings.restore_last_session {
             return;
+        }
+        if self.zen_terminal.is_some() {
+            self.exit_zen_mode_if_active(true, window, cx);
         }
         let snapshot = self.workspace.read(cx).snapshot_workspace();
         soprano_model::WorkspaceSession::save_last(&snapshot, &self.services.state);
@@ -2670,6 +2870,7 @@ impl MainView {
     fn keys_captured(&self, window: &Window, cx: &App) -> bool {
         self.picker.is_some()
             || self.dialog.is_some()
+            || self.sidebar.read(cx).contains_focus(window, cx)
             || self
                 .settings
                 .as_ref()
@@ -2805,7 +3006,10 @@ impl MainView {
             && !content.owns_focus(window, cx)
             && !self.focus.is_focused(window)
             && !self.shell.read(cx).popup.is_some();
-        if focused_elsewhere && self.right_sidebar.read(cx).contains_focus(window, cx) {
+        if focused_elsewhere
+            && (self.right_sidebar.read(cx).contains_focus(window, cx)
+                || self.sidebar.read(cx).contains_focus(window, cx))
+        {
             return;
         }
         let pane_id = self.workspace.read(cx).active_pane_id().to_owned();

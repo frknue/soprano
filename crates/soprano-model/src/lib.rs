@@ -23,6 +23,6 @@ pub use split_node::{PaneEdge, PaneFrame, SplitBranch, SplitBranchSide, SplitNod
 pub use window::{LayoutTab, TerminalSessionState, WorkspaceWindowState};
 pub use workspace::{
     ActiveLocation, ActivitySummary, AgentDashboardEntry, AgentReadinessGeneration, CloseConfirmation,
-    CloseOutcome, CloseRequest, CommandOutcome, PaneShortcut, RoomTerminalInfo, StandaloneTerminalRoom,
-    TerminalLifecycleAction, Workspace, WorkspaceChange, WorkspaceEvent,
+    CloseOutcome, CloseRequest, CommandOutcome, PaneShortcut, RoomTerminalInfo, StandaloneRoomKind,
+    StandaloneTerminalRoom, TerminalLifecycleAction, Workspace, WorkspaceChange, WorkspaceEvent,
 };

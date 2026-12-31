@@ -102,6 +102,9 @@ pub struct TimelineView {
     pub(crate) menu: Option<(Entity<ContextMenu>, Subscription)>,
     /// The host has a composer that takes quotes and messages to edit.
     has_composer: bool,
+    /// The host can receive "Paste into terminal" actions (true in main window, false in
+    /// standalone Agent Dashboard where no room terminal sits beside the chat).
+    pub(crate) can_paste_to_terminal: bool,
     /// A press in the timeline may be selecting text.
     selecting: bool,
     /// The selected text and where its "Quote" pill shows.
@@ -177,6 +180,7 @@ impl TimelineView {
             copy_reset: None,
             menu: None,
             has_composer: false,
+            can_paste_to_terminal: false,
             selecting: false,
             quote_offer: None,
             diffs: HashMap::new(),
@@ -208,6 +212,11 @@ impl TimelineView {
     /// messages come back to it to be edited ([`TimelineEvent`]).
     pub fn set_has_composer(&mut self, has_composer: bool) {
         self.has_composer = has_composer;
+    }
+
+    /// Sets whether "Paste into terminal" buttons and selection pills are offered.
+    pub fn set_can_paste_to_terminal(&mut self, enabled: bool) {
+        self.can_paste_to_terminal = enabled;
     }
 
     /// The rows on screen, in order.
@@ -874,29 +883,31 @@ impl TimelineView {
             cx.emit(TimelineEvent::QuoteRequested(text));
             cx.notify();
         }));
-        let term_pill = soprano_ui::floating_pill(
-            "timeline-paste-terminal",
-            IconName::Terminal,
-            "To terminal",
-            t.chat_zoom_factor(),
-            t,
-        )
-        .cursor_pointer()
-        .tooltip(soprano_ui::tooltip("Paste selection into room terminal (does not run)"))
-        .on_click(cx.listener(|this, _, window, cx| {
-            let Some((text, _)) = this.quote_offer.take() else { return };
-            TextSelection::clear(window, cx);
-            cx.emit(TimelineEvent::PasteIntoTerminal(text));
-            cx.notify();
-        }));
-        let bar = div()
+        let mut bar = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(t.cz(4.0))
             .on_mouse_down_out(cx.listener(|this, _, _, cx| this.withdraw_quote(cx)))
-            .child(quote_pill)
-            .child(term_pill);
+            .child(quote_pill);
+        if self.can_paste_to_terminal {
+            let term_pill = soprano_ui::floating_pill(
+                "timeline-paste-terminal",
+                IconName::Terminal,
+                "To terminal",
+                t.chat_zoom_factor(),
+                t,
+            )
+            .cursor_pointer()
+            .tooltip(soprano_ui::tooltip("Paste selection into room terminal (does not run)"))
+            .on_click(cx.listener(|this, _, window, cx| {
+                let Some((text, _)) = this.quote_offer.take() else { return };
+                TextSelection::clear(window, cx);
+                cx.emit(TimelineEvent::PasteIntoTerminal(text));
+                cx.notify();
+            }));
+            bar = bar.child(term_pill);
+        }
         Some(soprano_ui::floating(*position, bar))
     }
 

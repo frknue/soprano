@@ -193,6 +193,7 @@ impl Workspace {
                             layout: Some(layout),
                             active_pane_id,
                             maximized_pane_id,
+                            last_agent_target: None,
                         });
                     }
                     let Some(first_pane_id) = restored_tabs
@@ -267,6 +268,7 @@ impl Workspace {
                             layout: Some(layout),
                             active_pane_id,
                             maximized_pane_id: None,
+                            last_agent_target: None,
                         }],
                         0,
                     ),
