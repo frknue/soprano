@@ -28,7 +28,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use chrono::Utc;
 use soprano_launch::command_runner::{
-    CancelToken, CommandRunner, LineHandler, RunOptions, StdinChannel, first_url,
+    CancelToken, CommandRunner, LineHandler, RunOptions, StdinChannel, first_url, stripping_terminal_codes,
 };
 
 use crate::error::{AccountResult, AgyAccountError};
@@ -371,11 +371,12 @@ impl AgyAccountManager {
     pub fn add_account(
         &self,
         on_sign_in_url: LineHandler,
+        on_needs_code: Arc<dyn Fn() + Send + Sync>,
         stdin: &StdinChannel,
         cancel: &CancelToken,
     ) -> AccountResult<ManagedAccountRecord> {
         let previous = self.prepare_live_for_sign_in()?;
-        let login = match self.run_sign_in(on_sign_in_url, stdin, cancel) {
+        let login = match self.run_sign_in(on_sign_in_url, on_needs_code, stdin, cancel) {
             Ok(login) => login,
             Err(error) => {
                 self.restore_live(&previous);
@@ -396,6 +397,7 @@ impl AgyAccountManager {
         &self,
         account_id: &str,
         on_sign_in_url: LineHandler,
+        on_needs_code: Arc<dyn Fn() + Send + Sync>,
         stdin: &StdinChannel,
         cancel: &CancelToken,
     ) -> AccountResult<()> {
@@ -403,7 +405,7 @@ impl AgyAccountManager {
             return Err(AgyAccountError::UnknownAccount.into());
         }
         let previous = self.prepare_live_for_sign_in()?;
-        let login = match self.run_sign_in(on_sign_in_url, stdin, cancel) {
+        let login = match self.run_sign_in(on_sign_in_url, on_needs_code, stdin, cancel) {
             Ok(login) => login,
             Err(error) => {
                 self.restore_live(&previous);
@@ -541,12 +543,23 @@ impl AgyAccountManager {
     fn run_sign_in(
         &self,
         on_sign_in_url: LineHandler,
+        on_needs_code: Arc<dyn Fn() + Send + Sync>,
         stdin: &StdinChannel,
         cancel: &CancelToken,
     ) -> AccountResult<AgyKeyringLogin> {
+        let stdin_for_line = stdin.clone();
+        let plan_selection_required = Arc::new(AtomicBool::new(false));
+        let plan_flag = Arc::clone(&plan_selection_required);
         let on_line: LineHandler = Arc::new(move |line: &str| {
             if let Some(url) = first_url(line) {
                 on_sign_in_url(&url);
+            }
+            if line_requests_auth_code(line) {
+                on_needs_code();
+            }
+            if line_requests_plan_selection(line) {
+                plan_flag.store(true, Ordering::SeqCst);
+                stdin_for_line.close();
             }
         });
         let options = RunOptions {
@@ -555,8 +568,17 @@ impl AgyAccountManager {
             cancel: Some(cancel.clone()),
             ..RunOptions::with_timeout(Duration::from_secs(600))
         };
-        let arguments = ["agy", "acp", "--login"].map(String::from);
+        // `agy login` supports both unified Google sessions (agy 1.5.32+) and legacy OAuth,
+        // opening the browser via loopback by default and falling back to manual code entry
+        // when browser sign-in is unavailable.
+        let arguments = ["agy", "login"].map(String::from);
         let result = self.runner.run_cli(&arguments, &BTreeMap::new(), options)?;
+        if plan_selection_required.load(Ordering::SeqCst) {
+            return Err(AgyAccountError::LoginFailed(
+                "This Google account has multiple Antigravity plans. Run 'agy login' in a terminal to choose a plan, then refresh Soprano.".into(),
+            )
+            .into());
+        }
         if !result.succeeded() {
             return Err(AgyAccountError::LoginFailed(result.failure_message_running("agy")).into());
         }
@@ -780,6 +802,21 @@ impl AgyAccountManager {
             Ok(Some((id, live.clone())))
         }
     }
+}
+
+/// Whether a line of `agy login` output indicates it switched to manual authorization-code entry
+/// (e.g. over SSH or on headless Linux).
+fn line_requests_auth_code(line: &str) -> bool {
+    let lower = stripping_terminal_codes(line).to_ascii_lowercase();
+    lower.contains("manual code entry")
+        || lower.contains("paste the authorization code")
+        || lower.contains("enter the authorization code")
+}
+
+/// Whether a line of `agy login` output is prompting to choose between multiple billing plans.
+fn line_requests_plan_selection(line: &str) -> bool {
+    let lower = stripping_terminal_codes(line).to_ascii_lowercase();
+    lower.contains("select a plan for") || lower.contains("enter plan number")
 }
 
 /// Helper for encoding a JSON keyring payload with `go-keyring-base64:` prefix (used in tests).

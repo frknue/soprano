@@ -65,10 +65,6 @@ pub type SwitchObserver = Arc<dyn Fn(AccountProvider) + Send + Sync>;
 pub(crate) type UsageFetcher =
     Arc<dyn Fn(AccountProvider, &UsageCredential) -> Result<AccountUsage, UsageApiError> + Send + Sync>;
 
-/// Opens a sign-in URL in the user's browser (for CLIs that only print the URL,
-/// such as `agy acp --login`).
-pub(crate) type UrlOpener = Arc<dyn Fn(&str) + Send + Sync>;
-
 /// One user action (select, remove) run on the serial action queue.
 type Action = Box<dyn FnOnce(&Arc<Inner>) + Send>;
 
@@ -93,7 +89,6 @@ struct Inner {
     codex: CodexAccountManager,
     agy: AgyAccountManager,
     usage: UsageFetcher,
-    open_url: UrlOpener,
 }
 
 #[derive(Default)]
@@ -165,7 +160,6 @@ pub(crate) struct ControllerParts {
     pub launch_state: Arc<AccountLaunchState>,
     pub profile: ProfileLookup,
     pub usage: UsageFetcher,
-    pub open_url: UrlOpener,
     pub refresh_claude: ClaudeTokenRefresher,
 }
 
@@ -194,9 +188,6 @@ impl AccountsController {
                     credential.account_track.as_deref(),
                 ),
             }),
-            Arc::new(|url: &str| {
-                let _ = soprano_platform::system::open_default(url);
-            }),
             Arc::new(|token: &str, scopes: &[String]| {
                 usage_api::refresh_claude_token_with_scopes(token, scopes)
             }),
@@ -215,7 +206,6 @@ impl AccountsController {
             parts.launch_state,
             parts.profile,
             parts.usage,
-            parts.open_url,
             parts.refresh_claude,
             Arc::new(|_| Err(UsageApiError::Unreadable)),
         )
@@ -231,7 +221,6 @@ impl AccountsController {
         launch_state: Arc<AccountLaunchState>,
         profile: ProfileLookup,
         usage: UsageFetcher,
-        open_url: UrlOpener,
         refresh_claude: ClaudeTokenRefresher,
         refresh_codex: CodexTokenRefresher,
     ) -> Self {
@@ -262,7 +251,6 @@ impl AccountsController {
             codex,
             agy,
             usage,
-            open_url,
         });
         Self { inner }
     }
@@ -344,7 +332,7 @@ impl AccountsController {
     }
 
     /// Sends an authorization code or callback URL to a running interactive sign-in
-    /// (`agy acp --login`).
+    /// (`agy login` when it falls back to manual code entry).
     pub fn submit_login_code(&self, code: &str) {
         let trimmed = code.trim();
         if trimmed.is_empty() {
@@ -1081,8 +1069,8 @@ impl Inner {
     /// the browser redirect.
     fn start_sign_in(self: &Arc<Self>, provider: AccountProvider, account_id: Option<String>) {
         let cancel = CancelToken::default();
-        let needs_code = provider == AccountProvider::Antigravity;
-        let stdin = needs_code.then(StdinChannel::new);
+        let accepts_stdin = provider == AccountProvider::Antigravity;
+        let stdin = accepts_stdin.then(StdinChannel::new);
         let accepted = self.mutate_shared(|shared| {
             if shared.snapshot.pending_login.is_some() {
                 return false;
@@ -1094,7 +1082,7 @@ impl Inner {
                 provider,
                 account_id: account_id.clone(),
                 sign_in_url: None,
-                needs_code,
+                needs_code: false,
                 code_submitted: false,
             });
             true
@@ -1106,20 +1094,23 @@ impl Inner {
         let on_url: LineHandler = Arc::new(move |url: &str| {
             if let Some(inner) = weak.upgrade() {
                 let url = url.to_owned();
-                let mut open_now: Option<String> = None;
                 inner.mutate(|snapshot| {
                     if let Some(pending) = snapshot.pending_login.as_mut()
                         && pending.sign_in_url.is_none()
                     {
                         pending.sign_in_url = Some(url.clone());
-                        if provider == AccountProvider::Antigravity {
-                            open_now = Some(url);
-                        }
                     }
                 });
-                if let Some(url) = open_now {
-                    (inner.open_url)(&url);
-                }
+            }
+        });
+        let weak_code = Arc::downgrade(self);
+        let on_needs_code: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(inner) = weak_code.upgrade() {
+                inner.mutate(|snapshot| {
+                    if let Some(pending) = snapshot.pending_login.as_mut() {
+                        pending.needs_code = true;
+                    }
+                });
             }
         });
 
@@ -1131,11 +1122,11 @@ impl Inner {
                 (AccountProvider::Codex, Some(id)) => inner.codex.reauthenticate(id, on_url, &cancel),
                 (AccountProvider::Antigravity, None) => {
                     let stdin = stdin.as_ref().expect("antigravity stdin channel");
-                    inner.agy.add_account(on_url, stdin, &cancel).map(|_| ())
+                    inner.agy.add_account(on_url, on_needs_code, stdin, &cancel).map(|_| ())
                 }
                 (AccountProvider::Antigravity, Some(id)) => {
                     let stdin = stdin.as_ref().expect("antigravity stdin channel");
-                    inner.agy.reauthenticate(id, on_url, stdin, &cancel)
+                    inner.agy.reauthenticate(id, on_url, on_needs_code, stdin, &cancel)
                 }
             };
             inner.mutate_shared(|shared| {
@@ -1276,7 +1267,6 @@ mod tests {
                     fetched_at: Utc::now(),
                 })
             }),
-            open_url: Arc::new(|_| {}),
             refresh_claude: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
         });
 
@@ -1356,7 +1346,6 @@ mod tests {
                     }),
                 })
             }),
-            open_url: Arc::new(|_| {}),
             refresh_claude: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
         });
         controller.start();
@@ -1430,7 +1419,6 @@ mod tests {
                     fetched_at: Utc::now(),
                 })
             }),
-            open_url: Arc::new(|_| {}),
             refresh_claude: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
         });
 
@@ -1499,7 +1487,6 @@ mod tests {
             launch_state: Arc::new(AccountLaunchState::new()),
             profile: Arc::new(|_| None),
             usage: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
-            open_url: Arc::new(|_| {}),
             refresh_claude: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
         });
 
@@ -1518,52 +1505,192 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn antigravity_sign_in_opens_url_and_completes_when_code_is_submitted() {
-        use std::sync::Mutex;
+    struct FileBackedAgyKeyring {
+        unified_file: std::path::PathBuf,
+        legacy_file: std::path::PathBuf,
+        managed: MemorySecretStore,
+    }
 
-        use crate::agy::{LIVE_ACCOUNT, LIVE_SERVICE, encode_go_keyring};
+    #[cfg(unix)]
+    impl SecretStore for FileBackedAgyKeyring {
+        fn read(&self, service: &str, account: &str) -> Result<Option<String>, crate::SecretStoreError> {
+            if service == crate::agy::LIVE_SERVICE {
+                if account == crate::agy::LIVE_UNIFIED_ACCOUNT {
+                    return Ok(fs::read_to_string(&self.unified_file).ok());
+                }
+                if account == crate::agy::LIVE_ACCOUNT {
+                    return Ok(fs::read_to_string(&self.legacy_file).ok());
+                }
+            }
+            self.managed.read(service, account)
+        }
+        fn write(&self, service: &str, account: &str, secret: &str) -> Result<(), crate::SecretStoreError> {
+            if service == crate::agy::LIVE_SERVICE {
+                if account == crate::agy::LIVE_UNIFIED_ACCOUNT {
+                    fs::write(&self.unified_file, secret).unwrap();
+                    return Ok(());
+                }
+                if account == crate::agy::LIVE_ACCOUNT {
+                    fs::write(&self.legacy_file, secret).unwrap();
+                    return Ok(());
+                }
+            }
+            self.managed.write(service, account, secret)
+        }
+        fn delete(&self, service: &str, account: &str) -> Result<(), crate::SecretStoreError> {
+            if service == crate::agy::LIVE_SERVICE {
+                if account == crate::agy::LIVE_UNIFIED_ACCOUNT {
+                    let _ = fs::remove_file(&self.unified_file);
+                    return Ok(());
+                }
+                if account == crate::agy::LIVE_ACCOUNT {
+                    let _ = fs::remove_file(&self.legacy_file);
+                    return Ok(());
+                }
+            }
+            self.managed.delete(service, account)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_sign_in_uses_agy_login_and_completes_browser_loopback_with_unified_session() {
+        use crate::agy::encode_go_keyring;
         use crate::test_support::make_executable;
 
-        /// SecretStore backed by a file for the live `agy` entry so the fake `agy` CLI can write it.
-        struct FileBackedLiveKeyring {
-            live_file: std::path::PathBuf,
-            managed: MemorySecretStore,
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AccountPaths::new(dir.path().join("home"), dir.path().join("support"));
+        let flag = paths.agy_unified_session_flag();
+        fs::create_dir_all(flag.parent().unwrap()).unwrap();
+        fs::write(&flag, b"").unwrap();
+
+        let unified_file = dir.path().join("agy-unified-keyring");
+        let legacy_file = dir.path().join("agy-legacy-keyring");
+        let ready_file = dir.path().join("allow-finish");
+        let first_blob = encode_go_keyring(
+            serde_json::json!({
+                "id_token_email": "first@gmail.com",
+                "auth_method": "consumer",
+                "unified": true,
+                "token": { "access_token": "tok-1", "refresh_token": "ref-1", "expiry": "2099-01-01T00:00:00Z" }
+            })
+            .as_object()
+            .unwrap(),
+        );
+        let second_blob = encode_go_keyring(
+            serde_json::json!({
+                "id_token_email": "second@gmail.com",
+                "auth_method": "consumer",
+                "unified": true,
+                "token": { "access_token": "tok-2", "refresh_token": "ref-2", "expiry": "2099-01-01T00:00:00Z" }
+            })
+            .as_object()
+            .unwrap(),
+        );
+        fs::write(&unified_file, &first_blob).unwrap();
+
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_agy = bin_dir.join("agy");
+        fs::write(
+            &fake_agy,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$*\" != \"login\" ]; then\n\
+                   echo \"unified Google session is active; run 'agy login' to sign in again\" >&2\n\
+                   exit 1\n\
+                 fi\n\
+                 echo 'Opening your browser to sign in with Google...'\n\
+                 echo \"If the browser doesn't open automatically, visit:\"\n\
+                 echo '  https://accounts.google.com/o/oauth2/auth?state=loopback'\n\
+                 echo 'Waiting for sign-in to complete...'\n\
+                 while [ ! -f '{}' ]; do sleep 0.02; done\n\
+                 printf '%s' '{}' > '{}'\n\
+                 exit 0\n",
+                ready_file.display(),
+                second_blob,
+                unified_file.display()
+            ),
+        )
+        .unwrap();
+        make_executable(&fake_agy);
+
+        let fake_shell = dir.path().join("fake-sh");
+        fs::write(
+            &fake_shell,
+            format!("#!/bin/sh\nexport PATH='{}:'$PATH\nshift\nexec /bin/sh -c \"$1\"\n", bin_dir.display()),
+        )
+        .unwrap();
+        make_executable(&fake_shell);
+
+        let keyring: Arc<dyn SecretStore> = Arc::new(FileBackedAgyKeyring {
+            unified_file: unified_file.clone(),
+            legacy_file,
+            managed: MemorySecretStore::default(),
+        });
+
+        let controller = AccountsController::with_parts(ControllerParts {
+            store: AccountStateStore::new(StateStore::in_memory()),
+            paths,
+            runner: CommandRunner::new(fake_shell.to_string_lossy()),
+            claude_keychain: Some(Arc::clone(&keyring)),
+            secrets: Arc::clone(&keyring),
+            launch_state: Arc::new(AccountLaunchState::new()),
+            profile: Arc::new(|_| None),
+            usage: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
+            refresh_claude: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
+        });
+
+        controller.start();
+        assert!(controller.wait_until_idle(Duration::from_secs(5)));
+
+        controller.add_account(AccountProvider::Antigravity);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if controller.snapshot().pending_login.as_ref().and_then(|p| p.sign_in_url.as_ref()).is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
         }
-        impl SecretStore for FileBackedLiveKeyring {
-            fn read(&self, service: &str, account: &str) -> Result<Option<String>, crate::SecretStoreError> {
-                if service == LIVE_SERVICE && account == LIVE_ACCOUNT {
-                    return Ok(fs::read_to_string(&self.live_file).ok());
-                }
-                self.managed.read(service, account)
-            }
-            fn write(
-                &self,
-                service: &str,
-                account: &str,
-                secret: &str,
-            ) -> Result<(), crate::SecretStoreError> {
-                if service == LIVE_SERVICE && account == LIVE_ACCOUNT {
-                    fs::write(&self.live_file, secret).unwrap();
-                    return Ok(());
-                }
-                self.managed.write(service, account, secret)
-            }
-            fn delete(&self, service: &str, account: &str) -> Result<(), crate::SecretStoreError> {
-                if service == LIVE_SERVICE && account == LIVE_ACCOUNT {
-                    let _ = fs::remove_file(&self.live_file);
-                    return Ok(());
-                }
-                self.managed.delete(service, account)
-            }
-        }
+        let pending = controller.snapshot().pending_login.expect("pending login");
+        assert!(!pending.needs_code, "loopback login should not ask for a manual code");
+        assert_eq!(
+            pending.sign_in_url.as_deref(),
+            Some("https://accounts.google.com/o/oauth2/auth?state=loopback")
+        );
+
+        fs::write(&ready_file, b"ok").unwrap();
+        assert!(controller.wait_until_idle(Duration::from_secs(5)));
+
+        let snap = controller.snapshot();
+        assert!(snap.pending_login.is_none());
+        assert!(snap.errors.is_empty(), "unexpected errors: {:?}", snap.errors);
+        let agy = snap.list(AccountProvider::Antigravity);
+        let emails: Vec<&str> = agy.accounts.iter().map(|r| r.identity.email.as_str()).collect();
+        assert_eq!(emails, ["first@gmail.com", "second@gmail.com"]);
+        let second = agy.accounts.iter().find(|r| r.identity.email == "second@gmail.com").unwrap();
+        assert_eq!(agy.selected_account_id.as_deref(), Some(second.id.as_str()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_sign_in_falls_back_to_manual_code_entry_when_agy_prompts_for_a_code() {
+        use crate::agy::encode_go_keyring;
+        use crate::test_support::make_executable;
 
         let dir = tempfile::tempdir().unwrap();
-        let live_file = dir.path().join("agy-live-keyring");
+        let paths = AccountPaths::new(dir.path().join("home"), dir.path().join("support"));
+        let flag = paths.agy_unified_session_flag();
+        fs::create_dir_all(flag.parent().unwrap()).unwrap();
+        fs::write(&flag, b"").unwrap();
+
+        let unified_file = dir.path().join("agy-unified-keyring");
+        let legacy_file = dir.path().join("agy-legacy-keyring");
         let default_blob = encode_go_keyring(
             serde_json::json!({
                 "id_token_email": "default@gmail.com",
                 "auth_method": "consumer",
+                "unified": true,
                 "token": { "access_token": "tok-1", "refresh_token": "ref-1", "expiry": "2099-01-01T00:00:00Z" }
             })
             .as_object()
@@ -1573,12 +1700,13 @@ mod tests {
             serde_json::json!({
                 "id_token_email": "second@gmail.com",
                 "auth_method": "consumer",
+                "unified": true,
                 "token": { "access_token": "tok-2", "refresh_token": "ref-2", "expiry": "2099-01-01T00:00:00Z" }
             })
             .as_object()
             .unwrap(),
         );
-        fs::write(&live_file, &default_blob).unwrap();
+        fs::write(&unified_file, &default_blob).unwrap();
 
         let bin_dir = dir.path().join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
@@ -1587,9 +1715,11 @@ mod tests {
             &fake_agy,
             format!(
                 "#!/bin/sh\n\
-                 echo 'Open this link in a browser to log in with Google:'\n\
+                 if [ \"$*\" != \"login\" ]; then exit 2; fi\n\
+                 echo \"Browser sign-in isn't available here (headless); switching to manual code entry.\"\n\
+                 echo 'Open this URL in a browser to sign in with Google:'\n\
                  echo '  https://accounts.google.com/o/oauth2/auth?state=test123'\n\
-                 echo 'Then paste the authorization code:'\n\
+                 echo 'Paste the authorization code (or full callback URL) and press Enter:'\n\
                  read code\n\
                  if [ \"$code\" = \"my-oauth-code\" ]; then\n\
                    printf '%s' '{}' > '{}'\n\
@@ -1598,13 +1728,12 @@ mod tests {
                  echo 'invalid code' >&2\n\
                  exit 1\n",
                 new_blob,
-                live_file.display()
+                unified_file.display()
             ),
         )
         .unwrap();
         make_executable(&fake_agy);
 
-        // A fake login shell that puts our fake `agy` first on PATH.
         let fake_shell = dir.path().join("fake-sh");
         fs::write(
             &fake_shell,
@@ -1613,25 +1742,21 @@ mod tests {
         .unwrap();
         make_executable(&fake_shell);
 
-        let keyring: Arc<dyn SecretStore> = Arc::new(FileBackedLiveKeyring {
-            live_file: live_file.clone(),
+        let keyring: Arc<dyn SecretStore> = Arc::new(FileBackedAgyKeyring {
+            unified_file: unified_file.clone(),
+            legacy_file,
             managed: MemorySecretStore::default(),
         });
-        let opened_urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let opened_ref = Arc::clone(&opened_urls);
 
         let controller = AccountsController::with_parts(ControllerParts {
             store: AccountStateStore::new(StateStore::in_memory()),
-            paths: AccountPaths::new(dir.path().join("home"), dir.path().join("support")),
+            paths,
             runner: CommandRunner::new(fake_shell.to_string_lossy()),
             claude_keychain: Some(Arc::clone(&keyring)),
             secrets: Arc::clone(&keyring),
             launch_state: Arc::new(AccountLaunchState::new()),
             profile: Arc::new(|_| None),
             usage: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
-            open_url: Arc::new(move |url| {
-                opened_ref.lock().unwrap().push(url.to_owned());
-            }),
             refresh_claude: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
         });
 
@@ -1639,10 +1764,12 @@ mod tests {
         assert!(controller.wait_until_idle(Duration::from_secs(5)));
 
         controller.add_account(AccountProvider::Antigravity);
-        // Wait until the URL is observed and auto-opened.
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
-            if controller.snapshot().pending_login.as_ref().and_then(|p| p.sign_in_url.as_ref()).is_some() {
+            if let Some(pending) = controller.snapshot().pending_login
+                && pending.sign_in_url.is_some()
+                && pending.needs_code
+            {
                 break;
             }
             thread::sleep(Duration::from_millis(20));
@@ -1652,10 +1779,6 @@ mod tests {
         assert_eq!(
             pending.sign_in_url.as_deref(),
             Some("https://accounts.google.com/o/oauth2/auth?state=test123")
-        );
-        assert_eq!(
-            *opened_urls.lock().unwrap(),
-            vec!["https://accounts.google.com/o/oauth2/auth?state=test123".to_owned()]
         );
 
         controller.submit_login_code("my-oauth-code");
@@ -1669,6 +1792,86 @@ mod tests {
         assert_eq!(emails, ["default@gmail.com", "second@gmail.com"]);
         let second = agy.accounts.iter().find(|r| r.identity.email == "second@gmail.com").unwrap();
         assert_eq!(agy.selected_account_id.as_deref(), Some(second.id.as_str()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_sign_in_fails_cleanly_when_agy_prompts_for_plan_selection() {
+        use crate::agy::encode_go_keyring;
+        use crate::test_support::make_executable;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AccountPaths::new(dir.path().join("home"), dir.path().join("support"));
+        let flag = paths.agy_unified_session_flag();
+        fs::create_dir_all(flag.parent().unwrap()).unwrap();
+        fs::write(&flag, b"").unwrap();
+
+        let unified_file = dir.path().join("agy-unified-keyring");
+        let legacy_file = dir.path().join("agy-legacy-keyring");
+        let first_blob = encode_go_keyring(
+            serde_json::json!({
+                "id_token_email": "first@gmail.com",
+                "auth_method": "consumer",
+                "unified": true,
+                "token": { "access_token": "tok-1", "refresh_token": "ref-1", "expiry": "2099-01-01T00:00:00Z" }
+            })
+            .as_object()
+            .unwrap(),
+        );
+        fs::write(&unified_file, &first_blob).unwrap();
+
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_agy = bin_dir.join("agy");
+        fs::write(
+            &fake_agy,
+            "#!/bin/sh\n\
+             echo 'Select a plan for multi@gmail.com:'\n\
+             echo '  1. Personal'\n\
+             echo '  2. Workspace'\n\
+             read choice || exit 1\n\
+             exit 0\n",
+        )
+        .unwrap();
+        make_executable(&fake_agy);
+
+        let fake_shell = dir.path().join("fake-sh");
+        fs::write(
+            &fake_shell,
+            format!("#!/bin/sh\nexport PATH='{}:'$PATH\nshift\nexec /bin/sh -c \"$1\"\n", bin_dir.display()),
+        )
+        .unwrap();
+        make_executable(&fake_shell);
+
+        let keyring: Arc<dyn SecretStore> = Arc::new(FileBackedAgyKeyring {
+            unified_file: unified_file.clone(),
+            legacy_file,
+            managed: MemorySecretStore::default(),
+        });
+
+        let controller = AccountsController::with_parts(ControllerParts {
+            store: AccountStateStore::new(StateStore::in_memory()),
+            paths,
+            runner: CommandRunner::new(fake_shell.to_string_lossy()),
+            claude_keychain: Some(Arc::clone(&keyring)),
+            secrets: Arc::clone(&keyring),
+            launch_state: Arc::new(AccountLaunchState::new()),
+            profile: Arc::new(|_| None),
+            usage: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
+            refresh_claude: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
+        });
+
+        controller.start();
+        assert!(controller.wait_until_idle(Duration::from_secs(5)));
+
+        controller.add_account(AccountProvider::Antigravity);
+        assert!(controller.wait_until_idle(Duration::from_secs(5)));
+
+        let snap = controller.snapshot();
+        assert!(snap.pending_login.is_none());
+        let err = snap.errors.get(&AccountProvider::Antigravity).expect("expected plan-selection error");
+        assert!(err.contains("multiple Antigravity plans"), "unexpected error: {err}");
+        assert_eq!(fs::read_to_string(&unified_file).unwrap(), first_blob);
     }
 
     #[test]
@@ -1708,7 +1911,6 @@ mod tests {
                     fetched_at: Utc::now(),
                 })
             }),
-            open_url: Arc::new(|_| {}),
             refresh_claude: Arc::new(move |rt, scopes| {
                 assert_eq!(rt, "rt-1");
                 *scopes_ref.lock().unwrap() = scopes.to_vec();
@@ -1773,7 +1975,6 @@ mod tests {
                     Err(UsageApiError::RateLimited { retry_after_seconds: Some(120) })
                 }
             }),
-            open_url: Arc::new(|_| {}),
             refresh_claude: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
         });
 
@@ -1890,7 +2091,6 @@ mod tests {
                     fetched_at: Utc::now(),
                 })
             }),
-            open_url: Arc::new(|_| {}),
             refresh_claude: Arc::new(move |_, _| {
                 calls_ref.fetch_add(1, Ordering::SeqCst);
                 Err(UsageApiError::AuthRejected)
@@ -1948,7 +2148,6 @@ mod tests {
             launch_state: Arc::new(AccountLaunchState::new()),
             profile: Arc::new(|_| None),
             usage: Arc::new(|_, _| Err(UsageApiError::RateLimited { retry_after_seconds: Some(60) })),
-            open_url: Arc::new(|_| {}),
             refresh_claude: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
         });
 
@@ -2011,7 +2210,6 @@ mod tests {
             launch_state: Arc::new(AccountLaunchState::new()),
             profile: Arc::new(|_| None),
             usage: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
-            open_url: Arc::new(|_| {}),
             refresh_claude: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
         });
 
@@ -2090,7 +2288,6 @@ mod tests {
                 calls_ref.fetch_add(1, Ordering::SeqCst);
                 Err(UsageApiError::PermissionDenied("subscription past due".into()))
             }),
-            open_url: Arc::new(|_| {}),
             refresh_claude: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
         });
 
@@ -2161,7 +2358,6 @@ mod tests {
                     Err(UsageApiError::RateLimited { retry_after_seconds: Some(1800) })
                 }
             }),
-            open_url: Arc::new(|_| {}),
             refresh_claude: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
         });
 
@@ -2191,7 +2387,6 @@ mod tests {
                 calls_after_ref.fetch_add(1, Ordering::SeqCst);
                 Err(UsageApiError::Unreadable)
             }),
-            open_url: Arc::new(|_| {}),
             refresh_claude: Arc::new(|_, _| Err(UsageApiError::Unreadable)),
         });
 

@@ -840,14 +840,9 @@ impl SettingsView {
             let _ = soprano_platform::system::open_default(url);
             return;
         }
-        let starting_code_login = matches!(
-            action,
-            PageAction::Add(soprano_accounts::models::AccountProvider::Antigravity)
-                | PageAction::Reauthenticate(soprano_accounts::models::AccountProvider::Antigravity, _)
-        );
         action.perform(&*self.accounts);
         self.accounts_snapshot = self.accounts.snapshot();
-        if starting_code_login {
+        if self.accounts_snapshot.pending_login.as_ref().is_some_and(|pending| pending.needs_code) {
             self.login_code_input.update(cx, |state, cx| state.set_value("", window, cx));
             self.login_code_input.read(cx).focus_handle(cx).focus(window, cx);
         } else if matches!(action, PageAction::CancelLogin) {
