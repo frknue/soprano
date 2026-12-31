@@ -525,7 +525,10 @@ impl MainView {
                 let items = palette::session_items(&self.workspace, cx);
                 self.show_picker(items, Some("Search sessions..."), Vec::new(), window, cx);
             }
-            Command::OpenProjectSearch => self.open_project_search(window, cx),
+            Command::OpenProjectSearch => {
+                let caps = self.shell.read(cx).shortcut(&["open-project"]);
+                self.open_new_thread_picker(caps, window, cx);
+            }
             Command::NewWindow => self.open_new_window_picker(window, cx),
             Command::NewSession => {
                 self.prompt_for_session_name("New Session", String::new(), None, window, cx)
@@ -767,7 +770,10 @@ impl MainView {
                     cx,
                 );
             }
-            Command::NewThread => self.open_new_thread_picker(window, cx),
+            Command::NewThread => {
+                let caps = self.shell.read(cx).shortcut(&["new-window"]);
+                self.open_new_thread_picker(caps, window, cx);
+            }
             Command::ExitZenMode => self.exit_zen_mode_if_active(true, window, cx),
             Command::JumpToUrgentAgent => self.jump_to_urgent_agent(window, cx),
             Command::ReturnFocusToPanes => self.return_keyboard_focus_to_panes(window, cx),
@@ -812,8 +818,13 @@ impl MainView {
                 });
             }
             BindingCommand::NewChat => {
-                if let Some(profile) = soprano_launch::ChatLaunch::chat_profiles().first() {
-                    ws.update(cx, |ws| ws.spawn_agent(&profile.id, None, true));
+                let profile_id =
+                    self.shell.read(cx).last_chat_agent().or_else(|| {
+                        soprano_launch::ChatLaunch::chat_profiles().first().map(|p| p.id.clone())
+                    });
+                if let Some(profile_id) = profile_id {
+                    ws.update(cx, |ws| ws.spawn_agent(&profile_id, None, true));
+                    self.return_keyboard_focus_to_panes(window, cx);
                 }
             }
             BindingCommand::ToggleChatUi => {
@@ -849,7 +860,7 @@ impl MainView {
             BindingCommand::MaximizeTerminal => self.toggle_zen_terminal(window, cx),
             BindingCommand::WorkspaceOverview => self.run(Command::OpenWorkspaceOverview, window, cx),
             BindingCommand::StartCopyMode => self.run(Command::StartCopyMode, window, cx),
-            BindingCommand::NewWindow => self.run(Command::NewWindow, window, cx),
+            BindingCommand::NewWindow => self.run(Command::NewThread, window, cx),
             BindingCommand::NewWindowCurrentDirectory => {
                 ws.update(cx, |ws| ws.create_window(None, None));
             }
@@ -1387,9 +1398,15 @@ impl MainView {
         );
     }
 
-    fn open_new_window_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_directory_picker(
+        &mut self,
+        placeholder: impl Into<String>,
+        caps: Vec<String>,
+        on_confirm: impl Fn(&str, &str, &mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let roots = self.shell.read(cx).settings.project_directories.clone();
-        let caps = self.shell.read(cx).shortcut(&["new-window"]);
         let cached_projects = palette::projects_cached_nonblocking(&roots);
         let needs_project_scan = cached_projects.is_none();
         let initial_projects = cached_projects.unwrap_or_default();
@@ -1420,8 +1437,9 @@ impl MainView {
 
         let picker = Picker::new(items, window, cx);
         let state_for_provider = query_state.clone();
+        let placeholder = placeholder.into();
         picker.update(cx, |picker, cx| {
-            picker.set_placeholder("Choose directory or type a path…", window, cx);
+            picker.set_placeholder(placeholder, window, cx);
             picker.set_search_keycaps(caps);
             picker.set_query_items(
                 move |query| {
@@ -1499,9 +1517,18 @@ impl MainView {
             })
         });
 
+        self.present_picker(picker, on_confirm, window, cx);
+        self.picker_tasks.push(query_task);
+        if let Some(task) = project_scan_task {
+            self.picker_tasks.push(task);
+        }
+    }
+
+    fn open_new_window_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();
-        self.present_picker(
-            picker,
+        self.open_directory_picker(
+            "Choose directory or type a path…",
+            Vec::new(),
             move |id, _, _, cx| {
                 if id == palette::NEW_WINDOW_CURRENT_ID {
                     workspace.update(cx, |ws| ws.create_window(None, None));
@@ -1531,10 +1558,6 @@ impl MainView {
             window,
             cx,
         );
-        self.picker_tasks.push(query_task);
-        if let Some(task) = project_scan_task {
-            self.picker_tasks.push(task);
-        }
     }
 
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1543,58 +1566,6 @@ impl MainView {
         let entries = palette::command_items(&self.workspace, &self.shell, installed, &display_path, cx);
         let caps = self.shell.read(cx).shortcut(&["command-palette"]);
         self.show_picker(entries, None, caps, window, cx);
-    }
-
-    fn open_project_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let roots = self.shell.read(cx).settings.project_directories.clone();
-        let cached_projects = palette::projects_cached_nonblocking(&roots);
-        let needs_project_scan = cached_projects.is_none();
-        let initial_projects = cached_projects.unwrap_or_default();
-        let items = palette::project_picker_items(&initial_projects);
-        let picker = Picker::new(items, window, cx);
-        picker.update(cx, |picker, cx| {
-            picker.set_placeholder("Search projects...", window, cx);
-        });
-        let scan_task = needs_project_scan.then(|| {
-            let weak_picker = picker.downgrade();
-            cx.spawn(async move |_, cx| {
-                let listed = cx.background_spawn(async move { palette::refresh_projects(&roots) }).await;
-                let _ = weak_picker.update(cx, |picker, cx| {
-                    picker.set_items(palette::project_picker_items(&listed), cx);
-                });
-            })
-        });
-        let workspace = self.workspace.clone();
-        self.present_picker(
-            picker,
-            move |id, _, _, cx| {
-                if id == palette::CHOOSE_PROJECT_DIR_ID {
-                    let workspace = workspace.clone();
-                    let paths = cx.prompt_for_paths(PathPromptOptions {
-                        files: false,
-                        directories: true,
-                        multiple: false,
-                        prompt: Some("Open".into()),
-                    });
-                    cx.spawn(async move |cx| {
-                        if let Ok(Ok(Some(paths))) = paths.await
-                            && let Some(path) = paths.first()
-                        {
-                            let path = path.to_string_lossy().into_owned();
-                            cx.update(|cx| workspace.update(cx, |ws| ws.spawn_terminal(Some(&path))));
-                        }
-                    })
-                    .detach();
-                } else if let Some(path) = id.strip_prefix(palette::OPEN_PROJECT_PATH_PREFIX) {
-                    workspace.update(cx, |ws| ws.spawn_terminal(Some(path)));
-                }
-            },
-            window,
-            cx,
-        );
-        if let Some(task) = scan_task {
-            self.picker_tasks.push(task);
-        }
     }
 
     fn open_chat_file(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -2462,80 +2433,84 @@ impl MainView {
         self.return_keyboard_focus_to_panes(window, cx);
     }
 
-    fn open_new_thread_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let roots = self.shell.read(cx).settings.project_directories.clone();
-        let choices = agents_window::project_choices(self.workspace.read(cx), &roots);
+    fn open_new_thread_picker(&mut self, caps: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
         let profile_id = self
             .shell
             .read(cx)
             .last_chat_agent()
             .or_else(|| soprano_launch::ChatLaunch::chat_profiles().first().map(|p| p.id.clone()))
             .unwrap_or_else(|| "claude-code".into());
+        let agent_name =
+            AgentCatalog::shared().profile(&profile_id).map(|p| p.name).unwrap_or_else(|| profile_id.clone());
+        let placeholder = format!("New {agent_name} thread — pick a project or type a path…");
         let workspace = self.workspace.clone();
         let shell = self.shell.clone();
-        let mut items: Vec<PaletteEntry> = choices
-            .into_iter()
-            .map(|choice| {
-                let ws = workspace.clone();
-                let sh = shell.clone();
-                let pid = profile_id.clone();
-                let cwd = choice.path.clone();
-                PaletteEntry {
-                    item: soprano_ui::PickerItem::new(format!("new-thread-{}", choice.path), choice.name)
-                        .icon(soprano_ui::IconName::NEW_THREAD)
-                        .description(choice.path.clone())
-                        .search_text(choice.path),
-                    action: Rc::new(move |_, _, cx| {
-                        let as_chat = sh.read(cx).launches_as_chat(&pid);
-                        if let Some(target) =
-                            ws.update(cx, |ws| ws.open_thread_with_mode(&pid, &cwd, None, as_chat))
-                        {
-                            ws.update(cx, |ws| ws.focus_agent_card(&target.pane_id, &target.tab_id));
-                            dispatch(&sh, Command::LeavePage, cx);
-                        }
-                    }),
-                }
-            })
-            .collect();
-        // Always include a folder chooser so empty/unconfigured workspaces never hit a dead end.
-        let ws_choose = workspace.clone();
-        let sh_choose = shell.clone();
-        let pid_choose = profile_id;
-        items.push(PaletteEntry {
-            item: soprano_ui::PickerItem::new("new-thread-choose-dir", "Choose Folder…")
-                .icon(soprano_ui::IconName::ADD_PROJECT)
-                .description("Pick any directory on disk for a new agent thread")
-                .search_text("choose folder directory browse open"),
-            action: Rc::new(move |_, _, cx| {
-                let receiver = cx.prompt_for_paths(PathPromptOptions {
-                    files: false,
-                    directories: true,
-                    multiple: false,
-                    prompt: Some("Choose folder for new thread".into()),
-                });
-                let ws = ws_choose.clone();
-                let sh = sh_choose.clone();
-                let pid = pid_choose.clone();
-                cx.spawn(async move |cx| {
-                    if let Ok(Ok(Some(paths))) = receiver.await
-                        && let Some(dir) = paths.into_iter().next()
-                    {
-                        let cwd = dir.to_string_lossy().into_owned();
-                        cx.update(|cx| {
-                            let as_chat = sh.read(cx).launches_as_chat(&pid);
-                            if let Some(target) =
-                                ws.update(cx, |ws| ws.open_thread_with_mode(&pid, &cwd, None, as_chat))
-                            {
-                                ws.update(cx, |ws| ws.focus_agent_card(&target.pane_id, &target.tab_id));
-                                dispatch(&sh, Command::LeavePage, cx);
-                            }
-                        });
+
+        fn launch_thread_in_dir(
+            workspace: &WorkspaceHandle,
+            shell: &Entity<Shell>,
+            profile_id: &str,
+            cwd: &str,
+            cx: &mut App,
+        ) {
+            let as_chat = shell.read(cx).launches_as_chat(profile_id);
+            if let Some(target) =
+                workspace.update(cx, |ws| ws.open_thread_with_mode(profile_id, cwd, None, as_chat))
+            {
+                dispatch(shell, Command::LeavePage, cx);
+                dispatch(
+                    shell,
+                    Command::FocusAgentCard { pane_id: target.pane_id, tab_id: target.tab_id },
+                    cx,
+                );
+            }
+        }
+
+        self.open_directory_picker(
+            placeholder,
+            caps,
+            move |id, _, _, cx| {
+                if id == palette::NEW_WINDOW_CURRENT_ID {
+                    let is_remote = {
+                        let ws = workspace.read(cx);
+                        ws.machine_of_pane(ws.active_pane_id()).is_some()
+                    };
+                    if is_remote {
+                        workspace.update(cx, |ws| ws.create_window(None, None));
+                    } else {
+                        let home = soprano_platform::paths::home_dir().to_string_lossy().into_owned();
+                        launch_thread_in_dir(&workspace, &shell, &profile_id, &home, cx);
                     }
-                })
-                .detach();
-            }),
-        });
-        self.show_picker(items, Some("New Thread — choose a project…"), Vec::new(), window, cx);
+                } else if id == palette::NEW_WINDOW_CHOOSE_ID {
+                    let workspace = workspace.clone();
+                    let shell = shell.clone();
+                    let profile_id = profile_id.clone();
+                    let paths = cx.prompt_for_paths(PathPromptOptions {
+                        files: false,
+                        directories: true,
+                        multiple: false,
+                        prompt: Some("New Thread".into()),
+                    });
+                    cx.spawn(async move |cx| {
+                        if let Ok(Ok(Some(paths))) = paths.await
+                            && let Some(path) = paths.first()
+                        {
+                            let path = soprano_model::file_url::standardized_path(path)
+                                .to_string_lossy()
+                                .into_owned();
+                            cx.update(|cx| {
+                                launch_thread_in_dir(&workspace, &shell, &profile_id, &path, cx);
+                            });
+                        }
+                    })
+                    .detach();
+                } else if let Some(path) = id.strip_prefix(palette::NEW_WINDOW_PATH_PREFIX) {
+                    launch_thread_in_dir(&workspace, &shell, &profile_id, path, cx);
+                }
+            },
+            window,
+            cx,
+        );
     }
 
     fn handle_quote_in_reply(

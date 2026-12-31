@@ -368,12 +368,25 @@ pub fn command_items(
             command(shell, Command::CloseSession),
         ),
         entry(
+            searchable(
+                spec(
+                    "new-thread",
+                    IconName::NEW_THREAD,
+                    "New Thread…",
+                    "Start a new agent chat in a chosen project or directory",
+                    short(&["new-window"]),
+                ),
+                "new chat thread agent project conversation",
+            ),
+            command(shell, Command::NewThread),
+        ),
+        entry(
             spec(
                 "new-window",
                 IconName::AppWindow,
-                "New Window…",
-                "Create a new logical window in a chosen directory",
-                short(&["new-window"]),
+                "New Terminal Window…",
+                "Create a new terminal window in a chosen directory",
+                Vec::new(),
             ),
             command(shell, Command::NewWindow),
         ),
@@ -461,7 +474,7 @@ pub fn command_items(
                 "open-project",
                 IconName::Folder,
                 "Open Project…",
-                "Search configured projects or choose a directory",
+                "Start a new agent chat in a project directory",
                 short(&["open-project"]),
             ),
             command(shell, Command::OpenProjectSearch),
@@ -1237,29 +1250,6 @@ pub fn projects(roots: &[String]) -> Vec<ProjectEntry> {
         return cached;
     }
     refresh_projects(roots)
-}
-
-/// Row id prefix for a configured project in "Open Project…".
-pub const OPEN_PROJECT_PATH_PREFIX: &str = "open-project-";
-/// Row id for the native directory chooser in "Open Project…".
-pub const CHOOSE_PROJECT_DIR_ID: &str = "choose-project-directory";
-
-/// Picker items for "Open Project…" from a pre-fetched list of projects.
-pub fn project_picker_items(listed: &[ProjectEntry]) -> Vec<PickerItem> {
-    let mut items: Vec<PickerItem> = listed
-        .iter()
-        .map(|project| {
-            PickerItem::new(format!("{OPEN_PROJECT_PATH_PREFIX}{}", project.path), project.name.clone())
-                .icon(IconName::Folder)
-                .description(project.path.clone())
-        })
-        .collect();
-    items.push(
-        PickerItem::new(CHOOSE_PROJECT_DIR_ID, "Choose Directory…")
-            .icon(IconName::FolderPlus)
-            .description("Open a terminal in any directory"),
-    );
-    items
 }
 
 /// Row id for opening a new window in the active tab's place (e.g. a remote machine or default shell).

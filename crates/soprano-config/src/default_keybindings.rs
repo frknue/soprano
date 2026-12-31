@@ -106,8 +106,8 @@ const TABLE: &[Row] = &[
     // General (direct)
     ("command-palette", "Commands", "Open the command palette", General, "⌘P", Direct, "p", CMD),
     ("find-window", "Find Window", "Search and switch to a logical window", General, "⇧⌘F", Direct, "f", CMD_SHIFT),
-    ("open-project", "Open Project", "Open a project directory", General, "⇧⌘P", Direct, "p", CMD_SHIFT),
-    ("new-window", "New Window…", "Create a new logical window in a chosen directory", General, "⌘N", Direct, "n", CMD),
+    ("open-project", "Open Project", "Start a new agent chat in a project directory", General, "⇧⌘P", Direct, "p", CMD_SHIFT),
+    ("new-window", "New Thread…", "Start a new agent chat in a chosen project or directory", General, "⌘N", Direct, "n", CMD),
     ("rename-window", "Rename Window", "Rename the active logical window", General, "⇧⌘R", Direct, "r", CMD_SHIFT),
     ("close-window", "Close Window", "Close the active logical window", General, "⇧⌘W", Direct, "w", CMD_SHIFT),
     ("new-terminal", "New Terminal", "Open a new terminal pane beside the focused pane", General, "⌘D", Direct, "d", CMD),

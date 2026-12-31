@@ -142,8 +142,9 @@ shell’s `PATH`. You can also use Soprano as a terminal without installing an a
 
 On Linux and Windows, use `Ctrl+Shift` for `⌘` and `Ctrl+Shift+Alt` for `⇧⌘`.
 
-1. **Open a project.** Press `⇧⌘P` and choose a directory. Run your tests or start a dev
-   server in the terminal.
+1. **Start a thread in a project.** Press `⌘N` or `⇧⌘P` and choose a project (or type a
+   path). Soprano opens a new chat thread with your last-used agent ready to type — press
+   `⌘J` anytime to unfold a terminal below it.
 2. **Start an agent beside it.** Press `⌘1` for Codex or `⌘2` for Claude Code. The new
    pane inherits the current folder. Ask the agent to explain a failing test.
 3. **Follow the work.** Press `⇧⌘D` to open the [Agent Dashboard](#agent-dashboard).
@@ -324,7 +325,7 @@ there; bind one in `settings.json`).
 | `⌃A` → `P` / `N` | Previous / next logical window |
 | `⌃A` → `⇧L` | Jump to the most recently active logical window; press again to toggle back |
 | `⌃1`…`⌃9` | Focus agent 1–9 in the sidebar's Agents list |
-| `⌘N` | New logical window (asks for a directory) |
+| `⌘N` | Start a new agent chat thread in a chosen project or directory (current directory first, with path Tab completion) |
 | `⌃A` → `C` | New logical window in the active terminal's directory |
 | `⇧⌘R` / `⇧⌘W` | Rename / close the active logical window |
 | `⌃Tab` / `⌃⇧Tab` | Next / previous tab (wraps around) |
@@ -359,7 +360,7 @@ there; bind one in `settings.json`).
 | `⇧⌘U` | Open or close Statistics |
 | `⇧⌘O` | Open the on-demand Workspace Overview (browse all sessions, windows, rooms and panes) |
 | `⇧⌘F` | Search and switch to a logical window (`⌘F` stays with the focused pane) |
-| `⇧⌘P` | Search configured projects or choose a directory |
+| `⇧⌘P` | Start a new agent chat thread in a project directory (same picker as `⌘N`) |
 | `⌘,` | Settings |
 | `⌘Q` (macOS) | Quit: press it twice, or hold it for a second. **Soprano ▸ Quit Soprano** quits at once |
 | `⌘E` | Toggle sidebar |

@@ -301,6 +301,7 @@ impl InboxSidebar {
         let z = |v: f32| theme.z(v);
         let hover = theme.hover;
         let shell_ref = self.shell.read(cx);
+        let new_thread_tip = with_shortcut("New Thread", shell_ref, &["new-window"]);
         let hide_tip = with_shortcut("Hide Sidebar", shell_ref, &["toggle-sidebar"]);
         let show_sessions = self.menu_handler(|sidebar, cx| sidebar.session_menu(cx));
         let new_thread_shell = self.shell.clone();
@@ -352,7 +353,7 @@ impl InboxSidebar {
             })
             .child(
                 IconButton::new("inbox-new-thread", IconName::NEW_THREAD)
-                    .tooltip("New Thread")
+                    .tooltip(new_thread_tip)
                     .on_click(move |_, _, cx| dispatch(&new_thread_shell, Command::NewThread, cx)),
             )
             .child(
