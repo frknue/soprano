@@ -547,6 +547,44 @@ fn slash_lists_the_agents_commands_and_tab_inserts_the_highlighted_one(cx: &mut 
 }
 
 #[gpui::test]
+fn slash_menu_works_after_the_first_character_and_keeps_surrounding_text(cx: &mut TestAppContext) {
+    let (chat, cx) = open_chat(cx);
+    chat.start(cx);
+    chat.agent.send(json!({"sessionUpdate": "available_commands_update", "availableCommands": [
+        {"name": "ogmode", "description": "Run in OG mode"},
+        {"name": "review", "description": "Look at a diff"},
+    ]}));
+    settle(cx);
+
+    chat.type_text("Bitte im /og", cx);
+    let shown = cx.update(|_, cx| {
+        let composer = chat.view.read(cx).composer().clone();
+        composer.read(cx).shown_commands().into_iter().map(|c| c.name).collect::<Vec<_>>()
+    });
+    assert_eq!(shown, ["ogmode"]);
+    cx.simulate_keystrokes("tab");
+    cx.run_until_parked();
+    assert_eq!(chat.composer_text(cx), "Bitte im /ogmode ");
+
+    // A second slash command on the same line works too.
+    chat.type_text("und /re", cx);
+    let shown = cx.update(|_, cx| {
+        let composer = chat.view.read(cx).composer().clone();
+        composer.read(cx).shown_commands().into_iter().map(|c| c.name).collect::<Vec<_>>()
+    });
+    assert_eq!(shown, ["review"]);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(chat.composer_text(cx), "Bitte im /ogmode und /review ");
+
+    // Sending submits the full prompt and paints the timeline with command badges.
+    cx.simulate_keystrokes("enter");
+    settle(cx);
+    assert_eq!(chat.agent.sent_prompts(), ["session/prompt: Bitte im /ogmode und /review"]);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+#[gpui::test]
 fn queued_messages_can_be_removed_or_steered_in_from_the_timeline(cx: &mut TestAppContext) {
     let (chat, cx) = open_chat(cx);
     chat.start(cx);

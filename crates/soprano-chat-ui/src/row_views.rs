@@ -180,6 +180,7 @@ impl TimelineView {
         let row = row_id.to_owned();
         let attachment_strip = self.render_message_attachments(row_id, attachments, max_bubble, &t);
         let rewinds = model.turn_id.clone().filter(|turn| self.rewind_support(turn).is_some());
+        let commands = self.known_commands();
         let text_bubble = has_body.then(|| {
             let markdown = Markdown::new(
                 SharedString::from(format!("{row_id}-text")),
@@ -187,7 +188,8 @@ impl TimelineView {
                 MarkdownStyle::USER,
             )
             .scale(t.chat_zoom())
-            .shrink_to_fit(true);
+            .shrink_to_fit(true)
+            .slash_commands(commands);
             div()
                 .max_w(t.cz(max_bubble))
                 .rounded(t.cz(16.0))
@@ -388,6 +390,7 @@ impl TimelineView {
         let (body, attachments) = split_message_attachments(&message.text);
         let has_body = !body.is_empty();
         let attachment_strip = self.render_message_attachments(row_id, &attachments, max_bubble - 24.0, &t);
+        let commands = self.known_commands();
         div()
             .w_full()
             .flex()
@@ -416,7 +419,8 @@ impl TimelineView {
                                 MarkdownStyle::USER,
                             )
                             .scale(t.chat_zoom())
-                            .shrink_to_fit(true),
+                            .shrink_to_fit(true)
+                            .slash_commands(commands),
                         )
                     }),
             )

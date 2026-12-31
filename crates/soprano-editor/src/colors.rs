@@ -39,6 +39,8 @@ pub struct SurfaceColors {
     pub error: Hsla,
     /// `inputForeground`: cyan (types in the editor).
     pub input_tone: Hsla,
+    /// Purple/magenta accent (`ansi[5]`): slash commands and skills in user messages.
+    pub skill: Hsla,
     pub diff_add: Hsla,
     pub diff_add_word: Hsla,
     pub diff_delete: Hsla,
@@ -73,6 +75,7 @@ impl SurfaceColors {
             success: hsla(palette.success),
             error: hsla(palette.danger),
             input_tone: hsla(palette.cyan),
+            skill: theme.ansi[5],
             diff_add: theme.diff_add,
             diff_add_word: theme.diff_add_word,
             diff_delete: theme.diff_delete,

@@ -137,8 +137,9 @@ impl ComposerHistory {
     }
 }
 
-/// The command token the caret is in: a word that starts a line with `/` and runs to the next
-/// whitespace. Offsets are UTF-8 byte offsets into the editor's text.
+/// The command token the caret is in: a `/...` word at the start of the text or after whitespace
+/// or an opening delimiter, running to the next whitespace (excluding paths with another `/`).
+/// Offsets are UTF-8 byte offsets into the editor's text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SlashToken {
     /// The whole token, `/` included.
@@ -156,21 +157,19 @@ impl SlashToken {
         let start = text[..caret]
             .char_indices()
             .rev()
-            .find(|(_, c)| c.is_whitespace())
+            .find(|(_, c)| is_slash_boundary(*c))
             .map_or(0, |(i, c)| i + c.len_utf8());
-        if start >= caret {
-            return None;
-        }
-        if start > 0 && !matches!(text.as_bytes()[start - 1], b'\n' | b'\r') {
-            return None;
-        }
-        if text.as_bytes()[start] != b'/' {
+        if start >= caret || text.as_bytes()[start] != b'/' {
             return None;
         }
         let end = text[caret..]
             .char_indices()
             .find(|(_, c)| c.is_whitespace())
             .map_or(text.len(), |(i, _)| caret + i);
+        // A second `/` marks a file path (`/Users/me/app.rs`), not a slash command.
+        if text[start + 1..end].contains('/') {
+            return None;
+        }
         Some(Self { range: start..end, query: text[start + 1..caret].to_owned() })
     }
 
@@ -183,6 +182,10 @@ impl SlashToken {
         }
         (range, insert_text.to_owned())
     }
+}
+
+fn is_slash_boundary(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '(' | '[' | '{' | '"' | '\'')
 }
 
 /// Which commands the `/` menu shows for a typed query: case-insensitive, names starting with
@@ -716,15 +719,23 @@ mod tests {
     }
 
     #[test]
-    fn a_slash_token_starts_a_line_and_runs_to_whitespace() {
+    fn a_slash_token_matches_after_start_whitespace_or_delimiters_and_ignores_paths() {
         assert_eq!(SlashToken::at("/rev", 4), Some(SlashToken { range: 0..4, query: "rev".into() }));
         assert_eq!(SlashToken::at("/review now", 3), Some(SlashToken { range: 0..7, query: "re".into() }));
         assert_eq!(SlashToken::at("hi\n/co", 6), Some(SlashToken { range: 3..6, query: "co".into() }));
-        assert_eq!(SlashToken::at("say /co", 7), None);
+        assert_eq!(SlashToken::at("say /co", 7), Some(SlashToken { range: 4..7, query: "co".into() }));
+        assert_eq!(SlashToken::at("Bitte im /og", 12), Some(SlashToken { range: 9..12, query: "og".into() }));
+        assert_eq!(SlashToken::at("Bitte im /", 10), Some(SlashToken { range: 9..10, query: "".into() }));
+        assert_eq!(SlashToken::at("use (/og", 8), Some(SlashToken { range: 5..8, query: "og".into() }));
+        // Mid-word slashes, URLs, and multi-segment file paths do not open the menu.
+        assert_eq!(SlashToken::at("foo/bar", 7), None);
+        assert_eq!(SlashToken::at("https://example.com", 19), None);
+        assert_eq!(SlashToken::at("/Users/me", 9), None);
+        assert_eq!(SlashToken::at("check /Users/me", 15), None);
         assert_eq!(SlashToken::at("/", 0), None);
         assert_eq!(SlashToken::at("x", 1), None);
-        let token = SlashToken::at("/co more", 3).expect("token");
-        assert_eq!(token.replacement("/compact ", "/co more"), (0..4, "/compact ".into()));
+        let token = SlashToken::at("Bitte im /co more", 12).expect("token");
+        assert_eq!(token.replacement("/compact ", "Bitte im /co more"), (9..13, "/compact ".into()));
     }
 
     fn command(name: &str, description: Option<&str>) -> AgentChatCommand {

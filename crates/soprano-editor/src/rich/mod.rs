@@ -13,4 +13,4 @@ pub use diff::{
     hunk_side, number_width, stat_text, styled_highlights,
 };
 pub use markdown::{Markdown, MarkdownBlocks, MarkdownStyle, ReaderDocument, anchor_block, opens_externally};
-pub use text::{LinkHandler, RichText};
+pub use text::{InlineIcon, LinkHandler, RichText};

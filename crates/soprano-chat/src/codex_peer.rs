@@ -2025,37 +2025,36 @@ fn parse_codex_slash_command(text: &str) -> Option<(&str, &str)> {
     Some((name, rest[end..].trim()))
 }
 
-/// Builds Codex `turn/start` / `turn/steer` `input` items. A line starting with `/<skill>`
-/// (from Soprano's `/` menu) is rewritten to `$<skill>` and paired with a `skill` input item;
-/// a `$<skill>` mention is paired with its `skill` item as-is.
+/// Builds Codex `turn/start` / `turn/steer` `input` items. Any `/<skill>` reference outside code
+/// blocks and inline code spans (from Soprano's `/` menu, at line start or mid-message) is
+/// rewritten to `$<skill>` and paired with a `skill` input item; `$<skill>` mentions are paired
+/// with their `skill` item as-is.
 fn build_codex_turn_input(text: &str, skills: &[CodexSkill]) -> Value {
     let mut rewritten = String::with_capacity(text.len());
     let mut matched_skills: Vec<&CodexSkill> = Vec::new();
     let mut seen_paths = HashSet::new();
+    let mut in_fence: Option<(u8, usize)> = None;
 
     for segment in text.split_inclusive('\n') {
         let trimmed_start = segment.trim_start_matches([' ', '\t']);
-        let indent_len = segment.len() - trimmed_start.len();
-        let mut handled = false;
-        if let Some(prefix) = trimmed_start.as_bytes().first().copied()
-            && matches!(prefix, b'/' | b'$')
-        {
-            let rest = &trimmed_start[1..];
-            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            let token = &rest[..end];
-            if let Some(skill) = skills.iter().find(|s| s.name == token) {
-                if seen_paths.insert(skill.path.as_str()) {
-                    matched_skills.push(skill);
+        if let Some(fence) = code_fence_marker(trimmed_start) {
+            match in_fence {
+                Some((marker, len))
+                    if marker == fence.0 && fence.1 >= len && trimmed_start[fence.1..].trim().is_empty() =>
+                {
+                    in_fence = None;
                 }
-                rewritten.push_str(&segment[..indent_len]);
-                rewritten.push('$');
-                rewritten.push_str(rest);
-                handled = true;
+                None => in_fence = Some(fence),
+                _ => {}
             }
-        }
-        if !handled {
             rewritten.push_str(segment);
+            continue;
         }
+        if in_fence.is_some() {
+            rewritten.push_str(segment);
+            continue;
+        }
+        rewrite_codex_skills_in_line(segment, skills, &mut rewritten, &mut matched_skills, &mut seen_paths);
     }
 
     let mut items = vec![json!({"type": "text", "text": rewritten, "text_elements": []})];
@@ -2063,6 +2062,99 @@ fn build_codex_turn_input(text: &str, skills: &[CodexSkill]) -> Value {
         items.push(json!({"type": "skill", "name": skill.name, "path": skill.path}));
     }
     Value::Array(items)
+}
+
+fn code_fence_marker(trimmed_start: &str) -> Option<(u8, usize)> {
+    let first = *trimmed_start.as_bytes().first()?;
+    if !matches!(first, b'`' | b'~') {
+        return None;
+    }
+    let count = trimmed_start.bytes().take_while(|&b| b == first).count();
+    (count >= 3).then_some((first, count))
+}
+
+fn is_skill_left_boundary(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '(' | '[' | '{' | '"' | '\'')
+}
+
+fn is_skill_token_stop(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '/' | ')' | ']' | '}' | '"' | '\'' | ',' | ';' | '!' | '?')
+}
+
+fn rewrite_codex_skills_in_line<'a>(
+    line: &str,
+    skills: &'a [CodexSkill],
+    out: &mut String,
+    matched: &mut Vec<&'a CodexSkill>,
+    seen_paths: &mut HashSet<&'a str>,
+) {
+    if skills.is_empty() {
+        out.push_str(line);
+        return;
+    }
+    let bytes = line.as_bytes();
+    let mut pos = 0usize;
+    let mut copied = 0usize;
+    let mut inline_code_ticks: Option<usize> = None;
+
+    while pos < bytes.len() {
+        if bytes[pos] == b'`' {
+            let ticks = bytes[pos..].iter().take_while(|&&b| b == b'`').count();
+            match inline_code_ticks {
+                Some(open) if open == ticks => inline_code_ticks = None,
+                None => inline_code_ticks = Some(ticks),
+                _ => {}
+            }
+            pos += ticks;
+            continue;
+        }
+        if inline_code_ticks.is_some() {
+            let ch = line[pos..].chars().next().unwrap();
+            pos += ch.len_utf8();
+            continue;
+        }
+        if matches!(bytes[pos], b'/' | b'$') {
+            let at_boundary = pos == 0 || line[..pos].chars().next_back().is_some_and(is_skill_left_boundary);
+            if at_boundary {
+                let name_start = pos + 1;
+                let rest = &line[name_start..];
+                let raw_end = rest.find(is_skill_token_stop).unwrap_or(rest.len());
+                let stopped_at_slash = rest.as_bytes().get(raw_end) == Some(&b'/');
+                if !stopped_at_slash && raw_end > 0 {
+                    let mut candidate_end = raw_end;
+                    let mut found = None;
+                    loop {
+                        let candidate = &rest[..candidate_end];
+                        if let Some(skill) = skills.iter().find(|s| s.name == candidate) {
+                            found = Some((skill, name_start + candidate_end));
+                            break;
+                        }
+                        match candidate.chars().next_back() {
+                            Some('.' | ':') => candidate_end -= 1,
+                            _ => break,
+                        }
+                        if candidate_end == 0 {
+                            break;
+                        }
+                    }
+                    if let Some((skill, token_end)) = found {
+                        if seen_paths.insert(skill.path.as_str()) {
+                            matched.push(skill);
+                        }
+                        out.push_str(&line[copied..pos]);
+                        out.push('$');
+                        out.push_str(&line[name_start..token_end]);
+                        copied = token_end;
+                        pos = token_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = line[pos..].chars().next().unwrap();
+        pos += ch.len_utf8();
+    }
+    out.push_str(&line[copied..]);
 }
 
 fn parse_codex_models(value: &Value) -> Vec<CodexModel> {
@@ -3131,5 +3223,42 @@ mod tests {
         assert!(last_turn.items.iter().any(
             |i| matches!(&i.kind, TurnItemKind::AssistantMessage { text, .. } if text == "Looks good.")
         ));
+    }
+
+    #[test]
+    fn codex_rewrites_mid_message_and_multiple_skill_slash_commands_skipping_code_and_paths() {
+        let skills = vec![
+            CodexSkill { name: "ogmode".into(), path: "/skills/ogmode/SKILL.md".into(), description: None },
+            CodexSkill { name: "qa".into(), path: "/skills/qa/SKILL.md".into(), description: None },
+        ];
+
+        // Mid-message slash command after multiple lines, just like "Bitte im /ogmode".
+        let input =
+            build_codex_turn_input("Bitte auch für US fixen,\n\nBitte im /ogmode und /qa prüfen.", &skills);
+        assert_eq!(
+            input,
+            json!([
+                {"type": "text", "text": "Bitte auch für US fixen,\n\nBitte im $ogmode und $qa prüfen.", "text_elements": []},
+                {"type": "skill", "name": "ogmode", "path": "/skills/ogmode/SKILL.md"},
+                {"type": "skill", "name": "qa", "path": "/skills/qa/SKILL.md"}
+            ])
+        );
+
+        // Existing `$skill` mid-line also attaches the skill item without duplicating.
+        let dollar = build_codex_turn_input("Bitte im $ogmode und /ogmode", &skills);
+        assert_eq!(
+            dollar,
+            json!([
+                {"type": "text", "text": "Bitte im $ogmode und $ogmode", "text_elements": []},
+                {"type": "skill", "name": "ogmode", "path": "/skills/ogmode/SKILL.md"}
+            ])
+        );
+
+        // Paths, inline code, and fenced code blocks stay untouched.
+        let code_and_paths = "Check /ogmode/file.rs, `/ogmode`, and:\n```\n/ogmode\n```";
+        assert_eq!(
+            build_codex_turn_input(code_and_paths, &skills),
+            json!([{"type": "text", "text": code_and_paths, "text_elements": []}])
+        );
     }
 }

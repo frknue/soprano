@@ -3,7 +3,9 @@
 //! transcript ([`TranscriptSource`]).
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use soprano_agents::{ChatThread, Turn, TurnItem, TurnItemKind, UserMessage};
 use soprano_chat::{AgentChatSession, ChatInteraction, ChatPhase, RewindSupport, build_handoff_context};
@@ -37,6 +39,15 @@ pub trait TimelineSource: 'static {
     }
     /// Goes back to before `turn_id`'s message, whose text the composer then gets.
     fn rewind_to(&self, _turn_id: &str, _restore_files: bool) {}
+    /// Known slash command / skill names (without leading `/`) rendered as inline badges in
+    /// user messages.
+    fn known_commands(&self) -> Arc<HashSet<String>> {
+        Arc::new(HashSet::new())
+    }
+    /// Monotonic version bumped whenever [`Self::known_commands`] changes.
+    fn commands_version(&self) -> u64 {
+        0
+    }
 }
 
 /// The chat tab's session as the timeline reads it.
@@ -50,15 +61,26 @@ pub struct ArchivedSegment {
     pub divider_label: String,
 }
 
+type CommandsCache = Option<((u64, usize), Arc<HashSet<String>>)>;
+
 /// [`TimelineSource`] over a chat tab's live session plus any archived segments from prior agents.
 pub struct SessionSource {
     session: SharedSession,
     archived: RefCell<Vec<ArchivedSegment>>,
+    /// Command names seen before agent switches so archived user messages keep their badges.
+    archived_commands: RefCell<HashSet<String>>,
+    /// Cached union of live + archived command names, keyed by `(commands_version, archived_len)`.
+    commands_cache: RefCell<CommandsCache>,
 }
 
 impl SessionSource {
     pub fn new(session: SharedSession) -> Self {
-        Self { session, archived: RefCell::new(Vec::new()) }
+        Self {
+            session,
+            archived: RefCell::new(Vec::new()),
+            archived_commands: RefCell::new(HashSet::new()),
+            commands_cache: RefCell::new(None),
+        }
     }
 
     /// Build the changed rows directly from borrowed turns. The empty state
@@ -90,7 +112,14 @@ impl SessionSource {
     /// exist, updates the latest divider label instead of stacking empty dividers.
     pub fn archive_current(&self, old_agent_name: &str, new_agent_name: &str) {
         let divider_label = format!("Switched to {new_agent_name}");
-        let live_turns = self.session.borrow().thread().turns;
+        let (live_turns, live_commands): (Vec<Turn>, Vec<String>) = {
+            let session = self.session.borrow();
+            (session.thread().turns, session.commands().iter().map(|c| c.name.clone()).collect())
+        };
+        if !live_commands.is_empty() {
+            self.archived_commands.borrow_mut().extend(live_commands);
+            *self.commands_cache.borrow_mut() = None;
+        }
         let mut archived = self.archived.borrow_mut();
         if live_turns.is_empty() {
             if let Some(last) = archived.last_mut() {
@@ -211,6 +240,28 @@ impl TimelineSource for SessionSource {
 
     fn rewind_to(&self, turn_id: &str, restore_files: bool) {
         self.session.borrow_mut().rewind_to(turn_id, restore_files);
+    }
+
+    fn known_commands(&self) -> Arc<HashSet<String>> {
+        let key = (self.session.borrow().commands_version(), self.archived_commands.borrow().len());
+        if let Some((cached_key, cached)) = self.commands_cache.borrow().as_ref()
+            && *cached_key == key
+        {
+            return Arc::clone(cached);
+        }
+        let mut set = self.archived_commands.borrow().clone();
+        for command in self.session.borrow().commands() {
+            set.insert(command.name.clone());
+        }
+        let arc = Arc::new(set);
+        *self.commands_cache.borrow_mut() = Some((key, Arc::clone(&arc)));
+        arc
+    }
+
+    fn commands_version(&self) -> u64 {
+        let live = self.session.borrow().commands_version();
+        let archived = self.archived_commands.borrow().len() as u64;
+        live.wrapping_add(archived.rotate_left(32))
     }
 }
 

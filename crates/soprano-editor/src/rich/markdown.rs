@@ -12,7 +12,7 @@
 //! code is highlighted text.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -33,8 +33,8 @@ use soprano_ui::{IconName, SopranoTheme, icon};
 
 use crate::colors::SurfaceColors;
 use crate::rich::code::CodeBlock;
-use crate::rich::inline::{InlinePiece, InlineText, flatten, flatten_text};
-use crate::rich::text::{LinkHandler, RichText, overlay_ranges};
+use crate::rich::inline::{InlineLink, InlinePiece, InlineSpan, InlineText, flatten, flatten_text};
+use crate::rich::text::{InlineIcon, LinkHandler, RichText, overlay_ranges};
 
 /// How a piece of Markdown is set (Swift `MarkdownStyle`, plus the reader's style sheet).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -265,6 +265,7 @@ pub struct Markdown {
     anchors: Option<Rc<AnchorTracker>>,
     column: Option<(f32, [f32; 3])>,
     scale: Option<f32>,
+    slash_commands: Option<Arc<HashSet<String>>>,
 }
 
 /// Rendered Markdown from an already parsed block model.
@@ -297,6 +298,7 @@ impl Markdown {
             anchors: None,
             column: None,
             scale: None,
+            slash_commands: None,
         }
     }
 
@@ -357,6 +359,13 @@ impl Markdown {
         self.scale = Some(zoom);
         self
     }
+
+    /// Highlights known `/command` (and `$command`) references in prose as inline box-icon
+    /// badges (code spans and fenced code blocks stay literal).
+    pub fn slash_commands(mut self, commands: Arc<HashSet<String>>) -> Self {
+        self.slash_commands = Some(commands);
+        self
+    }
 }
 
 /// Let the host open local files, including links clicked in the Agents window.
@@ -406,6 +415,7 @@ impl RenderOnce for Markdown {
             text_system: cx.text_system().clone(),
             anchors: self.anchors.clone().zip(self.scroll.clone()),
             data_images,
+            slash_commands: self.slash_commands.clone(),
         };
         let rendered = ctx.blocks(&blocks, Nest::default());
         let style = self.style;
@@ -463,6 +473,8 @@ struct Ctx {
     text_system: Arc<gpui::TextSystem>,
     /// Persistent cache of decoded `data:image/` images.
     data_images: Rc<RefCell<HashMap<String, Option<Arc<Image>>>>>,
+    /// Known slash command / skill names rendered as inline box-icon badges in prose.
+    slash_commands: Option<Arc<HashSet<String>>>,
 }
 
 /// Where a block sits: inside a list item (tight spacing), how deep in lists and quotes.
@@ -690,10 +702,17 @@ impl Ctx {
 
     /// A run of inline text: marks as highlights, inline code in the code font on a rounded
     /// `foreground 10%` chip, links in the link color (the reader: only links that lead
-    /// somewhere).
+    /// somewhere), and known `/command` references as inline purple box-icon badges.
     fn rich_text(&self, text: InlineText, look: TextLook) -> AnyElement {
+        let (text, inline_icons, command_ranges) = match self.slash_commands.as_deref() {
+            Some(commands) if !commands.is_empty() => {
+                decorate_slash_commands(text, commands, self.colors.skill)
+            }
+            _ => (text, Vec::new(), Vec::new()),
+        };
         let chip = self.colors.foreground.opacity(0.1);
         let link_color = self.colors.info;
+        let skill_color = self.colors.skill;
         let mut highlights: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
         let mut overrides: Vec<(std::ops::Range<usize>, SharedString)> = Vec::new();
         let mut chips: Vec<std::ops::Range<usize>> = Vec::new();
@@ -750,6 +769,15 @@ impl Ctx {
                 ..style
             });
         }
+        if !command_ranges.is_empty() {
+            highlights = overlay_ranges(&highlights, &command_ranges, |style| {
+                let weight = match style.font_weight {
+                    Some(existing) if existing.0 >= FontWeight::MEDIUM.0 => Some(existing),
+                    _ => Some(FontWeight::MEDIUM),
+                };
+                HighlightStyle { color: Some(skill_color), font_weight: weight, ..style }
+            });
+        }
         let (id, order) = self.next_id();
         let mut element = RichText::new(id, SharedString::from(text.text))
             .highlights(highlights)
@@ -757,6 +785,7 @@ impl Ctx {
             .document_order(order)
             .selection_color(self.colors.selection)
             .chips(chips, chip)
+            .inline_icons(inline_icons)
             .underline_hovered_link(self.reader());
         if !links.is_empty() {
             element = element.links(links, self.on_link.clone()).link_titles(titles);
@@ -1180,6 +1209,173 @@ impl Ctx {
     }
 }
 
+/// Non-breaking space placeholder reserving room for a 1em inline cube icon plus a small gap
+/// right before a slash command name, glued to the name so line wrapping never splits them.
+const INLINE_COMMAND_ICON_SPACER: &str = "\u{00A0}\u{00A0}\u{00A0}\u{00A0}\u{00A0}";
+
+fn is_command_left_boundary(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '(' | '[' | '{' | '"' | '\'')
+}
+
+fn is_command_token_stop(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '/' | ')' | ']' | '}' | '"' | '\'' | ',' | ';' | '!' | '?')
+}
+
+/// Replaces known `/command` (and `$command`) references in non-code, non-link prose spans with
+/// an inline box-icon placeholder + command name, returning the rewritten `InlineText`, the
+/// `InlineIcon`s to paint, and the byte ranges of the command names to tint.
+fn decorate_slash_commands(
+    text: InlineText,
+    commands: &HashSet<String>,
+    color: Hsla,
+) -> (InlineText, Vec<InlineIcon>, Vec<std::ops::Range<usize>>) {
+    if !text.text.contains('/') && !text.text.contains('$') {
+        return (text, Vec::new(), Vec::new());
+    }
+
+    let original = &text.text;
+    let mut new_text = String::with_capacity(original.len());
+    let mut new_spans: Vec<InlineSpan> = Vec::with_capacity(text.spans.len());
+    let mut icons: Vec<InlineIcon> = Vec::new();
+    let mut label_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut offset_map: Vec<(usize, usize)> = vec![(0, 0)];
+
+    let push_span = |spans: &mut Vec<InlineSpan>, range: std::ops::Range<usize>, marks| {
+        if range.is_empty() {
+            return;
+        }
+        match spans.last_mut() {
+            Some(last) if last.marks == marks && last.range.end == range.start => {
+                last.range.end = range.end;
+            }
+            _ => spans.push(InlineSpan { range, marks }),
+        }
+    };
+    let record_offset = |map: &mut Vec<(usize, usize)>, old: usize, new: usize| {
+        if let Some(last) = map.last_mut()
+            && last.0 == old
+        {
+            last.1 = new;
+        } else {
+            map.push((old, new));
+        }
+    };
+
+    let icon_path = SharedString::from(IconName::Box.path());
+    let mut cursor = 0usize;
+
+    for span in &text.spans {
+        if span.range.start > cursor {
+            new_text.push_str(&original[cursor..span.range.start]);
+            cursor = span.range.start;
+            record_offset(&mut offset_map, cursor, new_text.len());
+        }
+        let slice = &original[span.range.clone()];
+        if span.marks.code || span.marks.link {
+            let start = new_text.len();
+            new_text.push_str(slice);
+            push_span(&mut new_spans, start..new_text.len(), span.marks);
+            cursor = span.range.end;
+            record_offset(&mut offset_map, cursor, new_text.len());
+            continue;
+        }
+
+        let bytes = slice.as_bytes();
+        let mut pos = 0usize;
+        let mut copied = 0usize;
+        while pos < bytes.len() {
+            if matches!(bytes[pos], b'/' | b'$') {
+                let global_pos = span.range.start + pos;
+                let at_boundary = global_pos == 0
+                    || original[..global_pos].chars().next_back().is_some_and(is_command_left_boundary);
+                if at_boundary {
+                    let name_start = pos + 1;
+                    let rest = &slice[name_start..];
+                    let raw_end = rest.find(is_command_token_stop).unwrap_or(rest.len());
+                    let stopped_at_slash = rest.as_bytes().get(raw_end) == Some(&b'/');
+                    if !stopped_at_slash && raw_end > 0 {
+                        let mut candidate_end = raw_end;
+                        let mut matched_end = None;
+                        loop {
+                            let candidate = &rest[..candidate_end];
+                            if commands.contains(candidate) {
+                                matched_end = Some(name_start + candidate_end);
+                                break;
+                            }
+                            match candidate.chars().next_back() {
+                                Some('.' | ':') => candidate_end -= 1,
+                                _ => break,
+                            }
+                            if candidate_end == 0 {
+                                break;
+                            }
+                        }
+                        if let Some(token_end) = matched_end {
+                            if pos > copied {
+                                let before_start = new_text.len();
+                                new_text.push_str(&slice[copied..pos]);
+                                push_span(&mut new_spans, before_start..new_text.len(), span.marks);
+                            }
+                            let icon_start = new_text.len();
+                            record_offset(&mut offset_map, span.range.start + pos, icon_start);
+                            new_text.push_str(INLINE_COMMAND_ICON_SPACER);
+                            let icon_end = new_text.len();
+                            let label_start = icon_end;
+                            new_text.push_str(&slice[name_start..token_end]);
+                            let label_end = new_text.len();
+                            push_span(&mut new_spans, icon_start..label_end, span.marks);
+                            icons.push(InlineIcon {
+                                range: icon_start..icon_end,
+                                path: icon_path.clone(),
+                                color,
+                            });
+                            label_ranges.push(label_start..label_end);
+                            copied = token_end;
+                            pos = token_end;
+                            record_offset(&mut offset_map, span.range.start + token_end, label_end);
+                            continue;
+                        }
+                    }
+                }
+            }
+            let ch = slice[pos..].chars().next().unwrap();
+            pos += ch.len_utf8();
+        }
+        if copied < slice.len() {
+            let tail_start = new_text.len();
+            new_text.push_str(&slice[copied..]);
+            push_span(&mut new_spans, tail_start..new_text.len(), span.marks);
+        }
+        cursor = span.range.end;
+        record_offset(&mut offset_map, cursor, new_text.len());
+    }
+
+    if icons.is_empty() {
+        return (text, Vec::new(), Vec::new());
+    }
+
+    let remap = |old: usize| -> usize {
+        match offset_map.binary_search_by_key(&old, |&(o, _)| o) {
+            Ok(idx) => offset_map[idx].1,
+            Err(idx) => {
+                let (o, n) = offset_map[idx.saturating_sub(1)];
+                n + (old - o)
+            }
+        }
+    };
+    let new_links = text
+        .links
+        .into_iter()
+        .map(|link| InlineLink {
+            range: remap(link.range.start)..remap(link.range.end),
+            destination: link.destination,
+            title: link.title,
+        })
+        .collect();
+
+    (InlineText { text: new_text, spans: new_spans, links: new_links }, icons, label_ranges)
+}
+
 /// Each column's flex track, `(basis, grow)` in designed px: it starts at its longest word and
 /// grows by what its other words need, so columns reach their natural widths together once
 /// the table fits and short or single-word columns never take more. One extra pixel absorbs
@@ -1449,5 +1645,66 @@ mod tests {
             cx.executor().advance_clock(std::time::Duration::from_millis(600));
             cx.run_until_parked();
         }
+    }
+
+    #[test]
+    fn slash_command_decoration_renders_inline_badges_and_skips_code_paths_and_unknown_words() {
+        let commands: HashSet<String> = ["ogmode", "qa"].into_iter().map(String::from).collect();
+        let color = gpui::hsla(0.8, 0.5, 0.6, 1.0);
+
+        let parse_para = |src: &str| match model::parse(src, true).into_iter().next() {
+            Some(MarkdownBlock::Paragraph(inlines)) => flatten_text(&inlines),
+            other => panic!("expected paragraph, got {other:?}"),
+        };
+
+        // Mid-message slash command and Codex `$` command with trailing punctuation.
+        let (decorated, icons, labels) =
+            decorate_slash_commands(parse_para("Bitte im /ogmode und $qa."), &commands, color);
+        assert_eq!(
+            decorated.text,
+            format!("Bitte im {INLINE_COMMAND_ICON_SPACER}ogmode und {INLINE_COMMAND_ICON_SPACER}qa.")
+        );
+        assert_eq!(icons.len(), 2);
+        assert_eq!(icons[0].path.as_ref(), IconName::Box.path());
+        assert_eq!(icons[0].color, color);
+        assert_eq!(&decorated.text[icons[0].range.clone()], INLINE_COMMAND_ICON_SPACER);
+        assert_eq!(&decorated.text[labels[0].clone()], "ogmode");
+        assert_eq!(&decorated.text[labels[1].clone()], "qa");
+
+        // Inline code, paths, and unknown commands stay untouched.
+        let untouched = parse_para("Check `/ogmode`, /ogmode/file.rs, /health, and $HOME");
+        let (after, icons, labels) = decorate_slash_commands(untouched.clone(), &commands, color);
+        assert_eq!(after.text, untouched.text);
+        assert!(icons.is_empty());
+        assert!(labels.is_empty());
+
+        // Links following a slash command keep accurate byte ranges after replacement.
+        let (linked, icons, labels) =
+            decorate_slash_commands(parse_para("/ogmode see [docs](https://example.com)"), &commands, color);
+        assert_eq!(icons.len(), 1);
+        assert_eq!(&linked.text[labels[0].clone()], "ogmode");
+        assert_eq!(linked.links.len(), 1);
+        assert_eq!(&linked.text[linked.links[0].range.clone()], "docs");
+    }
+
+    struct UserCommandBubble;
+
+    impl gpui::Render for UserCommandBubble {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            let commands: Arc<HashSet<String>> = Arc::new(["ogmode".to_owned()].into_iter().collect());
+            div().w(px(420.0)).child(
+                Markdown::new("user-cmd", "Bitte im /ogmode", MarkdownStyle::USER)
+                    .shrink_to_fit(true)
+                    .slash_commands(commands),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a_user_bubble_with_an_inline_slash_command_lays_out_and_paints_cleanly(cx: &mut gpui::TestAppContext) {
+        cx.update(soprano_ui::init_for_tests);
+        let (_, cx) = cx.add_window_view(|_, _| UserCommandBubble);
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
     }
 }

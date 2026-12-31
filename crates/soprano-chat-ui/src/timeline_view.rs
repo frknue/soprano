@@ -3,7 +3,7 @@
 //! row and the "Scroll to end" pill. The Agent Dashboard shows terminal agents' transcripts
 //! with it too.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -125,6 +125,8 @@ pub struct TimelineView {
     last_chat_zoom: f32,
     /// Last full-width layout mode used to measure list rows; changes invalidate cached heights.
     last_chat_full_width: bool,
+    /// Last `source.commands_version()` rendered, so arriving slash commands repaint user bubbles.
+    last_commands_version: u64,
 }
 
 impl EventEmitter<TimelineEvent> for TimelineView {}
@@ -155,6 +157,7 @@ impl TimelineView {
                 });
             }
         });
+        let last_commands_version = source.commands_version();
         let mut view = Self {
             source,
             agent_name: agent_name.into(),
@@ -184,6 +187,7 @@ impl TimelineView {
             find_marks: HashMap::new(),
             last_chat_zoom: cx.soprano_theme().chat_zoom(),
             last_chat_full_width: cx.soprano_theme().chat_full_width(),
+            last_commands_version,
         };
         view.reload(true, cx);
         view
@@ -259,13 +263,16 @@ impl TimelineView {
         source: &crate::source::SessionSource,
         cx: &mut Context<Self>,
     ) -> bool {
+        let commands_version = source.commands_version();
+        let commands_changed = commands_version != self.last_commands_version;
+        self.last_commands_version = commands_version;
         if self.find_query.is_empty()
             && let Some((start, rows, running)) = source.updated_rows(&mut self.live_prefix, &self.expansion)
         {
             let rows_changed = self.set_rows(start, rows);
             let running_changed = running != self.running;
             self.running = running;
-            if rows_changed || running_changed {
+            if rows_changed || running_changed || commands_changed {
                 self.scrolled(cx);
                 cx.notify();
                 return true;
@@ -285,7 +292,7 @@ impl TimelineView {
         if !self.find_query.is_empty() {
             self.recompute_find_matches(&thread, current_match_id.as_deref());
         }
-        if rows_changed || running_changed {
+        if rows_changed || running_changed || commands_changed {
             self.scrolled(cx);
             cx.notify();
             return true;
@@ -295,6 +302,7 @@ impl TimelineView {
 
     /// Re-reads the source. `scroll_to_end` follows the newest row again.
     pub fn reload(&mut self, scroll_to_end: bool, cx: &mut Context<Self>) {
+        self.last_commands_version = self.source.commands_version();
         let current_match_id = self.current_find_row_id();
         let thread = self.source.thread();
         let empty = self.source.empty_timeline_text(&self.agent_name);
@@ -757,6 +765,10 @@ impl TimelineView {
 
     pub(crate) fn editing_queued(&self) -> Option<String> {
         self.source.editing_queued()
+    }
+
+    pub(crate) fn known_commands(&self) -> Arc<HashSet<String>> {
+        self.source.known_commands()
     }
 
     /// What going back to before `turn_id`'s message can undo; `None` while it is not offered.

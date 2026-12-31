@@ -13,7 +13,8 @@ use gpui::{
     App, BorderStyle, Bounds, Corners, CursorStyle, DispatchPhase, Edges, Element, ElementId,
     GlobalElementId, HighlightStyle, Hitbox, HitboxBehavior, Hsla, InspectorElementId, InteractiveText,
     IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels,
-    Point, SharedString, StyledText, TextLayout, UnderlineStyle, Window, px, transparent_black,
+    Point, SharedString, StyledText, TextLayout, TransformationMatrix, UnderlineStyle, Window, px, size,
+    transparent_black,
 };
 use gpui_base::{TextSelectionHandle, TextSelectionRegistration, TextSelectionRun};
 
@@ -23,6 +24,18 @@ pub type LinkHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
 /// A press that moved further than this is a drag (a selection), not a click.
 const CLICK_SLOP: f32 = 4.0;
+
+/// An inline monochrome SVG drawn inside the reserved horizontal space of `range` in the text
+/// (e.g. a slash-command/skill icon right before its label).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlineIcon {
+    /// Byte range in `text` reserving the icon's horizontal room (and trailing gap).
+    pub range: Range<usize>,
+    /// Asset path served by `SopranoAssets` (e.g. `IconName::Box.path()`).
+    pub path: SharedString,
+    /// Tint color of the icon.
+    pub color: Hsla,
+}
 
 /// Text laid out with the inherited text style (font, size, line height, color) and
 /// `highlights` on top. Give each instance a stable `id`.
@@ -41,6 +54,8 @@ pub struct RichText {
     /// Ranges drawn on a rounded chip (inline code), and the chip's color.
     chips: Vec<Range<usize>>,
     chip_color: Option<Hsla>,
+    /// Monochrome SVG icons painted inside reserved placeholder spans.
+    inline_icons: Vec<InlineIcon>,
     inner: Option<Inner>,
 }
 
@@ -75,6 +90,7 @@ impl RichText {
             selection_color: None,
             chips: Vec::new(),
             chip_color: None,
+            inline_icons: Vec::new(),
             inner: None,
         }
     }
@@ -127,6 +143,12 @@ impl RichText {
     pub fn chips(mut self, ranges: Vec<Range<usize>>, color: Hsla) -> Self {
         self.chips = ranges;
         self.chip_color = Some(color);
+        self
+    }
+
+    /// Paints monochrome SVG icons inside reserved placeholder ranges of the text.
+    pub fn inline_icons(mut self, icons: Vec<InlineIcon>) -> Self {
+        self.inline_icons = icons;
         self
     }
 
@@ -374,6 +396,9 @@ impl Element for RichText {
             }
             Inner::Titled(_, _, None) => {}
         }
+        if !self.inline_icons.is_empty() {
+            paint_inline_icons(&layout, &self.inline_icons, window, cx);
+        }
 
         let Some(handler) = self.on_link.clone() else { return };
         if self.links.is_empty() {
@@ -434,6 +459,33 @@ impl Element for RichText {
                 }
             }
         });
+    }
+}
+
+/// Paints each inline monochrome SVG vertically centered in the reserved space of its range.
+fn paint_inline_icons(layout: &TextLayout, icons: &[InlineIcon], window: &mut Window, cx: &App) {
+    let line_left = layout.bounds().left();
+    let line_height = layout.line_height();
+    for icon in icons {
+        let Some(start) = layout.position_for_index(icon.range.start) else { continue };
+        let Some(end) = layout.position_for_index(icon.range.end) else { continue };
+        let (left, right, top) =
+            if end.y > start.y { (line_left, end.x, end.y) } else { (start.x, end.x, start.y) };
+        let available = (right - left).max(px(0.0));
+        if available <= px(0.0) {
+            continue;
+        }
+        let Some(line) = layout
+            .line_layout_for_index(icon.range.end)
+            .or_else(|| layout.line_layout_for_index(icon.range.start))
+        else {
+            continue;
+        };
+        let side = line.font_size().min(available);
+        let y = top + (line_height - side) / 2.0;
+        let bounds = Bounds::new(Point::new(left, y), size(side, side));
+        let _ =
+            window.paint_svg(bounds, icon.path.clone(), None, TransformationMatrix::unit(), icon.color, cx);
     }
 }
 

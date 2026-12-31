@@ -610,6 +610,7 @@ mod tests {
             success: c(0.16),
             error: c(0.17),
             input_tone: c(0.18),
+            skill: c(0.25),
             diff_add: c(0.19),
             diff_add_word: c(0.20),
             diff_delete: c(0.21),
