@@ -14,10 +14,10 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, SystemTime};
 
 use gpui::{
-    AnyElement, App, AppContext, Context, ElementId, Entity, Focusable as _, FontWeight, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Point, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div, img,
-    prelude::FluentBuilder,
+    AnyElement, App, AppContext, Context, ElementId, Entity, Focusable as _, FontWeight, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels, Point, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window,
+    div, img, prelude::FluentBuilder, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollbarMode;
@@ -28,13 +28,15 @@ use soprano_model::{
     StandaloneTerminalRoom, WorkspaceSession,
 };
 use soprano_types::{AgentStatus, TerminalTarget};
+use soprano_ui::button::IconButtonSize;
+use soprano_ui::fonts::MONO_FONT_FAMILY;
 use soprano_ui::keycaps::{KeyPlatform, chord_cap};
 use soprano_ui::live_time::TickCadence;
 use soprano_ui::status::{StatusClock, StatusPill, StatusPillSpec, relative_time};
 use soprano_ui::tooltip::tooltip;
 use soprano_ui::{
     ActiveSopranoTheme, ContextMenu, Icon, IconButton, IconName, Keycaps, MenuItem, Monogram, ScrollList,
-    SectionHeader, SidebarRow, SopranoTheme, icon,
+    SidebarRow, SopranoTheme, icon,
 };
 
 use crate::services::Services;
@@ -44,6 +46,29 @@ use crate::workspace::WorkspaceHandle;
 
 const BRAND_HEIGHT: f32 = 46.0;
 const BRAND_INSET: f32 = 14.0;
+/// Shared outer horizontal inset for the search field, scroll list, and footer so every surface
+/// in the sidebar shares one outer edge (`8 px`).
+const SIDEBAR_INSET: f32 = 8.0;
+/// Shared inner horizontal inset for section headers, agent cards, slim rows, and footer entries
+/// so every icon and label shares one clean vertical rail (`8 + 10 = 18 px`).
+const ROW_INSET: f32 = 10.0;
+
+enum SectionLeading {
+    Dot(Hsla),
+    Ring(Hsla),
+    Icon(IconName, Hsla),
+}
+
+struct SectionHeaderConfig {
+    id: ElementId,
+    title: &'static str,
+    count: usize,
+    folded: bool,
+    leading: SectionLeading,
+    emphasize: bool,
+    badge_accent: Option<Hsla>,
+    end_slot: Option<AnyElement>,
+}
 
 fn with_shortcut(label: &str, shell: &Shell, binding_ids: &[&str]) -> String {
     let caps = shell.shortcut(binding_ids);
@@ -404,14 +429,32 @@ impl InboxSidebar {
             )
     }
 
-    fn search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn search_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let theme = cx.soprano_theme();
         let z = |v: f32| theme.z(v);
         let shell = self.shell.clone();
+        let focused = self.search_input.focus_handle(cx).contains_focused(window, cx);
+        let active = focused || !self.query.is_empty();
+        let hover_bg = theme.background.opacity(0.78);
+        let hover_border = theme.border;
+        let bg = if focused {
+            theme.background
+        } else if active {
+            theme.background.opacity(0.75)
+        } else {
+            theme.background.opacity(0.45)
+        };
+        let border = if focused {
+            theme.accent.opacity(0.75)
+        } else if active {
+            theme.border
+        } else {
+            theme.border.opacity(0.55)
+        };
         div()
             .flex_none()
-            .px(z(10.))
-            .pb(z(6.))
+            .px(z(SIDEBAR_INSET))
+            .pb(z(8.))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape" {
                     cx.stop_propagation();
@@ -428,14 +471,19 @@ impl InboxSidebar {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(z(6.))
-                    .h(z(28.))
-                    .px(z(8.))
+                    .gap(z(7.))
+                    .h(z(30.))
+                    .px(z(ROW_INSET))
                     .rounded(z(7.))
-                    .bg(theme.background.opacity(0.65))
+                    .bg(bg)
                     .border_1()
-                    .border_color(theme.border)
-                    .child(icon(IconName::Search).size(12.5).color(theme.dim))
+                    .border_color(border)
+                    .when(!focused, |el| el.hover(move |s| s.bg(hover_bg).border_color(hover_border)))
+                    .child(icon(IconName::Search).size(13.0).color(if active {
+                        theme.muted
+                    } else {
+                        theme.dim
+                    }))
                     .child(
                         div()
                             .flex_1()
@@ -443,6 +491,104 @@ impl InboxSidebar {
                             .child(Input::new(&self.search_input).appearance(false).cleanable(true)),
                     ),
             )
+    }
+
+    fn render_section_header(
+        &self,
+        config: SectionHeaderConfig,
+        on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.soprano_theme();
+        let z = |v: f32| theme.z(v);
+        let hover = theme.hover;
+        let foreground = theme.foreground;
+        let title_color = if config.emphasize { theme.foreground.opacity(0.92) } else { theme.muted };
+        let (badge_bg, badge_fg) = match config.badge_accent {
+            Some(color) => (color.opacity(0.15), color),
+            None => (theme.hover, theme.dim),
+        };
+        let leading: AnyElement = match config.leading {
+            SectionLeading::Dot(color) => {
+                div().flex_none().size(z(6.)).rounded_full().bg(color).into_any_element()
+            }
+            SectionLeading::Ring(color) => {
+                div().flex_none().size(z(6.)).rounded_full().border_1().border_color(color).into_any_element()
+            }
+            SectionLeading::Icon(glyph, color) => icon(glyph).size(12.0).color(color).into_any_element(),
+        };
+        let chevron = icon(if config.folded { IconName::ChevronRight } else { IconName::ChevronDown })
+            .size(11.0)
+            .color(theme.dim);
+
+        let header_selector = config.id.to_string();
+        div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .h(z(28.))
+            .pl(z(ROW_INSET))
+            .pr(z(if config.end_slot.is_some() { 7. } else { ROW_INSET }))
+            .rounded(z(6.))
+            .text_color(title_color)
+            .hover(move |s| s.bg(hover).text_color(foreground))
+            .debug_selector(move || header_selector.clone())
+            .child(
+                div()
+                    .id(config.id)
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap(z(6.))
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| on_toggle(window, cx))
+                    .child(div().flex().flex_none().w(z(14.)).items_center().justify_center().child(leading))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(z(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(config.title),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .min_w(z(16.))
+                            .h(z(16.))
+                            .px(z(5.))
+                            .rounded(z(4.))
+                            .bg(badge_bg)
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(z(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(badge_fg)
+                            .child(config.count.to_string()),
+                    )
+                    .child(chevron),
+            )
+            .when_some(config.end_slot, |row, end| row.child(end))
+            .into_any_element()
+    }
+
+    fn section_divider(&self, cx: &App) -> AnyElement {
+        let theme = cx.soprano_theme();
+        let z = |v: f32| theme.z(v);
+        div()
+            .flex_none()
+            .w_full()
+            .px(z(ROW_INSET))
+            .py(z(6.))
+            .child(div().w_full().h(px(1.)).bg(theme.border.opacity(0.65)))
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -469,8 +615,19 @@ impl InboxSidebar {
         let tab_id = entry.tab_id.clone();
         let hover = theme.hover;
         let selected_bg = theme.selected;
-        let border = if is_selected { theme.input } else { gpui::transparent_black() };
-        let bg = if is_selected { selected_bg } else { gpui::transparent_black() };
+        let receded = !is_selected && !entry.needs_attention && entry.status == AgentStatus::Idle;
+        let border = if is_selected {
+            if theme.is_dark() { theme.border.opacity(0.45) } else { theme.border.opacity(0.8) }
+        } else {
+            gpui::transparent_black()
+        };
+        let bg = if is_selected {
+            selected_bg
+        } else if entry.needs_attention {
+            theme.attention_row_wash
+        } else {
+            gpui::transparent_black()
+        };
 
         let has_terminals = room_info.is_some_and(|i| i.terminal_count > 0);
         let term_pill = room_info.filter(|i| i.terminal_count > 0).map(|info| {
@@ -484,7 +641,7 @@ impl InboxSidebar {
                 Some(CommandOutcome::Finished) => (Some("•"), theme.accent),
                 None => (None, theme.muted),
             };
-            let pill_bg = if !info.is_tucked { theme.raised } else { theme.background.opacity(0.6) };
+            let pill_bg = if !info.is_tucked { theme.raised } else { theme.hover };
             let pill_tip = match info.outcome {
                 Some(CommandOutcome::Running) => "Command running — click to unfold terminals".into(),
                 Some(CommandOutcome::Succeeded) => "Command succeeded — click to unfold terminals".into(),
@@ -501,12 +658,12 @@ impl InboxSidebar {
                 .flex_none()
                 .items_center()
                 .gap(z(3.))
-                .h(z(19.))
+                .h(z(18.))
                 .px(z(5.))
                 .rounded(z(5.))
                 .bg(pill_bg)
                 .border_1()
-                .border_color(theme.border)
+                .border_color(theme.border.opacity(0.6))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
                 .tooltip(tooltip(pill_tip))
@@ -536,7 +693,7 @@ impl InboxSidebar {
                 .small()
                 .into_any_element()
         } else {
-            StatusPill::new(pill_spec).relative_to(Some(since)).now(now).into_any_element()
+            StatusPill::new(pill_spec).relative_to(Some(since)).now(now).scale(0.92).into_any_element()
         };
 
         let subagent_pill = (subagent_running > 0).then(|| {
@@ -551,10 +708,18 @@ impl InboxSidebar {
             let accent = theme.accent;
             div()
                 .id(ElementId::Name(format!("inbox-subagents-{}", entry.id()).into()))
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(z(17.))
+                .px(z(5.))
+                .rounded(z(4.))
+                .bg(accent.opacity(0.14))
                 .cursor_pointer()
-                .text_size(z(11.0))
+                .text_size(z(10.5))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(accent)
-                .hover(|s| s.underline())
+                .hover(move |s| s.bg(accent.opacity(0.22)))
                 .tooltip(tooltip("Open Subagents drawer for this thread"))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
@@ -574,6 +739,7 @@ impl InboxSidebar {
         let menu_shell = self.shell.clone();
         let this = self.this.clone();
         let provider_icon = soprano_ui::agent_icon_stem(&entry.profile_id);
+        let provider_tint = if is_selected { theme.muted } else { theme.dim };
         let group_name: SharedString = format!("inbox-card-group-{}", entry.id()).into();
         let settle_shell = self.shell.clone();
         let settle_target = entry.target();
@@ -585,9 +751,9 @@ impl InboxSidebar {
             .flex()
             .flex_col()
             .w_full()
-            .px(z(10.))
+            .px(z(ROW_INSET))
             .py(z(8.))
-            .gap(z(3.))
+            .gap(z(4.))
             .rounded(z(8.))
             .bg(bg)
             .border_1()
@@ -618,15 +784,16 @@ impl InboxSidebar {
                     .flex()
                     .flex_row()
                     .items_center()
+                    .h(z(18.))
                     .gap(z(6.))
-                    .child(Monogram::new(entry.window_title.clone()).size(15.0))
+                    .child(Monogram::new(entry.window_title.clone()).size(16.0))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_size(z(11.5))
-                            .text_color(theme.muted)
+                            .text_color(if is_selected { theme.muted } else { theme.muted.opacity(0.88) })
                             .child(entry.window_title.clone()),
                     )
                     .child(trailing),
@@ -637,18 +804,24 @@ impl InboxSidebar {
                     .flex_row()
                     .items_center()
                     .gap(z(6.))
-                    .child(match provider_icon {
-                        Some(stem) => Icon::program(stem).size(13.0).color(theme.muted).into_any_element(),
-                        None => Icon::new(IconName::Bot).size(13.0).color(theme.muted).into_any_element(),
-                    })
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(z(12.5))
-                            .font_weight(if is_selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                            .text_color(theme.foreground)
+                            .text_size(z(13.0))
+                            .font_weight(if is_selected {
+                                FontWeight::SEMIBOLD
+                            } else if receded {
+                                FontWeight::NORMAL
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if receded {
+                                theme.foreground.opacity(0.82)
+                            } else {
+                                theme.foreground
+                            })
                             .child(entry.title()),
                     )
                     // Use `invisible()` / `visible()` on group_hover (never `hidden()`) so GPUI
@@ -662,8 +835,8 @@ impl InboxSidebar {
                                 .flex_none()
                                 .items_center()
                                 .justify_center()
-                                .size(z(18.))
-                                .rounded(z(4.))
+                                .size(z(20.))
+                                .rounded(z(5.))
                                 .invisible()
                                 .group_hover(group_name, |s| s.visible())
                                 .hover(move |s| s.bg(hover))
@@ -681,23 +854,33 @@ impl InboxSidebar {
                                 .child(Icon::new(IconName::CircleCheck).size(12.5).color(theme.muted)),
                         )
                     })
-                    .when_some(term_pill, |row, pill| row.child(pill)),
+                    .when_some(term_pill, |row, pill| row.child(pill))
+                    .child(match provider_icon {
+                        Some(stem) => Icon::program(stem).size(13.0).color(provider_tint).into_any_element(),
+                        None => Icon::new(IconName::Bot).size(13.0).color(provider_tint).into_any_element(),
+                    }),
             )
             .when(branch.is_some() || subagent_pill.is_some(), |card| {
-                let has_branch = branch.is_some();
                 card.child(
                     div()
-                        .pl(z(19.))
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(z(5.))
+                        .gap(z(6.))
                         .min_w_0()
                         .when_some(branch, |row, b| {
-                            row.child(div().truncate().text_size(z(11.0)).text_color(theme.dim).child(b))
-                        })
-                        .when(has_branch && subagent_pill.is_some(), |row| {
-                            row.child(div().text_size(z(11.0)).text_color(theme.dim).child("·"))
+                            row.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(z(4.))
+                                    .min_w_0()
+                                    .child(icon(IconName::GitBranch).size(11.0).color(theme.dim))
+                                    .child(
+                                        div().truncate().text_size(z(11.0)).text_color(theme.dim).child(b),
+                                    ),
+                            )
                         })
                         .when_some(subagent_pill, |row, pill| row.child(pill)),
                 )
@@ -737,17 +920,25 @@ impl InboxSidebar {
             .child(
                 SidebarRow::new(ElementId::Name(format!("inbox-stopped-{}", entry.id()).into()))
                     .w_full()
-                    .height(28.)
+                    .height(30.)
+                    .px(z(ROW_INSET))
+                    .gap(z(8.))
+                    .rounded(z(7.))
                     .selected(is_selected)
                     .tooltip(entry.location())
-                    .child(Monogram::new(entry.window_title.clone()).size(14.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .opacity(if is_selected { 1.0 } else { 0.55 })
+                            .child(Monogram::new(entry.window_title.clone()).size(15.0)),
+                    )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(z(12.0))
-                            .text_color(theme.muted)
+                            .text_size(z(12.5))
+                            .text_color(if is_selected { theme.foreground } else { theme.muted })
                             .child(entry.title()),
                     )
                     .when(control_held && jump_number.is_some(), |row| {
@@ -797,20 +988,35 @@ impl InboxSidebar {
             .child(
                 SidebarRow::new(ElementId::Name(format!("inbox-settled-{}", thread.id).into()))
                     .w_full()
-                    .height(28.)
+                    .height(30.)
+                    .px(z(ROW_INSET))
+                    .gap(z(8.))
+                    .rounded(z(7.))
                     .selected(is_selected)
                     .tooltip(format!("{} — click to preview, right-click to reopen", thread.location()))
-                    .child(Monogram::new(thread.project()).size(14.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .opacity(if is_selected { 1.0 } else { 0.55 })
+                            .child(Monogram::new(thread.project()).size(15.0)),
+                    )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(z(12.0))
+                            .text_size(z(12.5))
                             .text_color(if is_selected { theme.foreground } else { theme.muted })
                             .child(thread.display_title()),
                     )
-                    .child(div().flex_none().text_size(z(10.5)).text_color(theme.dim).child(age))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_size(z(10.5))
+                            .text_color(theme.dim)
+                            .child(age),
+                    )
                     .on_click(move |_, _, cx| {
                         dispatch(&shell, Command::ViewSettledThread(id.clone()), cx);
                     }),
@@ -824,7 +1030,13 @@ impl InboxSidebar {
         let shell = self.shell.clone();
         let layout_tab_id = room.layout_tab_id.clone();
         let running = room.running_commands > 0;
-        let icon_color = if running { theme.running_command } else { theme.muted };
+        let icon_color = if running {
+            theme.running_command
+        } else if room.is_active {
+            theme.foreground
+        } else {
+            theme.dim
+        };
         let glyph = match room.kind {
             StandaloneRoomKind::Terminal => IconName::Terminal,
             StandaloneRoomKind::Browser => IconName::Globe,
@@ -837,11 +1049,11 @@ impl InboxSidebar {
             Some(CommandOutcome::Finished) => Some(("•".into(), theme.accent)),
             None => None,
         };
-        let label = if room.window_title.eq_ignore_ascii_case(&room.title) {
-            room.title.clone()
-        } else {
-            format!("{} · {}", room.window_title, room.title)
-        };
+        let same_title = room.window_title.eq_ignore_ascii_case(&room.title);
+        let tooltip_label =
+            if same_title { room.title.clone() } else { format!("{} · {}", room.window_title, room.title) };
+        let primary_label = if same_title { room.title.clone() } else { room.window_title.clone() };
+        let secondary_label = (!same_title).then(|| room.title.clone());
         let room_for_menu = room.clone();
         let menu_shell = self.shell.clone();
         let this = self.this.clone();
@@ -859,27 +1071,63 @@ impl InboxSidebar {
             .child(
                 SidebarRow::new(ElementId::Name(format!("inbox-term-room-{}", room.layout_tab_id).into()))
                     .w_full()
-                    .height(28.)
+                    .height(30.)
+                    .px(z(ROW_INSET))
+                    .gap(z(8.))
+                    .rounded(z(7.))
                     .selected(room.is_active)
                     .tooltip(format!(
-                        "{label} ({} pane{})",
+                        "{tooltip_label} ({} pane{})",
                         room.pane_count,
                         if room.pane_count == 1 { "" } else { "s" }
                     ))
                     .child(Icon::new(glyph).size(13.5).color(icon_color))
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_size(z(12.0))
-                            .text_color(if room.is_active { theme.foreground } else { theme.muted })
-                            .child(label),
+                            .items_baseline()
+                            .gap(z(5.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .max_w_full()
+                                    .truncate()
+                                    .text_size(z(12.5))
+                                    .font_weight(if room.is_active {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if room.is_active { theme.foreground } else { theme.muted })
+                                    .child(primary_label),
+                            )
+                            .when_some(secondary_label, |row, detail| {
+                                row.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(z(11.5))
+                                        .text_color(theme.dim)
+                                        .child(detail),
+                                )
+                            }),
                     )
                     .when(room.pane_count > 1, |row| {
                         row.child(
                             div()
-                                .text_size(z(10.5))
+                                .flex_none()
+                                .px(z(4.))
+                                .h(z(16.))
+                                .flex()
+                                .items_center()
+                                .rounded(z(4.))
+                                .bg(theme.hover)
+                                .font_family(MONO_FONT_FAMILY)
+                                .text_size(z(10.0))
                                 .text_color(theme.dim)
                                 .child(format!("{}p", room.pane_count)),
                         )
@@ -887,6 +1135,7 @@ impl InboxSidebar {
                     .when_some(badge, |row, (glyph, color)| {
                         row.child(
                             div()
+                                .flex_none()
                                 .text_size(z(10.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(color)
@@ -921,6 +1170,9 @@ impl InboxSidebar {
             let color = if selected { theme.foreground } else { theme.muted };
             SidebarRow::new(id)
                 .height(28.)
+                .px(z(ROW_INSET))
+                .gap(z(8.))
+                .rounded(z(7.))
                 .selected(selected)
                 .text_color(color)
                 .child(icon(glyph).size(14.).color(color))
@@ -932,9 +1184,10 @@ impl InboxSidebar {
             .flex_none()
             .border_t_1()
             .border_color(theme.border)
-            .px(z(8.))
-            .pt(z(4.))
+            .px(z(SIDEBAR_INSET))
+            .pt(z(6.))
             .pb(z(8.))
+            .gap(z(1.))
             .child(
                 entry("inbox-workspace-overview", IconName::Layers, "Workspace", false)
                     .tooltip(overview_tip)
@@ -1153,26 +1406,48 @@ impl Render for InboxSidebar {
             soprano_ui::live_time::tick_with_cadence("inbox-time", cadence, window, cx);
         }
 
-        let search_bar = self.search_bar(cx);
+        let search_bar = self.search_bar(window, cx);
         let inset = window_chrome::traffic_light_inset(window, hide_window_bar).unwrap_or(BRAND_INSET);
         let theme = cx.soprano_theme();
         let z = |v: f32| theme.z(v);
 
+        let has_agent_sections = !sections.is_empty();
+        let has_secondary_shelves = !filtered_settled.is_empty() || !filtered_terminals.is_empty();
         let mut list_children: Vec<AnyElement> = Vec::new();
-        for (section, items) in sections {
+        for (section_idx, (section, items)) in sections.into_iter().enumerate() {
             let count = items.len();
             let folded = !searching && self.folded_sections.contains(&section);
             let entity = self.this.clone();
-            let header = SectionHeader::new(("inbox-section", section as usize), section.title())
-                .count(count)
-                .collapsed(folded)
-                .medium()
-                .on_toggle(move |_, _, cx| {
+            let (leading, emphasize, badge_accent) = match section {
+                AgentDashboardSection::NeedsYou => {
+                    (SectionLeading::Dot(theme.approval), true, Some(theme.approval))
+                }
+                AgentDashboardSection::Working => {
+                    (SectionLeading::Dot(theme.working), false, Some(theme.working))
+                }
+                AgentDashboardSection::Ready => (SectionLeading::Dot(theme.done), false, None),
+                AgentDashboardSection::Stopped => (SectionLeading::Ring(theme.dim), false, None),
+            };
+            let header = self.render_section_header(
+                SectionHeaderConfig {
+                    id: ("inbox-section", section as usize).into(),
+                    title: section.title(),
+                    count,
+                    folded,
+                    leading,
+                    emphasize,
+                    badge_accent,
+                    end_slot: None,
+                },
+                move |_, cx| {
                     let _ = entity.update(cx, |this, cx| this.toggle_section(section, cx));
-                })
-                .into_any_element();
-            list_children.push(header);
+                },
+                cx,
+            );
+            list_children
+                .push(div().when(section_idx > 0, |el| el.mt(z(2.))).child(header).into_any_element());
             if !folded {
+                let mut group = div().flex().flex_col().gap(z(3.)).mt(z(2.)).mb(z(6.));
                 for item in items {
                     let element = if section == AgentDashboardSection::Stopped {
                         self.render_stopped_row(
@@ -1199,49 +1474,62 @@ impl Render for InboxSidebar {
                             cx,
                         )
                     };
-                    list_children.push(div().mb(z(2.)).child(element).into_any_element());
+                    group = group.child(element);
                 }
+                list_children.push(group.into_any_element());
             }
         }
 
+        if has_agent_sections && has_secondary_shelves {
+            list_children.push(self.section_divider(cx));
+        }
+
+        let mut secondary_idx = 0usize;
         if !filtered_settled.is_empty() {
             let count = filtered_settled.len();
             let folded = !searching && self.settled_folded;
             let entity = self.this.clone();
             let clear_shell = self.shell.clone();
-            let header = SectionHeader::new("inbox-section-settled", "Settled")
-                .count(count)
-                .collapsed(folded)
-                .medium()
-                .when(!folded, |hdr| {
-                    hdr.end_slot(
-                        IconButton::new("inbox-clear-settled", IconName::Trash)
-                            .icon_size(12.)
-                            .color(theme.dim)
-                            .tooltip("Clear Settled shelf (transcripts stay in History)")
-                            .on_click(move |_, _, cx| {
-                                dispatch(&clear_shell, Command::ClearSettledThreads, cx);
-                            }),
-                    )
-                })
-                .on_toggle(move |_, _, cx| {
+            let end_slot = (!folded).then(|| {
+                IconButton::new("inbox-clear-settled", IconName::Trash)
+                    .size(IconButtonSize::Pane)
+                    .icon_size(12.5)
+                    .color(theme.dim)
+                    .tooltip("Clear Settled shelf (transcripts stay in History)")
+                    .on_click(move |_, _, cx| {
+                        dispatch(&clear_shell, Command::ClearSettledThreads, cx);
+                    })
+                    .into_any_element()
+            });
+            let header = self.render_section_header(
+                SectionHeaderConfig {
+                    id: "inbox-section-settled".into(),
+                    title: "Settled",
+                    count,
+                    folded,
+                    leading: SectionLeading::Icon(IconName::Archive, theme.dim),
+                    emphasize: false,
+                    badge_accent: None,
+                    end_slot,
+                },
+                move |_, cx| {
                     let _ = entity.update(cx, |this, cx| {
                         this.settled_folded = !this.settled_folded;
                         cx.notify();
                     });
-                })
-                .into_any_element();
-            list_children.push(div().mt(z(6.)).child(header).into_any_element());
+                },
+                cx,
+            );
+            list_children
+                .push(div().when(secondary_idx > 0, |el| el.mt(z(2.))).child(header).into_any_element());
+            secondary_idx += 1;
             if !folded {
+                let mut group = div().flex().flex_col().gap(z(2.)).mt(z(2.)).mb(z(6.));
                 for thread in &filtered_settled {
                     let is_selected = selected_settled_id.as_deref() == Some(thread.id.as_str());
-                    list_children.push(
-                        div()
-                            .mb(z(1.))
-                            .child(self.render_settled_row(thread, is_selected, now, cx))
-                            .into_any_element(),
-                    );
+                    group = group.child(self.render_settled_row(thread, is_selected, now, cx));
                 }
+                list_children.push(group.into_any_element());
             }
         }
 
@@ -1250,32 +1538,43 @@ impl Render for InboxSidebar {
             let folded = !searching && self.terminals_folded;
             let entity = self.this.clone();
             let new_term_shell = self.shell.clone();
-            let header = SectionHeader::new("inbox-section-terminals", "Terminals")
-                .count(count)
-                .collapsed(folded)
-                .medium()
-                .end_slot(
-                    IconButton::new("inbox-new-terminal-room", IconName::Plus)
-                        .icon_size(13.)
-                        .color(theme.dim)
-                        .tooltip(new_term_tip)
-                        .on_click(move |_, _, cx| {
-                            dispatch(&new_term_shell, Command::RunBinding("new-tab-direct".into()), cx)
-                        }),
-                )
-                .on_toggle(move |_, _, cx| {
+            let header = self.render_section_header(
+                SectionHeaderConfig {
+                    id: "inbox-section-terminals".into(),
+                    title: "Terminals",
+                    count,
+                    folded,
+                    leading: SectionLeading::Icon(IconName::Terminal, theme.dim),
+                    emphasize: false,
+                    badge_accent: None,
+                    end_slot: Some(
+                        IconButton::new("inbox-new-terminal-room", IconName::Plus)
+                            .size(IconButtonSize::Pane)
+                            .icon_size(13.)
+                            .color(theme.dim)
+                            .tooltip(new_term_tip)
+                            .on_click(move |_, _, cx| {
+                                dispatch(&new_term_shell, Command::RunBinding("new-tab-direct".into()), cx)
+                            })
+                            .into_any_element(),
+                    ),
+                },
+                move |_, cx| {
                     let _ = entity.update(cx, |this, cx| {
                         this.terminals_folded = !this.terminals_folded;
                         cx.notify();
                     });
-                })
-                .into_any_element();
-            list_children.push(div().mt(z(6.)).child(header).into_any_element());
+                },
+                cx,
+            );
+            list_children
+                .push(div().when(secondary_idx > 0, |el| el.mt(z(2.))).child(header).into_any_element());
             if !folded {
+                let mut group = div().flex().flex_col().gap(z(2.)).mt(z(2.)).mb(z(6.));
                 for room in &filtered_terminals {
-                    list_children
-                        .push(div().mb(z(1.)).child(self.render_terminal_row(room, cx)).into_any_element());
+                    group = group.child(self.render_terminal_row(room, cx));
                 }
+                list_children.push(group.into_any_element());
             }
         }
 
@@ -1308,7 +1607,7 @@ impl Render for InboxSidebar {
                     .mode(ScrollbarMode::Always)
                     .flex_1()
                     .min_h_0()
-                    .px(z(8.))
+                    .px(z(SIDEBAR_INSET))
                     .pb(z(12.))
                     .children(list_children),
             )
@@ -1319,4 +1618,138 @@ impl Render for InboxSidebar {
 fn saved_workspace_label(session: &WorkspaceSession) -> String {
     let name = session.name.trim();
     if name.is_empty() { "Saved Workspace".into() } else { name.to_owned() }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, px, size};
+    use soprano_accounts::AccountsController;
+    use soprano_agents::SubagentMonitor;
+    use soprano_config::{AppSettings, ConfigStore, DefaultKeybindings};
+    use soprano_git::branch::GitBranchMonitor;
+    use soprano_model::{SessionManager, Workspace};
+    use soprano_platform::StateStore;
+
+    use super::*;
+    use crate::subagents::SubagentFeed;
+
+    struct Harness<'a> {
+        view: Entity<InboxSidebar>,
+        commands: Rc<RefCell<Vec<Command>>>,
+        _sub: Subscription,
+        cx: &'a mut VisualTestContext,
+    }
+
+    impl Harness<'_> {
+        fn redraw(&mut self) {
+            self.cx.update(|window, _| window.refresh());
+            self.cx.run_until_parked();
+            self.cx.update(|window, _| window.refresh());
+            self.cx.run_until_parked();
+        }
+    }
+
+    fn harness<'a>(cx: &'a mut TestAppContext, build: impl FnOnce(&mut Workspace)) -> Harness<'a> {
+        cx.update(soprano_ui::init_for_tests);
+        let state = StateStore::in_memory();
+        let mut workspace = Workspace::new();
+        build(&mut workspace);
+        let commands = Rc::new(RefCell::new(Vec::new()));
+        let recorded = commands.clone();
+        let (handle, shell, services, _sub) = cx.update(|cx| {
+            let handle = WorkspaceHandle::new(workspace, cx);
+            let shell = cx.new(|_| {
+                Shell::new(state.clone(), AppSettings::default_settings(), DefaultKeybindings::config())
+            });
+            let sub = cx.subscribe(&shell, move |_, command: &Command, _| {
+                recorded.borrow_mut().push(command.clone());
+            });
+            let (mobile, _) = soprano_mobile::MobileController::new(state.clone());
+            let services = Services {
+                state: state.clone(),
+                config: ConfigStore::new(std::env::temp_dir().join("soprano-inbox-sidebar-tests.json")),
+                accounts: AccountsController::new(state.clone()),
+                mobile,
+                branches: Arc::new(GitBranchMonitor::new()),
+                sessions: cx.new(|_| SessionManager::new(state.clone())),
+                subagents: cx.new(|cx| {
+                    let home = std::env::temp_dir().join("soprano-inbox-sidebar-home");
+                    let monitor = SubagentMonitor::with_home(home, SubagentMonitor::DEFAULT_POLL_INTERVAL);
+                    SubagentFeed::new(&handle, monitor, cx)
+                }),
+                orchestrator: cx.new(|_| {
+                    crate::orchestrator::Orchestrator::new(std::env::temp_dir().join("soprano-inbox-wt"))
+                }),
+            };
+            (handle, shell, services, sub)
+        });
+        let (view, cx) =
+            cx.add_window_view(|window, cx| InboxSidebar::new(handle, shell, services, window, cx));
+        cx.simulate_resize(size(px(280.), px(640.)));
+        let mut h = Harness { view, commands, _sub, cx };
+        h.redraw();
+        h
+    }
+
+    #[gpui::test]
+    fn inbox_section_headers_and_cards_share_one_outer_alignment(cx: &mut TestAppContext) {
+        let h = harness(cx, |ws| {
+            ws.spawn_agent("codex", Some("/tmp/soprano"), false).expect("agent");
+            ws.create_window(None, None).expect("terminal room");
+        });
+
+        let list = h.view.read_with(h.cx, |sidebar, _| sidebar.scroll.clone());
+        let first_header = list.bounds_for_item(0).expect("first section header");
+        let card_group = list.bounds_for_item(1).expect("first card group");
+        let divider = list.bounds_for_item(2).expect("divider before terminals");
+        let terminals_header = list.bounds_for_item(3).expect("terminals header");
+        let terminals_group = list.bounds_for_item(4).expect("terminals rows");
+
+        assert_eq!(first_header.left(), card_group.left());
+        assert_eq!(first_header.right(), card_group.right());
+        assert_eq!(first_header.left(), divider.left());
+        assert_eq!(first_header.left(), terminals_header.left());
+        assert_eq!(first_header.right(), terminals_header.right());
+        assert_eq!(first_header.left(), terminals_group.left());
+        assert_eq!(first_header.right(), terminals_group.right());
+    }
+
+    #[gpui::test]
+    fn clicking_terminals_plus_dispatches_without_folding_terminals(cx: &mut TestAppContext) {
+        let mut h = harness(cx, |ws| {
+            ws.spawn_agent("codex", Some("/tmp/soprano"), false).expect("agent");
+            ws.create_window(None, None).expect("terminal room");
+        });
+
+        assert!(!h.view.read_with(h.cx, |sidebar, _| sidebar.terminals_folded));
+
+        let plus = h.cx.debug_bounds("inbox-new-terminal-room").expect("plus button");
+        h.cx.simulate_click(plus.center(), Modifiers::none());
+        h.redraw();
+
+        assert!(
+            !h.view.read_with(h.cx, |sidebar, _| sidebar.terminals_folded),
+            "clicking + should not collapse the Terminals section"
+        );
+        assert!(
+            h.commands
+                .borrow()
+                .iter()
+                .any(|cmd| matches!(cmd, Command::RunBinding(id) if id == "new-tab-direct")),
+            "clicking + should dispatch new-tab-direct"
+        );
+
+        let header = h.cx.debug_bounds("inbox-section-terminals").expect("terminals header");
+        h.cx.simulate_click(header.center(), Modifiers::none());
+        h.redraw();
+
+        assert!(
+            h.view.read_with(h.cx, |sidebar, _| sidebar.terminals_folded),
+            "clicking the Terminals header bar should fold the section"
+        );
+    }
 }
