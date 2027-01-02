@@ -32,6 +32,11 @@ impl Workspace {
                         content_kind: tab.content_kind.clone(),
                         preview_owner_pane_id: tab.preview_owner_pane_id.clone(),
                         conversation: tab.agent.as_ref().and_then(|agent| agent.conversation.clone()),
+                        has_conversation_activity: tab
+                            .agent
+                            .as_ref()
+                            .filter(|agent| agent.conversation.is_some())
+                            .map(|agent| agent.has_conversation_activity),
                         chat_options: tab
                             .agent
                             .as_ref()
@@ -81,6 +86,7 @@ impl Workspace {
             windows: Some(windows),
             active_window_id: Some(self.active_window_id.clone()),
             terminal_sessions: Some(self.ordered_sessions().into_iter().cloned().collect()),
+            settled_threads: self.settled_threads.clone(),
         }
     }
 
@@ -138,6 +144,9 @@ impl Workspace {
                     },
                 );
                 if let Some(agent) = tab.agent.as_mut() {
+                    if conversation.is_some() {
+                        agent.has_conversation_activity = saved_tab.has_conversation_activity.unwrap_or(true);
+                    }
                     agent.conversation = conversation;
                     agent.chat_options = saved_tab.chat_options.clone();
                 }
@@ -324,6 +333,40 @@ impl Workspace {
         if let Some(active_session) = self.terminal_sessions.get_mut(&active_session_id) {
             active_session.active_window_id = self.active_window_id.clone();
         }
+        // Merge existing settled threads with the snapshot's so loading a saved workspace never
+        // wipes the Settled shelf; deduplicate by (profile_id, conversation.id) keeping the newer
+        // entry and sorting most-recently-settled first.
+        let mut merged = std::mem::take(&mut self.settled_threads);
+        for incoming in session.settled_threads {
+            if let Some(pos) = merged.iter().position(|existing| {
+                existing.profile_id == incoming.profile_id
+                    && existing.conversation.id == incoming.conversation.id
+            }) {
+                if incoming.settled_at > merged[pos].settled_at {
+                    merged[pos] = incoming;
+                }
+            } else {
+                merged.push(incoming);
+            }
+        }
+        merged.sort_by(|a, b| b.settled_at.partial_cmp(&a.settled_at).unwrap_or(std::cmp::Ordering::Equal));
+        if merged.len() > super::MAX_SETTLED_THREADS {
+            merged.truncate(super::MAX_SETTLED_THREADS);
+        }
+        for settled in &merged {
+            bump(&mut max_id, &settled.id);
+        }
+        // Reassign any colliding settled ids that originated from two independent workspaces.
+        let mut seen_settled_ids: HashSet<String> = HashSet::with_capacity(merged.len());
+        for settled in &mut merged {
+            if !seen_settled_ids.insert(settled.id.clone()) {
+                max_id += 1;
+                let fresh = format!("settled-{max_id}");
+                seen_settled_ids.insert(fresh.clone());
+                settled.id = fresh;
+            }
+        }
+        self.settled_threads = merged;
         self.next_id = max_id;
 
         // Restored ids can repeat ones in use before; their commands are gone.

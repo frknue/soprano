@@ -28,7 +28,9 @@ use soprano_keys::{
     Platform, ResolverChange,
 };
 use soprano_mobile::MobileSource as _;
-use soprano_model::{CloseOutcome, CloseRequest, TerminalLifecycleAction, WorkspaceChange, WorkspaceEvent};
+use soprano_model::{
+    CloseOutcome, CloseRequest, SettleOutcome, TerminalLifecycleAction, WorkspaceChange, WorkspaceEvent,
+};
 use soprano_notify::{Authorization, BannerClick, NotificationManager, TerminalNotification};
 use soprano_settings::{
     NotificationAuthorization, NotificationStatusProvider, SettingsEvent, SettingsTab, SettingsView,
@@ -52,6 +54,7 @@ use crate::services::Services;
 use crate::shell::{CloseTarget, Command, MarkdownTarget, Page, Shell, dispatch};
 use crate::views::inbox_sidebar::InboxSidebar;
 use crate::views::pane_header::chat_toggle_hint;
+use crate::views::settled_thread::SettledThreadView;
 use crate::views::split_tree::SplitTree;
 use crate::views::status_bar::StatusBar;
 use crate::views::thread_header::{THREAD_HEADER_HEIGHT, ThreadHeader, ZEN_BAR_HEIGHT};
@@ -175,6 +178,8 @@ pub struct MainView {
     /// This window: keys typed in the Agents window are not the workspace's.
     window_id: gpui::WindowId,
     statistics: Option<(Entity<StatisticsBoard>, Subscription)>,
+    settled_view: Option<Entity<SettledThreadView>>,
+    last_restore_generation: u64,
     /// The focused tab's folder the right sidebar last followed.
     explorer_directory: Option<Option<String>>,
     notifications: Rc<RefCell<NotificationManager>>,
@@ -195,6 +200,9 @@ pub struct MainView {
     account_switch_observer_id: String,
     /// 1 Hz mobile sync loop, active ONLY while Mobile Access is enabled and >= 1 phone is connected.
     mobile_tick_task: Option<Task<()>>,
+    /// 1 Hz notification upkeep timer, active ONLY while duplicate fingerprints are expiring or a
+    /// terminal tab has a hook-owner process id to monitor.
+    notification_tick_task: Option<Task<()>>,
     _ipc_server: Option<IpcServer>,
     _subscriptions: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
@@ -440,18 +448,6 @@ impl MainView {
                 }
             }
         }));
-        tasks.push(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(NOTIFICATION_TICK).await;
-                let alive = this.update(cx, |this, cx| {
-                    let notifications = this.notifications.clone();
-                    this.workspace.update(cx, |ws| notifications.borrow_mut().tick(Instant::now(), ws));
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        }));
         // A system quit (Dock, logout) held back for unsaved files asks here.
         tasks.push(cx.spawn_in(window, async move |this, cx| {
             while quit_requests.recv().await.is_ok() {
@@ -464,6 +460,7 @@ impl MainView {
             this.on_mobile_state_changed(cx);
         });
 
+        let initial_restore_generation = workspace.read(cx).workspace_restore_generation();
         let mut view = Self {
             workspace,
             shell,
@@ -486,6 +483,8 @@ impl MainView {
             agents: None,
             window_id: window.window_handle().window_id(),
             statistics: None,
+            settled_view: None,
+            last_restore_generation: initial_restore_generation,
             explorer_directory: None,
             notifications,
             resolver,
@@ -500,10 +499,12 @@ impl MainView {
             mobile_bridge: crate::mobile::MobileBridge::default(),
             account_switch_observer_id,
             mobile_tick_task: None,
+            notification_tick_task: None,
             _ipc_server: ipc_server,
             _subscriptions: subscriptions,
             _tasks: tasks,
         };
+        view.sync_notification_tick(cx);
         view.sync_right_sidebar(window, cx);
         view.theme_changed(cx);
         window_chrome::apply_window_bar(window, view.shell.read(cx).settings.hide_window_bar);
@@ -615,7 +616,7 @@ impl MainView {
             }
             Command::ToggleDashboard => self.toggle_agents_window(window, cx),
             Command::LeavePage => {
-                if self.shell.read(cx).page == Some(Page::Statistics) {
+                if self.shell.read(cx).page.is_some() {
                     self.close_page(true, window, cx);
                 }
             }
@@ -717,6 +718,43 @@ impl MainView {
                 }
             }
             Command::NewChatInTab(target) => self.new_chat_in_tab(target, window, cx),
+            Command::SettleThread(target) => {
+                if target.is_none() {
+                    match self.shell.read(cx).page.clone() {
+                        Some(Page::SettledThread(id)) => {
+                            self.reopen_settled_thread(&id, None, window, cx);
+                        }
+                        Some(Page::Statistics) => {}
+                        None => self.settle_thread(None, window, cx),
+                    }
+                } else {
+                    self.settle_thread(target, window, cx);
+                }
+            }
+            Command::ViewSettledThread(id) => self.view_settled_thread(&id, window, cx),
+            Command::ReopenSettledThread { id, prompt } => {
+                self.reopen_settled_thread(&id, prompt, window, cx);
+            }
+            Command::RemoveSettledThread(id) => {
+                let viewing = matches!(
+                    self.shell.read(cx).page.as_ref(),
+                    Some(Page::SettledThread(current)) if current == &id
+                );
+                if self.workspace.update(cx, |ws| ws.remove_settled_thread(&id)) && viewing {
+                    self.close_page(true, window, cx);
+                }
+            }
+            Command::ClearSettledThreads => {
+                let viewing = matches!(self.shell.read(cx).page, Some(Page::SettledThread(_)));
+                let cleared = self.workspace.update(cx, |ws| ws.clear_settled_threads());
+                if viewing {
+                    self.close_page(true, window, cx);
+                }
+                if cleared > 0 {
+                    let noun = if cleared == 1 { "thread" } else { "threads" };
+                    self.toast(ToastLevel::Info, format!("Cleared {cleared} settled {noun}."), cx);
+                }
+            }
             Command::FindInChat => match self.content.read(cx).active_chat(cx) {
                 Some(chat) => chat.update(cx, |chat, cx| chat.open_find(window, cx)),
                 None => self.toast(ToastLevel::Warning, "Find in Chat works in a Chat UI tab.", cx),
@@ -789,6 +827,50 @@ impl MainView {
             return;
         };
         let tick = self.shell.read(cx).keybindings.resize_tick_percent;
+        // While a full-window page (Statistics or a SettledThread preview) covers the workspace,
+        // prevent workspace/pane bindings from acting silently on hidden live tabs behind the page:
+        // - CloseActivePaneTab / CloseTab close the page itself (`LeavePage`),
+        // - Explicit room/window/agent navigation or creation bindings leave the page first,
+        // - Hidden pane-layout / editor-only bindings are ignored while the page is visible.
+        if self.shell.read(cx).page.is_some() {
+            match command {
+                BindingCommand::CloseActivePaneTab | BindingCommand::CloseTab => {
+                    self.run(Command::LeavePage, window, cx);
+                    return;
+                }
+                BindingCommand::ToggleTerminal
+                | BindingCommand::MaximizeTerminal
+                | BindingCommand::NewTerminal
+                | BindingCommand::NewBrowser
+                | BindingCommand::LaunchAgent(_)
+                | BindingCommand::NewChat
+                | BindingCommand::NewTab
+                | BindingCommand::NewWindowCurrentDirectory
+                | BindingCommand::PreviousWindow
+                | BindingCommand::NextWindow
+                | BindingCommand::LastWindow
+                | BindingCommand::SelectAgent(_) => {
+                    self.close_page(false, window, cx);
+                }
+                BindingCommand::Split(_)
+                | BindingCommand::ToggleChatUi
+                | BindingCommand::FindInChat
+                | BindingCommand::Navigate(_)
+                | BindingCommand::Resize(_)
+                | BindingCommand::ClosePane
+                | BindingCommand::CloseWindow
+                | BindingCommand::ToggleMaximize
+                | BindingCommand::StartCopyMode
+                | BindingCommand::NewPaneTab
+                | BindingCommand::NextPaneTab
+                | BindingCommand::PreviousPaneTab
+                | BindingCommand::NextTab
+                | BindingCommand::PreviousTab => {
+                    return;
+                }
+                _ => {}
+            }
+        }
         let ws = self.workspace.clone();
         match command {
             BindingCommand::SelectAgent(number) => {
@@ -830,6 +912,7 @@ impl MainView {
             BindingCommand::ToggleChatUi => {
                 self.run(Command::ToggleChatUi { pane_id: None, tab_id: None }, window, cx);
             }
+            BindingCommand::SettleThread => self.run(Command::SettleThread(None), window, cx),
             BindingCommand::FindInChat => self.run(Command::FindInChat, window, cx),
             BindingCommand::Navigate(direction) => ws.update(cx, |ws| ws.navigate_to_pane(direction)),
             BindingCommand::PreviousWindow => ws.update(cx, |ws| ws.activate_previous_window()),
@@ -1707,16 +1790,41 @@ impl MainView {
         if page != Page::Statistics {
             self.statistics = None;
         }
-        if page == Page::Statistics && self.statistics.is_none() {
-            let host = crate::statistics::host(self.workspace.model.clone());
-            let board = cx.new(|cx| StatisticsBoard::new(host, window, cx));
-            let subscription =
-                cx.subscribe_in(&board, window, |this, _, event: &StatisticsEvent, window, cx| match event {
-                    StatisticsEvent::Close => this.close_page(true, window, cx),
+        if !matches!(page, Page::SettledThread(_)) {
+            self.settled_view = None;
+        }
+        match &page {
+            Page::Statistics => {
+                if self.statistics.is_none() {
+                    let host = crate::statistics::host(self.workspace.model.clone());
+                    let board = cx.new(|cx| StatisticsBoard::new(host, window, cx));
+                    let subscription =
+                        cx.subscribe_in(&board, window, |this, _, event: &StatisticsEvent, window, cx| {
+                            match event {
+                                StatisticsEvent::Close => this.close_page(true, window, cx),
+                            }
+                        });
+                    let handle = board.focus_handle(cx);
+                    self.statistics = Some((board, subscription));
+                    window.focus(&handle, cx);
+                }
+            }
+            Page::SettledThread(id) => {
+                let Some(thread) = self.workspace.read(cx).settled_thread(id).cloned() else {
+                    return;
+                };
+                let already = self.settled_view.as_ref().is_some_and(|view| {
+                    let v = view.read(cx);
+                    v.settled_id() == id && v.conversation_id() == thread.conversation.id
                 });
-            let handle = board.focus_handle(cx);
-            self.statistics = Some((board, subscription));
-            window.focus(&handle, cx);
+                if !already {
+                    let shell = self.shell.clone();
+                    let view = cx.new(|cx| SettledThreadView::new(thread, shell, window, cx));
+                    let handle = view.focus_handle(cx);
+                    self.settled_view = Some(view);
+                    window.focus(&handle, cx);
+                }
+            }
         }
         self.shell.update(cx, |shell, cx| {
             shell.page = Some(page);
@@ -1726,6 +1834,7 @@ impl MainView {
 
     fn close_page(&mut self, restore_focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.statistics = None;
+        self.settled_view = None;
         self.shell.update(cx, |shell, cx| {
             shell.page = None;
             cx.notify();
@@ -1733,6 +1842,112 @@ impl MainView {
         if restore_focus {
             self.sync_keyboard_focus(window, cx);
         }
+    }
+
+    fn settle_thread(&mut self, target: Option<TerminalTarget>, window: &mut Window, cx: &mut Context<Self>) {
+        let resolved = target.or_else(|| {
+            let ws = self.workspace.read(cx);
+            let pane_id = ws.active_pane_id();
+            if let Some(tab) = ws.pane(pane_id).and_then(|p| p.active_tab())
+                && tab.agent.is_some()
+            {
+                return Some(TerminalTarget::new(pane_id, &tab.id));
+            }
+            ws.active_window().map(|w| w.active_tab().id.as_str()).and_then(|lt| ws.primary_agent_in_room(lt))
+        });
+        let Some(target) = resolved else {
+            self.toast(ToastLevel::Info, "No active agent thread to settle.", cx);
+            return;
+        };
+        let (title, branch) = {
+            let ws = self.workspace.read(cx);
+            let entry = ws.agent_dashboard_entry(&target);
+            let title = entry.as_ref().map(|e| e.title()).unwrap_or_else(|| "Thread".to_owned());
+            let branch = entry
+                .as_ref()
+                .filter(|e| e.machine.is_none())
+                .and_then(|e| e.cwd.as_deref())
+                .and_then(|cwd| self.services.branches.notable_branch(cwd));
+            (title, branch)
+        };
+        let outcome = self.workspace.update(cx, |ws| ws.settle_agent(&target, branch));
+        match outcome {
+            SettleOutcome::Settled { settled_id, .. } => {
+                self.exit_zen_mode_if_active(false, window, cx);
+                // Only return focus to panes when no full-window page (e.g. a Settled preview or
+                // Statistics) is open; otherwise keep keyboard focus on the visible page.
+                if self.shell.read(cx).page.is_none() {
+                    self.return_keyboard_focus_to_panes(window, cx);
+                }
+                let msg = if settled_id.is_some() {
+                    format!("Settled “{title}”")
+                } else {
+                    format!("Closed empty thread “{title}”")
+                };
+                self.toast(ToastLevel::Info, msg, cx);
+            }
+            SettleOutcome::UnsupportedRemote => {
+                self.toast(
+                    ToastLevel::Warning,
+                    "Remote agent threads cannot be settled — use Stop or Close instead.",
+                    cx,
+                );
+            }
+            SettleOutcome::NeedsConfirmation { targets, request } => {
+                self.resolve_close(CloseOutcome::NeedsConfirmation { targets, request }, window, cx);
+            }
+            SettleOutcome::NotAnAgent => {
+                self.toast(ToastLevel::Info, "No active agent thread to settle.", cx);
+            }
+        }
+    }
+
+    fn view_settled_thread(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.read(cx).settled_thread(id).is_none() {
+            return;
+        }
+        self.exit_zen_mode_if_active(false, window, cx);
+        self.show_page(Page::SettledThread(id.to_owned()), window, cx);
+    }
+
+    fn reopen_settled_thread(
+        &mut self,
+        id: &str,
+        prompt: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<TerminalTarget> {
+        let profile_id = self.workspace.read(cx).settled_thread(id).map(|t| t.profile_id.clone())?;
+        let prompt_trimmed = prompt.map(|p| p.trim().to_owned()).filter(|p| !p.is_empty());
+        // When reopening with a reply typed into the preview composer, open in Chat UI whenever
+        // supported so the message queues and delivers cleanly once the session loads.
+        let as_chat_override =
+            prompt_trimmed.as_ref().and_then(|_| soprano_model::chat_supports(&profile_id).then_some(true));
+        if self.shell.read(cx).page.is_some() {
+            self.close_page(false, window, cx);
+        }
+        let reopened = self.workspace.update(cx, |ws| ws.reopen_settled_thread(id, as_chat_override));
+        let Some(target) = reopened else {
+            self.toast(ToastLevel::Error, "Could not reopen this settled thread.", cx);
+            return None;
+        };
+        if let Some(text) = prompt_trimmed {
+            let is_chat =
+                self.workspace.read(cx).tab(&target.pane_id, &target.tab_id).is_some_and(|tab| tab.is_chat());
+            let started = self.content.update(cx, |content, cx| {
+                if is_chat {
+                    content.start_thread(&target, &text, Vec::new(), window, cx)
+                } else {
+                    content.reply_to_agent(&text, &target, window, cx)
+                }
+            });
+            if !started {
+                self.toast(ToastLevel::Warning, "Thread reopened, but the reply could not be sent.", cx);
+            }
+        }
+        self.exit_zen_mode_if_active(false, window, cx);
+        self.return_keyboard_focus_to_panes(window, cx);
+        Some(target)
     }
 
     // MARK: - Agents window
@@ -1864,6 +2079,32 @@ impl MainView {
             }
             DashboardEvent::Stop(target) => self.workspace.update(cx, |ws| ws.stop_agent(target)),
             DashboardEvent::Restart(target) => self.workspace.update(cx, |ws| ws.restart_agent(target)),
+            DashboardEvent::Settle(target) => self.settle_thread(Some(target.clone()), window, cx),
+            DashboardEvent::ReopenSettled { id, prompt } => {
+                match self.reopen_settled_thread(id, prompt.clone(), window, cx) {
+                    Some(target) => {
+                        self.with_dashboard(cx, |dashboard, window, cx| {
+                            dashboard.settled_reopened(&target, window, cx);
+                        });
+                    }
+                    None => {
+                        let id = id.clone();
+                        let prompt = prompt.clone();
+                        self.with_dashboard(cx, |dashboard, window, cx| {
+                            dashboard.settled_reopen_failed(&id, prompt.as_deref(), window, cx);
+                        });
+                    }
+                }
+            }
+            DashboardEvent::RemoveSettled(id) => {
+                let viewing = matches!(
+                    self.shell.read(cx).page.as_ref(),
+                    Some(Page::SettledThread(current)) if current == id
+                );
+                if self.workspace.update(cx, |ws| ws.remove_settled_thread(id)) && viewing {
+                    self.close_page(true, window, cx);
+                }
+            }
             DashboardEvent::Reply { target, text } => {
                 let sent =
                     self.content.update(cx, |content, cx| content.reply_to_agent(text, target, window, cx));
@@ -2131,10 +2372,26 @@ impl MainView {
                 (valid, ws.workspace_restore_generation())
             };
             self.claims.synchronize(&valid, generation as i64);
+            if generation != self.last_restore_generation {
+                self.last_restore_generation = generation;
+                if matches!(self.shell.read(cx).page, Some(Page::SettledThread(_))) {
+                    self.close_page(true, window, cx);
+                }
+            } else if let Some(Page::SettledThread(id)) = self.shell.read(cx).page.clone() {
+                let matches_live = self.workspace.read(cx).settled_thread(&id).is_some_and(|t| {
+                    self.settled_view
+                        .as_ref()
+                        .is_some_and(|v| v.read(cx).conversation_id() == t.conversation.id)
+                });
+                if !matches_live {
+                    self.close_page(true, window, cx);
+                }
+            }
             let changes = update.changes.clone();
             let notifications = self.notifications.clone();
             self.workspace.update(cx, |ws| notifications.borrow_mut().workspace_did_change(ws, &changes));
         }
+        self.sync_notification_tick(cx);
         if self.services.sessions.update(cx, |sessions, _| sessions.take_changed()) {
             cx.notify();
         }
@@ -2203,12 +2460,14 @@ impl MainView {
                 self.workspace.update(cx, |ws| {
                     notifications.borrow_mut().handle_terminal_notification(ws, notification)
                 });
+                self.sync_notification_tick(cx);
             }
             ContentEvent::ProgramStatus { target, status } => {
                 let notifications = self.notifications.clone();
                 let (target, status) = (target.clone(), status.clone());
                 self.workspace
                     .update(cx, |ws| notifications.borrow_mut().handle_program_status(ws, target, status));
+                self.sync_notification_tick(cx);
             }
             ContentEvent::ProgramResume { target, resume } => {
                 let home = soprano_platform::paths::home_dir();
@@ -2225,6 +2484,7 @@ impl MainView {
                 let notifications = self.notifications.clone();
                 let event = event.clone();
                 self.workspace.update(cx, |ws| notifications.borrow_mut().handle_chat_event(ws, event));
+                self.sync_notification_tick(cx);
             }
             ContentEvent::SurfaceFocused(target) => {
                 let notifications = self.notifications.clone();
@@ -2738,6 +2998,35 @@ impl MainView {
         self.services.mobile.publish_snapshot(snapshot);
     }
 
+    /// Runs the 1 Hz notification upkeep timer only while duplicate fingerprints are expiring or
+    /// a plain terminal tab has a hook-owner process id to monitor.
+    fn sync_notification_tick(&mut self, cx: &mut Context<Self>) {
+        if !self.notifications.borrow().needs_tick(self.workspace.read(cx)) {
+            self.notification_tick_task = None;
+            return;
+        }
+        if self.notification_tick_task.is_some() {
+            return;
+        }
+        self.notification_tick_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(NOTIFICATION_TICK).await;
+                let keep_going = this.update(cx, |this, cx| {
+                    let notifications = this.notifications.clone();
+                    this.workspace.update(cx, |ws| notifications.borrow_mut().tick(Instant::now(), ws));
+                    let needed = this.notifications.borrow().needs_tick(this.workspace.read(cx));
+                    if !needed {
+                        this.notification_tick_task = None;
+                    }
+                    needed
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
     /// Starts or stops the 1 Hz mobile sync loop when Mobile Access or client count changes,
     /// publishing a fresh snapshot immediately as soon as the first phone connects.
     fn on_mobile_state_changed(&mut self, cx: &mut Context<Self>) {
@@ -3028,6 +3317,7 @@ impl MainView {
             Request::AgentEvent(event) => {
                 let notifications = self.notifications.clone();
                 self.workspace.update(cx, |ws| notifications.borrow_mut().handle_agent_event(ws, event));
+                self.sync_notification_tick(cx);
                 respond_none(respond);
             }
             Request::NavigatePane { pane_id, tab_id, direction } => {
@@ -3609,7 +3899,7 @@ impl MainView {
         let theme = cx.soprano_theme();
         let shell = self.shell.read(cx);
         let gap = theme.z(8.0);
-        let page = shell.page;
+        let page = shell.page.clone();
         let zen_mode = shell.zen_mode;
         let header_height = theme.z(if zen_mode { ZEN_BAR_HEIGHT } else { THREAD_HEADER_HEIGHT });
         let status_bar_height = theme.z(STATUS_BAR_HEIGHT);
@@ -3624,13 +3914,20 @@ impl MainView {
         };
         let flush_canvas = is_single_pane && !right_open;
         let body: AnyElement = match page {
-            Some(page) => div()
+            Some(Page::Statistics) => div()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_h_0()
                 .child(crate::views::tab_rows::page_top_row(&self.shell, window, cx))
-                .child(self.render_page(page, cx))
+                .child(self.render_page(&Page::Statistics, cx))
+                .into_any_element(),
+            Some(page @ Page::SettledThread(_)) => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(self.render_page(&page, cx))
                 .into_any_element(),
             None => div()
                 .flex()
@@ -3674,9 +3971,10 @@ impl MainView {
             .into_any_element()
     }
 
-    fn render_page(&mut self, page: Page, cx: &mut Context<Self>) -> AnyElement {
+    fn render_page(&mut self, page: &Page, cx: &mut Context<Self>) -> AnyElement {
         let view: Option<gpui::AnyView> = match page {
             Page::Statistics => self.statistics.as_ref().map(|(board, _)| board.clone().into()),
+            Page::SettledThread(_) => self.settled_view.as_ref().map(|view| view.clone().into()),
         };
         let theme = cx.soprano_theme();
         div()

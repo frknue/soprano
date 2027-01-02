@@ -17,7 +17,7 @@ use soprano_chat_ui::mentions::{BranchTrigger, render_composer_context_bar, spli
 use soprano_chat_ui::widgets::text_size;
 use soprano_ui::button::IconButton;
 use soprano_ui::fonts::UI_FONT_FAMILY;
-use soprano_ui::status::StatusPill;
+use soprano_ui::status::{StatusPill, StatusPillSpec};
 use soprano_ui::tooltip::tooltip;
 use soprano_ui::{IconName, Monogram, SopranoTheme, file_type_icon, icon};
 
@@ -41,9 +41,9 @@ impl AgentDashboard {
         let controls = self.controls();
         self.sync_mention_menu(window, cx);
         let composer = div().w(theme.cz(lane)).child(self.render_composer(theme, cx));
-        let body: AnyElement = match (&self.draft, self.selected()) {
+        let body: AnyElement = match (&self.draft, self.selected(), self.selected_settled()) {
             // A new thread: headline and composer in the middle of the column.
-            (Some(draft), _) => div()
+            (Some(draft), _, _) => div()
                 .id("agent-dashboard-draft")
                 .debug_selector(|| "agent-dashboard-draft".into())
                 .flex()
@@ -57,7 +57,7 @@ impl AgentDashboard {
                 .child(self.render_hero(draft, theme, cx))
                 .child(composer)
                 .into_any_element(),
-            (None, Some(_)) => div()
+            (None, Some(_), _) | (None, _, Some(_)) => div()
                 .relative()
                 .flex()
                 .flex_col()
@@ -86,7 +86,7 @@ impl AgentDashboard {
                 )
                 .into_any_element(),
             // Nothing to show and nothing to start a thread with.
-            (None, None) => div()
+            (None, None, None) => div()
                 .flex()
                 .flex_1()
                 .items_center()
@@ -128,6 +128,73 @@ impl AgentDashboard {
             .pl(theme.z(20.))
             .pr(theme.z(12.))
             .font_weight(FontWeight::MEDIUM);
+        if self.draft.is_none()
+            && let Some(settled) = self.selected_settled()
+        {
+            let project = settled.project();
+            let title = settled.display_title();
+            let remove_id = settled.id.clone();
+            return header
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(theme.z(12.))
+                        .when(!project.is_empty(), |crumbs| {
+                            crumbs
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_none()
+                                        .items_center()
+                                        .gap(theme.z(6.))
+                                        .max_w(theme.z(180.))
+                                        .text_color(theme.muted)
+                                        .child(Monogram::new(project.clone()).size(14.))
+                                        .child(div().min_w_0().truncate().child(project)),
+                                )
+                                .child(div().flex_none().text_color(theme.muted).child("/"))
+                        })
+                        .child(div().min_w_0().truncate().child(title))
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_weight(FontWeight::NORMAL)
+                                .child(StatusPill::new(Some(StatusPillSpec::SETTLED))),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_none()
+                        .items_center()
+                        .gap(theme.z(4.))
+                        .child(
+                            IconButton::new("agent-dashboard-reopen-settled", IconName::RotateCcw)
+                                .icon_size(14.)
+                                .tooltip("Reopen thread (⇧⌘S)")
+                                .on_click(cx.listener(|this, _, _, cx| this.settle_or_reopen_selected(cx))),
+                        )
+                        .child(
+                            IconButton::new("agent-dashboard-remove-settled", IconName::Trash)
+                                .icon_size(14.)
+                                .tooltip("Remove from Settled (stays in History)")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.selected_settled_id = None;
+                                    this.reopening_settled_id = None;
+                                    this.clear_composer(window, cx);
+                                    window.focus(&this.focus, cx);
+                                    cx.emit(DashboardEvent::RemoveSettled(remove_id.clone()));
+                                    cx.notify();
+                                })),
+                        ),
+                );
+        }
         let entry = match (&self.draft, self.selected()) {
             (None, Some(entry)) => entry,
             _ => return header.child(div().flex_1().min_w_0().truncate().child("New thread")),
@@ -237,6 +304,14 @@ impl AgentDashboard {
                     .on_click(
                         cx.listener(|this, _, _, cx| this.emit_for_selection(DashboardEvent::Restart, cx)),
                     ),
+            ))
+            .child(button(
+                "agent-dashboard-settle",
+                IconButton::new("agent-dashboard-settle", IconName::CircleCheck)
+                    .icon_size(14.)
+                    .disabled(!entry.entry.owns_tab || entry.entry.machine.is_some())
+                    .tooltip("Settle thread (⇧⌘S)")
+                    .on_click(cx.listener(|this, _, _, cx| this.settle_or_reopen_selected(cx))),
             ))
             .child(button(
                 "agent-dashboard-stop",

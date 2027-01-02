@@ -1871,3 +1871,22 @@ fn a_cancelled_or_emptied_queue_edit_leaves_or_removes_the_message() {
     assert_eq!(session.queued_prompts(), ["three, reworded"]);
     assert_eq!(agent.sent_prompts(), [json!("one")]);
 }
+
+#[test]
+fn a_failed_session_load_does_not_send_queued_replies_into_the_fallback_session() {
+    let (mut session, agent, _) = make_session();
+    agent.state().load_error = Some(JsonRpcError::new(JsonRpcError::INTERNAL_ERROR, "Resource not found"));
+    session.start(Some("missing-settled-conv"));
+    assert!(session.reply("continue where you left off"));
+    let queued_id = session.queued_messages()[0].id.clone();
+    assert_eq!(session.edit_queued_prompt(&queued_id).as_deref(), Some("continue where you left off"));
+    settle(&mut session);
+
+    assert_eq!(session.phase(), &ChatPhase::Ready);
+    assert!(
+        agent.sent_prompts().is_empty(),
+        "queued reply meant for the missing conversation must not be sent to the new fallback session"
+    );
+    assert!(session.queued_prompts().is_empty());
+    assert!(session.editing_queued().is_none(), "stale queued-edit id must clear on load failure");
+}

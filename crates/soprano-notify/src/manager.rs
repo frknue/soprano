@@ -553,6 +553,20 @@ impl NotificationManager {
         workspace.agent_process_did_exit(target, exit_code);
     }
 
+    /// Whether [`Self::tick`] currently has any work to do: expiring duplicate fingerprints or
+    /// polling a hook-owner process id attached to a plain terminal tab.
+    pub fn needs_tick(&self, workspace: &Workspace) -> bool {
+        if !self.recent_events.is_empty() || !self.recent_notifications.is_empty() {
+            return true;
+        }
+        workspace.panes().values().any(|pane| {
+            pane.tabs.iter().any(|tab| {
+                tab.pane_type == PaneType::Terminal
+                    && tab.agent.as_ref().is_some_and(|agent| agent.process_id.is_some())
+            })
+        })
+    }
+
     /// Periodic upkeep (every second or two): forgets expired duplicate fingerprints, and
     /// detaches agents typed into a terminal whose hook-owner process has exited without a
     /// shutdown hook, so their badge clears even when the shell never reports the prompt.

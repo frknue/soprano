@@ -61,8 +61,14 @@ impl Workspace {
                 ..TabSpec::default()
             },
         );
+        // Drop any matching Settled shelf entry so resuming from Session History cannot leave a
+        // duplicate entry that reopens the same conversation a second time.
+        self.settled_threads.retain(|settled| {
+            !(settled.profile_id == profile_id && settled.conversation.id == conversation.id)
+        });
         if let Some(agent) = tab.agent.as_mut() {
             agent.conversation = Some(conversation);
+            agent.has_conversation_activity = true;
         }
         if new_layout_tab {
             self.panes.insert(pane_id.clone(), PaneState::new(&pane_id, vec![tab]));

@@ -17,6 +17,7 @@ mod panes;
 mod persistence;
 mod presentation;
 mod sessions;
+mod settled;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -28,6 +29,7 @@ use soprano_types::{AgentCatalog, TerminalTarget};
 use crate::agent_instance::AgentInstance;
 use crate::file_url;
 use crate::pane::{PaneContentKind, PaneState, PaneTab, PaneType, Remote, chat_supports};
+use crate::settled::SettledThread;
 use crate::split_node::SplitNode;
 use crate::window::{LayoutTab, TerminalSessionState, WorkspaceWindowState};
 
@@ -36,6 +38,7 @@ pub use presentation::{
     ActiveLocation, ActivitySummary, AgentDashboardEntry, CommandOutcome, PaneShortcut, RoomTerminalInfo,
     StandaloneRoomKind, StandaloneTerminalRoom,
 };
+pub use settled::{MAX_SETTLED_THREADS, SettleOutcome};
 
 /// A token for one Codex surface's readiness fallback. Monotonic values prevent an older
 /// surface's fallback from completing a restarted or same-id replacement agent.
@@ -108,6 +111,8 @@ pub struct Workspace {
     /// Unseen completion outcomes (`Some(0)` -> succeeded, `Some(n)` -> failed, `None` -> finished)
     /// for tucked or background terminal tabs, cleared once that terminal is viewed.
     last_command_outcomes: HashMap<TerminalTarget, CommandOutcome>,
+    /// Settled agent threads on the Settled shelf, most recently settled first.
+    settled_threads: Vec<SettledThread>,
     next_id: u64,
     next_agent_readiness_generation: u64,
     active_agent_readiness_generations: HashMap<TerminalTarget, u64>,
@@ -171,6 +176,7 @@ impl Workspace {
             active_window_id: window_id.to_owned(),
             running_command_targets: HashSet::new(),
             last_command_outcomes: HashMap::new(),
+            settled_threads: Vec::new(),
             next_id: 2,
             next_agent_readiness_generation: 0,
             active_agent_readiness_generations: HashMap::new(),
@@ -498,8 +504,9 @@ impl Workspace {
     /// The number in an id such as `pane-12`. Parsed by hand rather than with a pattern:
     /// every view that lists windows sorts them with this on each model change.
     fn parse_id_number(id: &str) -> Option<u64> {
-        let digits =
-            ["session-", "window-", "pane-", "tab-"].iter().find_map(|prefix| id.strip_prefix(prefix))?;
+        let digits = ["session-", "window-", "pane-", "tab-", "settled-"]
+            .iter()
+            .find_map(|prefix| id.strip_prefix(prefix))?;
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }

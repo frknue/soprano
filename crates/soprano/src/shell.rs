@@ -24,9 +24,12 @@ pub const SIDEBAR_VISIBLE_KEY: &str = "soprano-sidebar-visible";
 pub const LAST_CHAT_AGENT_KEY: &str = "soprano-last-chat-agent";
 
 /// A full-workspace page right of the sidebar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Page {
     Statistics,
+    /// Read-only transcript preview of a settled thread on the Settled shelf (no live process),
+    /// with a reply composer that auto-reopens and submits on send.
+    SettledThread(String),
 }
 
 /// Something to close; the main view asks about unsaved editors first when the model says so.
@@ -119,6 +122,19 @@ pub enum Command {
     },
     /// Start a fresh conversation with the same agent in this chat tab.
     NewChatInTab(TerminalTarget),
+    /// Settle the active agent thread (or `Some(target)`), or reopen the settled thread in view.
+    SettleThread(Option<TerminalTarget>),
+    /// Open a settled thread's read-only transcript preview.
+    ViewSettledThread(String),
+    /// Reopen a settled thread into a live agent tab, optionally sending an initial reply.
+    ReopenSettledThread {
+        id: String,
+        prompt: Option<String>,
+    },
+    /// Remove a single entry from the Settled shelf (its transcript stays in Session History).
+    RemoveSettledThread(String),
+    /// Clear all entries from the Settled shelf.
+    ClearSettledThreads,
     /// Open Find in Chat for the active chat tab.
     FindInChat,
     /// Focus a parent tab and enter one of its subagents when the tab runs in Chat UI.

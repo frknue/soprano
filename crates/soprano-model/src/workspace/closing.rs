@@ -24,6 +24,11 @@ pub enum CloseRequest {
     TerminalClosed(TerminalTarget),
     /// Restoring replaces every open tab ([`Workspace::restore_workspace`]).
     RestoreWorkspace(Box<WorkspaceSession>),
+    /// Settling an agent tab/room whose close required confirmation first.
+    SettleAgent {
+        target: TerminalTarget,
+        branch: Option<String>,
+    },
 }
 
 /// What a close did.
@@ -55,6 +60,17 @@ impl Workspace {
             }
             CloseRequest::TerminalClosed(target) => self.handle_terminal_close_with(&target, force),
             CloseRequest::RestoreWorkspace(session) => self.restore_workspace_with(*session, force),
+            CloseRequest::SettleAgent { target, branch } => {
+                match self.settle_agent_with(&target, branch, force) {
+                    super::SettleOutcome::Settled { .. } => CloseOutcome::Closed,
+                    super::SettleOutcome::NeedsConfirmation { targets, request } => {
+                        CloseOutcome::NeedsConfirmation { targets, request }
+                    }
+                    super::SettleOutcome::NotAnAgent | super::SettleOutcome::UnsupportedRemote => {
+                        CloseOutcome::Unchanged
+                    }
+                }
+            }
         }
     }
 

@@ -66,12 +66,27 @@ impl ThreadHeader {
         });
         let is_chat = active_tab.is_some_and(|tab| tab.is_chat());
 
+        let can_settle = ws
+            .active_window()
+            .map(|w| w.active_tab().id.as_str())
+            .and_then(|id| ws.primary_agent_in_room(id))
+            .and_then(|t| ws.tab(&t.pane_id, &t.tab_id))
+            .is_some_and(|tab| tab.pane_type == soprano_model::PaneType::Agent && tab.remote.is_none());
+
         let cmd = |title: String, command: Command| {
             let shell = self.shell.clone();
             MenuItem::new(title).on_select(move |_, cx| dispatch(&shell, command.clone(), cx))
         };
 
-        let mut items = vec![
+        let mut items = Vec::new();
+        if can_settle {
+            items.push(cmd(
+                with_shortcut("Settle Thread", shell_ref, &["settle-thread"]),
+                Command::SettleThread(None),
+            ));
+            items.push(MenuItem::separator());
+        }
+        items.extend([
             cmd(
                 with_shortcut("Toggle Room Terminal", shell_ref, &["toggle-terminal"]),
                 Command::ToggleTerminal,
@@ -85,7 +100,7 @@ impl ThreadHeader {
                 Command::MaximizeTerminal,
             ),
             MenuItem::separator(),
-        ];
+        ]);
         if can_toggle_chat {
             let label = if is_chat { "Switch to Terminal CLI" } else { "Switch to Chat UI" };
             items.push(cmd(
@@ -238,7 +253,12 @@ impl ThreadHeader {
                 Some((pill, cadence))
             })
             .unwrap_or((None, None));
-        let has_agent = active_layout_tab_id.as_deref().and_then(|id| ws.primary_agent_in_room(id)).is_some();
+        let primary_agent = active_layout_tab_id.as_deref().and_then(|id| ws.primary_agent_in_room(id));
+        let has_agent = primary_agent.is_some();
+        let settle_target = primary_agent.filter(|t| {
+            ws.tab(&t.pane_id, &t.tab_id)
+                .is_some_and(|tab| tab.pane_type == soprano_model::PaneType::Agent && tab.remote.is_none())
+        });
         *cx.default_global::<StatusClock>() = clock;
 
         if let Some(cadence) = tick_cadence {
@@ -264,6 +284,7 @@ impl ThreadHeader {
         let show_maximize = term_count > 0 || active_is_terminal_surface;
 
         let sidebar_tip = with_shortcut("Show Sidebar", shell_ref, &["toggle-sidebar"]);
+        let settle_tip = with_shortcut("Settle thread", shell_ref, &["settle-thread"]);
         let split_tip = with_shortcut("New Terminal Beside", shell_ref, &["new-terminal"]);
         let max_tip = with_shortcut("Fullscreen Terminal", shell_ref, &["maximize-terminal"]);
         let right_tip = with_shortcut(
@@ -286,6 +307,7 @@ impl ThreadHeader {
         let term_tooltip = with_shortcut(term_action_label, shell_ref, &["toggle-terminal"]);
 
         let sidebar_shell = self.shell.clone();
+        let settle_shell = self.shell.clone();
         let term_shell = self.shell.clone();
         let split_shell = self.shell.clone();
         let max_shell = self.shell.clone();
@@ -378,6 +400,15 @@ impl ThreadHeader {
                     .flex_none()
                     .items_center()
                     .gap(z(4.0))
+                    .when_some(settle_target, |row, target| {
+                        row.child(
+                            IconButton::new("thread-header-settle", IconName::CircleCheck)
+                                .tooltip(settle_tip)
+                                .on_click(move |_, _, cx| {
+                                    dispatch(&settle_shell, Command::SettleThread(Some(target.clone())), cx)
+                                }),
+                        )
+                    })
                     .child(
                         div()
                             .id("thread-header-terminal")

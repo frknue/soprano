@@ -450,6 +450,29 @@ fn main() {
                             workspace.restart_agent(target);
                             cx.notify();
                         }),
+                        DashboardEvent::Settle(target) => model.update(cx, |workspace, cx| {
+                            workspace.settle_agent(target, None);
+                            cx.notify();
+                        }),
+                        DashboardEvent::ReopenSettled { id, .. } => {
+                            let reopened = model.update(cx, |workspace, cx| {
+                                let target = workspace.reopen_settled_thread(id, None);
+                                workspace.take_changes();
+                                cx.notify();
+                                target
+                            });
+                            if let Some(target) = reopened {
+                                let _ = handle.update(cx, |_, window, cx| {
+                                    dashboard.update(cx, |dashboard, cx| {
+                                        dashboard.settled_reopened(&target, window, cx)
+                                    })
+                                });
+                            }
+                        }
+                        DashboardEvent::RemoveSettled(id) => model.update(cx, |workspace, cx| {
+                            workspace.remove_settled_thread(id);
+                            cx.notify();
+                        }),
                         DashboardEvent::Reply { .. } => {}
                         DashboardEvent::SetOption { .. } => {}
                         DashboardEvent::NewThread { profile_id, cwd, prompt, .. } => {

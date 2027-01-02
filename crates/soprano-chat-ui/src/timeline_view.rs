@@ -132,6 +132,7 @@ pub struct TimelineView {
     last_chat_full_width: bool,
     /// Last `source.commands_version()` rendered, so arriving slash commands repaint user bubbles.
     last_commands_version: u64,
+    _activation: Subscription,
 }
 
 impl EventEmitter<TimelineEvent> for TimelineView {}
@@ -146,7 +147,7 @@ impl TimelineView {
     pub fn new(
         source: Rc<dyn TimelineSource>,
         agent_name: impl Into<String>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let list = ListState::new(0, ListAlignment::Top, px(320.0));
@@ -162,6 +163,7 @@ impl TimelineView {
                 });
             }
         });
+        let activation = cx.observe_window_activation(window, |_, _, cx| cx.notify());
         let last_commands_version = source.commands_version();
         let mut view = Self {
             source,
@@ -194,6 +196,7 @@ impl TimelineView {
             last_chat_zoom: cx.soprano_theme().chat_zoom(),
             last_chat_full_width: cx.soprano_theme().chat_full_width(),
             last_commands_version,
+            _activation: activation,
         };
         view.reload(true, cx);
         view
@@ -1057,7 +1060,7 @@ impl TimelineView {
 
 impl Render for TimelineView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.running {
+        if self.running && window.is_window_active() {
             soprano_ui::live_time::tick_while_visible(("timeline-time", cx.entity_id()), window, cx);
         }
         let t = cx.soprano_theme().clone();

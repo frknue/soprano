@@ -36,6 +36,8 @@ struct Inner {
     branch_by_head_path: HashMap<PathBuf, String>,
     /// HEAD path -> the repository's default branch (`origin/HEAD`), `None` without one.
     default_branch_by_head_path: HashMap<PathBuf, Option<String>>,
+    /// Event path (raw and canonicalized) -> `head_path` key in the maps above.
+    head_key_by_event_path: HashMap<PathBuf, PathBuf>,
 }
 
 /// A repository without `origin/HEAD` counts these as its default branch.
@@ -116,37 +118,98 @@ impl GitBranchMonitor {
 }
 
 fn watch_branches(inner: Weak<Mutex<Inner>>, requests: mpsc::Receiver<()>) {
-    let mut watchers = HashMap::new();
+    let mut watcher: Option<RecommendedWatcher> = None;
+    let mut watched_dirs: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
     while requests.recv().is_ok() {
         let Some(state) = inner.upgrade() else { return };
         let Some(needed) = lock(&state).pending.take() else { continue };
         drop(state);
-        watchers.retain(|head, _| needed.contains(head));
-        for head in needed {
+
+        let mut needed_dirs: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
+        for head in &needed {
+            if !head.exists() {
+                continue;
+            }
+            if let Some(dir) = head.parent() {
+                needed_dirs.entry(dir.to_path_buf()).or_default().insert(head.clone());
+            }
+        }
+
+        // Update the event-path lookup table used by the shared watcher callback.
+        {
+            let Some(state) = inner.upgrade() else { return };
+            let mut guard = lock(&state);
+            guard.head_key_by_event_path.clear();
+            for head in needed_dirs.values().flat_map(|heads| heads.iter()) {
+                guard.head_key_by_event_path.insert(head.clone(), head.clone());
+                if let Ok(canon) = std::fs::canonicalize(head) {
+                    guard.head_key_by_event_path.insert(canon, head.clone());
+                }
+                if let (Some(parent), Some(name)) = (head.parent(), head.file_name())
+                    && let Ok(canon_parent) = std::fs::canonicalize(parent)
+                {
+                    guard.head_key_by_event_path.insert(canon_parent.join(name), head.clone());
+                }
+            }
+        }
+
+        if needed_dirs.is_empty() {
+            watcher = None;
+            watched_dirs.clear();
+            continue;
+        }
+
+        let stale_dirs: Vec<PathBuf> =
+            watched_dirs.keys().filter(|dir| !needed_dirs.contains_key(*dir)).cloned().collect();
+        for dir in stale_dirs {
+            if let Some(active) = watcher.as_mut() {
+                let _ = active.unwatch(&dir);
+            }
+            watched_dirs.remove(&dir);
+        }
+
+        if watcher.is_none() {
+            watcher = make_shared_watcher(inner.clone());
+        }
+        let Some(active) = watcher.as_mut() else {
+            watched_dirs.clear();
+            continue;
+        };
+
+        for (dir, heads) in needed_dirs {
             let Some(state) = inner.upgrade() else { return };
             if lock(&state).pending.is_some() {
                 break;
             }
             drop(state);
-            if watchers.contains_key(&head) {
-                continue;
-            }
-            let watcher = make_watcher(&head, inner.clone());
-            let Some(state) = inner.upgrade() else { return };
-            // A checkout between the sidebar's first read and watch registration
-            // produces no event. Invalidate that first read and check for a change.
-            let (cached, handler) = {
-                let mut state = lock(&state);
-                state.default_branch_by_head_path.remove(&head);
-                (state.branch_by_head_path.remove(&head), state.on_change.clone())
+
+            let newly_watched = if watched_dirs.contains_key(&dir) {
+                false
+            } else {
+                if active.watch(&dir, RecursiveMode::NonRecursive).is_err() {
+                    continue;
+                }
+                true
             };
-            if let (Some(cached), Some(handler)) = (cached, handler)
-                && parse_head(&head).as_ref() != Some(&cached)
-            {
-                handler();
-            }
-            if let Some(watcher) = watcher {
-                watchers.insert(head, watcher);
+
+            let prev_heads = watched_dirs.entry(dir).or_default();
+            for head in heads {
+                let is_new_head = prev_heads.insert(head.clone());
+                if newly_watched || is_new_head {
+                    let Some(state) = inner.upgrade() else { return };
+                    // A checkout between the sidebar's first read and watch registration
+                    // produces no event. Invalidate that first read and check for a change.
+                    let (cached, handler) = {
+                        let mut guard = lock(&state);
+                        guard.default_branch_by_head_path.remove(&head);
+                        (guard.branch_by_head_path.remove(&head), guard.on_change.clone())
+                    };
+                    if let (Some(cached), Some(handler)) = (cached, handler)
+                        && parse_head(&head).as_ref() != Some(&cached)
+                    {
+                        handler();
+                    }
+                }
             }
         }
     }
@@ -175,39 +238,42 @@ fn lock(inner: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
     inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Watches HEAD's directory rather than the file: git updates HEAD via atomic rename,
-/// which would orphan a watch on the file itself.
-fn make_watcher(head_path: &Path, inner: Weak<Mutex<Inner>>) -> Option<RecommendedWatcher> {
-    if !head_path.exists() {
-        return None;
-    }
-    let directory = head_path.parent()?.to_path_buf();
-    let file_name = head_path.file_name()?.to_os_string();
-    let key = head_path.to_path_buf();
-    let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+/// One shared watcher across every watched `.git` directory (watching each directory rather
+/// than its HEAD file directly because git updates HEAD via atomic rename).
+fn make_shared_watcher(inner: Weak<Mutex<Inner>>) -> Option<RecommendedWatcher> {
+    notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
         let Ok(event) = result else { return };
         if matches!(event.kind, EventKind::Access(_)) {
             return;
         }
-        if !event.paths.iter().any(|path| path.file_name() == Some(file_name.as_os_str())) {
-            return;
-        }
         let Some(inner) = inner.upgrade() else { return };
         let handler = {
-            let mut inner = lock(&inner);
-            inner.branch_by_head_path.remove(&key);
-            // A checkout or `git remote set-head` comes with a HEAD change often
-            // enough; re-reading origin/HEAD then is cheap.
-            inner.default_branch_by_head_path.remove(&key);
-            inner.on_change.clone()
+            let mut guard = lock(&inner);
+            let mut matched = false;
+            for path in &event.paths {
+                let key = guard.head_key_by_event_path.get(path).cloned().or_else(|| {
+                    std::fs::canonicalize(path)
+                        .ok()
+                        .and_then(|canon| guard.head_key_by_event_path.get(&canon).cloned())
+                });
+                if let Some(key) = key {
+                    guard.branch_by_head_path.remove(&key);
+                    // A checkout or `git remote set-head` comes with a HEAD change often
+                    // enough; re-reading origin/HEAD then is cheap.
+                    guard.default_branch_by_head_path.remove(&key);
+                    matched = true;
+                }
+            }
+            if !matched {
+                return;
+            }
+            guard.on_change.clone()
         };
         if let Some(handler) = handler {
             handler();
         }
     })
-    .ok()?;
-    watcher.watch(&directory, RecursiveMode::NonRecursive).ok()?;
-    Some(watcher)
+    .ok()
 }
 
 /// `main` from `<common git dir>/refs/remotes/origin/HEAD`, which a clone

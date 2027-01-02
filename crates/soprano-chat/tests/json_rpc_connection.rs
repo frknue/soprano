@@ -107,6 +107,40 @@ fn an_agent_whose_child_still_holds_its_output_is_reported_as_exited_at_once() {
 }
 
 #[test]
+fn terminating_an_agent_also_ends_descendants_in_its_process_group() {
+    let mut connection = JsonRpcConnection::with_grace_period(
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "sleep 30 & echo \"{\\\"method\\\":\\\"ready\\\",\\\"params\\\":{\\\"pid\\\":$!}}\"; wait".into(),
+        ],
+        None,
+        None,
+        Duration::from_millis(200),
+    );
+    let (sender, events) = mpsc::channel();
+    connection.start(PeerSink::new(1, sender)).expect("start");
+    let PeerEvent::Notification { method, params } = next(&events) else {
+        panic!("expected ready notification with grandchild pid")
+    };
+    assert_eq!(method, "ready");
+    let grandchild_pid = params["pid"].as_i64().expect("grandchild pid") as i32;
+    assert_eq!(unsafe { libc::kill(grandchild_pid, 0) }, 0, "grandchild should be running");
+
+    connection.terminate();
+    connection.wait_for_exit();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while unsafe { libc::kill(grandchild_pid, 0) } == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_ne!(
+        unsafe { libc::kill(grandchild_pid, 0) },
+        0,
+        "grandchild process {grandchild_pid} should not survive termination"
+    );
+}
+
+#[test]
 fn a_long_line_arriving_in_many_chunks_is_scanned_once() {
     let mut splitter = LineSplitter::default();
     let chunk = vec![b'x'; 4096];

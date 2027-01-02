@@ -13,6 +13,7 @@ use soprano_platform::StateStore;
 use soprano_types::AgentConversation;
 
 use crate::pane::{PaneType, Remote};
+use crate::settled::SettledThread;
 use crate::split_node::SplitNode;
 use crate::window::TerminalSessionState;
 
@@ -74,6 +75,9 @@ pub struct WorkspaceSession {
     /// Missing in older snapshots, whose windows belong to one default session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_sessions: Option<Vec<TerminalSessionState>>,
+    /// Settled agent threads on the Settled shelf; omitted in older snapshots.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settled_threads: Vec<SettledThread>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -170,6 +174,10 @@ pub struct SavedTab {
     /// Missing in older workspaces, which continue to start fresh agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation: Option<AgentConversation>,
+    /// Whether `conversation` already had user/agent activity (omitted in older snapshots, which
+    /// default to `conversation.is_some()` on restore).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_conversation_activity: Option<bool>,
     /// The chat's model, thinking level and permissions, as (option id, value).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chat_options: Vec<(String, String)>,
@@ -191,6 +199,7 @@ impl SavedTab {
             content_kind: None,
             preview_owner_pane_id: None,
             conversation: None,
+            has_conversation_activity: None,
             chat_options: Vec::new(),
             remote: None,
         }
@@ -216,6 +225,7 @@ impl WorkspaceSession {
             windows: None,
             active_window_id: None,
             terminal_sessions: None,
+            settled_threads: Vec::new(),
         }
     }
 

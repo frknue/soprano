@@ -46,10 +46,6 @@ use crate::shell::{CloseTarget, Command, Shell, dispatch};
 use crate::subagents::SubagentFeed;
 use crate::workspace::{WorkspaceHandle, WorkspaceUpdate};
 
-/// Seconds between samples of which terminals are running a command (Swift
-/// `runningCommandSampleInterval`). Shell integration reports the end of a command at once;
-/// the sample catches the start.
-pub const RUNNING_COMMAND_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 /// How long, and with what progressive backoff, a command that just started is checked for being an agent.
 const TYPED_AGENT_WATCH: Duration = Duration::from_secs(3);
 const TYPED_AGENT_BACKOFF: [Duration; 4] = [
@@ -331,7 +327,6 @@ pub struct ContentHost {
     agent_discovery_started: bool,
     _bus: Subscription,
     _documents: Subscription,
-    _sampler: Option<Task<()>>,
 }
 impl EventEmitter<ContentEvent> for ContentHost {}
 
@@ -392,7 +387,6 @@ impl ContentHost {
             agent_discovery_started: false,
             _bus: bus,
             _documents: documents_subscription,
-            _sampler: None,
         };
         host.remote_sessions = host.current_remote_sessions(cx);
         host.capture_login_shell_env_async(cx);
@@ -529,16 +523,10 @@ impl ContentHost {
         *self.unsaved.lock().unwrap_or_else(|e| e.into_inner()) = UnsavedEditors::new(shown, dirty);
     }
 
-    /// Samples running commands every second (the app does this; tests drive it by hand).
+    /// Keeps running-command state synchronized (driven by terminal events and lifecycle changes;
+    /// tests may still call `sample_running_commands` directly).
     pub fn start_sampling(&mut self, cx: &mut Context<Self>) {
-        self._sampler = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(RUNNING_COMMAND_SAMPLE_INTERVAL).await;
-                if this.update(cx, |this, cx| this.sample_running_commands(cx)).is_err() {
-                    break;
-                }
-            }
-        }));
+        self.sample_running_commands(cx);
     }
 
     pub fn content(&self, target: &TerminalTarget) -> Option<&PaneContent> {
@@ -1123,7 +1111,10 @@ impl ContentHost {
         self.last_visible_state = None;
         self.subscriptions.remove(target);
         match self.contents.remove(target) {
-            Some(PaneContent::Terminal(view)) => view.update(cx, |view, cx| view.destroy(cx)),
+            Some(PaneContent::Terminal(view)) => {
+                view.update(cx, |view, cx| view.destroy(cx));
+                self.sample_running_commands(cx);
+            }
             Some(PaneContent::Chat(view)) => {
                 if let Some((feed, _)) = &self.subagents {
                     feed.read(cx).pin(&target.tab_id, None);
@@ -2204,6 +2195,7 @@ impl ContentHost {
             TerminalEvent::ChildExited { exit_code } => {
                 let exit_code = *exit_code;
                 self.workspace.update(cx, |ws| ws.agent_process_did_exit(target, exit_code));
+                self.sample_running_commands(cx);
             }
             TerminalEvent::CloseRequested => dispatch(
                 &self.shell,

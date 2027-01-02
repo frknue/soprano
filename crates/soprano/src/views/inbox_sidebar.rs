@@ -24,13 +24,13 @@ use gpui_component::scroll::ScrollbarMode;
 use soprano_agents::SubagentSnapshot;
 use soprano_agents::dashboard::{AgentDashboardSection, AgentDashboardSnapshot, DashboardEntryStatus};
 use soprano_model::{
-    AgentDashboardEntry, CommandOutcome, RoomTerminalInfo, StandaloneRoomKind, StandaloneTerminalRoom,
-    WorkspaceSession,
+    AgentDashboardEntry, CommandOutcome, RoomTerminalInfo, SettledThread, StandaloneRoomKind,
+    StandaloneTerminalRoom, WorkspaceSession,
 };
 use soprano_types::{AgentStatus, TerminalTarget};
 use soprano_ui::keycaps::{KeyPlatform, chord_cap};
 use soprano_ui::live_time::TickCadence;
-use soprano_ui::status::{StatusClock, StatusPill, StatusPillSpec};
+use soprano_ui::status::{StatusClock, StatusPill, StatusPillSpec, relative_time};
 use soprano_ui::tooltip::tooltip;
 use soprano_ui::{
     ActiveSopranoTheme, ContextMenu, Icon, IconButton, IconName, Keycaps, MenuItem, Monogram, ScrollList,
@@ -59,6 +59,7 @@ pub struct InboxSidebar {
     search_input: Entity<InputState>,
     query: String,
     folded_sections: HashSet<AgentDashboardSection>,
+    settled_folded: bool,
     terminals_folded: bool,
     /// Exact ordered 1..=9 jump targets currently displayed in the inbox, so `⌃1–⌃9` always
     /// selects the exact agent whose badge is shown on screen.
@@ -115,6 +116,7 @@ impl InboxSidebar {
             search_input,
             query: String::new(),
             folded_sections,
+            settled_folded: true,
             terminals_folded: false,
             jump_targets: Vec::new(),
             watched: Vec::new(),
@@ -189,8 +191,10 @@ impl InboxSidebar {
         items
     }
 
-    fn card_menu(&self, entry: &AgentDashboardEntry, has_terminals: bool) -> Vec<MenuItem> {
+    fn card_menu(&self, entry: &AgentDashboardEntry, has_terminals: bool, cx: &App) -> Vec<MenuItem> {
         let shell = self.shell.clone();
+        let shell_ref = self.shell.read(cx);
+        let settle_label = with_shortcut("Settle Thread", shell_ref, &["settle-thread"]);
         let pane_id = entry.pane_id.clone();
         let tab_id = entry.tab_id.clone();
         let target = entry.target();
@@ -207,6 +211,15 @@ impl InboxSidebar {
                 );
             }
         })];
+        if entry.owns_tab && entry.machine.is_none() {
+            items.push(MenuItem::new(settle_label).on_select({
+                let shell = shell.clone();
+                let target = target.clone();
+                move |_, cx| {
+                    dispatch(&shell, Command::SettleThread(Some(target.clone())), cx);
+                }
+            }));
+        }
         items.push(
             MenuItem::new(if has_terminals { "Unfold Terminals" } else { "Open Terminal Below" }).on_select(
                 {
@@ -246,6 +259,34 @@ impl InboxSidebar {
             }
         }));
         items
+    }
+
+    fn settled_menu(&self, thread: &SettledThread) -> Vec<MenuItem> {
+        let shell = self.shell.clone();
+        let id = thread.id.clone();
+        vec![
+            MenuItem::new("View Transcript").on_select({
+                let shell = shell.clone();
+                let id = id.clone();
+                move |_, cx| dispatch(&shell, Command::ViewSettledThread(id.clone()), cx)
+            }),
+            MenuItem::new("Reopen Thread").on_select({
+                let shell = shell.clone();
+                let id = id.clone();
+                move |_, cx| {
+                    dispatch(&shell, Command::ReopenSettledThread { id: id.clone(), prompt: None }, cx);
+                }
+            }),
+            MenuItem::separator(),
+            MenuItem::new("Remove from Settled").on_select({
+                let shell = shell.clone();
+                let id = id.clone();
+                move |_, cx| dispatch(&shell, Command::RemoveSettledThread(id.clone()), cx)
+            }),
+            MenuItem::new("Clear All Settled").on_select(move |_, cx| {
+                dispatch(&shell, Command::ClearSettledThreads, cx);
+            }),
+        ]
     }
 
     fn terminal_room_menu(&self, room: &StandaloneTerminalRoom) -> Vec<MenuItem> {
@@ -533,9 +574,14 @@ impl InboxSidebar {
         let menu_shell = self.shell.clone();
         let this = self.this.clone();
         let provider_icon = soprano_ui::agent_icon_stem(&entry.profile_id);
+        let group_name: SharedString = format!("inbox-card-group-{}", entry.id()).into();
+        let settle_shell = self.shell.clone();
+        let settle_target = entry.target();
+        let settle_tip = with_shortcut("Settle thread", shell_ref, &["settle-thread"]);
 
         div()
             .id(ElementId::Name(format!("inbox-card-{}", entry.id()).into()))
+            .group(group_name.clone())
             .flex()
             .flex_col()
             .w_full()
@@ -560,7 +606,7 @@ impl InboxSidebar {
             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                 cx.stop_propagation();
                 let Ok(items) =
-                    this.read_with(cx, |sidebar, _| sidebar.card_menu(&entry_for_menu, has_terminals))
+                    this.read_with(cx, |sidebar, cx| sidebar.card_menu(&entry_for_menu, has_terminals, cx))
                 else {
                     return;
                 };
@@ -605,6 +651,36 @@ impl InboxSidebar {
                             .text_color(theme.foreground)
                             .child(entry.title()),
                     )
+                    // Use `invisible()` / `visible()` on group_hover (never `hidden()`) so GPUI
+                    // always prepaints the button before painting it. Only local dedicated agent
+                    // tabs (`owns_tab && machine.is_none()`) can be settled.
+                    .when(entry.owns_tab && entry.machine.is_none(), |row| {
+                        row.child(
+                            div()
+                                .id(ElementId::Name(format!("inbox-settle-{}", entry.id()).into()))
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .size(z(18.))
+                                .rounded(z(4.))
+                                .invisible()
+                                .group_hover(group_name, |s| s.visible())
+                                .hover(move |s| s.bg(hover))
+                                .cursor_pointer()
+                                .tooltip(tooltip(settle_tip))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    dispatch(
+                                        &settle_shell,
+                                        Command::SettleThread(Some(settle_target.clone())),
+                                        cx,
+                                    );
+                                })
+                                .child(Icon::new(IconName::CircleCheck).size(12.5).color(theme.muted)),
+                        )
+                    })
                     .when_some(term_pill, |row, pill| row.child(pill)),
             )
             .when(branch.is_some() || subagent_pill.is_some(), |card| {
@@ -650,7 +726,8 @@ impl InboxSidebar {
             .w_full()
             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                 cx.stop_propagation();
-                let Ok(items) = this.read_with(cx, |sidebar, _| sidebar.card_menu(&entry_for_menu, false))
+                let Ok(items) =
+                    this.read_with(cx, |sidebar, cx| sidebar.card_menu(&entry_for_menu, false, cx))
                 else {
                     return;
                 };
@@ -686,6 +763,56 @@ impl InboxSidebar {
                             Command::FocusAgentCard { pane_id: pane_id.clone(), tab_id: tab_id.clone() },
                             cx,
                         );
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_settled_row(
+        &self,
+        thread: &SettledThread,
+        is_selected: bool,
+        now: SystemTime,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.soprano_theme();
+        let z = |v: f32| theme.z(v);
+        let shell = self.shell.clone();
+        let id = thread.id.clone();
+        let thread_for_menu = thread.clone();
+        let menu_shell = self.shell.clone();
+        let this = self.this.clone();
+        let age = relative_time(thread.settled_system_time(), now);
+        div()
+            .w_full()
+            .on_mouse_down(MouseButton::Right, move |event, window, cx| {
+                cx.stop_propagation();
+                let Ok(items) = this.read_with(cx, |sidebar, _| sidebar.settled_menu(&thread_for_menu))
+                else {
+                    return;
+                };
+                let menu = ContextMenu::new(event.position, items, window, cx);
+                menu_shell.update(cx, |shell, cx| shell.show_popup(menu, window, cx));
+            })
+            .child(
+                SidebarRow::new(ElementId::Name(format!("inbox-settled-{}", thread.id).into()))
+                    .w_full()
+                    .height(28.)
+                    .selected(is_selected)
+                    .tooltip(format!("{} — click to preview, right-click to reopen", thread.location()))
+                    .child(Monogram::new(thread.project()).size(14.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(z(12.0))
+                            .text_color(if is_selected { theme.foreground } else { theme.muted })
+                            .child(thread.display_title()),
+                    )
+                    .child(div().flex_none().text_size(z(10.5)).text_color(theme.dim).child(age))
+                    .on_click(move |_, _, cx| {
+                        dispatch(&shell, Command::ViewSettledThread(id.clone()), cx);
                     }),
             )
             .into_any_element()
@@ -778,7 +905,7 @@ impl InboxSidebar {
             .into_any_element()
     }
 
-    fn footer(&self, page: Option<Page>, cx: &App) -> impl IntoElement {
+    fn footer(&self, page: Option<&Page>, cx: &App) -> impl IntoElement {
         let theme = cx.soprano_theme();
         let z = |v: f32| theme.z(v);
         let shell_ref = self.shell.read(cx);
@@ -814,8 +941,13 @@ impl InboxSidebar {
                     .on_click(move |_, _, cx| dispatch(&overview_shell, Command::OpenWorkspaceOverview, cx)),
             )
             .child(
-                entry("inbox-statistics", IconName::STATISTICS, "Statistics", page == Some(Page::Statistics))
-                    .on_click(move |_, _, cx| dispatch(&statistics_shell, Command::ToggleStatistics, cx)),
+                entry(
+                    "inbox-statistics",
+                    IconName::STATISTICS,
+                    "Statistics",
+                    matches!(page, Some(Page::Statistics)),
+                )
+                .on_click(move |_, _, cx| dispatch(&statistics_shell, Command::ToggleStatistics, cx)),
             )
             .child(
                 entry("inbox-settings", IconName::Settings, "Settings", false)
@@ -828,7 +960,11 @@ impl Render for InboxSidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shell = self.shell.read(cx);
         let control_held = shell.control_held;
-        let page = shell.page;
+        let page = shell.page.clone();
+        let selected_settled_id = match &page {
+            Some(Page::SettledThread(id)) => Some(id.clone()),
+            _ => None,
+        };
         let hide_window_bar = shell.settings.hide_window_bar;
         let new_term_tip = with_shortcut("New Terminal Room", shell, &["new-tab-direct", "new-tab"]);
         let platform = KeyPlatform::current();
@@ -941,7 +1077,8 @@ impl Render for InboxSidebar {
             let folded = !searching && self.folded_sections.contains(&section);
             let mut items = Vec::with_capacity(entries.len());
             for InboxEntry(entry) in entries {
-                let is_selected = entry.pane_id == active_pane_id
+                let is_selected = selected_settled_id.is_none()
+                    && entry.pane_id == active_pane_id
                     && active_tab_id.as_deref() == Some(entry.tab_id.as_str());
                 let branch = entry
                     .cwd
@@ -989,6 +1126,16 @@ impl Render for InboxSidebar {
                 });
             }
             sections.push((section, items));
+        }
+
+        let filtered_settled: Vec<SettledThread> = ws
+            .settled_threads()
+            .iter()
+            .filter(|thread| needle.is_empty() || thread.matches(&needle))
+            .cloned()
+            .collect();
+        if !filtered_settled.is_empty() && (searching || !self.settled_folded) && tick_cadence.is_none() {
+            tick_cadence = Some(TickCadence::Minute);
         }
 
         let filtered_terminals: Vec<StandaloneTerminalRoom> = standalone_rooms
@@ -1053,6 +1200,47 @@ impl Render for InboxSidebar {
                         )
                     };
                     list_children.push(div().mb(z(2.)).child(element).into_any_element());
+                }
+            }
+        }
+
+        if !filtered_settled.is_empty() {
+            let count = filtered_settled.len();
+            let folded = !searching && self.settled_folded;
+            let entity = self.this.clone();
+            let clear_shell = self.shell.clone();
+            let header = SectionHeader::new("inbox-section-settled", "Settled")
+                .count(count)
+                .collapsed(folded)
+                .medium()
+                .when(!folded, |hdr| {
+                    hdr.end_slot(
+                        IconButton::new("inbox-clear-settled", IconName::Trash)
+                            .icon_size(12.)
+                            .color(theme.dim)
+                            .tooltip("Clear Settled shelf (transcripts stay in History)")
+                            .on_click(move |_, _, cx| {
+                                dispatch(&clear_shell, Command::ClearSettledThreads, cx);
+                            }),
+                    )
+                })
+                .on_toggle(move |_, _, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        this.settled_folded = !this.settled_folded;
+                        cx.notify();
+                    });
+                })
+                .into_any_element();
+            list_children.push(div().mt(z(6.)).child(header).into_any_element());
+            if !folded {
+                for thread in &filtered_settled {
+                    let is_selected = selected_settled_id.as_deref() == Some(thread.id.as_str());
+                    list_children.push(
+                        div()
+                            .mb(z(1.))
+                            .child(self.render_settled_row(thread, is_selected, now, cx))
+                            .into_any_element(),
+                    );
                 }
             }
         }
@@ -1124,7 +1312,7 @@ impl Render for InboxSidebar {
                     .pb(z(12.))
                     .children(list_children),
             )
-            .child(self.footer(page, cx))
+            .child(self.footer(page.as_ref(), cx))
     }
 }
 

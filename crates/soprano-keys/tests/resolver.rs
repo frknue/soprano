@@ -225,7 +225,7 @@ fn a_focused_browser_or_editor_keeps_the_chords_it_owns() {
     let editor = focused(FocusedContent::Editor);
     assert_eq!(keys.handle(&key("f").with_cmd(), &editor), KeyOutcome::PassThrough);
     assert_eq!(keys.handle(&key("g").with_cmd().with_shift(), &editor), KeyOutcome::PassThrough);
-    assert_eq!(keys.handle(&key("s").with_cmd().with_shift(), &editor), action("save-session"));
+    assert_eq!(keys.handle(&key("s").with_cmd().with_shift(), &editor), action("settle-thread"));
 
     let terminal = focused(FocusedContent::Terminal);
     assert_eq!(keys.handle(&key("l").with_cmd(), &terminal), action("toggle-right-sidebar"));

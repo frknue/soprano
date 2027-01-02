@@ -522,11 +522,14 @@ impl Shutdown {
         let deadline = Instant::now() + self.grace;
         // taskkill can block on Windows. Do not run it or wait for the grace period on the UI.
         std::thread::spawn(move || {
+            let pid = self.child.id();
             if matches!(self.child.try_wait(), Ok(None)) {
                 platform::terminate(&self.child);
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if let Err(mpsc::RecvTimeoutError::Timeout) = self.finished.recv_timeout(remaining) {
-                    let _ = self.child.kill();
+                    platform::kill(&self.child);
+                } else {
+                    platform::finish_stopping(pid, deadline);
                 }
             }
         });
@@ -547,15 +550,51 @@ pub(crate) fn configure_child(command: &mut Command) {
 #[cfg(unix)]
 mod platform {
     use shared_child::unix::SharedChildExt;
-    use std::os::unix::process::ExitStatusExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::Command;
+    use std::time::{Duration, Instant};
 
-    pub fn configure(_command: &mut Command) {}
+    /// The agent leads its own process group so stopping a chat (or a throwaway options probe)
+    /// also stops MCP servers and helper subprocesses it spawned instead of orphaning them.
+    pub fn configure(command: &mut Command) {
+        command.process_group(0);
+    }
 
-    /// SIGTERM, which lets the agent save its session before it exits.
+    fn signal_group(pid: u32, signal: i32) -> bool {
+        match i32::try_from(pid) {
+            // SAFETY: kill(2) on the process group our own child leads.
+            Ok(pgid) if pgid > 0 => unsafe { libc::kill(-pgid, signal) == 0 },
+            _ => false,
+        }
+    }
+
+    /// SIGTERM to the agent's process group, letting the agent and its helpers exit cleanly.
     pub fn terminate(child: &shared_child::SharedChild) {
-        // SharedChild serializes signaling with reaping, preventing a PID reuse race.
-        let _ = child.send_signal(libc::SIGTERM);
+        // SharedChild serializes try_wait/reaping; while alive, `child.id()` owns its process group.
+        if !signal_group(child.id(), libc::SIGTERM) {
+            let _ = child.send_signal(libc::SIGTERM);
+        }
+    }
+
+    /// SIGKILL to the agent's process group after the grace period expired.
+    pub fn kill(child: &shared_child::SharedChild) {
+        let _ = signal_group(child.id(), libc::SIGKILL);
+        let _ = child.kill();
+    }
+
+    /// After the leader exited on SIGTERM, give any remaining process-group members (such as
+    /// spawned MCP servers) a brief window to exit, then SIGKILL stragglers so they never
+    /// survive as background orphans.
+    pub fn finish_stopping(pgid: u32, deadline: Instant) {
+        let cap = Instant::now() + Duration::from_millis(500);
+        let kill_at = deadline.min(cap);
+        while signal_group(pgid, 0) {
+            if Instant::now() >= kill_at {
+                let _ = signal_group(pgid, libc::SIGKILL);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
 
     pub fn signal_of(status: std::process::ExitStatus) -> Option<i32> {
@@ -567,6 +606,7 @@ mod platform {
 mod platform {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
+    use std::time::Instant;
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -588,6 +628,12 @@ mod platform {
             .status();
         let _ = child.kill();
     }
+
+    pub fn kill(child: &shared_child::SharedChild) {
+        let _ = child.kill();
+    }
+
+    pub fn finish_stopping(_pgid: u32, _deadline: Instant) {}
 
     pub fn signal_of(_status: std::process::ExitStatus) -> Option<i32> {
         None

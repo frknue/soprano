@@ -306,7 +306,7 @@ impl Workspace {
     /// The window a new thread of the project at `root` joins: one with a terminal or agent
     /// on this computer in that project — the active window first, then the active session's
     /// windows, then the others'.
-    fn window_working_on(&self, root: &Path) -> Option<String> {
+    pub(super) fn window_working_on(&self, root: &Path) -> Option<String> {
         let active_session = self.active_session_id();
         let works_there = |window: &WorkspaceWindowState| {
             self.ordered_panes(&window.id).into_iter().flat_map(|pane| pane.tabs.iter()).any(|tab| {

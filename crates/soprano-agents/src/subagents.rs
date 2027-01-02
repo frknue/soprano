@@ -105,6 +105,9 @@ struct Shared {
 #[derive(Default)]
 struct State {
     parents: HashMap<String, AgentTranscriptSource>,
+    /// When `Some`, only these parent keys are currently working (`Running`/`Starting`);
+    /// when `None` (default), all tracked parents are treated as active for fast polling.
+    active_parents: Option<std::collections::HashSet<String>>,
     /// Each tracked parent's subagents as of the last discovery.
     found: HashMap<String, Vec<Discovered>>,
     /// How subagents whose transcripts are no longer followed ended, by [`follow_key`].
@@ -189,6 +192,25 @@ impl SubagentMonitor {
             *current = parents;
         }
         let _ = self.commands.send(Command::Discover);
+    }
+
+    /// Reports which tracked parent keys are currently working (`Running`/`Starting`). When no
+    /// parent is active and no subagent is running, discovery backs off to reduce idle disk and
+    /// SQLite polls, resuming full-rate polling immediately when any parent becomes active.
+    pub fn set_active_parents(&self, active: std::collections::HashSet<String>) {
+        let changed = {
+            let mut state = lock(&self.shared.state);
+            let next = Some(active);
+            if state.active_parents == next {
+                false
+            } else {
+                state.active_parents = next;
+                true
+            }
+        };
+        if changed {
+            let _ = self.commands.send(Command::Discover);
+        }
     }
 
     /// Keeps one subagent of `parent` followed while the UI inspects its full transcript, even
@@ -398,9 +420,34 @@ struct Worker {
 }
 
 impl Worker {
+    /// How long to wait before the next discovery pass: `None` means no parents are tracked
+    /// (park indefinitely with zero wakeups); full `self.poll` while any parent or subagent is
+    /// actively running; relaxed interval when all tracked parents and subagents are idle.
+    fn next_poll_interval(&self) -> Option<Duration> {
+        let state = lock(&self.shared.state);
+        if state.parents.is_empty() {
+            return None;
+        }
+        let any_running_subagent =
+            state.found.values().any(|list| list.iter().any(|sub| sub.state.is_running()));
+        let any_active_parent = match &state.active_parents {
+            None => true,
+            Some(active) => state.parents.keys().any(|key| active.contains(key)),
+        };
+        if any_active_parent || any_running_subagent || self.poll < Duration::from_secs(1) {
+            Some(self.poll)
+        } else {
+            Some(self.poll.saturating_mul(8).max(Duration::from_secs(15)))
+        }
+    }
+
     fn run(mut self, receiver: Receiver<Command>) {
         loop {
-            let mut needs_discover = match receiver.recv_timeout(self.poll) {
+            let received = match self.next_poll_interval() {
+                Some(interval) => receiver.recv_timeout(interval),
+                None => receiver.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            let mut needs_discover = match received {
                 Ok(Command::Discover) | Err(RecvTimeoutError::Timeout) => true,
                 Ok(Command::SyncFollow) => false,
                 Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => return,

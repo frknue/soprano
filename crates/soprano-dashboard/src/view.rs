@@ -37,7 +37,7 @@ use soprano_chat_ui::{
     SharedSession, SubagentDrawer, SubagentDrawerEvent, TimelineEvent, TimelineSource, TimelineView,
     TranscriptSource,
 };
-use soprano_model::Workspace;
+use soprano_model::{SettledThread, Workspace};
 use soprano_platform::StateStore;
 use soprano_types::{AgentStatus, TerminalTarget};
 use soprano_ui::fonts;
@@ -70,6 +70,12 @@ pub enum DashboardEvent {
     Stop(TerminalTarget),
     /// `Workspace::restart_agent`.
     Restart(TerminalTarget),
+    /// `Workspace::settle_agent`.
+    Settle(TerminalTarget),
+    /// Reopen a settled thread from the Settled shelf, optionally sending `prompt`.
+    ReopenSettled { id: String, prompt: Option<String> },
+    /// Remove a settled thread from the Settled shelf.
+    RemoveSettled(String),
     /// Send `text` to that pane tab's agent: typed into its terminal (line breaks become
     /// spaces there), or to the chat session of a chat tab. When it cannot be delivered, call
     /// [`AgentDashboard::reply_failed`].
@@ -300,6 +306,13 @@ pub struct AgentDashboard {
     workspace: Entity<Workspace>,
     host: DashboardHost,
     list: AgentList,
+    settled_threads: Vec<SettledThread>,
+    settled_folded: bool,
+    selected_settled_id: Option<String>,
+    /// Settled thread id currently awaiting host reopen confirmation (`settled_reopened` /
+    /// `settled_reopen_failed`) so follow-up keystrokes cannot leak to another live agent.
+    reopening_settled_id: Option<String>,
+    last_restore_generation: u64,
     /// The inbox's keyboard focus (the dashboard root).
     focus: FocusHandle,
     search: Entity<InputState>,
@@ -483,6 +496,11 @@ impl AgentDashboard {
             workspace,
             host,
             list: AgentList::default(),
+            settled_threads: Vec::new(),
+            settled_folded: true,
+            selected_settled_id: None,
+            reopening_settled_id: None,
+            last_restore_generation: 0,
             focus: cx.focus_handle(),
             search,
             editor,
@@ -566,14 +584,37 @@ impl AgentDashboard {
                 DashboardEntry { entry, waiting_reason, project, since }
             })
             .collect();
+        let restore_generation = workspace.workspace_restore_generation();
+        let settled_threads = workspace.settled_threads().to_vec();
         let draft_window =
             self.draft.as_ref().filter(|draft| draft.layout_generation != layout_generation).map(|draft| {
                 workspace.window_for_thread(&draft.project.path).map(|window| window.title.clone())
             });
         *cx.default_global::<StatusClock>() = clock;
+        let restored = restore_generation != self.last_restore_generation;
+        self.last_restore_generation = restore_generation;
+        let settled_changed = settled_threads != self.settled_threads || restored;
+        let prev_settled_conv = self
+            .selected_settled_id
+            .as_deref()
+            .and_then(|id| self.settled_threads.iter().find(|t| t.id == id))
+            .map(|t| t.conversation.id.clone());
+        self.settled_threads = settled_threads;
+        let mut settled_vanished = false;
+        if let Some(sel_id) = self.selected_settled_id.as_deref() {
+            let still_matches = !restored
+                && self.settled_threads.iter().any(|t| {
+                    t.id == sel_id && prev_settled_conv.as_deref().is_none_or(|cid| t.conversation.id == cid)
+                });
+            if !still_matches {
+                self.selected_settled_id = None;
+                self.reopening_settled_id = None;
+                settled_vanished = true;
+            }
+        }
         // A working agent retitles its tab several times a second (its spinner): most
         // notifications change nothing the dashboard shows.
-        if draft_window.is_none() && self.list.holds(&entries) {
+        if !settled_changed && draft_window.is_none() && self.list.holds(&entries) {
             let accepted = self.accepts_replies;
             self.read_availability(cx);
             if accepted != self.accepts_replies {
@@ -589,11 +630,17 @@ impl AgentDashboard {
         self.now = now;
         let had_selection = self.list.selected_id().is_some();
         let selection_moved = self.list.update(entries);
-        // The open thread went away (its agent quit) and another took its place: what is
-        // typed next must not go to that one unasked.
-        if selection_moved
+        // The open thread (live or settled) went away or the workspace was restored: return focus
+        // to the list and clear unsent text so subsequent typing cannot go to an unrelated agent.
+        if settled_vanished || restored {
+            self.clear_composer(window, cx);
+            if self.editor.focus_handle(cx).contains_focused(window, cx) {
+                window.focus(&self.focus, cx);
+            }
+        } else if selection_moved
             && had_selection
             && self.draft.is_none()
+            && self.selected_settled_id.is_none()
             && self.editor.focus_handle(cx).contains_focused(window, cx)
         {
             window.focus(&self.focus, cx);
@@ -608,9 +655,10 @@ impl AgentDashboard {
         cx.notify();
     }
 
-    /// Follows the transcripts of the listed agents whose CLI writes one.
+    /// Follows the transcripts of the listed agents whose CLI writes one, plus the selected
+    /// settled thread (if any).
     fn track_transcripts(&mut self) {
-        let sources: HashMap<String, AgentTranscriptSource> = self
+        let mut sources: HashMap<String, AgentTranscriptSource> = self
             .list
             .entries()
             .filter_map(|entry| {
@@ -618,6 +666,11 @@ impl AgentDashboard {
                     .map(|source| (entry.id(), source))
             })
             .collect();
+        if let Some(settled) = self.selected_settled()
+            && let Some(source) = AgentTranscriptSource::new(&settled.profile_id, Some(&settled.conversation))
+        {
+            sources.insert(format!("settled:{}", settled.id), source);
+        }
         if sources == self.sources {
             return;
         }
@@ -639,7 +692,12 @@ impl AgentDashboard {
             Some(timeline) => self.timelines.insert(id.to_owned(), timeline),
             None => self.timelines.remove(id),
         };
-        if self.list.selected_id() == Some(id) {
+        let active_key = self
+            .selected_settled_id
+            .as_ref()
+            .map(|sid| format!("settled:{sid}"))
+            .or_else(|| self.list.selected_id().map(str::to_owned));
+        if active_key.as_deref() == Some(id) {
             self.render_timeline(false, window, cx);
         }
         cx.notify();
@@ -670,7 +728,8 @@ impl AgentDashboard {
     }
 
     /// Once a second while visible: live durations, transcripts, and whether the thread takes a
-    /// message. Skips `cx.notify()` when nothing visible actually changed.
+    /// message. Skips unnecessary disk refreshes when idle and skips `cx.notify()` when nothing
+    /// visible actually changed.
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !window.is_visible() {
             self.tick_task = None;
@@ -679,7 +738,17 @@ impl AgentDashboard {
         let prev_now = self.now;
         let now = SystemTime::now();
         self.now = now;
-        self.transcripts.refresh();
+        let minute_of = |time: SystemTime| {
+            time.duration_since(SystemTime::UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs() / 60
+        };
+        let minute_changed = minute_of(now) != minute_of(prev_now);
+        let any_active = self
+            .list
+            .entries()
+            .any(|entry| matches!(entry.status(), AgentStatus::Running | AgentStatus::Starting));
+        if any_active || minute_changed {
+            self.transcripts.refresh();
+        }
         let accepted = self.accepts_replies;
         let availability_changed = self.read_availability(cx);
         if accepted != self.accepts_replies {
@@ -717,6 +786,16 @@ impl AgentDashboard {
                     return true;
                 }
                 _ => {}
+            }
+        }
+        if !self.settled_folded || self.list.is_searching() {
+            for settled in &self.settled_threads {
+                let since = settled.settled_system_time();
+                let prev_secs = prev.duration_since(since).unwrap_or(Duration::ZERO).as_secs();
+                let now_secs = now.duration_since(since).unwrap_or(Duration::ZERO).as_secs();
+                if prev_secs / 60 != now_secs / 60 {
+                    return true;
+                }
             }
         }
         false
@@ -841,7 +920,98 @@ impl AgentDashboard {
     }
 
     fn selected(&self) -> Option<&DashboardEntry> {
+        if self.selected_settled_id.is_some() {
+            return None;
+        }
         self.list.selected()
+    }
+
+    pub(super) fn selected_settled(&self) -> Option<&SettledThread> {
+        let id = self.selected_settled_id.as_deref()?;
+        self.settled_threads.iter().find(|t| t.id == id)
+    }
+
+    pub(super) fn filtered_settled(&self) -> Vec<&SettledThread> {
+        let query = self.list.query();
+        self.settled_threads.iter().filter(|t| t.matches(query)).collect()
+    }
+
+    pub(super) fn select_settled(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        let was_drafting = self.draft.take().is_some();
+        self.selected_settled_id = Some(id.to_owned());
+        self.reopening_settled_id = None;
+        if was_drafting {
+            // Returning from a discarded draft to a settled thread must drop the draft's unsent
+            // text instead of carrying it into the settled reply composer.
+            self.clear_composer(window, cx);
+        }
+        self.track_transcripts();
+        self.transcripts.refresh();
+        self.sync_detail(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_settled_fold(&mut self, cx: &mut Context<Self>) {
+        self.settled_folded = !self.settled_folded;
+        cx.notify();
+    }
+
+    pub(super) fn settle_or_reopen_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(settled) = self.selected_settled() {
+            let id = settled.id.clone();
+            self.reopening_settled_id = Some(id.clone());
+            cx.emit(DashboardEvent::ReopenSettled { id, prompt: None });
+            cx.notify();
+            return;
+        }
+        if self.draft.is_none()
+            && let Some(entry) = self.selected()
+            && entry.entry.owns_tab
+            && entry.entry.machine.is_none()
+        {
+            cx.emit(DashboardEvent::Settle(entry.target()));
+        }
+    }
+
+    /// The shell reopened a settled thread as `target`: select the live thread and drop settled
+    /// preview state so follow-up messages go directly to the reopened conversation.
+    pub fn settled_reopened(&mut self, target: &TerminalTarget, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_settled_id = None;
+        self.reopening_settled_id = None;
+        self.draft = None;
+        self.refresh_entries(window, cx);
+        let id = format!("{}:{}", target.pane_id, target.tab_id);
+        self.list.select(&id);
+        self.track_transcripts();
+        self.sync_detail(window, cx);
+        self.scroll_selection_into_view();
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// The shell could not reopen a settled thread: restore any unsent reply text so the user
+    /// can retry or copy it.
+    pub fn settled_reopen_failed(
+        &mut self,
+        id: &str,
+        text: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.reopening_settled_id.as_deref() == Some(id) {
+            self.reopening_settled_id = None;
+        }
+        if self.settled_threads.iter().any(|t| t.id == id) {
+            self.selected_settled_id = Some(id.to_owned());
+            if let Some(text) = text
+                && self.editor.read(cx).value().is_empty()
+            {
+                self.editor.update(cx, |editor, cx| editor.set_value(text.to_owned(), window, cx));
+            }
+            self.sync_composer(window, cx);
+            cx.notify();
+        }
     }
 
     /// Whether the selected thread's conversation can be read: its CLI writes a transcript the
@@ -888,7 +1058,12 @@ impl AgentDashboard {
 
     /// Follows the selection into the chat column.
     fn sync_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let selected = self.list.selected_id().map(str::to_owned);
+        let selected = self
+            .selected_settled()
+            .map(|s| format!("settled:{}:{}:{}", self.last_restore_generation, s.id, s.conversation.id))
+            .or_else(|| {
+                self.list.selected_id().map(|id| format!("live:{}:{id}", self.last_restore_generation))
+            });
         let selection_changed = selected != self.detail_id;
         self.read_availability(cx);
         if selection_changed {
@@ -900,7 +1075,11 @@ impl AgentDashboard {
             }
         }
         self.refresh_subagents(cx);
-        let agent_name = self.selected().map(|entry| entry.entry.profile_name.clone()).unwrap_or_default();
+        let agent_name = self
+            .selected_settled()
+            .map(|s| s.profile_name.clone())
+            .or_else(|| self.selected().map(|entry| entry.entry.profile_name.clone()))
+            .unwrap_or_default();
         if self.timeline.read(cx).agent_name() != agent_name {
             self.timeline.update(cx, |timeline, cx| timeline.set_agent_name(agent_name, cx));
         }
@@ -908,9 +1087,12 @@ impl AgentDashboard {
         self.render_timeline(selection_changed, window, cx);
     }
 
-    /// Whether the composer takes a message: while a draft is being written, or the open
-    /// thread's agent takes one.
+    /// Whether the composer takes a message: while a draft is being written, a settled thread is
+    /// previewed (replying auto-reopens it), or the open thread's agent takes one.
     pub(super) fn composer_enabled(&self) -> bool {
+        if self.selected_settled().is_some() {
+            return self.reopening_settled_id.is_none();
+        }
         match &self.draft {
             Some(draft) => !draft.launching,
             None => self.controls().reply,
@@ -929,6 +1111,22 @@ impl AgentDashboard {
 
     /// Hands the transcript to the timeline as turns; the last one runs while the agent works.
     fn render_timeline(&mut self, scroll_to_end: bool, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(settled) = self.selected_settled() {
+            let key = format!("settled:{}", settled.id);
+            let thread = self
+                .timelines
+                .get(&key)
+                .map(|timeline| ChatThread::from_transcript(timeline, false))
+                .unwrap_or_default();
+            let empty = if thread.turns.is_empty() {
+                "Reply below or click Reopen to continue this settled thread."
+            } else {
+                ""
+            };
+            self.transcript_source.set(thread, empty);
+            self.timeline.update(cx, |timeline, cx| timeline.reload(scroll_to_end, cx));
+            return;
+        }
         let Some(entry) = self.selected() else { return };
         let running = state::is_agent_working(Some(entry.status()));
         let empty = state::timeline_empty_text(entry, self.has_conversation());
@@ -944,8 +1142,16 @@ impl AgentDashboard {
 
     fn select(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        if self.list.is_empty() && self.selected_settled_id.is_some() {
+            return;
+        }
+        let was_settled = self.selected_settled_id.take().is_some();
+        self.reopening_settled_id = None;
         self.leave_draft(window, cx);
-        if self.list.select(id) {
+        if was_settled {
+            self.track_transcripts();
+        }
+        if self.list.select(id) || was_settled {
             self.sync_detail(window, cx);
         }
         cx.notify();
@@ -957,10 +1163,18 @@ impl AgentDashboard {
         if !self.search.focus_handle(cx).contains_focused(window, cx) {
             window.focus(&self.focus, cx);
         }
+        if self.list.is_empty() && self.selected_settled_id.is_some() {
+            return;
+        }
+        let was_settled = self.selected_settled_id.take().is_some();
+        self.reopening_settled_id = None;
+        if was_settled {
+            self.track_transcripts();
+        }
         // Out of a draft, the first key shows the thread that was open.
         let was_drafting = self.draft.is_some();
         self.leave_draft(window, cx);
-        if !was_drafting && self.list.move_selection(delta) {
+        if (!was_drafting && self.list.move_selection(delta)) || was_settled {
             self.sync_detail(window, cx);
         }
         self.scroll_selection_into_view();
@@ -1099,6 +1313,19 @@ impl AgentDashboard {
             };
             self.sync_composer(window, cx);
             cx.emit(event);
+            cx.notify();
+            return;
+        }
+        if let Some(settled) = self.selected_settled() {
+            if self.reopening_settled_id.is_some() {
+                return;
+            }
+            let id = settled.id.clone();
+            self.reopening_settled_id = Some(id.clone());
+            self.attachments.clear();
+            self.editor.update(cx, |editor, cx| editor.set_value("", window, cx));
+            self.sync_composer(window, cx);
+            cx.emit(DashboardEvent::ReopenSettled { id, prompt: Some(text) });
             cx.notify();
             return;
         }
@@ -1492,6 +1719,14 @@ impl AgentDashboard {
     /// Opens the draft of a new thread (N, ⌘N, the pencil button) and gives its composer the
     /// keyboard.
     pub fn new_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.list.is_empty() && self.selected_settled_id.is_some() {
+            return;
+        }
+        let was_settled = self.selected_settled_id.take().is_some();
+        self.reopening_settled_id = None;
+        if was_settled {
+            self.track_transcripts();
+        }
         if self.draft.is_none() {
             self.start_draft(cx);
             self.clear_composer(window, cx);
@@ -1687,7 +1922,7 @@ impl AgentDashboard {
     /// With no thread to show, the chat column holds a new one, ready to type: an empty
     /// column would also leave the keyboard nowhere.
     fn draft_when_empty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.list.is_empty() || self.draft.is_some() {
+        if !self.list.is_empty() || self.draft.is_some() || self.selected_settled_id.is_some() {
             return;
         }
         self.start_draft(cx);
@@ -1992,6 +2227,7 @@ impl AgentDashboard {
             KeyAction::PickModel => self.open_model_picker(window, cx),
             KeyAction::PickThinking => self.open_effort_levels(window, cx),
             KeyAction::ToggleSubagents => self.toggle_subagent_drawer(cx),
+            KeyAction::Settle => self.settle_or_reopen_selected(cx),
             KeyAction::Scroll(amount) => self.scroll_text(amount, cx),
             KeyAction::JumpTurn(direction) => {
                 self.timeline.update(cx, |timeline, cx| timeline.jump_to_message(direction, cx));

@@ -371,7 +371,8 @@ there; bind one in `settings.json`).
 | `⇧⌘B` | Toggle the Subagents & Orchestration sidebar (in both the main window and Agent Dashboard) |
 | `⌃A` → `G` | Open the active tab's Git repository in Soprano Git |
 | `⌘S` / `⌘F` | Save / find in the file editor |
-| `⇧⌘S` | Save workspace as… (all sessions and their layouts) |
+| `⇧⌘S` | Settle active agent thread onto the Settled shelf (or reopen the settled thread in view) |
+| `⌃A` → `⇧S` | Save workspace as… (all sessions and their layouts) |
 | `⌘=` (or `⌘+`) / `⌘-` / `⌘0` | Zoom in / out / reset |
 | `⌃A` → `[` / `]` | Enter Vim-style terminal copy mode |
 | `⌃A` → `⌃A` | Send a literal `⌃A` to the terminal |
@@ -435,7 +436,7 @@ fresh window in that same session.
 Session names, window membership, and layouts restore on the next app launch when
 **Restore workspace from the previous launch** is enabled. Existing saved layouts
 open as one session.
-**Save Workspace As…** (`Shift+Cmd+S`) saves a snapshot of all sessions; the sidebar's
+**Save Workspace As…** (`Ctrl+A` → `Shift+S`) saves a snapshot of all sessions; the sidebar's
 **Saved Workspaces** menu restores those snapshots. Quitting the app ends terminal
 processes. Reopening Soprano restores the selected session, window, tab, and pane tab,
 and relaunches Codex, Claude Code, OpenCode, and omp into their recorded conversations.

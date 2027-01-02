@@ -47,6 +47,8 @@ pub enum KeyAction {
     PickThinking,
     /// ⇧⌘B anywhere: toggle the side-by-side Subagents & Orchestration drawer.
     ToggleSubagents,
+    /// ⇧⌘S anywhere: settle the open thread (or reopen a settled thread in view).
+    Settle,
     /// ⇧J/⇧K, PgDn/PgUp.
     Scroll(ScrollAmount),
     /// ] and [: the next or previous prompt.
@@ -73,6 +75,7 @@ pub fn key_action(keystroke: &Keystroke, focus: KeyFocus) -> Option<KeyAction> {
             "m" => Some(KeyAction::PickModel),
             "e" => Some(KeyAction::PickThinking),
             "b" => Some(KeyAction::ToggleSubagents),
+            "s" => Some(KeyAction::Settle),
             _ => None,
         };
     }

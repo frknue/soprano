@@ -18,6 +18,8 @@ pub enum BindingCommand {
     NewChat,
     /// Switch the active agent tab between Chat UI and its terminal CLI.
     ToggleChatUi,
+    /// Settle the active agent thread (or reopen a settled thread being viewed).
+    SettleThread,
     /// Search messages in the active chat.
     FindInChat,
     Navigate(NavigationDirection),
@@ -98,6 +100,7 @@ impl BindingCommand {
         let command = match binding_id {
             "new-chat" => Self::NewChat,
             "toggle-chat-ui" => Self::ToggleChatUi,
+            "settle-thread" => Self::SettleThread,
             "find-in-chat" => Self::FindInChat,
             "nav-left" => Self::Navigate(Left),
             "nav-down" => Self::Navigate(Down),

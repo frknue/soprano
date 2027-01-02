@@ -1559,3 +1559,98 @@ fn sidebar_viewport_culling_handles_many_threads_and_keeps_visible_bounds(cx: &m
     cx.run_until_parked();
     assert_eq!(selected_target(cx, &harness), Some(targets[11].clone()));
 }
+
+#[gpui::test]
+fn settling_and_replying_to_a_settled_thread_emit_dashboard_events(cx: &mut TestAppContext) {
+    let mut workspace = Workspace::new();
+    let other = spawn(&mut workspace, "codex", "/tmp/other-proj");
+    set_status(&mut workspace, &other, AgentStatus::Idle);
+    let target = spawn(&mut workspace, "claude-code", "/tmp/settled-proj");
+    workspace.record_agent_conversation(
+        soprano_types::AgentConversation {
+            id: "conv-dash-1".into(),
+            cwd: Some("/tmp/settled-proj".into()),
+            transcript_path: None,
+        },
+        &target.pane_id,
+        &target.tab_id,
+        None,
+    );
+    set_status(&mut workspace, &target, AgentStatus::Running);
+    set_status(&mut workspace, &target, AgentStatus::Idle);
+
+    let (harness, cx) = open(cx, workspace, replying(), 1000., 700.);
+    harness.dashboard.update_in(cx, |d, w, cx| {
+        d.select(&format!("{}:{}", target.pane_id, target.tab_id), w, cx);
+    });
+    cx.run_until_parked();
+    // Pressing Settle emits DashboardEvent::Settle for the selected thread.
+    harness.dashboard.update(cx, |d, cx| d.settle_or_reopen_selected(cx));
+    cx.run_until_parked();
+    assert_eq!(harness.events.borrow().last(), Some(&DashboardEvent::Settle(target.clone())));
+
+    // Perform the settlement on the model and verify the settled thread appears, draft text does
+    // not leak into it, J/K leaves settled preview cleanly, and replying + host acknowledgement
+    // routes subsequent replies to the reopened thread (not `other`).
+    let settled_id = harness.workspace.update(cx, |ws, cx| {
+        let outcome = ws.settle_agent(&target, None);
+        cx.notify();
+        match outcome {
+            soprano_model::SettleOutcome::Settled { settled_id: Some(id), .. } => id,
+            other => panic!("expected Settled with id, got {other:?}"),
+        }
+    });
+    cx.run_until_parked();
+
+    // Draft text must not leak into a settled thread when clicking it from a draft.
+    harness.dashboard.update_in(cx, |d, w, cx| d.select_settled(&settled_id, w, cx));
+    cx.run_until_parked();
+    harness.dashboard.update_in(cx, |d, w, cx| d.new_thread(w, cx));
+    cx.run_until_parked();
+    cx.simulate_input("unsent draft");
+    cx.run_until_parked();
+    harness.dashboard.update_in(cx, |d, w, cx| d.select_settled(&settled_id, w, cx));
+    cx.run_until_parked();
+    assert_eq!(harness.dashboard.read_with(cx, |d, cx| d.composer_text(cx)), "");
+
+    // J/K while previewing a settled thread exits settled preview back to live list.
+    harness.dashboard.update_in(cx, |d, w, cx| d.perform(crate::keys::KeyAction::Move(1), w, cx));
+    cx.run_until_parked();
+    assert!(harness.dashboard.read_with(cx, |d, _| d.selected_settled().is_none()));
+
+    // Reply in settled preview, acknowledge reopen, and verify follow-up goes to reopened target.
+    harness.dashboard.update_in(cx, |d, w, cx| {
+        d.select_settled(&settled_id, w, cx);
+        d.focus_composer(w, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input("Follow up after settling");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        harness.events.borrow().last(),
+        Some(&DashboardEvent::ReopenSettled {
+            id: settled_id.clone(),
+            prompt: Some("Follow up after settling".into()),
+        })
+    );
+    let reopened = harness.workspace.update(cx, |ws, cx| {
+        let reopened = ws.reopen_settled_thread(&settled_id, Some(true)).expect("reopened");
+        ws.update_agent_status(&reopened.pane_id, &reopened.tab_id, AgentStatus::Idle, None, None);
+        cx.notify();
+        reopened
+    });
+    harness.dashboard.update_in(cx, |d, w, cx| {
+        d.settled_reopened(&reopened, w, cx);
+        d.focus_composer(w, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(selected_target(cx, &harness), Some(reopened.clone()));
+    cx.simulate_input("Second message");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        harness.events.borrow().last(),
+        Some(&DashboardEvent::Reply { target: reopened, text: "Second message".into() })
+    );
+}

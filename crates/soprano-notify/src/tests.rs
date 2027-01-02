@@ -1536,3 +1536,33 @@ fn closing_a_tab_prunes_its_hook_reported_entry() {
     notifications.workspace_did_change(&mut workspace, &changes);
     assert_eq!(notifications.hook_reported_count(), 0);
 }
+
+#[test]
+fn needs_tick_only_while_fingerprints_are_active_or_a_terminal_has_a_hook_pid() {
+    let mut workspace = Workspace::new();
+    let target = agent_tab(&mut workspace, "claude-code");
+    let fake = Fake::new(SystemAuthorization::Authorized);
+    let mut notifications = manager(&fake);
+    assert!(!notifications.needs_tick(&workspace));
+
+    let start = Instant::now();
+    notifications.handle_agent_event_at(
+        &mut workspace,
+        event(&["running", "--profile", "claude-code"], &target),
+        start,
+    );
+    assert!(notifications.needs_tick(&workspace));
+
+    // Once the duplicate suppression window expires and no plain terminal tracks a PID, ticking stops.
+    notifications.tick(start + Duration::from_secs(5), &mut workspace);
+    assert!(!notifications.needs_tick(&workspace));
+
+    // An agent typed into a plain terminal tab with a known PID keeps upkeep ticking until it exits.
+    let term_target = first_target(&workspace);
+    notifications.handle_agent_event_at(
+        &mut workspace,
+        event(&["running", "--profile", "claude-code", "--pid", "999999999"], &term_target),
+        start + Duration::from_secs(6),
+    );
+    assert!(notifications.needs_tick(&workspace));
+}

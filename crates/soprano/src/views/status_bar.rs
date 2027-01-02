@@ -197,7 +197,7 @@ impl StatusBar {
         workspace: WorkspaceHandle,
         shell: Entity<Shell>,
         services: Services,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let observer_id = format!("StatusBar-{}", cx.entity_id());
@@ -217,13 +217,15 @@ impl StatusBar {
                 }
             }
         });
-        let clock = cx.spawn(async move |this, cx| {
+        let clock = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(until_next_minute(SystemTime::now())).await;
                 if this
-                    .update(cx, |bar, cx| {
+                    .update_in(cx, |bar, window, cx| {
                         bar.services.accounts.refresh_due(chrono::Utc::now());
-                        cx.notify();
+                        if window.is_visible() {
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {

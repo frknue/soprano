@@ -99,6 +99,7 @@ const TABLE: &[Row] = &[
     ("launch-hermes", "Launch Hermes", "Launch Hermes Agent", Agents, "⌘6", Direct, "6", CMD),
     ("new-chat", "New Chat", "Open a chat with an agent beside the focused pane", Agents, "⌘I", Direct, "i", CMD),
     ("toggle-chat-ui", "Switch Between Chat UI and Terminal", "Switch the active agent tab between Chat UI and its terminal CLI", Agents, "⇧⌘I", Direct, "i", CMD_SHIFT),
+    ("settle-thread", "Settle / Reopen Thread", "Settle the active agent thread onto the Settled shelf, or reopen the settled thread in view", Agents, "⇧⌘S", Direct, "s", CMD_SHIFT),
     ("find-in-chat", "Find in Chat", "Search messages in the active chat", Agents, "Prefix → F", Prefix, "f", NONE),
     ("agent-dashboard", "Agent Dashboard", "Monitor and control agents across all windows", Agents, "⇧⌘D", Direct, "d", CMD_SHIFT),
     ("statistics", "Statistics", "Show omp's tokens and estimated cost over time", Agents, "⇧⌘U", Direct, "u", CMD_SHIFT),
@@ -116,7 +117,7 @@ const TABLE: &[Row] = &[
     ("workspace-overview", "Workspace Overview", "Browse all sessions, windows, layout tabs and panes", Navigation, "⇧⌘O", Direct, "o", CMD_SHIFT),
     ("new-browser", "New Browser", "Split a browser pane to the right", General, "⌘B", Direct, "b", CMD),
     ("close-active", "Close Tab or Pane", "Close the active pane tab, or the pane when it has only one", General, "⌘W", Direct, "w", CMD),
-    ("save-session", "Save Workspace As…", "Save all sessions and their layouts as a workspace snapshot", General, "⇧⌘S", Direct, "s", CMD_SHIFT),
+    ("save-session", "Save Workspace As…", "Save all sessions and their layouts as a workspace snapshot", General, "Prefix → Shift+S", Prefix, "s", SHIFT),
     ("toggle-sidebar", "Toggle Sidebar", "Show or hide the sidebar", General, "⌘E", Direct, "e", CMD),
     ("toggle-right-sidebar", "Toggle Right Sidebar", "Show or hide the right sidebar (a focused browser pane keeps ⌘L for its address bar)", General, "⌘L", Direct, "l", CMD),
     ("toggle-explorer", "Toggle Explorer", "Show and focus the file explorer sidebar, or hide it while it has focus", General, "⇧⌘E", Direct, "e", CMD_SHIFT),
@@ -253,6 +254,10 @@ fn migrate_legacy_binding(saved: &KeyBinding, default_binding: KeyBinding) -> Ke
         }
         "find-in-chat" => {
             saved.mode == Direct && saved.key == "f" && is(saved.meta) && !is(saved.ctrl) && is(saved.shift)
+        }
+        // ⇧⌘S moved from Save Workspace As… to Settle / Reopen Thread (T3 Code muscle memory).
+        "save-session" => {
+            saved.mode == Direct && saved.key == "s" && is(saved.meta) && !is(saved.ctrl) && is(saved.shift)
         }
         _ => false,
     };
@@ -645,6 +650,29 @@ mod tests {
         let merged = by_id(&DefaultKeybindings::merged_config(&saved));
         assert_eq!(merged["split-horizontal"].key, "d");
         assert_eq!(merged["split-horizontal"].default_keys, "Prefix → D");
+    }
+
+    #[test]
+    fn settle_and_save_bindings_never_collide_with_any_default_on_any_platform() {
+        for platform in [KeyPlatform::Mac, KeyPlatform::Other] {
+            let config = DefaultKeybindings::config_for(platform);
+            for target_id in ["settle-thread", "save-session"] {
+                let target =
+                    config.bindings.iter().find(|b| b.id == target_id).expect("built-in binding present");
+                let target_display = KeyChord::from_binding(target).display_string_for(platform);
+                for other in &config.bindings {
+                    if other.id == target_id {
+                        continue;
+                    }
+                    let other_display = KeyChord::from_binding(other).display_string_for(platform);
+                    assert_ne!(
+                        target_display, other_display,
+                        "binding collision on {platform:?}: '{target_id}' and '{}' both map to {target_display}",
+                        other.id
+                    );
+                }
+            }
+        }
     }
 
     #[test]

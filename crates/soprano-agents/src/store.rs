@@ -126,6 +126,7 @@ enum Command {
     Track(HashMap<String, AgentTranscriptSource>),
     Read(Option<Vec<String>>),
     FileChanged(PathBuf),
+    SetPollInterval(Duration),
     Stop,
 }
 
@@ -138,7 +139,7 @@ pub struct AgentTranscriptStore {
     on_change: Arc<Mutex<Option<ChangeCallback>>>,
     commands: Sender<Command>,
     worker: Option<JoinHandle<()>>,
-    poller: Option<(Sender<()>, JoinHandle<()>)>,
+    polling: bool,
     stopped: Arc<AtomicBool>,
 }
 
@@ -178,7 +179,7 @@ impl AgentTranscriptStore {
                 })
                 .ok()
         };
-        Self { shared, on_change, commands, worker, poller: None, stopped }
+        Self { shared, on_change, commands, worker, polling: false, stopped }
     }
 
     /// Called with a dashboard entry id whenever that agent's timeline changed. Runs on the
@@ -187,30 +188,14 @@ impl AgentTranscriptStore {
         *lock(&self.on_change) = Some(Arc::new(callback));
     }
 
-    /// Calls [`refresh`](Self::refresh) every `interval` until the store is dropped; a file that
-    /// did not grow is only opened and measured.
+    /// Calls [`refresh`](Self::refresh) every `interval` while at least one transcript is
+    /// tracked; parks completely with zero wakeups while no transcripts are tracked.
     pub fn start_polling(&mut self, interval: Duration) {
-        if self.poller.is_some() {
+        if self.polling {
             return;
         }
-        let (stop, stopped) = mpsc::channel::<()>();
-        let commands = self.commands.clone();
-        let handle =
-            std::thread::Builder::new().name("soprano-agent-transcripts-poll".into()).spawn(move || {
-                loop {
-                    match stopped.recv_timeout(interval) {
-                        Err(RecvTimeoutError::Timeout) => {
-                            if commands.send(Command::Read(None)).is_err() {
-                                return;
-                            }
-                        }
-                        _ => return,
-                    }
-                }
-            });
-        if let Ok(handle) = handle {
-            self.poller = Some((stop, handle));
-        }
+        self.polling = true;
+        let _ = self.commands.send(Command::SetPollInterval(interval));
     }
 
     pub fn is_tracking(&self, entry_id: &str) -> bool {
@@ -261,9 +246,6 @@ impl Drop for AgentTranscriptStore {
     /// and left to finish on its own.
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::SeqCst);
-        if let Some((stop, _poller)) = self.poller.take() {
-            let _ = stop.send(());
-        }
         let _ = self.commands.send(Command::Stop);
         self.worker.take();
     }
@@ -307,7 +289,19 @@ impl Worker {
     }
 
     fn run(mut self, receiver: Receiver<Command>) {
-        while let Ok(first) = receiver.recv() {
+        let mut poll_interval: Option<Duration> = None;
+        loop {
+            let first = match poll_interval.filter(|_| !self.readers.is_empty()) {
+                Some(interval) => match receiver.recv_timeout(interval) {
+                    Ok(cmd) => cmd,
+                    Err(RecvTimeoutError::Timeout) => Command::Read(None),
+                    Err(RecvTimeoutError::Disconnected) => return,
+                },
+                None => match receiver.recv() {
+                    Ok(cmd) => cmd,
+                    Err(_) => return,
+                },
+            };
             let batch = std::iter::once(first).chain(std::iter::from_fn(|| receiver.try_recv().ok()));
             let Some(steps) = plan(batch) else { return };
             for step in steps {
@@ -315,6 +309,9 @@ impl Worker {
                     return;
                 }
                 match step {
+                    Step::SetPollInterval(interval) => {
+                        poll_interval = Some(interval);
+                    }
                     Step::Track(sources) => self.track(sources),
                     Step::Read { all, ids, paths } => {
                         let ids: Vec<String> = self
@@ -477,6 +474,7 @@ impl DirectoryWatches {
 /// asked for, done once per reader.
 #[derive(Debug, PartialEq)]
 enum Step {
+    SetPollInterval(Duration),
     Track(HashMap<String, AgentTranscriptSource>),
     Read { all: bool, ids: BTreeSet<String>, paths: BTreeSet<PathBuf> },
 }
@@ -490,6 +488,10 @@ fn plan(commands: impl IntoIterator<Item = Command>) -> Option<Vec<Step>> {
     for command in commands {
         let read = match command {
             Command::Stop => return None,
+            Command::SetPollInterval(interval) => {
+                steps.push(Step::SetPollInterval(interval));
+                continue;
+            }
             Command::Track(sources) => {
                 steps.push(Step::Track(sources));
                 continue;
@@ -506,7 +508,7 @@ fn plan(commands: impl IntoIterator<Item = Command>) -> Option<Vec<Step>> {
             Command::FileChanged(path) => {
                 paths.insert(path);
             }
-            Command::Track(_) | Command::Stop => {}
+            Command::SetPollInterval(_) | Command::Track(_) | Command::Stop => {}
         }
     }
     Some(steps)

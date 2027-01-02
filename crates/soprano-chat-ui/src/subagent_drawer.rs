@@ -1508,12 +1508,26 @@ impl SubagentDrawer {
 
 impl Render for SubagentDrawer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Utc::now();
         let (_, running, _, _, _) = self.counts();
         if running > 0 {
-            soprano_ui::live_time::tick_while_visible(("subagent-drawer-time", cx.entity_id()), window, cx);
+            let subminute = self.subagents.iter().any(|s| {
+                s.state.is_running()
+                    && s.started_at.is_some_and(|start| now.signed_duration_since(start).num_seconds() < 60)
+            });
+            let cadence = if subminute {
+                soprano_ui::live_time::TickCadence::Second
+            } else {
+                soprano_ui::live_time::TickCadence::Minute
+            };
+            soprano_ui::live_time::tick_with_cadence(
+                ("subagent-drawer-time", cx.entity_id()),
+                cadence,
+                window,
+                cx,
+            );
         }
         let t = cx.soprano_theme().clone();
-        let now = Utc::now();
         let width = t.z(self.width);
         let bounds = self.bounds.clone();
         let handle_color = if self.resize_highlighted || self.resizing.is_some() {

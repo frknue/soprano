@@ -1181,11 +1181,17 @@ impl AgentChatSession {
                         .and_then(|c| c.get("loadSession"))
                         .and_then(Value::as_bool)
                         == Some(true);
-                    match resuming.filter(|_| can_load) {
-                        Some(conversation_id) => {
+                    match resuming {
+                        Some(conversation_id) if can_load => {
                             self.builder.set_replaying(true);
                             let params = json!({"sessionId": conversation_id, "cwd": self.launch.working_directory(), "mcpServers": self.launch.mcp_servers});
                             self.send_request("session/load", params, Pending::Load { conversation_id });
+                        }
+                        Some(_) => {
+                            self.abort_queued_on_resume_failure(
+                                "this agent does not support resuming sessions",
+                            );
+                            self.request_new_session();
                         }
                         None => self.request_new_session(),
                     }
@@ -1200,11 +1206,7 @@ impl AgentChatSession {
                 }
                 Err(error) if error.is_closed() => self.builder.set_replaying(false),
                 Err(error) => {
-                    self.builder.add_notice(
-                        &format!("Could not reopen the conversation: {}", error.message),
-                        true,
-                        None,
-                    );
+                    self.abort_queued_on_resume_failure(&error.message);
                     self.builder.set_replaying(false);
                     self.request_new_session();
                 }
@@ -1282,6 +1284,24 @@ impl AgentChatSession {
                 self.keep_options();
             }
         }
+    }
+
+    fn abort_queued_on_resume_failure(&mut self, reason: &str) {
+        self.editing_queued = None;
+        if !self.queue.is_empty() {
+            let unsent: Vec<String> = self.queue.drain(..).map(|msg| msg.text).collect();
+            self.builder.add_notice(
+                &format!(
+                    "Could not reopen the conversation ({reason}). Queued reply was not sent into a new session: {}",
+                    unsent.join("\n")
+                ),
+                true,
+                None,
+            );
+        } else {
+            self.builder.add_notice(&format!("Could not reopen the conversation: {reason}"), true, None);
+        }
+        self.changed();
     }
 
     fn request_new_session(&mut self) {
@@ -1976,6 +1996,16 @@ impl AgentChatSession {
             self.wait_and_process_events(left.min(Duration::from_millis(100)));
         };
         self.shutdown();
+        // Wait for the throwaway agent process to exit before the caller removes its temporary
+        // working directory so child helpers don't run inside a deleted directory.
+        let stop_deadline = Instant::now() + Duration::from_secs(4);
+        while !self.retiring.is_empty() {
+            let left = stop_deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            self.wait_and_process_events(left.min(Duration::from_millis(50)));
+        }
         options
     }
 

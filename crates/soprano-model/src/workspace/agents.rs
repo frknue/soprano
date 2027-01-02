@@ -195,6 +195,9 @@ impl Workspace {
         }
         agent.status = status;
         agent.waiting_reason = reason;
+        if matches!(status, AgentStatus::Running | AgentStatus::Waiting | AgentStatus::Error) {
+            agent.has_conversation_activity = true;
+        }
         if let Some(value) = needs_attention {
             agent.needs_attention = value;
         }
@@ -251,6 +254,7 @@ impl Workspace {
         tab_id: &str,
         profile_id: Option<&str>,
     ) {
+        let is_chat = self.tab(pane_id, tab_id).is_some_and(|tab| tab.is_chat());
         let Some(agent) = self.agent_mut(pane_id, tab_id) else { return };
         if agent.status == AgentStatus::Stopped
             || profile_id.is_some_and(|id| id != agent.profile_id)
@@ -269,10 +273,15 @@ impl Workspace {
         if value.transcript_path.is_none() {
             value.transcript_path = same.and_then(|current| current.transcript_path.clone());
         }
-        if agent.conversation.as_ref() == Some(&value) {
+        let mark_activity = !is_chat;
+        if agent.conversation.as_ref() == Some(&value) && (!mark_activity || agent.has_conversation_activity)
+        {
             return;
         }
         agent.conversation = Some(value);
+        if mark_activity {
+            agent.has_conversation_activity = true;
+        }
         self.notify_model(false);
     }
 

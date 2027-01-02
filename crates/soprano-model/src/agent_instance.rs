@@ -28,6 +28,10 @@ pub struct AgentInstance {
     pub waiting_reason: Option<AgentWaitingReason>,
     /// The last thing the agent said in an event, in full (capped).
     pub last_message: Option<String>,
+    /// True once the conversation has real history (a turn ran, it was restored/resumed from an
+    /// existing conversation, or a CLI hook reported an active conversation), so untouched
+    /// newly initialized ACP sessions do not create empty settled rows.
+    pub has_conversation_activity: bool,
 }
 
 impl AgentInstance {
@@ -42,6 +46,7 @@ impl AgentInstance {
         profile_id: impl Into<String>,
         launch: Option<AgentLaunch>,
     ) -> Self {
+        let has_prompt = launch.as_ref().is_some_and(|l| !l.prompt.trim().is_empty());
         Self {
             id: id.into(),
             profile_id: profile_id.into(),
@@ -56,6 +61,7 @@ impl AgentInstance {
             launch,
             waiting_reason: None,
             last_message: None,
+            has_conversation_activity: has_prompt,
         }
     }
 }

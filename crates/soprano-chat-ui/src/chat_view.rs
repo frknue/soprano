@@ -1321,8 +1321,23 @@ fn subagent_empty_text(snapshot: &SubagentSnapshot, loaded: bool) -> String {
 
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.open_subagent.as_ref().is_some_and(|open| open.snapshot.state.is_running()) {
-            soprano_ui::live_time::tick_while_visible(("subagent-header-time", cx.entity_id()), window, cx);
+        if let Some(open) = self.open_subagent.as_ref().filter(|open| open.snapshot.state.is_running()) {
+            let now = SystemTime::now();
+            let subminute =
+                open.snapshot.started_at.map(SystemTime::from).is_some_and(|start| {
+                    now.duration_since(start).unwrap_or_default() < Duration::from_secs(60)
+                });
+            let cadence = if subminute {
+                soprano_ui::live_time::TickCadence::Second
+            } else {
+                soprano_ui::live_time::TickCadence::Minute
+            };
+            soprano_ui::live_time::tick_with_cadence(
+                ("subagent-header-time", cx.entity_id()),
+                cadence,
+                window,
+                cx,
+            );
         }
         let t = cx.soprano_theme().clone();
         let zoom = t.chat_zoom();

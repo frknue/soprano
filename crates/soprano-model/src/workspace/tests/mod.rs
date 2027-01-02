@@ -9,6 +9,7 @@ mod panes;
 mod persistence;
 mod presentation;
 mod sessions;
+mod settled;
 
 use std::collections::HashSet;
 

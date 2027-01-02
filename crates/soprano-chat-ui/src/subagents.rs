@@ -343,7 +343,19 @@ impl Render for SubagentsPanel {
         let (total, running) = self.counts();
         let folded = self.is_folded();
         if running > 0 && !folded {
-            soprano_ui::live_time::tick_while_visible(("subagent-time", cx.entity_id()), window, cx);
+            let now = SystemTime::now();
+            let subminute = self.subagents.iter().any(|s| {
+                s.state.is_running()
+                    && s.started_at.map(SystemTime::from).is_some_and(|start| {
+                        now.duration_since(start).unwrap_or_default() < Duration::from_secs(60)
+                    })
+            });
+            let cadence = if subminute {
+                soprano_ui::live_time::TickCadence::Second
+            } else {
+                soprano_ui::live_time::TickCadence::Minute
+            };
+            soprano_ui::live_time::tick_with_cadence(("subagent-time", cx.entity_id()), cadence, window, cx);
         }
         let header = SectionHeader::new("chat-subagents-header", "Subagents")
             .count(total)

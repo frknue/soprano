@@ -91,6 +91,7 @@ impl SubagentFeed {
     /// conversation in place.
     fn track(&mut self, ws: &Workspace) -> (bool, Vec<String>) {
         let mut sources = HashMap::new();
+        let mut active_parents = HashSet::new();
         let mut agent_tabs = HashSet::new();
         for tab in ws.panes().values().flat_map(|pane| &pane.tabs) {
             if let Some(agent) = tab.agent.as_ref() {
@@ -98,6 +99,12 @@ impl SubagentFeed {
                 if let Some(source) =
                     AgentTranscriptSource::new(&agent.profile_id, agent.conversation.as_ref())
                 {
+                    if matches!(
+                        agent.status,
+                        soprano_types::AgentStatus::Running | soprano_types::AgentStatus::Starting
+                    ) {
+                        active_parents.insert(tab.id.clone());
+                    }
                     sources.insert(tab.id.clone(), source);
                 }
             }
@@ -119,6 +126,7 @@ impl SubagentFeed {
             self.monitor.track(sources.clone());
             self.sources = sources;
         }
+        self.monitor.set_active_parents(active_parents);
         (sources_changed, reset_tabs)
     }
 

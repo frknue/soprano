@@ -8,8 +8,8 @@ use std::f32::consts::TAU;
 use std::time::{Duration, SystemTime};
 
 use gpui::{
-    Animation, AnimationExt as _, App, FontWeight, Global, Hsla, IntoElement, ParentElement, RenderOnce,
-    SharedString, Styled, Transformation, Window, div, prelude::*, radians, svg,
+    App, FontWeight, Global, Hsla, IntoElement, ParentElement, RenderOnce, SharedString, Styled,
+    Transformation, Window, div, prelude::*, radians, svg,
 };
 use soprano_types::{AgentStatus, AgentWaitingReason, SubagentState};
 
@@ -66,6 +66,14 @@ impl StatusPillSpec {
     /// What a badge shows for agents that are all idle (or stopped).
     pub const READY: StatusPillSpec =
         StatusPillSpec { label: "Ready", icon: IconName::STATUS_DONE, tone: StatusTone::Muted, since: None };
+
+    /// A thread moved to the Settled shelf.
+    pub const SETTLED: StatusPillSpec = StatusPillSpec {
+        label: "Settled",
+        icon: IconName::STATUS_DONE,
+        tone: StatusTone::Muted,
+        since: None,
+    };
 
     /// "Working 12s", "Approval".
     pub fn text(&self, now: SystemTime) -> String {
@@ -425,24 +433,32 @@ impl StatusGlyph {
 }
 
 impl RenderOnce for StatusGlyph {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = cx.soprano_theme();
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.soprano_theme().clone();
         let color = self.color.or(self.tone.map(|tone| theme.tone(tone))).unwrap_or(theme.idle);
         let z = |v: f32| theme.z(v);
+        let reduce_motion = theme.reduce_motion() || cx.reduce_motion();
         match self.kind {
-            GlyphKind::Spinner => div()
-                .flex_none()
-                .mx(z(1.))
-                .child(
-                    svg().path(IconName::Spinner.path()).size(z(12.)).text_color(color).with_animation(
+            GlyphKind::Spinner => {
+                let icon = svg().path(IconName::Spinner.path()).size(z(12.)).text_color(color);
+                let icon = if !reduce_motion {
+                    let turn = crate::live_time::tick_spinner_while_active(
                         "soprano-spinner",
-                        Animation::new(SPINNER_REVOLUTION)
-                            .repeat_synced()
-                            .with_max_fps(1000.0 / SPINNER_STEP.as_millis() as f32),
-                        |svg, turn| svg.with_transformation(Transformation::rotate(radians(turn * TAU))),
-                    ),
-                )
-                .into_any_element(),
+                        SPINNER_REVOLUTION,
+                        SPINNER_STEP,
+                        window,
+                        cx,
+                    );
+                    if turn > 0.0 {
+                        icon.with_transformation(Transformation::rotate(radians(turn * TAU)))
+                    } else {
+                        icon
+                    }
+                } else {
+                    icon
+                };
+                div().flex_none().mx(z(1.)).child(icon).into_any_element()
+            }
             GlyphKind::Pill(label) => div()
                 .flex()
                 .flex_none()

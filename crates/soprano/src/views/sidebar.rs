@@ -1086,7 +1086,7 @@ impl Sidebar {
                     "sidebar-statistics",
                     IconName::STATISTICS,
                     "Statistics",
-                    page == Some(Page::Statistics),
+                    matches!(page, Some(Page::Statistics)),
                 )
                 .on_click(move |_, _, cx| shell::dispatch(&statistics_shell, Command::ToggleStatistics, cx)),
             )
@@ -1101,7 +1101,7 @@ impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shell = self.shell.read(cx);
         let control_held = shell.control_held;
-        let page = shell.page;
+        let page = shell.page.clone();
         let hide_window_bar = shell.settings.hide_window_bar;
         let platform = KeyPlatform::current();
         let now = SystemTime::now();

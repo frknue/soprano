@@ -750,6 +750,26 @@ pub fn command_items(
         ),
         entry(
             spec(
+                "settle-thread",
+                IconName::CircleCheck,
+                "Settle / Reopen Thread",
+                "Move the active agent thread to the Settled shelf, or reopen the settled thread in view",
+                short(&["settle-thread"]),
+            ),
+            command(shell, Command::SettleThread(None)),
+        ),
+        entry(
+            spec(
+                "clear-settled",
+                IconName::Archive,
+                "Clear Settled Threads",
+                "Remove all entries from the Settled shelf (transcripts remain in Session History)",
+                Vec::new(),
+            ),
+            command(shell, Command::ClearSettledThreads),
+        ),
+        entry(
+            spec(
                 "restart-agent",
                 IconName::RefreshCw,
                 "Restart Agent",

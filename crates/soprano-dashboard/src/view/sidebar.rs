@@ -42,7 +42,8 @@ impl AgentDashboard {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let rows = self.list.rows();
-        let list: AnyElement = if rows.is_empty() {
+        let filtered_settled = self.filtered_settled();
+        let list: AnyElement = if rows.is_empty() && filtered_settled.is_empty() {
             let text = if self.list.is_searching() { "No threads found" } else { "No threads yet" };
             div()
                 .flex()
@@ -56,13 +57,14 @@ impl AgentDashboard {
                 .into_any_element()
         } else {
             let selected = self.list.selected_id().map(str::to_owned);
+            let selected_settled = self.selected_settled_id.clone();
             let drafting = self.draft.is_some();
             let entity = cx.entity().downgrade();
             let header_height = theme.z(SECTION_HEADER_HEIGHT);
             let card_compact_height = theme.z(CARD_COMPACT_HEIGHT) + px(2.);
             let card_meta_height = theme.z(CARD_META_HEIGHT) + px(2.);
             let slim_height = theme.z(SLIM_ROW_HEIGHT) + px(1.);
-            let children: Vec<AnyElement> = rows
+            let mut children: Vec<AnyElement> = rows
                 .into_iter()
                 .map(|row| match row {
                     ListRow::Header { section, count, folded } => {
@@ -86,7 +88,9 @@ impl AgentDashboard {
                     }
                     ListRow::Card(entry) => {
                         let id = entry.id();
-                        let open = !drafting && selected.as_deref() == Some(id.as_str());
+                        let open = !drafting
+                            && selected_settled.is_none()
+                            && selected.as_deref() == Some(id.as_str());
                         let entry_has_meta = entry.has_meta();
                         let (has_meta, precomputed_activity) = if entry_has_meta {
                             (true, None)
@@ -108,7 +112,9 @@ impl AgentDashboard {
                     }
                     ListRow::Slim(entry) => {
                         let id = entry.id();
-                        let open = !drafting && selected.as_deref() == Some(id.as_str());
+                        let open = !drafting
+                            && selected_settled.is_none()
+                            && selected.as_deref() == Some(id.as_str());
                         let click_entity = entity.clone();
                         Self::sidebar_row_slot(entity.clone(), slim_height, move |this, cx| {
                             let Some(entry) = this.list.entry(&id) else {
@@ -120,6 +126,78 @@ impl AgentDashboard {
                     }
                 })
                 .collect();
+
+            if !filtered_settled.is_empty() {
+                let count = filtered_settled.len();
+                let folded = !self.list.is_searching() && self.settled_folded;
+                let toggle_entity = entity.clone();
+                children.push(
+                    SectionHeader::new("agent-dashboard-section-settled", "Settled")
+                        .count(count)
+                        .collapsed(folded)
+                        .medium()
+                        .w_full()
+                        .pl(theme.z(CONTENT_INSET + ROW_INSET))
+                        .pr(theme.z(CONTENT_INSET + ROW_INSET))
+                        .text_size(theme.z(text_size::SMALL))
+                        .on_toggle(move |_, _, cx| {
+                            let _ = toggle_entity.update(cx, |this, cx| this.toggle_settled_fold(cx));
+                        })
+                        .into_any_element(),
+                );
+                if !folded {
+                    for settled in filtered_settled {
+                        let id = settled.id.clone();
+                        let open = !drafting && selected_settled.as_deref() == Some(id.as_str());
+                        let click_entity = entity.clone();
+                        let hover = theme.hover;
+                        let bg = if open { theme.selected } else { gpui::transparent_black() };
+                        let project = settled.project();
+                        let title = settled.display_title();
+                        let settled_time = settled.settled_system_time();
+                        let tip = format!("{} — click to preview", settled.location());
+                        children.push(
+                            div()
+                                .id(ElementId::Name(format!("agent-dashboard-settled-{id}").into()))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(theme.z(10.))
+                                .h(theme.z(36.))
+                                .mx(theme.z(CONTENT_INSET))
+                                .px(theme.z(ROW_INSET))
+                                .rounded(theme.z(6.))
+                                .bg(bg)
+                                .cursor_pointer()
+                                .hover(move |s| if open { s } else { s.bg(hover) })
+                                .tooltip(tooltip(tip))
+                                .on_click(move |_, window, cx| {
+                                    let _ = click_entity.update(cx, |this, cx| {
+                                        this.select_settled(&id, window, cx);
+                                    });
+                                })
+                                .when(!project.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .opacity(if open { 1.0 } else { 0.4 })
+                                            .child(Monogram::new(project)),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(if open { theme.foreground } else { theme.muted })
+                                        .child(title),
+                                )
+                                .child(StatusPill::new(None).relative_to(Some(settled_time)).now(self.now))
+                                .into_any_element(),
+                        );
+                    }
+                }
+            }
+
             ScrollList::new("agent-dashboard-list-rows", &self.list_scroll)
                 .pb(theme.z(8.))
                 .children(children)
